@@ -1,0 +1,41 @@
+{
+  "mastering": {
+    "integrated_lufs": -16.0,
+    "lufs_tolerance": 0.5,
+    "true_peak_dbfs": -3.0,
+    "true_peak_limit_dbfs": -2.5,
+    "lra_max": 3.5,
+    "sample_rate_hz": 44100,
+    "channels": 2,
+    "codec": "aac",
+    "bitrate": "192k"
+  },
+  "vocal_chain": {
+    "highpass_hz": 80,
+    "denoise_nr_db": 10,
+    "denoise_floor_db": -25,
+    "presence_eq_hz": 3200,
+    "presence_eq_gain_db": 2.5,
+    "deesser": {
+      "intensity": 0.4,
+      "max_frequency_khz": 7.0
+    },
+    "compressor": {
+      "threshold_db": -20.0,
+      "ratio": 2.5,
+      "attack_ms": 20.0,
+      "release_ms": 150.0,
+      "makeup_gain_db": 2.0
+    }
+  },
+  "bgm_mixing": {
+    "mandatory": true,
+    "baseline_level_dbfs": -22.0,
+    "ducking_attenuation_db": -10.0,
+    "ducking_range_min_db": -6.0,
+    "ducking_range_max_db": -14.0,
+    "ducking_attack_ms": 50,
+    "ducking_release_ms": 450,
+    "pause_swell_threshold_s": 0.8
+  }
+}
