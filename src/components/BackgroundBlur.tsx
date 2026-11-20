@@ -1,4 +1,5 @@
 import React from "react";
+import { Video } from "remotion";
 import layoutConfig from "../../config/layout.json";
 
 interface BackgroundBlurProps {
@@ -21,7 +22,7 @@ export const BackgroundBlur: React.FC<BackgroundBlurProps> = ({ videoSrc }) => {
       }}
     >
       {videoSrc ? (
-        <video
+        <Video
           src={videoSrc}
           style={{
             width: "100%",

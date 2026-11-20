@@ -23,4 +23,5 @@ export interface CompositionProps {
   bgmAudioSrc?: string;
   subtitles: SubtitleCard[];
   watermarkText?: string;
+  precomposited?: boolean;
 }

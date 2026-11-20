@@ -96,6 +96,48 @@ function setupRenderer() {
     }
   }
 
+  // 3. Patch preprocess-audio-track.js for FFmpeg 9.0 syntax (-filter:a instead of deprecated -filter_script:a)
+  const audioTrackPath = path.join(__dirname, '..', 'node_modules', '@remotion', 'renderer', 'dist', 'preprocess-audio-track.js');
+  if (fs.existsSync(audioTrackPath)) {
+    let audioCode = fs.readFileSync(audioTrackPath, 'utf8');
+    if (audioCode.includes("file ? ['-filter_script:a', file] : null")) {
+      console.log('[setup_renderer] Applying FFmpeg 9.0 filter:a patch to preprocess-audio-track.js...');
+      audioCode = audioCode.replace("file ? ['-filter_script:a', file] : null", "filter ? ['-filter:a', filter.filter] : null");
+      fs.writeFileSync(audioTrackPath, audioCode, 'utf8');
+      console.log('[setup_renderer] preprocess-audio-track.js patch successfully applied.');
+    } else {
+      console.log('[setup_renderer] preprocess-audio-track.js is already patched.');
+    }
+  }
+
+  // 4. Patch create-ffmpeg-complex-filter.js for FFmpeg 9.0 (-filter_complex instead of deprecated -filter_complex_script)
+  const complexFilterPath = path.join(__dirname, '..', 'node_modules', '@remotion', 'renderer', 'dist', 'create-ffmpeg-complex-filter.js');
+  if (fs.existsSync(complexFilterPath)) {
+    let filterCode = fs.readFileSync(complexFilterPath, 'utf8');
+    if (filterCode.includes("['-filter_complex_script', file]")) {
+      console.log('[setup_renderer] Applying FFmpeg 9.0 filter_complex patch to create-ffmpeg-complex-filter.js...');
+      filterCode = filterCode.replace("['-filter_complex_script', file]", "['-filter_complex', complexFilter]");
+      fs.writeFileSync(complexFilterPath, filterCode, 'utf8');
+      console.log('[setup_renderer] create-ffmpeg-complex-filter.js patch successfully applied.');
+    } else {
+      console.log('[setup_renderer] create-ffmpeg-complex-filter.js is already patched.');
+    }
+  }
+
+  // 5. Patch audio-codec.js to use standard 'aac' encoder instead of non-redistributable 'libfdk_aac'
+  const audioCodecPath = path.join(__dirname, '..', 'node_modules', '@remotion', 'renderer', 'dist', 'options', 'audio-codec.js');
+  if (fs.existsSync(audioCodecPath)) {
+    let codecCode = fs.readFileSync(audioCodecPath, 'utf8');
+    if (codecCode.includes("return 'libfdk_aac';")) {
+      console.log('[setup_renderer] Applying native aac encoder patch to audio-codec.js...');
+      codecCode = codecCode.replace("return 'libfdk_aac';", "return 'aac';");
+      fs.writeFileSync(audioCodecPath, codecCode, 'utf8');
+      console.log('[setup_renderer] audio-codec.js patch successfully applied.');
+    } else {
+      console.log('[setup_renderer] audio-codec.js is already patched.');
+    }
+  }
+
   console.log('[setup_renderer] Setup complete.');
 }
 
