@@ -1,5 +1,5 @@
 import React from "react";
-import { useCurrentFrame } from "remotion";
+import { useCurrentFrame, staticFile } from "remotion";
 import { SubtitleCard } from "../types";
 import typographyConfig from "../../config/typography.json";
 
@@ -34,7 +34,7 @@ export const Subtitle: React.FC<SubtitleProps> = ({ cards }) => {
         {`
           @font-face {
             font-family: 'Bungee RG';
-            src: url('/assets/fonts/Bungee-Regular.ttf') format('truetype');
+            src: url('${staticFile("fonts/Bungee-Regular.ttf")}') format('truetype');
             font-weight: normal;
             font-style: normal;
           }
@@ -49,7 +49,7 @@ export const Subtitle: React.FC<SubtitleProps> = ({ cards }) => {
           maxWidth: max_width_px,
           width: "90%",
           textAlign: "center",
-          fontFamily: "'Bungee RG', 'Bungee', cursive",
+          fontFamily: "'Bungee RG', 'Bungee', cursive, sans-serif",
           fontSize: font_size_px,
           lineHeight: line_height,
           color: text_color,

@@ -59,7 +59,23 @@ def build_qsv_command(input_vod: str, output_path: str, start_time: str = None, 
     return cmd
 
 if __name__ == '__main__':
-    print("QSV Pipeline Generator Ready.")
-    if len(sys.argv) > 2:
-        cmd = build_qsv_command(sys.argv[1], sys.argv[2])
-        print("Generated command:", " ".join(cmd))
+    import argparse
+    parser = argparse.ArgumentParser(description="SIDE AI QSV Render Pipeline")
+    parser.add_argument("input", help="Input VOD video path")
+    parser.add_argument("output", help="Output MP4 path")
+    parser.add_argument("--start", default=None, help="Start time in seconds or HH:MM:SS")
+    parser.add_argument("--duration", default=None, help="Duration in seconds")
+    parser.add_argument("--execute", action="store_true", help="Execute the FFmpeg command immediately")
+    args = parser.parse_args()
+
+    cmd = build_qsv_command(args.input, args.output, start_time=args.start, duration=args.duration)
+    print("Generated FFmpeg QSV command:\n" + " ".join(cmd))
+    
+    if args.execute:
+        print("\nExecuting QSV pipeline render...")
+        res = subprocess.run(cmd)
+        if res.returncode == 0:
+            print(f"QSV render completed successfully: {args.output}")
+        else:
+            print(f"QSV render failed with return code {res.returncode}")
+            sys.exit(res.returncode)

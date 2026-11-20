@@ -28,7 +28,7 @@ export const BackgroundBlur: React.FC<BackgroundBlurProps> = ({ videoSrc }) => {
             height: "100%",
             objectFit: "cover",
             filter: `blur(${top_blur.blur_sigma}px) brightness(${top_blur.brightness_factor})`,
-            transform: "scale(1.15)", // Prevents blur edge artifacts
+            transform: "scale(1.15)", // Prevents blur edge bleed
           }}
         />
       ) : (
@@ -37,7 +37,9 @@ export const BackgroundBlur: React.FC<BackgroundBlurProps> = ({ videoSrc }) => {
             width: "100%",
             height: "100%",
             background:
-              "radial-gradient(circle at 50% 50%, #202020 0%, #050505 100%)",
+              "linear-gradient(180deg, #1e3c72 0%, #2a5298 25%, #2c3e50 50%, #050505 100%)",
+            filter: `blur(${top_blur.blur_sigma}px) brightness(${top_blur.brightness_factor})`,
+            transform: "scale(1.15)",
           }}
         />
       )}

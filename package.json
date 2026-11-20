@@ -4,6 +4,8 @@
   "description": "Professional-grade reference-driven AI video editing system for GTA V RP TikTok",
   "main": "src/index.ts",
   "scripts": {
+    "postinstall": "node scripts/setup_renderer.js",
+    "setup": "node scripts/setup_renderer.js",
     "build": "remotion bundle",
     "render": "remotion render src/index.ts SideVideo",
     "preview": "remotion preview src/index.ts"
