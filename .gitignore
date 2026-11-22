@@ -1,5 +1,6 @@
 # Dependencies & Environment
 .venv/
+.venv-forensics/
 node_modules/
 __pycache__/
 *.pyc
