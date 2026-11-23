@@ -1,0 +1,52 @@
+{
+  "reference_id": "EXT-YO-I5ZRIAUHTPI",
+  "collection_type": "external",
+  "title": "KELAKUAN KOCAK YANTO KETIKA DI RUMAH HIGH TABLE BIKIN NGAKAK!! || GTA V ROLEPLAY",
+  "original_url": "https://www.youtube.com/watch?v=I5zrIauHtpI",
+  "canonical_url": "https://www.youtube.com/watch?v=I5zrIauHtpI",
+  "platform": "youtube",
+  "creator_name": "Grizzly Clip RP",
+  "discovery_query": "GTA RP lucu indonesia edit",
+  "discovery_timestamp": "2026-11-22T11:44:22.363727+00:00",
+  "metadata_source": "youtube_oembed",
+  "accessibility_status": "VERIFIED_PUBLIC",
+  "analysis_state": "METADATA_VERIFIED",
+  "classification": "LIVE_DISCOVERED_AND_VERIFIED",
+  "quarantine_status": "ACTIVE",
+  "quarantine_reason": null,
+  "discovery_provider": "youtube_web_search",
+  "publication_date": null,
+  "view_count": null,
+  "duration_sec": 1519.0,
+  "tags": [
+    "gta_rp",
+    "live_discovered",
+    "youtube"
+  ],
+  "evaluation": {
+    "content_relevance": 9.0,
+    "content_relevance_tier": "METADATA_INFERRED",
+    "editing_technique_value": null,
+    "editing_technique_tier": "NOT_ANALYZED",
+    "technical_analyzability": 5.0,
+    "technical_analyzability_tier": "METADATA_INFERRED",
+    "source_accessibility": 8.5,
+    "source_accessibility_tier": "METADATA_INFERRED",
+    "evaluation_confidence": 0.85,
+    "composite_rank": 7.85,
+    "rationales": {
+      "content_relevance": "Strong GTA V RP topic alignment (2 RP keyword matches in title/tags).",
+      "editing_technique_value": "Audiovisual stream not analyzed; editing technique score withheld per evidence policy.",
+      "technical_analyzability": "Long-form content (1519.0s); requires pre-segmentation.",
+      "source_accessibility": "Publicly accessible on official video platform via verified oEmbed/API.",
+      "evaluation_confidence": "Verified via official platform oEmbed endpoint."
+    }
+  },
+  "video_metadata": null,
+  "pacing_metrics": null,
+  "audio_observations": null,
+  "visual_observations": null,
+  "missing_fields": [],
+  "analysis_version": "1.1.0",
+  "last_updated": "2026-11-22T11:44:22.363727+00:00"
+}

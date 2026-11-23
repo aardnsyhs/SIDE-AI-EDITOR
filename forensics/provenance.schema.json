@@ -1,0 +1,763 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:side:forensics:provenance:1.0.0",
+  "title": "SIDE metadata-only provenance 1.0.0",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "id",
+    "created_utc",
+    "assets",
+    "metadata_records",
+    "intervals",
+    "stages",
+    "frame_mappings",
+    "uncertainties",
+    "tools",
+    "configs"
+  ],
+  "properties": {
+    "schema_version": { "const": "1.0.0" },
+    "id": { "$ref": "#/$defs/id" },
+    "created_utc": { "type": "string", "format": "date-time", "pattern": "Z$" },
+    "assets": { "type": "array", "items": { "$ref": "#/$defs/asset" } },
+    "metadata_records": {
+      "type": "array",
+      "items": {
+        "oneOf": [
+          { "$ref": "#/$defs/probeRecord" },
+          { "$ref": "#/$defs/ptsRecord" },
+          { "$ref": "#/$defs/frameCountRecord" },
+          { "$ref": "#/$defs/correspondenceRecord" }
+        ]
+      }
+    },
+    "intervals": { "type": "array", "items": { "$ref": "#/$defs/interval" } },
+    "stages": { "type": "array", "items": { "$ref": "#/$defs/stage" } },
+    "frame_mappings": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/frameMapping" }
+    },
+    "uncertainties": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/uncertainty" }
+    },
+    "tools": { "type": "array", "items": { "$ref": "#/$defs/tool" } },
+    "configs": { "type": "array", "items": { "$ref": "#/$defs/config" } }
+  },
+  "$defs": {
+    "id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*$" },
+    "reason": { "type": "string", "pattern": "\\S" },
+    "stringOrNull": { "type": ["string", "null"] },
+    "idOrNull": { "oneOf": [{ "$ref": "#/$defs/id" }, { "type": "null" }] },
+    "integerOrNull": { "type": ["integer", "null"] },
+    "indexOrNull": { "type": ["integer", "null"], "minimum": 0 },
+    "hash": {
+      "type": "string",
+      "minLength": 64,
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "hashOrNull": { "oneOf": [{ "$ref": "#/$defs/hash" }, { "type": "null" }] },
+    "ids": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": { "$ref": "#/$defs/id" }
+    },
+    "roles": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "enum": [
+          "source",
+          "extracted_frame",
+          "intermediate",
+          "render_input",
+          "final_output",
+          "other"
+        ]
+      }
+    },
+    "command": {
+      "type": ["array", "null"],
+      "minItems": 1,
+      "items": { "type": "string" }
+    },
+    "measurements": { "type": "object", "minProperties": 1 },
+    "timeBase": { "type": "string", "pattern": "^[0-9]+/[0-9]+$" },
+    "timeBaseOrNull": {
+      "oneOf": [{ "$ref": "#/$defs/timeBase" }, { "type": "null" }]
+    },
+    "rational": { "type": "string", "pattern": "^-?[0-9]+/[1-9][0-9]*$" },
+    "rationalOrNull": {
+      "oneOf": [{ "$ref": "#/$defs/rational" }, { "type": "null" }]
+    },
+    "asset": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "roles",
+        "path",
+        "availability",
+        "sha256",
+        "hash_status",
+        "reason",
+        "size_bytes",
+        "parent_ids"
+      ],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "roles": { "$ref": "#/$defs/roles" },
+        "path": { "$ref": "#/$defs/stringOrNull" },
+        "availability": {
+          "enum": ["LOCAL", "EXTERNAL", "HISTORICAL", "MISSING"]
+        },
+        "sha256": { "$ref": "#/$defs/hashOrNull" },
+        "hash_status": { "enum": ["VERIFIED", "UNKNOWN"] },
+        "reason": { "$ref": "#/$defs/reason" },
+        "size_bytes": { "$ref": "#/$defs/indexOrNull" },
+        "parent_ids": { "$ref": "#/$defs/ids" }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "hash_status": { "const": "UNKNOWN" } } },
+          "then": { "properties": { "sha256": { "type": "null" } } },
+          "else": { "properties": { "sha256": { "$ref": "#/$defs/hash" } } }
+        },
+        {
+          "if": { "properties": { "availability": { "const": "LOCAL" } } },
+          "then": {
+            "properties": {
+              "hash_status": { "const": "VERIFIED" },
+              "path": { "type": "string", "minLength": 1 },
+              "size_bytes": { "type": "integer", "minimum": 0 }
+            }
+          }
+        }
+      ]
+    },
+    "tool": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "name",
+        "path",
+        "sha256",
+        "version",
+        "version_stdout",
+        "status",
+        "reason"
+      ],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "name": { "$ref": "#/$defs/reason" },
+        "path": { "$ref": "#/$defs/stringOrNull" },
+        "sha256": { "$ref": "#/$defs/hashOrNull" },
+        "version": { "$ref": "#/$defs/stringOrNull" },
+        "version_stdout": { "$ref": "#/$defs/stringOrNull" },
+        "status": { "enum": ["VERIFIED", "UNKNOWN"] },
+        "reason": { "$ref": "#/$defs/reason" }
+      },
+      "if": { "properties": { "status": { "const": "VERIFIED" } } },
+      "then": {
+        "properties": {
+          "sha256": { "$ref": "#/$defs/hash" },
+          "path": { "type": "string", "minLength": 1 },
+          "version": { "$ref": "#/$defs/reason" },
+          "version_stdout": { "$ref": "#/$defs/reason" }
+        }
+      },
+      "else": { "properties": { "sha256": { "type": "null" } } }
+    },
+    "container": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "filename",
+        "format_name",
+        "format_long_name",
+        "start_time",
+        "duration",
+        "size",
+        "bit_rate",
+        "nb_streams",
+        "nb_programs",
+        "probe_score"
+      ],
+      "properties": {
+        "filename": { "$ref": "#/$defs/stringOrNull" },
+        "format_name": { "$ref": "#/$defs/stringOrNull" },
+        "format_long_name": { "$ref": "#/$defs/stringOrNull" },
+        "start_time": { "$ref": "#/$defs/stringOrNull" },
+        "duration": { "$ref": "#/$defs/stringOrNull" },
+        "size": { "$ref": "#/$defs/stringOrNull" },
+        "bit_rate": { "$ref": "#/$defs/stringOrNull" },
+        "nb_streams": { "$ref": "#/$defs/indexOrNull" },
+        "nb_programs": { "$ref": "#/$defs/indexOrNull" },
+        "probe_score": { "$ref": "#/$defs/indexOrNull" }
+      }
+    },
+    "stream": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "index",
+        "codec_type",
+        "codec_name",
+        "codec_long_name",
+        "width",
+        "height",
+        "pix_fmt",
+        "sample_aspect_ratio",
+        "display_aspect_ratio",
+        "r_frame_rate",
+        "avg_frame_rate",
+        "time_base",
+        "start_pts",
+        "start_time",
+        "duration_ts",
+        "duration",
+        "nb_frames",
+        "nb_read_frames",
+        "nb_read_packets",
+        "sample_fmt",
+        "sample_rate",
+        "channels",
+        "channel_layout",
+        "color_range",
+        "color_space",
+        "color_primaries",
+        "color_transfer",
+        "time_base_exact",
+        "r_frame_rate_exact",
+        "avg_frame_rate_exact",
+        "status"
+      ],
+      "properties": {
+        "index": { "$ref": "#/$defs/indexOrNull" },
+        "width": { "$ref": "#/$defs/indexOrNull" },
+        "height": { "$ref": "#/$defs/indexOrNull" },
+        "channels": { "$ref": "#/$defs/indexOrNull" },
+        "start_pts": { "$ref": "#/$defs/integerOrNull" },
+        "duration_ts": { "$ref": "#/$defs/integerOrNull" },
+        "codec_type": { "$ref": "#/$defs/stringOrNull" },
+        "codec_name": { "$ref": "#/$defs/stringOrNull" },
+        "codec_long_name": { "$ref": "#/$defs/stringOrNull" },
+        "pix_fmt": { "$ref": "#/$defs/stringOrNull" },
+        "sample_aspect_ratio": { "$ref": "#/$defs/stringOrNull" },
+        "display_aspect_ratio": { "$ref": "#/$defs/stringOrNull" },
+        "r_frame_rate": { "$ref": "#/$defs/stringOrNull" },
+        "avg_frame_rate": { "$ref": "#/$defs/stringOrNull" },
+        "time_base": { "$ref": "#/$defs/stringOrNull" },
+        "start_time": { "$ref": "#/$defs/stringOrNull" },
+        "duration": { "$ref": "#/$defs/stringOrNull" },
+        "nb_frames": { "$ref": "#/$defs/stringOrNull" },
+        "nb_read_frames": { "$ref": "#/$defs/stringOrNull" },
+        "nb_read_packets": { "$ref": "#/$defs/stringOrNull" },
+        "sample_fmt": { "$ref": "#/$defs/stringOrNull" },
+        "sample_rate": { "$ref": "#/$defs/stringOrNull" },
+        "channel_layout": { "$ref": "#/$defs/stringOrNull" },
+        "color_range": { "$ref": "#/$defs/stringOrNull" },
+        "color_space": { "$ref": "#/$defs/stringOrNull" },
+        "color_primaries": { "$ref": "#/$defs/stringOrNull" },
+        "color_transfer": { "$ref": "#/$defs/stringOrNull" },
+        "time_base_exact": { "$ref": "#/$defs/rationalOrNull" },
+        "r_frame_rate_exact": { "$ref": "#/$defs/rationalOrNull" },
+        "avg_frame_rate_exact": { "$ref": "#/$defs/rationalOrNull" },
+        "status": { "const": "METADATA_REPORTED" }
+      }
+    },
+    "normalized": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["container", "streams", "status", "count_method"],
+      "properties": {
+        "container": { "$ref": "#/$defs/container" },
+        "streams": { "type": "array", "items": { "$ref": "#/$defs/stream" } },
+        "status": { "const": "METADATA_REPORTED" },
+        "count_method": { "const": "NOT_INDEPENDENTLY_COUNTED" }
+      }
+    },
+    "probeRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "kind",
+        "asset_id",
+        "asset_sha256",
+        "tool_id",
+        "tool_sha256",
+        "command",
+        "stdout_json",
+        "parsed_metadata",
+        "normalized",
+        "status",
+        "reason",
+        "record_sha256"
+      ],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "kind": { "const": "ffprobe" },
+        "asset_id": { "$ref": "#/$defs/id" },
+        "asset_sha256": { "$ref": "#/$defs/hashOrNull" },
+        "tool_id": { "$ref": "#/$defs/idOrNull" },
+        "tool_sha256": { "$ref": "#/$defs/hashOrNull" },
+        "command": { "$ref": "#/$defs/command" },
+        "stdout_json": { "type": "string" },
+        "parsed_metadata": { "type": "object" },
+        "normalized": { "$ref": "#/$defs/normalized" },
+        "status": { "const": "METADATA_REPORTED" },
+        "reason": { "$ref": "#/$defs/reason" },
+        "record_sha256": { "$ref": "#/$defs/hash" }
+      }
+    },
+    "ptsRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "kind",
+        "asset_id",
+        "asset_sha256",
+        "tool_id",
+        "tool_sha256",
+        "stream_index",
+        "native_pts",
+        "time_base",
+        "timestamp",
+        "raw_measurements",
+        "status",
+        "reason",
+        "record_sha256"
+      ],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "kind": { "const": "selected_pts" },
+        "asset_id": { "$ref": "#/$defs/id" },
+        "asset_sha256": { "$ref": "#/$defs/hashOrNull" },
+        "tool_id": { "$ref": "#/$defs/idOrNull" },
+        "tool_sha256": { "$ref": "#/$defs/hashOrNull" },
+        "stream_index": { "type": "integer", "minimum": 0 },
+        "native_pts": { "type": "integer" },
+        "time_base": { "$ref": "#/$defs/timeBase" },
+        "timestamp": { "$ref": "#/$defs/rational" },
+        "raw_measurements": { "$ref": "#/$defs/measurements" },
+        "status": { "const": "METADATA_REPORTED" },
+        "reason": { "$ref": "#/$defs/reason" },
+        "record_sha256": { "$ref": "#/$defs/hash" }
+      }
+    },
+    "intervalSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "asset_id", "asset_sha256", "requested", "selected"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "asset_id": { "$ref": "#/$defs/id" },
+        "asset_sha256": { "$ref": "#/$defs/hashOrNull" },
+        "requested": { "$ref": "#/$defs/interval/properties/requested" },
+        "selected": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "stream_index",
+            "native_pts",
+            "time_base",
+            "timestamp",
+            "method"
+          ],
+          "properties": {
+            "stream_index": { "type": "integer", "minimum": 0 },
+            "native_pts": { "type": "integer" },
+            "time_base": { "$ref": "#/$defs/timeBase" },
+            "timestamp": { "$ref": "#/$defs/rational" },
+            "method": { "const": "NATIVE_PTS" }
+          }
+        }
+      }
+    },
+    "frameCountRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "kind",
+        "asset_id",
+        "asset_sha256",
+        "interval_id",
+        "interval_spec",
+        "interval_spec_sha256",
+        "tool_id",
+        "tool_sha256",
+        "stream_index",
+        "frame_count",
+        "counting_method",
+        "status",
+        "raw_measurements",
+        "reason",
+        "record_sha256"
+      ],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "kind": { "const": "frame_count" },
+        "asset_id": { "$ref": "#/$defs/id" },
+        "asset_sha256": { "$ref": "#/$defs/hashOrNull" },
+        "interval_id": { "$ref": "#/$defs/id" },
+        "interval_spec": { "$ref": "#/$defs/intervalSpec" },
+        "interval_spec_sha256": { "$ref": "#/$defs/hash" },
+        "tool_id": { "$ref": "#/$defs/idOrNull" },
+        "tool_sha256": { "$ref": "#/$defs/hashOrNull" },
+        "stream_index": { "type": "integer", "minimum": 0 },
+        "frame_count": { "type": "integer", "minimum": 0 },
+        "counting_method": {
+          "enum": ["METADATA_FIELD", "EXTERNAL_DECODED_PRESENTATION_COUNT"]
+        },
+        "status": { "enum": ["METADATA_REPORTED", "VERIFIED"] },
+        "raw_measurements": { "$ref": "#/$defs/measurements" },
+        "reason": { "$ref": "#/$defs/reason" },
+        "record_sha256": { "$ref": "#/$defs/hash" }
+      },
+      "if": { "properties": { "status": { "const": "VERIFIED" } } },
+      "then": {
+        "properties": {
+          "counting_method": { "const": "EXTERNAL_DECODED_PRESENTATION_COUNT" }
+        }
+      },
+      "else": {
+        "properties": { "counting_method": { "const": "METADATA_FIELD" } }
+      }
+    },
+    "interval": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "asset_id",
+        "asset_sha256",
+        "requested",
+        "selected",
+        "source_mapping_status",
+        "status",
+        "record_sha256"
+      ],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "asset_id": { "$ref": "#/$defs/id" },
+        "asset_sha256": { "$ref": "#/$defs/hashOrNull" },
+        "requested": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["seek_timestamp", "duration"],
+          "properties": {
+            "seek_timestamp": { "$ref": "#/$defs/stringOrNull" },
+            "duration": { "$ref": "#/$defs/stringOrNull" }
+          }
+        },
+        "selected": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "stream_index",
+            "native_pts",
+            "time_base",
+            "timestamp",
+            "method",
+            "evidence_refs",
+            "frame_count",
+            "count_status",
+            "counting_method",
+            "count_evidence_refs"
+          ],
+          "properties": {
+            "stream_index": { "$ref": "#/$defs/indexOrNull" },
+            "native_pts": { "$ref": "#/$defs/integerOrNull" },
+            "time_base": { "$ref": "#/$defs/timeBaseOrNull" },
+            "timestamp": { "$ref": "#/$defs/rationalOrNull" },
+            "method": { "enum": ["UNSELECTED", "NATIVE_PTS"] },
+            "evidence_refs": { "$ref": "#/$defs/ids" },
+            "frame_count": { "$ref": "#/$defs/indexOrNull" },
+            "count_status": {
+              "enum": ["UNKNOWN", "METADATA_REPORTED", "VERIFIED"]
+            },
+            "counting_method": {
+              "enum": [
+                null,
+                "METADATA_FIELD",
+                "EXTERNAL_DECODED_PRESENTATION_COUNT"
+              ]
+            },
+            "count_evidence_refs": { "$ref": "#/$defs/ids" }
+          },
+          "allOf": [
+            {
+              "if": {
+                "properties": { "count_status": { "const": "UNKNOWN" } }
+              },
+              "then": {
+                "properties": {
+                  "frame_count": { "type": "null" },
+                  "counting_method": { "type": "null" },
+                  "count_evidence_refs": { "maxItems": 0 }
+                }
+              },
+              "else": {
+                "properties": {
+                  "method": { "const": "NATIVE_PTS" },
+                  "frame_count": { "type": "integer", "minimum": 0 },
+                  "counting_method": { "type": "string" },
+                  "count_evidence_refs": { "minItems": 1 }
+                }
+              }
+            },
+            {
+              "if": {
+                "properties": {
+                  "count_status": { "const": "METADATA_REPORTED" }
+                }
+              },
+              "then": {
+                "properties": {
+                  "counting_method": { "const": "METADATA_FIELD" }
+                }
+              }
+            },
+            {
+              "if": {
+                "properties": { "count_status": { "const": "VERIFIED" } }
+              },
+              "then": {
+                "properties": {
+                  "counting_method": {
+                    "const": "EXTERNAL_DECODED_PRESENTATION_COUNT"
+                  }
+                }
+              }
+            }
+          ],
+          "if": { "properties": { "method": { "const": "UNSELECTED" } } },
+          "then": {
+            "properties": {
+              "stream_index": { "type": "null" },
+              "native_pts": { "type": "null" },
+              "time_base": { "type": "null" },
+              "timestamp": { "type": "null" },
+              "evidence_refs": { "maxItems": 0 }
+            }
+          },
+          "else": {
+            "properties": {
+              "stream_index": { "type": "integer", "minimum": 0 },
+              "native_pts": { "type": "integer" },
+              "time_base": { "$ref": "#/$defs/timeBase" },
+              "timestamp": { "$ref": "#/$defs/rational" },
+              "evidence_refs": { "minItems": 1 }
+            }
+          }
+        },
+        "source_mapping_status": {
+          "enum": [
+            "UNCONFIRMED — SOURCE FRAME CORRESPONDENCE NOT ESTABLISHED",
+            "ESTABLISHED"
+          ],
+          "default": "UNCONFIRMED — SOURCE FRAME CORRESPONDENCE NOT ESTABLISHED"
+        },
+        "status": { "enum": ["REQUESTED", "METADATA_REPORTED"] },
+        "record_sha256": { "$ref": "#/$defs/hash" }
+      }
+    },
+    "stageLink": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["asset_id", "roles", "sha256"],
+      "properties": {
+        "asset_id": { "$ref": "#/$defs/id" },
+        "roles": { "$ref": "#/$defs/roles" },
+        "sha256": { "$ref": "#/$defs/hashOrNull" }
+      }
+    },
+    "stage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "kind",
+        "inputs",
+        "outputs",
+        "tool_ids",
+        "config_ids",
+        "interval_ids",
+        "command",
+        "transform",
+        "status",
+        "reason"
+      ],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "kind": { "enum": ["extraction", "transform", "render", "other"] },
+        "inputs": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/stageLink" }
+        },
+        "outputs": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/stageLink" }
+        },
+        "tool_ids": { "$ref": "#/$defs/ids" },
+        "config_ids": { "$ref": "#/$defs/ids" },
+        "interval_ids": { "$ref": "#/$defs/ids" },
+        "command": { "$ref": "#/$defs/command" },
+        "transform": { "type": ["object", "null"] },
+        "status": { "enum": ["RECORDED", "UNKNOWN"] },
+        "reason": { "$ref": "#/$defs/reason" }
+      }
+    },
+    "coordinates": {
+      "type": "object",
+      "required": [
+        "source_asset_id",
+        "source_asset_sha256",
+        "source_stream_index",
+        "source_frame_index",
+        "source_frame_index_convention",
+        "source_pts",
+        "source_time_base",
+        "source_timestamp",
+        "extracted_asset_id",
+        "extracted_asset_sha256",
+        "extraction_stage_id",
+        "extraction_identity",
+        "render_input_asset_id",
+        "render_input_asset_sha256",
+        "render_input_stream_index",
+        "render_input_frame_index",
+        "render_input_frame_index_convention",
+        "render_input_pts",
+        "render_input_time_base",
+        "render_input_timestamp",
+        "output_asset_id",
+        "output_asset_sha256",
+        "output_stream_index",
+        "output_frame_index",
+        "output_frame_index_convention",
+        "output_pts",
+        "output_time_base",
+        "output_timestamp"
+      ],
+      "properties": {
+        "source_asset_id": { "$ref": "#/$defs/idOrNull" },
+        "source_asset_sha256": { "$ref": "#/$defs/hashOrNull" },
+        "source_stream_index": { "$ref": "#/$defs/indexOrNull" },
+        "source_frame_index": { "$ref": "#/$defs/indexOrNull" },
+        "source_frame_index_convention": {
+          "enum": [null, "ZERO_BASED_DECODED_PRESENTATION_INDEX"]
+        },
+        "source_pts": { "$ref": "#/$defs/integerOrNull" },
+        "source_time_base": { "$ref": "#/$defs/timeBaseOrNull" },
+        "source_timestamp": { "$ref": "#/$defs/rationalOrNull" },
+        "extracted_asset_id": { "$ref": "#/$defs/idOrNull" },
+        "extracted_asset_sha256": { "$ref": "#/$defs/hashOrNull" },
+        "extraction_stage_id": { "$ref": "#/$defs/idOrNull" },
+        "extraction_identity": { "type": ["string", "null"], "minLength": 1 },
+        "render_input_asset_id": { "$ref": "#/$defs/idOrNull" },
+        "render_input_asset_sha256": { "$ref": "#/$defs/hashOrNull" },
+        "render_input_stream_index": { "$ref": "#/$defs/indexOrNull" },
+        "render_input_frame_index": { "$ref": "#/$defs/indexOrNull" },
+        "render_input_frame_index_convention": {
+          "enum": [null, "ZERO_BASED_DECODED_PRESENTATION_INDEX"]
+        },
+        "render_input_pts": { "$ref": "#/$defs/integerOrNull" },
+        "render_input_time_base": { "$ref": "#/$defs/timeBaseOrNull" },
+        "render_input_timestamp": { "$ref": "#/$defs/rationalOrNull" },
+        "output_asset_id": { "$ref": "#/$defs/idOrNull" },
+        "output_asset_sha256": { "$ref": "#/$defs/hashOrNull" },
+        "output_stream_index": { "$ref": "#/$defs/indexOrNull" },
+        "output_frame_index": { "$ref": "#/$defs/indexOrNull" },
+        "output_frame_index_convention": {
+          "enum": [null, "ZERO_BASED_DECODED_PRESENTATION_INDEX"]
+        },
+        "output_pts": { "$ref": "#/$defs/integerOrNull" },
+        "output_time_base": { "$ref": "#/$defs/timeBaseOrNull" },
+        "output_timestamp": { "$ref": "#/$defs/rationalOrNull" }
+      }
+    },
+    "frameMapping": {
+      "allOf": [{ "$ref": "#/$defs/coordinates" }],
+      "unevaluatedProperties": false,
+      "required": ["id", "evidence_refs", "status", "reason", "record_sha256"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "interval_id": { "$ref": "#/$defs/idOrNull" },
+        "evidence_refs": { "$ref": "#/$defs/ids" },
+        "status": {
+          "enum": [
+            "ESTABLISHED",
+            "UNCONFIRMED — SOURCE FRAME CORRESPONDENCE NOT ESTABLISHED"
+          ]
+        },
+        "reason": { "$ref": "#/$defs/reason" },
+        "record_sha256": { "$ref": "#/$defs/hash" }
+      },
+      "if": { "properties": { "status": { "const": "ESTABLISHED" } } },
+      "then": { "properties": { "evidence_refs": { "minItems": 1 } } }
+    },
+    "correspondenceRecord": {
+      "allOf": [{ "$ref": "#/$defs/coordinates" }],
+      "unevaluatedProperties": false,
+      "required": [
+        "id",
+        "kind",
+        "method",
+        "raw_measurements",
+        "status",
+        "reason",
+        "record_sha256"
+      ],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "kind": { "const": "frame_correspondence" },
+        "interval_id": { "$ref": "#/$defs/idOrNull" },
+        "method": {
+          "enum": [
+            "SOURCE_FRAME_TRACE",
+            "EXTRACTION_TRACE",
+            "MANUAL_FRAME_ATTESTATION"
+          ]
+        },
+        "raw_measurements": { "$ref": "#/$defs/measurements" },
+        "status": { "const": "METADATA_REPORTED" },
+        "reason": { "$ref": "#/$defs/reason" },
+        "record_sha256": { "$ref": "#/$defs/hash" }
+      }
+    },
+    "config": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "values", "status", "reason"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "values": { "type": "object" },
+        "status": { "enum": ["RECORDED", "UNKNOWN"] },
+        "reason": { "$ref": "#/$defs/reason" }
+      }
+    },
+    "uncertainty": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "subject_ids", "status", "reason", "raw_measurements"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "subject_ids": { "$ref": "#/$defs/ids" },
+        "status": { "enum": ["UNRESOLVED", "RESOLVED"] },
+        "reason": { "$ref": "#/$defs/reason" },
+        "raw_measurements": { "type": "object" }
+      }
+    }
+  }
+}

@@ -1,0 +1,53 @@
+{
+  "reference_id": "EXT-YO-AZPKGVWWAGM",
+  "collection_type": "external",
+  "title": "MOMEN LUCU KEDUA ANAK ANGKATNYA NGEJER MINTA SALIM DAN JUGA UANG : GTA V ROLEPLAY",
+  "original_url": "https://www.youtube.com/watch?v=azPKgVWWAGM",
+  "canonical_url": "https://www.youtube.com/watch?v=azPKgVWWAGM",
+  "platform": "youtube",
+  "creator_name": "Salll07",
+  "discovery_query": "GTA RP dialogue and comedy edits",
+  "discovery_timestamp": "2026-11-22T10:17:50.898960+00:00",
+  "metadata_source": "youtube_oembed",
+  "accessibility_status": "VERIFIED_PUBLIC",
+  "analysis_state": "METADATA_VERIFIED",
+  "classification": "PREDEFINED_URL_INGESTED",
+  "quarantine_status": "ACTIVE",
+  "quarantine_reason": null,
+  "discovery_provider": "predefined_seed",
+  "publication_date": null,
+  "view_count": null,
+  "duration_sec": 112.0,
+  "tags": [
+    "dialogue",
+    "funny_moments",
+    "indonesia",
+    "jelool"
+  ],
+  "evaluation": {
+    "content_relevance": 9.0,
+    "content_relevance_tier": "METADATA_INFERRED",
+    "editing_technique_value": null,
+    "editing_technique_tier": "NOT_ANALYZED",
+    "technical_analyzability": 7.0,
+    "technical_analyzability_tier": "METADATA_INFERRED",
+    "source_accessibility": 8.5,
+    "source_accessibility_tier": "METADATA_INFERRED",
+    "evaluation_confidence": 0.85,
+    "composite_rank": 8.35,
+    "rationales": {
+      "content_relevance": "Strong GTA V RP topic alignment (2 RP keyword matches in title/tags).",
+      "editing_technique_value": "Audiovisual stream not analyzed; editing technique score withheld per evidence policy.",
+      "technical_analyzability": "Moderate duration (112.0s); suitable for pacing extraction.",
+      "source_accessibility": "Publicly accessible on official video platform via verified oEmbed/API.",
+      "evaluation_confidence": "Verified via official platform oEmbed endpoint."
+    }
+  },
+  "video_metadata": null,
+  "pacing_metrics": null,
+  "audio_observations": null,
+  "visual_observations": null,
+  "missing_fields": [],
+  "analysis_version": "1.1.0",
+  "last_updated": "2026-11-22T10:17:50.898960+00:00"
+}

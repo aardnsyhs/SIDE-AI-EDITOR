@@ -1,0 +1,55 @@
+{
+  "reference_id": "EXT-YO-AUZIYQGJG2J",
+  "collection_type": "external",
+  "title": "The Most Emotional Scene in GTA RP History",
+  "original_url": "https://www.youtube.com/watch?v=AUZIYQGjG2j",
+  "canonical_url": "https://www.youtube.com/watch?v=AUZIYQGjG2j",
+  "platform": "youtube",
+  "creator_name": "NoPixel Highlights",
+  "discovery_query": "GTA RP emotional scenes",
+  "discovery_timestamp": "2026-11-22T10:17:51.174118+00:00",
+  "metadata_source": "search_index",
+  "accessibility_status": "INVALID_URL",
+  "analysis_state": "DISCOVERED",
+  "classification": "INVALID_URL",
+  "quarantine_status": "QUARANTINED",
+  "quarantine_reason": "Invalid video ID from truncated search redirect token; returns HTTP 400/404",
+  "discovery_provider": "predefined_seed",
+  "publication_date": null,
+  "view_count": null,
+  "duration_sec": 140.0,
+  "tags": [
+    "drama",
+    "emotional",
+    "nopixel",
+    "storytelling"
+  ],
+  "evaluation": {
+    "content_relevance": 0.0,
+    "content_relevance_tier": "UNVERIFIED",
+    "editing_technique_value": null,
+    "editing_technique_tier": "NOT_ANALYZED",
+    "technical_analyzability": 0.0,
+    "technical_analyzability_tier": "UNVERIFIED",
+    "source_accessibility": 0.0,
+    "source_accessibility_tier": "UNVERIFIED",
+    "evaluation_confidence": 0.0,
+    "composite_rank": 0.0,
+    "rationales": {
+      "content_relevance": "Quarantined record: Invalid video ID from truncated search redirect token; returns HTTP 400/404",
+      "editing_technique_value": "Audiovisual stream not analyzed; editing technique score withheld per evidence policy.",
+      "technical_analyzability": "Quarantined reference; stream analyzability invalid.",
+      "source_accessibility": "Failed URL or invalid metadata: Invalid video ID from truncated search redirect token; returns HTTP 400/404",
+      "evaluation_confidence": "Zero confidence: record is quarantined."
+    }
+  },
+  "video_metadata": null,
+  "pacing_metrics": null,
+  "audio_observations": null,
+  "visual_observations": null,
+  "missing_fields": [
+    "oembed_metadata"
+  ],
+  "analysis_version": "1.1.0",
+  "last_updated": "2026-11-22T10:17:51.174118+00:00"
+}

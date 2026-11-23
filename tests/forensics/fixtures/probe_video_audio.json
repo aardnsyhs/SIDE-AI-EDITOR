@@ -1,0 +1,53 @@
+{
+  "streams": [
+    {
+      "index": 0,
+      "codec_type": "video",
+      "codec_name": "h264",
+      "codec_long_name": "H.264 synthetic metadata",
+      "width": 1920,
+      "height": 1080,
+      "pix_fmt": "yuv420p",
+      "sample_aspect_ratio": "1:1",
+      "display_aspect_ratio": "16:9",
+      "r_frame_rate": "30000/1001",
+      "avg_frame_rate": "30000/1001",
+      "time_base": "1/90000",
+      "start_pts": 9000,
+      "start_time": "0.100000",
+      "duration_ts": 900900,
+      "duration": "10.010000",
+      "nb_frames": "300",
+      "color_range": "tv",
+      "color_space": "bt709",
+      "color_primaries": "bt709",
+      "color_transfer": "bt709",
+      "tags": {"comment": "Synthetic fixture, not real probe evidence"}
+    },
+    {
+      "index": 1,
+      "codec_type": "audio",
+      "codec_name": "aac",
+      "sample_fmt": "fltp",
+      "sample_rate": "48000",
+      "channels": 2,
+      "channel_layout": "stereo",
+      "r_frame_rate": "0/0",
+      "avg_frame_rate": "0/0",
+      "time_base": "1/48000"
+    }
+  ],
+  "format": {
+    "filename": "synthetic.bin",
+    "nb_streams": 2,
+    "nb_programs": 0,
+    "format_name": "mov,mp4,m4a,3gp,3g2,mj2",
+    "format_long_name": "Synthetic ISO container",
+    "start_time": "0.100000",
+    "duration": "10.010000",
+    "size": "12345",
+    "bit_rate": "9866",
+    "probe_score": 100,
+    "tags": {"note": "Preserve this unknown field in parsed/raw metadata"}
+  }
+}

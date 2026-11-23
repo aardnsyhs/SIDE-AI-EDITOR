@@ -1,9 +1,13 @@
 # Dependencies & Environment
 .venv/
-.venv-forensics/
+.venv*/
 node_modules/
 __pycache__/
 *.pyc
+
+# Backup and temporary local files
+*.bak
+*.bak.*
 
 # Build & Render Artifacts
 out/

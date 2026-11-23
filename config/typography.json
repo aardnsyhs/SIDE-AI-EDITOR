@@ -3,15 +3,16 @@
     "font_family": "Bungee Regular",
     "font_file": "assets/fonts/Bungee-Regular.ttf",
     "anchor_y": 1562,
-    "font_size_px": 42,
+    "font_size_px": 54,
     "text_color": "#FFFFFF",
     "stroke_color": "#000000",
-    "stroke_width_px": 3.5,
+    "stroke_width_px": 6.0,
     "shadow": {
-      "offset_x_px": 2.5,
-      "offset_y_px": 3.5,
-      "blur_px": 3.0,
-      "color": "rgba(0, 0, 0, 0.9)"
+      "enabled": true,
+      "offset_x_px": 3,
+      "offset_y_px": 3,
+      "blur_px": 4,
+      "color": "rgba(0, 0, 0, 0.70)"
     },
     "casing": "UPPERCASE",
     "alignment": "center",
@@ -23,10 +24,18 @@
     "text": "[ SIDE ] • oX",
     "font_family": "Montserrat",
     "font_weight": 700,
-    "anchor_y": 431,
-    "font_size_px": 28,
-    "text_color": "#FFFFFF",
+    "anchor_y": 428,
+    "target_visual_center": {
+      "x": 539.5,
+      "y": 430.5
+    },
+    "font_size_px": 38,
+    "opacity": 0.90,
+    "text_color": "rgba(255, 255, 255, 0.90)",
+    "shadow": {
+      "enabled": false
+    },
     "alignment": "center",
-    "margin_above_seam_px": 29
+    "margin_above_seam_px": 32
   }
 }

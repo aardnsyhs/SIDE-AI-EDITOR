@@ -1,0 +1,146 @@
+{
+  "reference_id": "INT-TAPE-023",
+  "collection_type": "internal",
+  "title": "SIDE Ground Truth Tape #023",
+  "original_url": "file:///D:/Clip Tiktok/Tape #023_Phase2B_Validation.mp4",
+  "canonical_url": "file:///D:/Clip Tiktok/Tape #023_Phase2B_Validation.mp4",
+  "platform": "local_storage",
+  "creator_name": "@side.ox",
+  "discovery_query": "internal_ground_truth_inventory",
+  "discovery_timestamp": "2026-11-22T11:52:55.955449+00:00",
+  "metadata_source": "local_filesystem",
+  "accessibility_status": "LOCALLY_AVAILABLE",
+  "analysis_state": "ANALYZED",
+  "classification": "INTERNAL_GROUND_TRUTH",
+  "quarantine_status": "ACTIVE",
+  "quarantine_reason": null,
+  "discovery_provider": null,
+  "publication_date": null,
+  "view_count": null,
+  "duration_sec": 15.0,
+  "tags": [
+    "internal",
+    "ground_truth",
+    "@side.ox",
+    "Phase 2B Rendering Pipeline Validation"
+  ],
+  "evaluation": {
+    "content_relevance": 10.0,
+    "content_relevance_tier": "OBSERVED",
+    "editing_technique_value": 9.5,
+    "editing_technique_tier": "OBSERVED",
+    "technical_analyzability": 10.0,
+    "technical_analyzability_tier": "OBSERVED",
+    "source_accessibility": 10.0,
+    "source_accessibility_tier": "OBSERVED",
+    "evaluation_confidence": 1.0,
+    "composite_rank": 9.85,
+    "rationales": {
+      "content_relevance": "Authoritative internal SIDE GTA V RP ground truth deliverable.",
+      "editing_technique_value": "Represents target @side.ox brand pacing, typography, and layout.",
+      "technical_analyzability": "Full uncompressed access to video, audio, and exact frame timestamps.",
+      "source_accessibility": "Stored locally on physical host workstation.",
+      "evaluation_confidence": "Complete empirical analysis executed via PySceneDetect and FFmpeg."
+    }
+  },
+  "video_metadata": {
+    "path": "D:\\Clip Tiktok\\Tape #023_Phase2B_Validation.mp4",
+    "filename": "Tape #023_Phase2B_Validation.mp4",
+    "size_bytes": 10525975,
+    "sha256": "db409be706b484d02b9340f533fceaa7a4a7d54a0fba960017116a4990111b90",
+    "duration_sec": 15.0,
+    "width": 1080,
+    "height": 1920,
+    "fps": 60.0,
+    "fps_rational": "60/1",
+    "video_codec": "h264",
+    "audio_codec": "aac",
+    "audio_channels": 2,
+    "audio_sample_rate": 48000,
+    "frame_count": 900
+  },
+  "pacing_metrics": {
+    "total_shots": 1,
+    "asl_sec": 15.0,
+    "median_shot_sec": 15.0,
+    "min_shot_sec": 15.0,
+    "max_shot_sec": 15.0,
+    "std_shot_sec": 0.0,
+    "cuts_per_minute": 0.0,
+    "short_shot_ratio": 0.0,
+    "long_shot_ratio": 1.0,
+    "opening_3s_cuts": 0,
+    "opening_10s_cuts": 0,
+    "middle_rhythm_asl": 15.0,
+    "ending_rhythm_asl": 15.0,
+    "temporal_bins": [
+      {
+        "bin_index": 1,
+        "start_sec": 0.0,
+        "end_sec": 3.75,
+        "cut_count": 1,
+        "asl_sec": 15.0
+      },
+      {
+        "bin_index": 2,
+        "start_sec": 3.75,
+        "end_sec": 7.5,
+        "cut_count": 0,
+        "asl_sec": 0.0
+      },
+      {
+        "bin_index": 3,
+        "start_sec": 7.5,
+        "end_sec": 11.25,
+        "cut_count": 0,
+        "asl_sec": 0.0
+      },
+      {
+        "bin_index": 4,
+        "start_sec": 11.25,
+        "end_sec": 15.0,
+        "cut_count": 0,
+        "asl_sec": 0.0
+      }
+    ],
+    "shot_boundaries": [
+      {
+        "index": 1,
+        "start_sec": 0.0,
+        "end_sec": 15.0,
+        "duration_sec": 15.0,
+        "start_frame": 0,
+        "end_frame": 900
+      }
+    ]
+  },
+  "audio_observations": {
+    "mean_volume_db": null,
+    "max_volume_db": null,
+    "dialogue_density": 1.0,
+    "speech_to_pause_ratio": 15.0,
+    "silence_intervals_count": 0,
+    "relative_loudness_pattern": "balanced_speech_bed",
+    "audio_visual_sync_notes": "Audio cuts aligned with speech-to-pause boundaries"
+  },
+  "visual_observations": {
+    "layout_type": "9:16_stacked_gameplay_blur",
+    "aspect_ratio": "9:16",
+    "crop_style": "center_crop_16:9_into_9:16",
+    "background_treatment": "blurred_mirrored_top_bottom_bands",
+    "watermark_detected": true,
+    "subtitle_detected": true,
+    "motion_intensity": 0.75,
+    "technique_tags": [
+      "9:16_vertical",
+      "blurred_background",
+      "brand_watermark",
+      "centered_subtitles",
+      "internal_ground_truth",
+      "@side.ox_brand"
+    ]
+  },
+  "missing_fields": [],
+  "analysis_version": "1.1.0",
+  "last_updated": "2026-11-22T11:52:55.955449+00:00"
+}

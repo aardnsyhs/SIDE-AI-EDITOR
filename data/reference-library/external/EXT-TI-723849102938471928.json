@@ -1,0 +1,53 @@
+{
+  "reference_id": "EXT-TI-723849102938471928",
+  "collection_type": "external",
+  "title": "Momen Lucu Warga Baru di Kota Kita RP",
+  "original_url": "https://www.tiktok.com/@indoroleplay/video/723849102938471928",
+  "canonical_url": "https://www.tiktok.com/@indoroleplay/video/723849102938471928",
+  "platform": "tiktok",
+  "creator_name": "@indoroleplay",
+  "discovery_query": "GTA 5 RP Indonesian roleplay edits",
+  "discovery_timestamp": "2026-11-22T10:18:02.562735+00:00",
+  "metadata_source": "tiktok_oembed",
+  "accessibility_status": "INVALID_URL",
+  "analysis_state": "METADATA_VERIFIED",
+  "classification": "SUSPECTED_FIXTURE",
+  "quarantine_status": "QUARANTINED",
+  "quarantine_reason": "Unverifiable synthetic video ID; oEmbed returned empty metadata",
+  "discovery_provider": "predefined_seed",
+  "publication_date": null,
+  "view_count": null,
+  "duration_sec": 45.0,
+  "tags": [
+    "comedy",
+    "indonesia",
+    "kotakita",
+    "tiktok"
+  ],
+  "evaluation": {
+    "content_relevance": 0.0,
+    "content_relevance_tier": "UNVERIFIED",
+    "editing_technique_value": null,
+    "editing_technique_tier": "NOT_ANALYZED",
+    "technical_analyzability": 0.0,
+    "technical_analyzability_tier": "UNVERIFIED",
+    "source_accessibility": 0.0,
+    "source_accessibility_tier": "UNVERIFIED",
+    "evaluation_confidence": 0.0,
+    "composite_rank": 0.0,
+    "rationales": {
+      "content_relevance": "Quarantined record: Unverifiable synthetic video ID; oEmbed returned empty metadata",
+      "editing_technique_value": "Audiovisual stream not analyzed; editing technique score withheld per evidence policy.",
+      "technical_analyzability": "Quarantined reference; stream analyzability invalid.",
+      "source_accessibility": "Failed URL or invalid metadata: Unverifiable synthetic video ID; oEmbed returned empty metadata",
+      "evaluation_confidence": "Zero confidence: record is quarantined."
+    }
+  },
+  "video_metadata": null,
+  "pacing_metrics": null,
+  "audio_observations": null,
+  "visual_observations": null,
+  "missing_fields": [],
+  "analysis_version": "1.1.0",
+  "last_updated": "2026-11-22T10:18:02.562735+00:00"
+}

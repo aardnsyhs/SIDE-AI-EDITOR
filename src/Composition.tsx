@@ -11,6 +11,7 @@ export const SideVideoComposition: React.FC<CompositionProps> = ({
   subtitles,
   watermarkText = "[ SIDE ] • oX",
   precomposited = false,
+  typographyOverrides,
 }) => {
   const { top_blur, center_sharp } = layoutConfig.bands;
 
@@ -103,10 +104,20 @@ export const SideVideoComposition: React.FC<CompositionProps> = ({
       )}
 
       {/* Layer 3: Watermark Component (Y: 431) */}
-      <Watermark text={watermarkText} />
+      <Watermark
+        text={watermarkText}
+        fontSize={typographyOverrides?.watermarkFontSize}
+        opacity={typographyOverrides?.watermarkOpacity}
+        shadow={typographyOverrides?.watermarkShadow}
+      />
 
       {/* Layer 4: Subtitle Component (Y: 1562) */}
-      <Subtitle cards={subtitles} />
+      <Subtitle
+        cards={subtitles}
+        fontSize={typographyOverrides?.subtitleFontSize}
+        strokeWidth={typographyOverrides?.subtitleStrokeWidth}
+        shadow={typographyOverrides?.subtitleShadow}
+      />
     </AbsoluteFill>
   );
 };

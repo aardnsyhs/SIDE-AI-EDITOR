@@ -18,10 +18,20 @@ export interface VideoMetadata {
   height: number;
 }
 
+export interface TypographyConfigOverrides {
+  watermarkFontSize?: number;
+  watermarkOpacity?: number;
+  watermarkShadow?: boolean;
+  subtitleFontSize?: number;
+  subtitleStrokeWidth?: number;
+  subtitleShadow?: boolean;
+}
+
 export interface CompositionProps {
   sourceVideoSrc: string;
   bgmAudioSrc?: string;
   subtitles: SubtitleCard[];
   watermarkText?: string;
   precomposited?: boolean;
+  typographyOverrides?: TypographyConfigOverrides;
 }

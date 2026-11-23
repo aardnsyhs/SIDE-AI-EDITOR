@@ -1,0 +1,53 @@
+{
+  "reference_id": "EXT-YO-SWYZEFQRJFY",
+  "collection_type": "external",
+  "title": "GTA 5 - \"The Getaway 2\" (FiveM Cinematic Film, Rockstar Editor, 5K)",
+  "original_url": "https://www.youtube.com/watch?v=SWYZEfqrJfY",
+  "canonical_url": "https://www.youtube.com/watch?v=SWYZEfqrJfY",
+  "platform": "youtube",
+  "creator_name": "Logic Films",
+  "discovery_query": "GTA RP action montage",
+  "discovery_timestamp": "2026-11-22T10:17:50.534930+00:00",
+  "metadata_source": "youtube_oembed",
+  "accessibility_status": "VERIFIED_PUBLIC",
+  "analysis_state": "METADATA_VERIFIED",
+  "classification": "PREDEFINED_URL_INGESTED",
+  "quarantine_status": "ACTIVE",
+  "quarantine_reason": null,
+  "discovery_provider": "predefined_seed",
+  "publication_date": null,
+  "view_count": null,
+  "duration_sec": 245.0,
+  "tags": [
+    "action",
+    "cinematic",
+    "fivem",
+    "police_chase"
+  ],
+  "evaluation": {
+    "content_relevance": 7.5,
+    "content_relevance_tier": "METADATA_INFERRED",
+    "editing_technique_value": null,
+    "editing_technique_tier": "NOT_ANALYZED",
+    "technical_analyzability": 5.0,
+    "technical_analyzability_tier": "METADATA_INFERRED",
+    "source_accessibility": 8.5,
+    "source_accessibility_tier": "METADATA_INFERRED",
+    "evaluation_confidence": 0.85,
+    "composite_rank": 7.18,
+    "rationales": {
+      "content_relevance": "Direct GTA V RP keyword match in title or query.",
+      "editing_technique_value": "Audiovisual stream not analyzed; editing technique score withheld per evidence policy.",
+      "technical_analyzability": "Long-form content (245.0s); requires pre-segmentation.",
+      "source_accessibility": "Publicly accessible on official video platform via verified oEmbed/API.",
+      "evaluation_confidence": "Verified via official platform oEmbed endpoint."
+    }
+  },
+  "video_metadata": null,
+  "pacing_metrics": null,
+  "audio_observations": null,
+  "visual_observations": null,
+  "missing_fields": [],
+  "analysis_version": "1.1.0",
+  "last_updated": "2026-11-22T10:17:50.534930+00:00"
+}

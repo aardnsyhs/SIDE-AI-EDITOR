@@ -1,6 +1,7 @@
 """
 SIDE AI VIDEO EDITOR — Intel QSV Hardware Render Pipeline
 Executes hardware-accelerated 1080x1920 60fps encoding with verified parameters.
+Consumes config/layout.json as Single Source of Truth for background blur and geometry.
 """
 
 import os
@@ -8,7 +9,7 @@ import sys
 import subprocess
 import json
 
-def get_config():
+def get_layout_config():
     base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     with open(os.path.join(base_dir, 'config', 'layout.json'), 'r') as f:
         layout = json.load(f)
@@ -17,11 +18,17 @@ def get_config():
 def build_qsv_command(input_vod: str, output_path: str, start_time: str = None, duration: str = None) -> list:
     """
     Builds the verified 1080x1920 60fps Intel QSV render command.
-    Applies the verified 3-band layout:
-    - Top blur (Y: 0-460)
-    - Center sharp gameplay (Y: 460-1460, 1080x1000)
-    - Bottom blur (Y: 1460-1920)
+    Consumes config/layout.json:
+    - Gaussian Blur sigma 12 + brightness -0.02 ambient background (1080x1920)
+    - Center sharp gameplay window (1080x1000 at Y: 460)
+    - Symmetrical 460 / 1000 / 460 layout
     """
+    layout = get_layout_config()
+    canvas = layout['canvas']
+    bands = layout['bands']
+    top_blur = bands['top_blur']
+    center_sharp = bands['center_sharp']
+
     cmd = ["ffmpeg", "-y"]
     if start_time:
         cmd.extend(["-ss", str(start_time)])
@@ -31,12 +38,29 @@ def build_qsv_command(input_vod: str, output_path: str, start_time: str = None, 
     if duration:
         cmd.extend(["-t", str(duration)])
     
-    # Filter graph: creates blurred ambient 1080x1920 background + sharp center 1080x1000 crop
+    # Construct background filter from layout.json
+    filter_type = top_blur.get('filter_type', 'gblur')
+    blur_sigma = top_blur.get('blur_sigma', 12)
+    brightness_offset = top_blur.get('brightness_offset', -0.02)
+    
+    if filter_type == 'gblur':
+        bg_blur_filter = f"gblur=sigma={blur_sigma},eq=brightness={brightness_offset}"
+    elif filter_type == 'boxblur':
+        bg_blur_filter = f"boxblur={blur_sigma}:{blur_sigma},eq=brightness={brightness_offset}"
+    else:
+        bg_blur_filter = f"gblur=sigma={blur_sigma},eq=brightness={brightness_offset}"
+
+    center_h = center_sharp.get('height', 1000)
+    center_w = center_sharp.get('width', 1080)
+    overlay_y = center_sharp.get('y_start', 460)
+
+    # Filter graph: creates calibrated ambient 1080x1920 background + sharp center crop
     filter_graph = (
-        "[0:v]split=2[raw_main][raw_bg];"
-        "[raw_bg]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=25:25,eq=brightness=-0.15[bg_blur];"
-        "[raw_main]scale=-1:1000,crop=1080:1000[center_gameplay];"
-        "[bg_blur][center_gameplay]overlay=0:460[base_video]"
+        f"[0:v]split=2[raw_main][raw_bg];"
+        f"[raw_bg]scale={canvas['width']}:{canvas['height']}:force_original_aspect_ratio=increase,"
+        f"crop={canvas['width']}:{canvas['height']},{bg_blur_filter}[bg_blur];"
+        f"[raw_main]scale=-1:{center_h},crop={center_w}:{center_h}[center_gameplay];"
+        f"[bg_blur][center_gameplay]overlay=0:{overlay_y}[base_video]"
     )
     
     cmd.extend([
@@ -47,8 +71,8 @@ def build_qsv_command(input_vod: str, output_path: str, start_time: str = None, 
         "-b:v", "16M",
         "-maxrate", "20M",
         "-bufsize", "30M",
-        "-r", "60",
-        "-pix_fmt", "nv12",
+        "-r", str(canvas.get('fps', 60)),
+        "-pix_fmt", canvas.get('pixel_format', 'nv12'),
         "-c:a", "aac",
         "-b:a", "192k",
         "-ar", "44100",

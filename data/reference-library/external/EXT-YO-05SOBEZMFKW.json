@@ -1,0 +1,52 @@
+{
+  "reference_id": "EXT-YO-05SOBEZMFKW",
+  "collection_type": "external",
+  "title": "The Departments of Paradise \u2014 GTA V Cinematic",
+  "original_url": "https://www.youtube.com/watch?v=05SObEzMFkw",
+  "canonical_url": "https://www.youtube.com/watch?v=05SObEzMFkw",
+  "platform": "youtube",
+  "creator_name": "Ryse Lao",
+  "discovery_query": "GTA 5 RP cinematic edits",
+  "discovery_timestamp": "2026-11-22T11:44:20.138126+00:00",
+  "metadata_source": "youtube_oembed",
+  "accessibility_status": "VERIFIED_PUBLIC",
+  "analysis_state": "METADATA_VERIFIED",
+  "classification": "LIVE_DISCOVERED_AND_VERIFIED",
+  "quarantine_status": "ACTIVE",
+  "quarantine_reason": null,
+  "discovery_provider": "youtube_web_search",
+  "publication_date": null,
+  "view_count": null,
+  "duration_sec": 59.0,
+  "tags": [
+    "gta_rp",
+    "live_discovered",
+    "youtube"
+  ],
+  "evaluation": {
+    "content_relevance": 7.5,
+    "content_relevance_tier": "METADATA_INFERRED",
+    "editing_technique_value": null,
+    "editing_technique_tier": "NOT_ANALYZED",
+    "technical_analyzability": 8.5,
+    "technical_analyzability_tier": "METADATA_INFERRED",
+    "source_accessibility": 8.5,
+    "source_accessibility_tier": "METADATA_INFERRED",
+    "evaluation_confidence": 0.85,
+    "composite_rank": 8.05,
+    "rationales": {
+      "content_relevance": "Direct GTA V RP keyword match in title or query.",
+      "editing_technique_value": "Audiovisual stream not analyzed; editing technique score withheld per evidence policy.",
+      "technical_analyzability": "Target short-form duration: 59.0s from verified metadata.",
+      "source_accessibility": "Publicly accessible on official video platform via verified oEmbed/API.",
+      "evaluation_confidence": "Verified via official platform oEmbed endpoint."
+    }
+  },
+  "video_metadata": null,
+  "pacing_metrics": null,
+  "audio_observations": null,
+  "visual_observations": null,
+  "missing_fields": [],
+  "analysis_version": "1.1.0",
+  "last_updated": "2026-11-22T11:44:20.138126+00:00"
+}

@@ -1,0 +1,53 @@
+{
+  "reference_id": "EXT-TI-728192837461928374",
+  "collection_type": "external",
+  "title": "Cinematic Transition Beat Sync GTA RP",
+  "original_url": "https://www.tiktok.com/@cinematicrp/video/728192837461928374",
+  "canonical_url": "https://www.tiktok.com/@cinematicrp/video/728192837461928374",
+  "platform": "tiktok",
+  "creator_name": "@cinematicrp",
+  "discovery_query": "GTA RP cinematic transitions",
+  "discovery_timestamp": "2026-11-22T10:18:02.669150+00:00",
+  "metadata_source": "tiktok_oembed",
+  "accessibility_status": "INVALID_URL",
+  "analysis_state": "METADATA_VERIFIED",
+  "classification": "SUSPECTED_FIXTURE",
+  "quarantine_status": "QUARANTINED",
+  "quarantine_reason": "Unverifiable synthetic video ID; oEmbed returned empty metadata",
+  "discovery_provider": "predefined_seed",
+  "publication_date": null,
+  "view_count": null,
+  "duration_sec": 18.0,
+  "tags": [
+    "beat_sync",
+    "tiktok",
+    "transitions",
+    "vertical"
+  ],
+  "evaluation": {
+    "content_relevance": 0.0,
+    "content_relevance_tier": "UNVERIFIED",
+    "editing_technique_value": null,
+    "editing_technique_tier": "NOT_ANALYZED",
+    "technical_analyzability": 0.0,
+    "technical_analyzability_tier": "UNVERIFIED",
+    "source_accessibility": 0.0,
+    "source_accessibility_tier": "UNVERIFIED",
+    "evaluation_confidence": 0.0,
+    "composite_rank": 0.0,
+    "rationales": {
+      "content_relevance": "Quarantined record: Unverifiable synthetic video ID; oEmbed returned empty metadata",
+      "editing_technique_value": "Audiovisual stream not analyzed; editing technique score withheld per evidence policy.",
+      "technical_analyzability": "Quarantined reference; stream analyzability invalid.",
+      "source_accessibility": "Failed URL or invalid metadata: Unverifiable synthetic video ID; oEmbed returned empty metadata",
+      "evaluation_confidence": "Zero confidence: record is quarantined."
+    }
+  },
+  "video_metadata": null,
+  "pacing_metrics": null,
+  "audio_observations": null,
+  "visual_observations": null,
+  "missing_fields": [],
+  "analysis_version": "1.1.0",
+  "last_updated": "2026-11-22T10:18:02.669150+00:00"
+}
