@@ -1,0 +1,430 @@
+'use strict';
+
+const { app, BrowserWindow, ipcMain, dialog, Menu } = require('electron');
+const path = require('path');
+const fs = require('fs');
+const crypto = require('crypto');
+const { spawn } = require('child_process');
+
+// ---- Paths ----------------------------------------------------------------
+
+const DATA_DIR = path.join(app.getPath('userData'), 'side-editor');
+const MEDIA_DIR = path.join(DATA_DIR, 'media');
+const THUMB_DIR = path.join(DATA_DIR, 'thumbnails');
+const REGISTRY_FILE = path.join(DATA_DIR, 'vod-registry.json');
+
+function ensureDirs() {
+  for (const d of [DATA_DIR, MEDIA_DIR, THUMB_DIR]) {
+    if (!fs.existsSync(d)) fs.mkdirSync(d, { recursive: true });
+  }
+}
+
+// ---- Registry -------------------------------------------------------------
+
+function loadRegistry() {
+  try {
+    if (fs.existsSync(REGISTRY_FILE)) {
+      return JSON.parse(fs.readFileSync(REGISTRY_FILE, 'utf8'));
+    }
+  } catch {
+    // Corrupted registry - start fresh rather than crash.
+  }
+  return { version: 1, vods: [] };
+}
+
+function saveRegistry(reg) {
+  const tmp = REGISTRY_FILE + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(reg, null, 2), 'utf8');
+  fs.renameSync(tmp, REGISTRY_FILE); // atomic on same filesystem
+}
+
+// ---- FFprobe --------------------------------------------------------------
+
+const FFPROBE_TIMEOUT_MS = 30_000;
+
+function ffprobeExec(filePath) {
+  return new Promise((resolve, reject) => {
+    const args = [
+      '-v', 'quiet',
+      '-print_format', 'json',
+      '-show_format',
+      '-show_streams',
+      filePath,
+    ];
+    const proc = spawn('ffprobe', args, { shell: false });
+
+    let stdout = '';
+    let stderr = '';
+    const timer = setTimeout(() => {
+      proc.kill();
+      reject(new Error('ffprobe timed out'));
+    }, FFPROBE_TIMEOUT_MS);
+
+    proc.stdout.on('data', (d) => { stdout += d; });
+    proc.stderr.on('data', (d) => { stderr += d; });
+    proc.on('close', (code) => {
+      clearTimeout(timer);
+      if (code !== 0) return reject(new Error(`ffprobe exited ${code}: ${stderr.trim()}`));
+      try {
+        resolve(JSON.parse(stdout));
+      } catch {
+        reject(new Error('ffprobe output is not valid JSON'));
+      }
+    });
+    proc.on('error', (err) => {
+      clearTimeout(timer);
+      reject(new Error(`ffprobe spawn failed: ${err.message}`));
+    });
+  });
+}
+
+function parseProbedMeta(raw) {
+  const videoStream = (raw.streams || []).find((s) => s.codec_type === 'video');
+  const audioStream = (raw.streams || []).find((s) => s.codec_type === 'audio');
+  const fmt = raw.format || {};
+
+  if (!videoStream) throw new Error('No video stream found in file');
+
+  // Frame rate: stored as "30000/1001" or "60/1"
+  let fps = null;
+  const rFrameRate = videoStream.r_frame_rate || videoStream.avg_frame_rate;
+  if (rFrameRate && rFrameRate.includes('/')) {
+    const [n, d] = rFrameRate.split('/').map(Number);
+    if (d !== 0) fps = Math.round((n / d) * 100) / 100;
+  }
+
+  return {
+    duration: parseFloat(fmt.duration) || parseFloat(videoStream.duration) || null,
+    width: videoStream.width || null,
+    height: videoStream.height || null,
+    fps,
+    videoCodec: videoStream.codec_name || null,
+    audioCodec: audioStream ? audioStream.codec_name : null,
+    audioChannels: audioStream ? audioStream.channels : null,
+    audioSampleRate: audioStream ? parseInt(audioStream.sample_rate) : null,
+    fileSize: parseInt(fmt.size) || null,
+    formatName: fmt.format_name || null,
+  };
+}
+
+// ---- Thumbnail extraction ------------------------------------------------
+
+const THUMB_TIMEOUT_MS = 15_000;
+
+function extractThumbnail(srcPath, vodId, duration = null) {
+  return new Promise((resolve) => {
+    const thumbPath = path.join(THUMB_DIR, `${vodId}.jpg`);
+    const seekSec = duration && duration > 0 ? (duration >= 5 ? 5 : Math.max(0, duration / 2)) : 0;
+    const args = [
+      '-ss', seekSec.toString(),
+      '-i', srcPath,
+      '-vframes', '1',
+      '-q:v', '3',
+      '-y',
+      thumbPath,
+    ];
+    const proc = spawn('ffmpeg', args, { shell: false });
+    const timer = setTimeout(() => { proc.kill(); resolve(null); }, THUMB_TIMEOUT_MS);
+
+    proc.on('close', (code) => {
+      clearTimeout(timer);
+      resolve(code === 0 && fs.existsSync(thumbPath) ? thumbPath : null);
+    });
+    proc.on('error', () => { clearTimeout(timer); resolve(null); });
+  });
+}
+
+// ---- File identity (duplicate detection) ---------------------------------
+
+function fileFingerprint(filePath) {
+  // Hash first 1 MB; fast and sufficient for duplicate detection.
+  const BUF = 1024 * 1024;
+  const fd = fs.openSync(filePath, 'r');
+  const buf = Buffer.alloc(BUF);
+  const bytesRead = fs.readSync(fd, buf, 0, BUF, 0);
+  fs.closeSync(fd);
+  return crypto.createHash('sha256').update(buf.slice(0, bytesRead)).digest('hex');
+}
+
+// ---- Safe path guard -----------------------------------------------------
+
+function assertSafeDest(destPath) {
+  const resolved = path.resolve(destPath);
+  const base = path.resolve(MEDIA_DIR);
+  if (!resolved.startsWith(base + path.sep) && resolved !== base) {
+    throw new Error('Destination path escapes media directory');
+  }
+}
+
+function assertSafeDataPath(targetPath) {
+  if (!targetPath) return;
+  const resolved = path.resolve(targetPath);
+  const base = path.resolve(DATA_DIR);
+  if (!resolved.startsWith(base + path.sep) && resolved !== base) {
+    throw new Error('Target path escapes application data directory');
+  }
+}
+
+// ---- IPC handlers ---------------------------------------------------------
+
+function registerIpc() {
+  ipcMain.handle('open-file-dialog', async () => {
+    const result = await dialog.showOpenDialog({
+      title: 'Select VOD File',
+      filters: [
+        { name: 'Video Files', extensions: ['mp4', 'mkv', 'mov', 'avi', 'webm', 'ts', 'flv', 'm4v'] },
+        { name: 'All Files', extensions: ['*'] },
+      ],
+      properties: ['openFile'],
+    });
+    if (result.canceled || result.filePaths.length === 0) return null;
+    const fp = result.filePaths[0];
+    const stat = fs.statSync(fp);
+    return { filePath: fp, fileName: path.basename(fp), fileSize: stat.size };
+  });
+
+  ipcMain.handle('probe-video', async (_e, filePath) => {
+    if (typeof filePath !== 'string' || !filePath) throw new Error('Invalid path');
+    if (!fs.existsSync(filePath)) throw new Error('File does not exist');
+    if (!fs.statSync(filePath).isFile()) throw new Error('Path is not a file');
+    const raw = await ffprobeExec(filePath);
+    return parseProbedMeta(raw);
+  });
+
+  ipcMain.handle('import-vod', async (_e, filePath) => {
+    if (typeof filePath !== 'string' || !filePath) throw new Error('Invalid path');
+    if (!fs.existsSync(filePath)) throw new Error('Source file does not exist');
+
+    const stat = fs.statSync(filePath);
+    if (!stat.isFile()) throw new Error('Source is not a file');
+
+    // Probe first - reject bad files before touching the registry.
+    let meta;
+    try {
+      const raw = await ffprobeExec(filePath);
+      meta = parseProbedMeta(raw);
+    } catch (err) {
+      throw new Error(`Validation failed: ${err.message}`);
+    }
+
+    // Duplicate check by fingerprint.
+    const fingerprint = fileFingerprint(filePath);
+    const reg = loadRegistry();
+    const existing = reg.vods.find((v) => v.fingerprint === fingerprint);
+    if (existing) {
+      return { duplicate: true, vod: existing };
+    }
+
+    const vodId = `vod_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const ext = path.extname(filePath);
+    const baseName = path.basename(filePath, ext);
+    // Safe filename: strip non-alphanumeric except dash/underscore/dot
+    const safeBase = baseName.replace(/[^a-zA-Z0-9_\-\.]/g, '_').slice(0, 120);
+    let destName = `${safeBase}${ext}`;
+    let destPath = path.join(MEDIA_DIR, destName);
+
+    // Collision handling: append vodId segment if name already exists.
+    if (fs.existsSync(destPath)) {
+      destName = `${safeBase}_${vodId}${ext}`;
+      destPath = path.join(MEDIA_DIR, destName);
+    }
+    assertSafeDest(destPath);
+
+    // Copy file. Use streaming copy to handle large VODs without loading into RAM.
+    try {
+      await new Promise((resolve, reject) => {
+        const src = fs.createReadStream(filePath);
+        const dst = fs.createWriteStream(destPath);
+        src.on('error', (err) => {
+          dst.destroy();
+          reject(err);
+        });
+        dst.on('error', (err) => {
+          src.destroy();
+          reject(err);
+        });
+        dst.on('finish', resolve);
+        src.pipe(dst);
+      });
+    } catch (copyErr) {
+      if (fs.existsSync(destPath)) {
+        try { fs.unlinkSync(destPath); } catch { }
+      }
+      throw new Error(`File copy failed: ${copyErr.message}`);
+    }
+
+    try {
+      // Extract thumbnail (non-fatal if it fails).
+      const thumbPath = await extractThumbnail(destPath, vodId, meta.duration);
+
+      const record = {
+        id: vodId,
+        originalName: path.basename(filePath),
+        storedName: destName,
+        storedPath: destPath,
+        thumbnailPath: thumbPath,
+        fingerprint,
+        importedAt: new Date().toISOString(),
+        status: 'imported',
+        meta: {
+          ...meta,
+          fileSize: stat.size,
+        },
+      };
+
+      reg.vods.push(record);
+      saveRegistry(reg);
+
+      return { duplicate: false, vod: record };
+    } catch (regErr) {
+      // If registration fails, clean up the copied media file
+      if (fs.existsSync(destPath)) {
+        try { fs.unlinkSync(destPath); } catch { }
+      }
+      throw regErr;
+    }
+  });
+
+  ipcMain.handle('list-vods', async () => {
+    const reg = loadRegistry();
+    // Strip internal storedPath from renderer; renderer doesn't need raw fs paths.
+    return reg.vods.map((v) => ({
+      ...v,
+      hasThumbnail: !!v.thumbnailPath,
+    }));
+  });
+
+  ipcMain.handle('delete-vod-record', async (_e, vodId) => {
+    if (typeof vodId !== 'string' || !vodId) throw new Error('Invalid id');
+    const reg = loadRegistry();
+    const idx = reg.vods.findIndex((v) => v.id === vodId);
+    if (idx === -1) throw new Error('Record not found');
+    const [removed] = reg.vods.splice(idx, 1);
+    saveRegistry(reg);
+    // Remove stored media and thumbnail; verify paths are inside DATA_DIR
+    for (const p of [removed.storedPath, removed.thumbnailPath]) {
+      if (p) {
+        try {
+          assertSafeDataPath(p);
+          if (fs.existsSync(p)) fs.unlinkSync(p);
+        } catch { }
+      }
+    }
+    return { ok: true };
+  });
+
+  ipcMain.handle('get-thumbnail-data', async (_e, vodId) => {
+    if (typeof vodId !== 'string' || !vodId) return null;
+    const thumbPath = path.join(THUMB_DIR, `${vodId}.jpg`);
+    if (!fs.existsSync(thumbPath)) return null;
+    // Return as base64 data URL so the renderer doesn't need fs access.
+    const data = fs.readFileSync(thumbPath);
+    return `data:image/jpeg;base64,${data.toString('base64')}`;
+  });
+
+  ipcMain.handle('get-app-info', async () => ({
+    version: app.getVersion(),
+    dataDir: DATA_DIR,
+    mediaDir: MEDIA_DIR,
+    ffprobeAvailable: !!(await new Promise((r) => {
+      const p = spawn('ffprobe', ['-version'], { shell: false });
+      p.on('close', (c) => r(c === 0));
+      p.on('error', () => r(false));
+    })),
+  }));
+}
+
+// ---- Menu -----------------------------------------------------------------
+
+function buildMenu(win) {
+  const template = [
+    {
+      label: 'File',
+      submenu: [
+        {
+          label: 'Import VOD...',
+          accelerator: 'CmdOrCtrl+O',
+          click() { win.webContents.send('menu-import-vod'); },
+        },
+        { type: 'separator' },
+        { role: 'quit' },
+      ],
+    },
+    {
+      label: 'View',
+      submenu: [
+        { role: 'toggleDevTools' },
+        { type: 'separator' },
+        { role: 'resetZoom' },
+        { role: 'zoomIn' },
+        { role: 'zoomOut' },
+      ],
+    },
+    {
+      label: 'Help',
+      submenu: [
+        {
+          label: `SIDE AI Video Editor v${app.getVersion()}`,
+          enabled: false,
+        },
+      ],
+    },
+  ];
+  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+}
+
+// ---- Window ---------------------------------------------------------------
+
+let mainWindow = null;
+
+function createWindow() {
+  ensureDirs();
+
+  mainWindow = new BrowserWindow({
+    width: 1280,
+    height: 800,
+    minWidth: 1024,
+    minHeight: 640,
+    backgroundColor: '#0a0a0a',
+    title: 'SIDE AI Video Editor',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+    },
+    show: false, // avoid white flash
+  });
+
+  buildMenu(mainWindow);
+
+  const isDev = process.env.SIDE_DEV === '1';
+  if (isDev) {
+    mainWindow.loadURL('http://localhost:3131');
+    mainWindow.webContents.openDevTools();
+  } else {
+    mainWindow.loadFile(path.join(__dirname, '../dist/renderer/index.html'));
+  }
+
+  mainWindow.once('ready-to-show', () => {
+    mainWindow.show();
+    if (process.argv.includes('--smoke-test') || process.env.SIDE_SMOKE_TEST === '1') {
+      const { runSmokeAndAcceptance } = require('./smoke_runner');
+      runSmokeAndAcceptance(mainWindow);
+    }
+  });
+  mainWindow.on('closed', () => { mainWindow = null; });
+}
+
+app.whenReady().then(() => {
+  registerIpc();
+  createWindow();
+});
+
+app.on('window-all-closed', () => {
+  if (process.platform !== 'darwin') app.quit();
+});
+
+app.on('activate', () => {
+  if (mainWindow === null) createWindow();
+});

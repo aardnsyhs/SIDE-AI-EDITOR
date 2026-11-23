@@ -2,24 +2,47 @@
   "name": "side-ai-video-editor",
   "version": "1.0.0",
   "description": "Professional-grade reference-driven AI video editing system for GTA V RP TikTok",
-  "main": "src/index.ts",
+  "main": "electron/main.js",
   "scripts": {
     "postinstall": "node scripts/setup_renderer.js",
     "setup": "node scripts/setup_renderer.js",
     "build": "remotion bundle",
     "render": "remotion render src/index.ts SideVideo",
-    "preview": "remotion preview src/index.ts"
+    "preview": "remotion preview src/index.ts",
+    "app:build": "webpack --config webpack.electron.js",
+    "app:dev-renderer": "set SIDE_DEV=1 && webpack serve --config webpack.electron.js",
+    "app:dev": "set SIDE_DEV=1 && concurrently \"npm run app:dev-renderer\" \"wait-on http://localhost:3131 && node scripts/launch_electron.js .\"",
+    "app:start": "npm run app:build && node scripts/launch_electron.js .",
+    "app:acceptance": "npm run app:build && node scripts/launch_electron.js . --smoke-test",
+    "app:test": "node tests/electron/run_tests.js"
   },
   "dependencies": {
     "@remotion/captions": "^4.0.0",
     "@remotion/cli": "^4.0.0",
     "react": "^18.2.0",
     "react-dom": "^18.2.0",
+    "react-router-dom": "^7.18.6",
     "remotion": "^4.0.0"
   },
   "devDependencies": {
+    "@babel/core": "^7.29.13",
+    "@babel/preset-env": "^7.29.14",
+    "@babel/preset-react": "^7.29.7",
     "@types/react": "^18.2.0",
     "@types/react-dom": "^18.2.0",
-    "typescript": "^5.0.0"
+    "babel-loader": "^9.2.1",
+    "concurrently": "^8.2.2",
+    "electron": "^45.4.1",
+    "html-webpack-plugin": "^5.6.8",
+    "lucide-react": "^0.395.0",
+    "typescript": "^5.0.0",
+    "wait-on": "^7.2.0",
+    "webpack": "^5.113.0",
+    "webpack-cli": "^5.1.4",
+    "webpack-dev-server": "^5.2.7"
+  },
+  "allowScripts": {
+    "electron@31.7.7": true,
+    "esbuild@0.28.1": true
   }
 }

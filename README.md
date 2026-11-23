@@ -59,6 +59,81 @@ All rendering components dynamically consume the configuration files in `config/
 - `scripts/qsv_pipeline.py` loads `config/layout.json` dynamically to assemble the FFmpeg filter graph.
 - Remotion components (`Watermark.tsx`, `Subtitle.tsx`, `BackgroundBlur.tsx`) read directly from `config/typography.json` and `config/layout.json`.
 
+## Desktop Application (Phase 3A)
+
+### Prerequisites
+- Node.js 20+ and npm
+- FFmpeg and FFprobe on the system PATH (required for video probing and import)
+- Windows 11
+
+### Launch
+
+**Production mode** (builds renderer then opens Electron):
+```bash
+npm run app:start
+```
+
+**Development mode** (webpack-dev-server + Electron with hot reload):
+```bash
+npm run app:dev
+```
+
+### Local storage structure
+
+The application stores all data under the OS user data directory:
+
+```
+%APPDATA%\side-ai-video-editor\side-editor\
+  vod-registry.json      # VOD library index (atomic writes)
+  media\                 # Copies of imported VOD files
+  thumbnails\            # Extracted JPEG thumbnails (one per VOD)
+```
+
+Original source files are never modified. Each import copies the VOD into `media\`.
+
+### Supported import formats
+
+Any container FFmpeg can demux. Tested: MP4, MKV, MOV, AVI, WebM, TS.
+Formats without a detectable video stream are rejected during validation.
+
+### Running Phase 3A tests
+
+**Full desktop E2E acceptance test** (launches real Electron on Windows, verifies UI, import, integrity, restart persistence, and captures screenshots):
+```bash
+npm run app:acceptance
+```
+
+**Node.js helper unit tests** (no Electron needed):
+```bash
+npm run app:test
+```
+
+**Python import pipeline tests**:
+```bash
+.venv\Scripts\pytest.exe tests/test_import_pipeline.py -v
+```
+
+### Running existing regression tests
+
+Per `AGENTS.md`, execute each suite in its dedicated virtual environment:
+
+**Visual Calibration** (7 tests):
+```bash
+.venv\Scripts\python.exe -m unittest tests/test_visual_calibration.py
+```
+
+**Editing Intelligence** (52 tests):
+```bash
+.venv-intelligence\Scripts\python.exe -m unittest discover tests/intelligence/
+```
+
+**Visual Forensics** (126 tests):
+```bash
+.venv-forensics\Scripts\python.exe -m unittest discover tests/forensics/
+```
+
+---
+
 ## How to Run Visual Regression Checks
 1. Run automated configuration regression tests:
    ```bash
