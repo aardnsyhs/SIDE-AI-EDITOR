@@ -162,5 +162,31 @@ class TestOriginalFileSafety(unittest.TestCase):
         self.assertEqual(stat_before.st_mtime, stat_after.st_mtime)
 
 
+class TestDuplicateDetectionLogic(unittest.TestCase):
+    """Verify full-file SHA-256 equality requirements for duplicate detection."""
+
+    def test_shared_header_different_tail_produces_different_sha256(self):
+        import hashlib
+        header = b"A" * (1024 * 1024)  # 1 MB shared prefix
+        content1 = header + b"TAIL_1_DIFFERENT"
+        content2 = header + b"TAIL_2_DIFFERENT"
+
+        hash1 = hashlib.sha256(content1).hexdigest()
+        hash2 = hashlib.sha256(content2).hexdigest()
+        self.assertNotEqual(hash1, hash2)
+
+        # Header-only fingerprints would collide
+        header_hash1 = hashlib.sha256(content1[:1024*1024]).hexdigest()
+        header_hash2 = hashlib.sha256(content2[:1024*1024]).hexdigest()
+        self.assertEqual(header_hash1, header_hash2)
+
+    def test_byte_identical_content_produces_identical_sha256(self):
+        import hashlib
+        data = b"REPEATED_CONTENT_FOR_BYTE_IDENTICAL_TEST" * 50000
+        hash1 = hashlib.sha256(data).hexdigest()
+        hash2 = hashlib.sha256(data).hexdigest()
+        self.assertEqual(hash1, hash2)
+
+
 if __name__ == "__main__":
     unittest.main()

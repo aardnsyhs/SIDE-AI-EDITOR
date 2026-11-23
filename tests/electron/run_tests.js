@@ -55,13 +55,52 @@ function saveRegistry(reg, regFile) {
   fs.renameSync(tmp, regFile);
 }
 
-function fileFingerprint(filePath) {
+function computeHeaderFingerprint(filePath) {
   const BUF = 1024 * 1024;
   const fd = fs.openSync(filePath, 'r');
   const buf = Buffer.alloc(BUF);
   const bytesRead = fs.readSync(fd, buf, 0, BUF, 0);
   fs.closeSync(fd);
-  return crypto.createHash('sha256').update(buf.slice(0, bytesRead)).digest('hex');
+  return crypto.createHash('sha256').update(buf.subarray(0, bytesRead)).digest('hex');
+}
+
+function computeFullSha256(filePath) {
+  return new Promise((resolve, reject) => {
+    const hash = crypto.createHash('sha256');
+    const stream = fs.createReadStream(filePath);
+    stream.on('data', (chunk) => hash.update(chunk));
+    stream.on('error', reject);
+    stream.on('end', () => resolve(hash.digest('hex')));
+  });
+}
+
+async function checkDuplicate(filePath, reg) {
+  const stat = fs.statSync(filePath);
+  const fileSize = stat.size;
+  const headerFingerprint = computeHeaderFingerprint(filePath);
+
+  const candidates = reg.vods.filter((v) => {
+    const vSize = v.meta?.fileSize || v.fileSize;
+    return vSize === fileSize || (v.headerFingerprint && v.headerFingerprint === headerFingerprint);
+  });
+
+  if (candidates.length === 0) return { duplicate: false };
+
+  const fullSha256 = await computeFullSha256(filePath);
+  for (const candidate of candidates) {
+    let candidateSha = candidate.sha256;
+    if (!candidateSha && candidate.storedPath && fs.existsSync(candidate.storedPath)) {
+      candidateSha = await computeFullSha256(candidate.storedPath);
+    }
+    if (candidateSha === fullSha256) {
+      return { duplicate: true, vod: candidate };
+    }
+  }
+  return { duplicate: false, fullSha256 };
+}
+
+function fileFingerprint(filePath) {
+  return computeHeaderFingerprint(filePath);
 }
 
 function assertSafeDest(destPath, mediaDir) {
@@ -83,19 +122,9 @@ function assertSafeDataPath(targetPath, dataDir) {
 
 // ---- Tests ----------------------------------------------------------------
 
-let passed = 0;
-let failed = 0;
-
+const tests = [];
 function test(name, fn) {
-  try {
-    fn();
-    console.log(`  PASS  ${name}`);
-    passed++;
-  } catch (err) {
-    console.error(`  FAIL  ${name}`);
-    console.error(`        ${err.message}`);
-    failed++;
-  }
+  tests.push({ name, fn });
 }
 
 console.log('\nElectron helper unit tests\n');
@@ -234,6 +263,162 @@ test('assertSafeDataPath: path traversal is rejected', () => {
   fs.rmSync(tmpDir, { recursive: true });
 });
 
-// Summary
-console.log(`\n${passed} passed, ${failed} failed\n`);
-process.exit(failed > 0 ? 1 : 0);
+// Full SHA-256 and duplicate verification tests
+test('computeFullSha256: hashes complete stream correctly', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'side-test-'));
+  const f = path.join(tmpDir, 'sample.bin');
+  const data = Buffer.from('HelloWorldFromSideAiVideoEditor');
+  fs.writeFileSync(f, data);
+  const expectedHash = crypto.createHash('sha256').update(data).digest('hex');
+  const actualHash = await computeFullSha256(f);
+  assert.strictEqual(actualHash, expectedHash);
+  fs.rmSync(tmpDir, { recursive: true });
+});
+
+test('duplicate check: files sharing initial 1 MB but different remainder are NOT duplicates', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'side-test-'));
+  const f1 = path.join(tmpDir, 'video1.mp4');
+  const f2 = path.join(tmpDir, 'video2.mp4');
+
+  // Shared 1 MB header
+  const sharedHeader = crypto.randomBytes(1024 * 1024);
+  const tail1 = Buffer.from('STREAM_A_TAIL_DIFFERENT_CONTENT_11111');
+  const tail2 = Buffer.from('STREAM_B_TAIL_DIFFERENT_CONTENT_22222');
+
+  fs.writeFileSync(f1, Buffer.concat([sharedHeader, tail1]));
+  fs.writeFileSync(f2, Buffer.concat([sharedHeader, tail2]));
+
+  // Preliminary header fingerprints must match
+  const hp1 = computeHeaderFingerprint(f1);
+  const hp2 = computeHeaderFingerprint(f2);
+  assert.strictEqual(hp1, hp2, 'Header fingerprints should match for identical 1 MB prefix');
+
+  // Full SHA-256 must differ
+  const sha1 = await computeFullSha256(f1);
+  const sha2 = await computeFullSha256(f2);
+  assert.notStrictEqual(sha1, sha2, 'Full SHA-256 must differ for different tail contents');
+
+  // Register f1 in registry
+  const reg = {
+    version: 1,
+    vods: [{
+      id: 'vod_001',
+      originalName: 'video1.mp4',
+      storedPath: f1,
+      sha256: sha1,
+      headerFingerprint: hp1,
+      meta: { fileSize: fs.statSync(f1).size },
+    }],
+  };
+
+  // Checking f2 against reg must return duplicate: false
+  const res = await checkDuplicate(f2, reg);
+  assert.strictEqual(res.duplicate, false, 'Files with identical header but different body must NOT be classified as duplicate');
+
+  fs.rmSync(tmpDir, { recursive: true });
+});
+
+test('duplicate check: byte-identical files ARE classified as duplicate', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'side-test-'));
+  const f1 = path.join(tmpDir, 'source.mp4');
+  const f2 = path.join(tmpDir, 'copy.mp4');
+
+  const content = crypto.randomBytes(2 * 1024 * 1024); // 2 MB
+  fs.writeFileSync(f1, content);
+  fs.writeFileSync(f2, content);
+
+  const sha1 = await computeFullSha256(f1);
+  const hp1 = computeHeaderFingerprint(f1);
+
+  const reg = {
+    version: 1,
+    vods: [{
+      id: 'vod_orig',
+      originalName: 'source.mp4',
+      storedPath: f1,
+      sha256: sha1,
+      headerFingerprint: hp1,
+      meta: { fileSize: content.length },
+    }],
+  };
+
+  const res = await checkDuplicate(f2, reg);
+  assert.strictEqual(res.duplicate, true, 'Byte-identical content must be classified as duplicate');
+  assert.strictEqual(res.vod.id, 'vod_orig');
+
+  fs.rmSync(tmpDir, { recursive: true });
+});
+
+test('duplicate check: different file sizes are eliminated without false positive', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'side-test-'));
+  const f1 = path.join(tmpDir, 'small.mp4');
+  const f2 = path.join(tmpDir, 'large.mp4');
+
+  fs.writeFileSync(f1, crypto.randomBytes(1000));
+  fs.writeFileSync(f2, crypto.randomBytes(2000));
+
+  const sha1 = await computeFullSha256(f1);
+  const hp1 = computeHeaderFingerprint(f1);
+
+  const reg = {
+    version: 1,
+    vods: [{
+      id: 'vod_small',
+      originalName: 'small.mp4',
+      storedPath: f1,
+      sha256: sha1,
+      headerFingerprint: hp1,
+      meta: { fileSize: 1000 },
+    }],
+  };
+
+  const res = await checkDuplicate(f2, reg);
+  assert.strictEqual(res.duplicate, false);
+
+  fs.rmSync(tmpDir, { recursive: true });
+});
+
+test('source preservation: original file stat and hash remain unmodified', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'side-test-'));
+  const f = path.join(tmpDir, 'original.mp4');
+  const data = crypto.randomBytes(5000);
+  fs.writeFileSync(f, data);
+
+  const statBefore = fs.statSync(f);
+  const hashBefore = await computeFullSha256(f);
+
+  // Run duplicate check against empty and populated registry
+  await checkDuplicate(f, { version: 1, vods: [] });
+  await checkDuplicate(f, {
+    version: 1,
+    vods: [{ id: 'other', storedPath: f, sha256: hashBefore, meta: { fileSize: 5000 } }],
+  });
+
+  const statAfter = fs.statSync(f);
+  const hashAfter = await computeFullSha256(f);
+
+  assert.strictEqual(statBefore.size, statAfter.size);
+  assert.strictEqual(statBefore.mtimeMs, statAfter.mtimeMs);
+  assert.strictEqual(hashBefore, hashAfter);
+
+  fs.rmSync(tmpDir, { recursive: true });
+});
+
+// Summary runner
+(async () => {
+  let passed = 0;
+  let failed = 0;
+  for (const { name, fn } of tests) {
+    try {
+      await fn();
+      console.log(`  PASS  ${name}`);
+      passed++;
+    } catch (err) {
+      console.error(`  FAIL  ${name}`);
+      console.error(`        ${err.message}`);
+      failed++;
+    }
+  }
+  console.log(`\n${passed} passed, ${failed} failed\n`);
+  process.exit(failed > 0 ? 1 : 0);
+})();

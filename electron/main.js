@@ -134,16 +134,25 @@ function extractThumbnail(srcPath, vodId, duration = null) {
   });
 }
 
-// ---- File identity (duplicate detection) ---------------------------------
+// ---- File identity and duplicate verification -----------------------------
 
-function fileFingerprint(filePath) {
-  // Hash first 1 MB; fast and sufficient for duplicate detection.
+function computeHeaderFingerprint(filePath) {
   const BUF = 1024 * 1024;
   const fd = fs.openSync(filePath, 'r');
   const buf = Buffer.alloc(BUF);
   const bytesRead = fs.readSync(fd, buf, 0, BUF, 0);
   fs.closeSync(fd);
-  return crypto.createHash('sha256').update(buf.slice(0, bytesRead)).digest('hex');
+  return crypto.createHash('sha256').update(buf.subarray(0, bytesRead)).digest('hex');
+}
+
+function computeFullSha256(filePath) {
+  return new Promise((resolve, reject) => {
+    const hash = crypto.createHash('sha256');
+    const stream = fs.createReadStream(filePath);
+    stream.on('data', (chunk) => hash.update(chunk));
+    stream.on('error', reject);
+    stream.on('end', () => resolve(hash.digest('hex')));
+  });
 }
 
 // ---- Safe path guard -----------------------------------------------------
@@ -207,12 +216,30 @@ function registerIpc() {
       throw new Error(`Validation failed: ${err.message}`);
     }
 
-    // Duplicate check by fingerprint.
-    const fingerprint = fileFingerprint(filePath);
+    // Duplicate verification: preliminary filter by size/header, followed by full SHA-256 equality check.
+    const fileSize = stat.size;
+    const headerFingerprint = computeHeaderFingerprint(filePath);
     const reg = loadRegistry();
-    const existing = reg.vods.find((v) => v.fingerprint === fingerprint);
-    if (existing) {
-      return { duplicate: true, vod: existing };
+
+    const candidates = reg.vods.filter((v) => {
+      const vSize = v.meta?.fileSize || v.fileSize;
+      return vSize === fileSize || (v.headerFingerprint && v.headerFingerprint === headerFingerprint);
+    });
+
+    let fullSha256 = null;
+    if (candidates.length > 0) {
+      fullSha256 = await computeFullSha256(filePath);
+      for (const candidate of candidates) {
+        let candidateSha = candidate.sha256;
+        if (!candidateSha && candidate.storedPath && fs.existsSync(candidate.storedPath)) {
+          candidateSha = await computeFullSha256(candidate.storedPath);
+          candidate.sha256 = candidateSha;
+          saveRegistry(reg);
+        }
+        if (candidateSha === fullSha256) {
+          return { duplicate: true, vod: candidate };
+        }
+      }
     }
 
     const vodId = `vod_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
@@ -231,10 +258,16 @@ function registerIpc() {
     assertSafeDest(destPath);
 
     // Copy file. Use streaming copy to handle large VODs without loading into RAM.
+    let finalSha256 = fullSha256;
     try {
       await new Promise((resolve, reject) => {
         const src = fs.createReadStream(filePath);
         const dst = fs.createWriteStream(destPath);
+        const hashStream = !finalSha256 ? crypto.createHash('sha256') : null;
+
+        src.on('data', (chunk) => {
+          if (hashStream) hashStream.update(chunk);
+        });
         src.on('error', (err) => {
           dst.destroy();
           reject(err);
@@ -243,7 +276,10 @@ function registerIpc() {
           src.destroy();
           reject(err);
         });
-        dst.on('finish', resolve);
+        dst.on('finish', () => {
+          if (hashStream) finalSha256 = hashStream.digest('hex');
+          resolve();
+        });
         src.pipe(dst);
       });
     } catch (copyErr) {
@@ -263,7 +299,9 @@ function registerIpc() {
         storedName: destName,
         storedPath: destPath,
         thumbnailPath: thumbPath,
-        fingerprint,
+        sha256: finalSha256,
+        fingerprint: finalSha256,
+        headerFingerprint,
         importedAt: new Date().toISOString(),
         status: 'imported',
         meta: {
