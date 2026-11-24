@@ -88,9 +88,23 @@ Work in this repository proceeds in authorized phases. An agent must never begin
 - **Phase 2A (Curation Engine & Scoring):** COMPLETE, AUDITED, and FROZEN.
 - **Phase 2B (External Media Acquisition):** STRICTLY NOT AUTHORIZED.
 - **Phase 2C (Empirical Benchmarking):** STRICTLY NOT AUTHORIZED.
-- **Phase 3 (Local VOD Ingestion & In-App UI):** PENDING AUTHORIZATION.
-- **Phase 4 (Highlight Detection & Moments Review):** PENDING AUTHORIZATION.
+- **Phase 3 (Local VOD Ingestion & In-App UI):** COMPLETE, ACCEPTED, and FROZEN (Slices 3B.1-3B.4 and Rendering Pipeline Integration accepted).
+- **Phase 4A (Unified Multi-Modal Candidate Scorer):** ACCEPTED and CLOSED.
+- **Phase 4B-4D (Subsequent Highlight Milestones):** PENDING AUTHORIZATION (Strictly not authorized).
 - **Phase 5 (End-to-End Pipeline Integration):** PENDING AUTHORIZATION.
+
+### Phase 4A Milestone Closure & Recorded Limitations
+Phase 4A (Unified Multi-Modal Candidate Scorer) is formally accepted and closed.
+Verified capabilities:
+- Multi-modal timeline integration, candidate window clustering, and transparent scoring breakdowns.
+- Accurate boundary margin tracking (actual_pre_margin_sec, actual_post_margin_sec) and temporal visual coverage.
+- Safe fallbacks for missing confidence (null) and scenario (UNKNOWN).
+- Full compatibility with Desktop Review Workspace and rendering handoff contracts.
+
+Empirical Limitations Recorded During Acceptance:
+1. **Silero VAD False-Negative Behavior:** In real GTA V RP stream footage with loud background game sound, music, and engine rumble, Silero VAD v5 output low probabilities (max 0.037), misclassifying intervals as silent action (P2B). Faster-Whisper demonstrated that Indonesian dialogue was present in the audio.
+2. **Visual-Only Scored Candidates:** The candidates produced during real-media validation were VISUAL_ONLY with ranking scores clamped to 0.0 due to highway cruising motion penalties without speech corroboration.
+3. **Highlight Discovery Effectiveness Unverified:** Full pipeline execution, data contracts, and error handling were verified on real footage, but ranking effectiveness and meaningful highlight discovery on multi-hour VODs have not yet been empirically established.
 
 External reference acquisition is a supporting research subsystem, not a blocking prerequisite for the core editor MVP. Agents must focus on the primary product goal: local VOD editing.
 

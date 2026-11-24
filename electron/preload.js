@@ -17,6 +17,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   getTriageLedger: (jobId) => ipcRenderer.invoke('vod:get-triage-ledger', { jobId }),
   getDetailedEvidence: (jobId) => ipcRenderer.invoke('vod:get-detailed-evidence', { jobId }),
   getVisualEvidence: (jobId) => ipcRenderer.invoke('vod:get-visual-evidence', { jobId }),
+  getCandidateHighlights: (jobId) => ipcRenderer.invoke('vod:get-candidate-highlights', { jobId }),
   getAnalysisStatus: (jobId) => ipcRenderer.invoke('vod:get-analysis-status', { jobId }),
 
   // Review & Renderer Handoff (Slice 3B.4)
@@ -25,6 +26,16 @@ contextBridge.exposeInMainWorld('electronAPI', {
   exportRendererHandoff: (jobId, handoffData) => ipcRenderer.invoke('vod:export-renderer-handoff', { jobId, handoffData }),
   getRendererHandoff: (jobId) => ipcRenderer.invoke('vod:get-renderer-handoff', { jobId }),
   getVideoUrl: (vodId) => `vod-media://vod/${encodeURIComponent(vodId)}`,
+
+  // Rendering Pipeline Execution (Phase 3 Integration)
+  startRender: (params) => ipcRenderer.invoke('vod:start-render', params),
+  cancelRender: (jobId) => ipcRenderer.invoke('vod:cancel-render', { jobId }),
+  getRenderOutputs: (jobId) => ipcRenderer.invoke('vod:get-render-outputs', { jobId }),
+  onRenderEvent: (cb) => {
+    const handler = (_e, msg) => cb(msg);
+    ipcRenderer.on('vod:render-event', handler);
+    return () => ipcRenderer.removeListener('vod:render-event', handler);
+  },
 
   // Push events from main process to renderer (analysis progress, errors, completion)
   onAnalysisEvent: (cb) => {

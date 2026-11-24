@@ -1,5 +1,5 @@
 import React from "react";
-import { AbsoluteFill, Video } from "remotion";
+import { AbsoluteFill, Video, staticFile } from "remotion";
 import { BackgroundBlur } from "./components/BackgroundBlur";
 import { Watermark } from "./components/Watermark";
 import { Subtitle } from "./components/Subtitle";
@@ -15,12 +15,21 @@ export const SideVideoComposition: React.FC<CompositionProps> = ({
 }) => {
   const { top_blur, center_sharp } = layoutConfig.bands;
 
+  const resolvedVideoSrc =
+    sourceVideoSrc &&
+    !sourceVideoSrc.startsWith("http://") &&
+    !sourceVideoSrc.startsWith("https://") &&
+    !sourceVideoSrc.startsWith("blob:") &&
+    !sourceVideoSrc.startsWith("/")
+      ? staticFile(sourceVideoSrc)
+      : sourceVideoSrc;
+
   return (
     <AbsoluteFill style={{ backgroundColor: "#000000", overflow: "hidden" }}>
       {precomposited ? (
         /* Hardware QSV precomposited base video (1080x1920) */
         <Video
-          src={sourceVideoSrc}
+          src={resolvedVideoSrc}
           style={{
             position: "absolute",
             top: 0,
@@ -32,8 +41,8 @@ export const SideVideoComposition: React.FC<CompositionProps> = ({
         />
       ) : (
         <>
-          {/* Layer 1: Ambient Gaussian Blurred Background (Y: 0–1920) */}
-          <BackgroundBlur videoSrc={sourceVideoSrc} />
+          {/* Layer 1: Ambient Gaussian Blurred Background (Y: 0 to 1920) */}
+          <BackgroundBlur videoSrc={resolvedVideoSrc} />
 
           {/* Layer 2: Center Crisp Gameplay (1080x1000 px, Y: 460 to 1460) */}
           <div

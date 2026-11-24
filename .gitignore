@@ -24,6 +24,7 @@ cache/
 *.wav
 *.mkv
 *.avi
+*.png
 
 # System & IDE
 .DS_Store

@@ -839,6 +839,78 @@ test('synthesizeCandidates: preserves user review edits without mutating AI boun
   assert.strictEqual(m.notes, 'Intense firefight near legion square');
 });
 
+test('synthesizeCandidates: safe confidence and scenario fallbacks (Task C)', () => {
+  // Case 1: Path 0 Canonical with missing confidence & missing scenario
+  const canonicalMissing = {
+    candidates: [
+      {
+        candidate_id: 'cand_empty_fields',
+        window_start_sec: 20.0,
+        window_end_sec: 50.0,
+        core_start_sec: 25.0,
+        core_end_sec: 45.0,
+        actual_pre_margin_sec: 5.0,
+        actual_post_margin_sec: 5.0,
+        // confidence and scenario omitted
+      },
+      {
+        candidate_id: 'cand_valid_fields',
+        scenario: 'POLICE_ENCOUNTER',
+        confidence: 0.85,
+        ranking_score: 0.90,
+        window_start_sec: 60.0,
+        window_end_sec: 90.0,
+      },
+    ],
+  };
+
+  const res0 = synthesizeCandidates(null, null, null, null, canonicalMissing);
+  assert.strictEqual(res0.length, 2);
+  const c0 = res0.find((x) => x.id === 'cand_empty_fields');
+  assert.strictEqual(c0.confidence, null);
+  assert.strictEqual(c0.overall_confidence, null);
+  assert.strictEqual(c0.scenario, 'UNKNOWN');
+  assert.strictEqual(c0.actual_pre_margin_sec, 5.0);
+  assert.strictEqual(c0.actual_post_margin_sec, 5.0);
+
+  const c0Valid = res0.find((x) => x.id === 'cand_valid_fields');
+  assert.strictEqual(c0Valid.confidence, 0.85);
+  assert.strictEqual(c0Valid.scenario, 'POLICE_ENCOUNTER');
+
+  // Case 2: Path 1 Visual Fallback with missing scenario & null confidence
+  const visualFallback = {
+    correlated_moments: [
+      {
+        moment_id: 'mom_fallback',
+        start_sec: 10.0,
+        end_sec: 40.0,
+        confidence: null,
+        // scenario_type and primary_scenario omitted
+      },
+    ],
+  };
+  const res1 = synthesizeCandidates(null, null, visualFallback, null, null);
+  assert.strictEqual(res1.length, 1);
+  assert.strictEqual(res1[0].confidence, null);
+  assert.strictEqual(res1[0].scenario, 'UNKNOWN'); // Must NOT default to 'CONFRONTATION'
+
+  // Case 3: Path 2 Coarse Fallback with missing heuristic_score
+  const triageFallback = {
+    triage_intervals: [
+      {
+        interval_idx: 0,
+        start_sec: 0.0,
+        end_sec: 10.0,
+        pacing_tier: 'P1_DENSE',
+        // heuristic_score omitted
+      },
+    ],
+  };
+  const res2 = synthesizeCandidates(triageFallback, null, null, null, null);
+  assert.strictEqual(res2.length, 1);
+  assert.strictEqual(res2[0].confidence, null); // Must NOT invent 0.75 or 0.80
+});
+
 test('review workflow: end-to-end load, review, and handoff contract export', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'side-review-test-'));
   const jobId = 'job_e2e_review_test';
@@ -956,6 +1028,38 @@ test('review workflow: end-to-end load, review, and handoff contract export', ()
   assert.strictEqual(readBack.approved_candidates[0].crop_9_16.bottom_band_px, 460);
   assert.strictEqual(readBack.approved_candidates[0].watermark.anchor_y, 428);
   assert.strictEqual(readBack.approved_candidates[0].subtitle.anchor_y, 1562);
+
+  fs.rmSync(tmpDir, { recursive: true });
+});
+
+test('render handoff and output discovery contract validation', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'side-render-test-'));
+  const jobId = 'job_render_discovery_001';
+  const outDir = path.join(tmpDir, 'renders', jobId);
+  fs.mkdirSync(outDir, { recursive: true });
+
+  // Simulate rendered MP4 output files
+  const mp4_1 = path.join(outDir, 'cand_1.mp4');
+  const mp4_2 = path.join(outDir, 'cand_2.mp4');
+  fs.writeFileSync(mp4_1, 'dummy video content 1');
+  fs.writeFileSync(mp4_2, 'dummy video content 2');
+
+  const files = fs.readdirSync(outDir).filter((f) => f.endsWith('.mp4'));
+  assert.strictEqual(files.length, 2);
+
+  const outputs = files.map((f) => {
+    const p = path.join(outDir, f);
+    const s = fs.statSync(p);
+    return {
+      filename: f,
+      filePath: p,
+      sizeBytes: s.size,
+    };
+  });
+
+  assert.strictEqual(outputs[0].filename, 'cand_1.mp4');
+  assert.strictEqual(outputs[1].filename, 'cand_2.mp4');
+  assert.strictEqual(outputs[0].sizeBytes > 0, true);
 
   fs.rmSync(tmpDir, { recursive: true });
 });

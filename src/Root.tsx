@@ -35,10 +35,28 @@ const defaultSubtitles = [
 export const Root: React.FC = () => {
   return (
     <>
-      {/* 1. Baseline Phase 2B Composition */}
+      {/* 1. Baseline Phase 2B Composition with Dynamic Metadata Support */}
       <Composition
         id="SideVideo"
         component={SideVideoComposition as any}
+        calculateMetadata={({ props }) => {
+          const fps = layoutConfig.canvas.fps || 60;
+          const durationInFrames =
+            (props as any)?.durationInFrames ||
+            ((props as any)?.durationInSeconds
+              ? Math.round((props as any).durationInSeconds * fps)
+              : 60 * 15);
+          return {
+            durationInFrames: Math.max(1, durationInFrames),
+            fps,
+            width: layoutConfig.canvas.width,
+            height: layoutConfig.canvas.height,
+            props: {
+              ...(props as any),
+              durationInFrames,
+            },
+          };
+        }}
         durationInFrames={60 * 15}
         fps={layoutConfig.canvas.fps}
         width={layoutConfig.canvas.width}

@@ -44,9 +44,11 @@ const SIDE_CACHE_MODEL_DIR = path.join(REPO_ROOT, '.side-cache', 'models');
 // Python interpreter in .venv-intelligence (Slice 3B.1 analysis workers)
 const VENV_INTEL_PYTHON = path.join(REPO_ROOT, '.venv-intelligence', 'Scripts', 'python.exe');
 const ANALYSIS_WORKER = path.join(REPO_ROOT, 'scripts', 'intelligence', 'analysis_worker.py');
+const RENDER_ORCHESTRATOR = path.join(REPO_ROOT, 'scripts', 'render_orchestrator.py');
+const RENDERS_DIR = path.join(REPO_ROOT, 'out', 'renders');
 
 function ensureDirs() {
-  for (const d of [DATA_DIR, MEDIA_DIR, THUMB_DIR, ANALYSIS_CACHE_DIR]) {
+  for (const d of [DATA_DIR, MEDIA_DIR, THUMB_DIR, ANALYSIS_CACHE_DIR, RENDERS_DIR]) {
     if (!fs.existsSync(d)) fs.mkdirSync(d, { recursive: true });
   }
 }
@@ -414,6 +416,8 @@ function registerIpc() {
 
 // Map of active analysis workers: job_id -> child_process
 const _activeWorkers = new Map();
+// Map of active render processes: job_id -> child_process
+const _activeRenderers = new Map();
 
 function terminateProcessTree(worker) {
   if (!worker || !worker.pid) return;
@@ -439,6 +443,15 @@ function terminateAllWorkers() {
     }
   }
   _activeWorkers.clear();
+
+  for (const [jobId, renderer] of _activeRenderers.entries()) {
+    try {
+      terminateProcessTree(renderer);
+    } catch (err) {
+      console.error(`[main] error terminating renderer ${jobId}:`, err);
+    }
+  }
+  _activeRenderers.clear();
 }
 
 function registerAnalysisIpc() {
@@ -592,6 +605,18 @@ function registerAnalysisIpc() {
     }
   });
 
+  // Load canonical candidate highlights from a completed/partial job (Slice 4A).
+  ipcMain.handle('vod:get-candidate-highlights', async (_e, { jobId }) => {
+    assertSafeJobId(jobId);
+    const highlightsPath = path.join(ANALYSIS_CACHE_DIR, jobId, 'candidate_highlights.json');
+    if (!fs.existsSync(highlightsPath)) return null;
+    try {
+      return JSON.parse(fs.readFileSync(highlightsPath, 'utf8'));
+    } catch {
+      return null;
+    }
+  });
+
   // Load checkpoint status for a job.
   ipcMain.handle('vod:get-analysis-status', async (_e, { jobId }) => {
     assertSafeJobId(jobId);
@@ -679,6 +704,140 @@ function registerAnalysisIpc() {
     } catch {
       return null;
     }
+  });
+
+  // Start rendering approved candidate(s) from render_handoff.json
+  ipcMain.handle('vod:start-render', async (_e, { jobId, candidateId = null, engine = 'remotion', encoder = 'auto' }) => {
+    assertSafeJobId(jobId);
+    if (_activeRenderers.has(jobId)) {
+      throw new Error(`A render job is already running for job ID "${jobId}"`);
+    }
+
+    const handoffPath = path.join(ANALYSIS_CACHE_DIR, jobId, 'render_handoff.json');
+    if (!fs.existsSync(handoffPath)) {
+      throw new Error(`No render_handoff.json found for job ID "${jobId}". Export handoff first.`);
+    }
+
+    const outDir = path.join(RENDERS_DIR, jobId);
+    if (!fs.existsSync(outDir)) fs.mkdirSync(outDir, { recursive: true });
+
+    const workerEnv = {
+      ...process.env,
+      OMP_NUM_THREADS: '4',
+      MKL_NUM_THREADS: '4',
+      OPENBLAS_NUM_THREADS: '4',
+      PYTHONUNBUFFERED: '1',
+    };
+
+    const renderArgs = [
+      RENDER_ORCHESTRATOR,
+      '--handoff', handoffPath,
+      '--output-dir', outDir,
+      '--engine', engine,
+      '--encoder', encoder,
+    ];
+    if (candidateId) {
+      renderArgs.push('--candidate', candidateId);
+    }
+
+    const proc = spawn(VENV_INTEL_PYTHON, renderArgs, {
+      env: workerEnv,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      shell: false,
+    });
+
+    _activeRenderers.set(jobId, proc);
+
+    let buffer = '';
+    proc.stdout.on('data', (chunk) => {
+      buffer += chunk.toString('utf8');
+      const lines = buffer.split('\n');
+      buffer = lines.pop();
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        try {
+          const msg = JSON.parse(trimmed);
+          if (mainWindow) {
+            mainWindow.webContents.send('vod:render-event', msg);
+          }
+        } catch {
+          // Output log line
+        }
+      }
+    });
+
+    proc.stderr.on('data', (chunk) => {
+      const text = chunk.toString('utf8').trim();
+      if (text) console.error(`[renderer:${jobId}]`, text);
+    });
+
+    proc.on('close', (code) => {
+      _activeRenderers.delete(jobId);
+      if (mainWindow) {
+        if (code === 0) {
+          mainWindow.webContents.send('vod:render-event', {
+            event: 'render_finished',
+            job_id: jobId,
+            status: 'COMPLETED',
+          });
+        } else {
+          mainWindow.webContents.send('vod:render-event', {
+            event: 'render_error',
+            job_id: jobId,
+            message: `Render orchestrator exited with code ${code}`,
+          });
+        }
+      }
+    });
+
+    proc.on('error', (err) => {
+      _activeRenderers.delete(jobId);
+      if (mainWindow) {
+        mainWindow.webContents.send('vod:render-event', {
+          event: 'render_error',
+          job_id: jobId,
+          message: err.message,
+        });
+      }
+    });
+
+    return { ok: true, jobId, outDir };
+  });
+
+  // Cancel a running render job
+  ipcMain.handle('vod:cancel-render', async (_e, { jobId }) => {
+    assertSafeJobId(jobId);
+    const proc = _activeRenderers.get(jobId);
+    if (proc) {
+      terminateProcessTree(proc);
+      _activeRenderers.delete(jobId);
+      if (mainWindow) {
+        mainWindow.webContents.send('vod:render-event', {
+          event: 'render_canceled',
+          job_id: jobId,
+        });
+      }
+    }
+    return { ok: true };
+  });
+
+  // Load outputs of rendered videos for a job
+  ipcMain.handle('vod:get-render-outputs', async (_e, { jobId }) => {
+    assertSafeJobId(jobId);
+    const outDir = path.join(RENDERS_DIR, jobId);
+    if (!fs.existsSync(outDir)) return [];
+    const files = fs.readdirSync(outDir).filter((f) => f.endsWith('.mp4'));
+    return files.map((f) => {
+      const filePath = path.join(outDir, f);
+      const stat = fs.statSync(filePath);
+      return {
+        filename: f,
+        filePath,
+        sizeBytes: stat.size,
+        createdAt: stat.birthtime.toISOString(),
+      };
+    });
   });
 }
 

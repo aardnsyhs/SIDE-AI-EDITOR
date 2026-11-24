@@ -438,6 +438,47 @@ async function runSmokeAndAcceptance(win) {
     );
     logStep('Brand layout and typography invariants verified in handoff', brandInvariantsValid);
 
+    // 20. Real Desktop-to-Render Execution via IPC
+    const startRenderRes = await win.webContents.executeJavaScript(`
+      window.electronAPI.startRender({ jobId: ${JSON.stringify(smokeJobId)}, engine: 'ffmpeg' })
+    `);
+    logStep('Start render job through Electron IPC', startRenderRes.ok === true && startRenderRes.jobId === smokeJobId);
+
+    // Wait for render process to complete
+    let renderDone = false;
+    const renderStartTime = Date.now();
+    let renderedFiles = [];
+    while (!renderDone && Date.now() - renderStartTime < 30000) {
+      await sleep(1000);
+      renderedFiles = await win.webContents.executeJavaScript(`
+        window.electronAPI.getRenderOutputs(${JSON.stringify(smokeJobId)})
+      `);
+      if (renderedFiles && renderedFiles.length > 0) {
+        renderDone = true;
+      }
+    }
+    logStep('Real render completed through Electron desktop workflow', renderDone, `Rendered files: ${renderedFiles.length}`);
+
+    // Verify rendered output MP4 metadata
+    const firstOutput = renderedFiles[0];
+    const outputExists = firstOutput && fs.existsSync(firstOutput.filePath);
+    logStep('Rendered output MP4 exists on disk', outputExists, `Path: ${firstOutput?.filePath}`);
+
+    // Probe the rendered output file
+    const probeProc = spawn('ffprobe', ['-v', 'quiet', '-print_format', 'json', '-show_format', '-show_streams', firstOutput.filePath], { shell: false });
+    let probeStdout = '';
+    probeProc.stdout.on('data', (d) => { probeStdout += d.toString('utf8'); });
+    await new Promise((r) => probeProc.on('close', r));
+    const outputProbe = JSON.parse(probeStdout || '{}');
+    const vStream = (outputProbe.streams || []).find((s) => s.codec_type === 'video');
+    const aStream = (outputProbe.streams || []).find((s) => s.codec_type === 'audio');
+
+    const is1080x1920 = vStream && vStream.width === 1080 && vStream.height === 1920;
+    logStep('Rendered output resolution is 1080x1920 (9:16 vertical)', is1080x1920, `${vStream?.width}x${vStream?.height}`);
+
+    const isH264Stereo = vStream && vStream.codec_name === 'h264' && aStream && aStream.channels === 2;
+    logStep('Rendered container is H.264 with stereo audio', isH264Stereo, `Video: ${vStream?.codec_name}, Audio channels: ${aStream?.channels}`);
+
     // Capture final reviewed workspace screenshot
     const finalReviewImg = await win.webContents.capturePage();
     const finalReviewPath = path.join(outDir, 'smoke_09_reviewed_and_exported.png');

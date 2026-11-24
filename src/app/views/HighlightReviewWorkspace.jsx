@@ -74,11 +74,12 @@ export default function HighlightReviewWorkspace() {
       // Determine active jobId: either query param or fallback derived from vodId
       const targetJobId = activeJobId || `job_${selectedVod.id}_acceptance`;
 
-      const [ledger, detailed, visual, revState] = await Promise.all([
+      const [ledger, detailed, visual, revState, highlights] = await Promise.all([
         window.electronAPI.getTriageLedger(targetJobId).catch(() => null),
         window.electronAPI.getDetailedEvidence(targetJobId).catch(() => null),
         window.electronAPI.getVisualEvidence(targetJobId).catch(() => null),
         window.electronAPI.getReviewState(targetJobId).catch(() => null),
+        (window.electronAPI.getCandidateHighlights ? window.electronAPI.getCandidateHighlights(targetJobId) : Promise.resolve(null)).catch(() => null),
       ]);
 
       setTriageLedger(ledger);
@@ -88,7 +89,7 @@ export default function HighlightReviewWorkspace() {
       setActiveJobId(targetJobId);
 
       // Synthesize candidate moments
-      const synth = synthesizeCandidates(ledger, detailed, visual, revState);
+      const synth = synthesizeCandidates(ledger, detailed, visual, revState, highlights);
       setCandidates(synth);
 
       if (synth.length > 0) {
@@ -111,6 +112,14 @@ export default function HighlightReviewWorkspace() {
   const [analysisStage, setAnalysisStage] = useState('');
   const [analysisMessage, setAnalysisMessage] = useState('');
   const [analysisStatus, setAnalysisStatus] = useState('IDLE');
+
+  // Render Execution Controls
+  const [isRendering, setIsRendering] = useState(false);
+  const [renderPercent, setRenderPercent] = useState(0);
+  const [renderStage, setRenderStage] = useState('');
+  const [renderMessage, setRenderMessage] = useState('');
+  const [renderStatus, setRenderStatus] = useState('IDLE');
+  const [renderOutputs, setRenderOutputs] = useState([]);
 
   // Subscribe to analysis progress and lifecycle events from main process
   useEffect(() => {
@@ -142,6 +151,38 @@ export default function HighlightReviewWorkspace() {
     });
     return cleanup;
   }, [loadWorkspaceData]);
+
+  // Subscribe to render progress events from main process
+  useEffect(() => {
+    if (!window.electronAPI || !window.electronAPI.onRenderEvent) return;
+    const cleanup = window.electronAPI.onRenderEvent((msg) => {
+      if (!msg) return;
+      if (msg.event === 'progress') {
+        setIsRendering(true);
+        setRenderStatus('RUNNING');
+        if (msg.percent != null) setRenderPercent(Math.round(msg.percent));
+        if (msg.stage) setRenderStage(msg.stage);
+        if (msg.candidate_id) setRenderMessage(`Rendering ${msg.candidate_id}: ${msg.stage}`);
+      } else if (msg.event === 'completed' || msg.event === 'render_finished') {
+        setIsRendering(false);
+        setRenderStatus('COMPLETED');
+        setRenderPercent(100);
+        setRenderMessage('All approved moments rendered successfully');
+        if (activeJobId && window.electronAPI.getRenderOutputs) {
+          window.electronAPI.getRenderOutputs(activeJobId).then(setRenderOutputs).catch(() => {});
+        }
+      } else if (msg.event === 'render_error' || msg.event === 'error') {
+        setIsRendering(false);
+        setRenderStatus('FAILED');
+        setError(msg.message || 'Rendering error occurred');
+      } else if (msg.event === 'render_canceled') {
+        setIsRendering(false);
+        setRenderStatus('CANCELED');
+        setRenderMessage('Rendering canceled by user');
+      }
+    });
+    return cleanup;
+  }, [activeJobId]);
 
   // Currently active candidate moment
   const selectedCandidate = useMemo(() => {
@@ -282,6 +323,7 @@ export default function HighlightReviewWorkspace() {
           font: 'Bungee',
         },
         speech_text: (c.speech_segments || []).map((s) => s.text).join(' '),
+        speech_segments: c.speech_segments || [],
         acoustic_events: c.acoustic_events || [],
         notes: c.notes || '',
       })),
@@ -326,6 +368,38 @@ export default function HighlightReviewWorkspace() {
       setAnalysisMessage('Analysis canceled by user');
     } catch (err) {
       setError(`Failed to cancel analysis: ${err.message}`);
+    }
+  };
+
+  // Start render for approved candidates
+  const handleStartRender = async () => {
+    if (!activeJobId || !window.electronAPI) return;
+    try {
+      setIsRendering(true);
+      setRenderStatus('RUNNING');
+      setRenderPercent(0);
+      setRenderStage('INITIALIZING');
+      setRenderMessage('Preparing render orchestrator...');
+      setError(null);
+      await handleConfirmExport();
+      await window.electronAPI.startRender({ jobId: activeJobId, engine: 'remotion' });
+    } catch (err) {
+      setIsRendering(false);
+      setRenderStatus('FAILED');
+      setError(`Failed to start render: ${err.message}`);
+    }
+  };
+
+  // Cancel running render
+  const handleCancelRender = async () => {
+    if (!activeJobId || !window.electronAPI) return;
+    try {
+      await window.electronAPI.cancelRender(activeJobId);
+      setIsRendering(false);
+      setRenderStatus('CANCELED');
+      setRenderMessage('Render canceled by user');
+    } catch (err) {
+      console.error('Failed to cancel render:', err);
     }
   };
 
@@ -402,6 +476,20 @@ export default function HighlightReviewWorkspace() {
             <Download size={14} aria-hidden="true" />
             <span>Export Handoff ({approvedCount})</span>
           </button>
+
+          <button
+            style={{
+              ...styles.renderBtn,
+              ...(approvedCount === 0 || isRendering ? styles.exportBtnDisabled : {}),
+            }}
+            onClick={handleStartRender}
+            disabled={approvedCount === 0 || isRendering}
+            title={approvedCount === 0 ? 'Approve at least 1 candidate to render' : 'Render approved moments into branded vertical MP4 videos'}
+            aria-label="Render approved moments into branded vertical MP4 videos"
+          >
+            <Film size={14} aria-hidden="true" />
+            <span>{isRendering ? 'Rendering...' : `Render MP4 (${approvedCount})`}</span>
+          </button>
         </div>
       </header>
 
@@ -426,6 +514,37 @@ export default function HighlightReviewWorkspace() {
             <XCircle size={13} aria-hidden="true" />
             Cancel
           </button>
+        </div>
+      )}
+
+      {/* Render Progress Banner */}
+      {(isRendering || renderStatus === 'RUNNING') && (
+        <div style={styles.renderBanner} role="status" aria-live="polite">
+          <div style={styles.bannerInfo}>
+            <div style={styles.bannerTitleRow}>
+              <span style={styles.renderStageBadge}>{renderStage || 'RENDERING'}</span>
+              <span style={styles.bannerPercent}>{renderPercent}%</span>
+              <span style={styles.bannerMsg}>{renderMessage}</span>
+            </div>
+            <div style={styles.progressBarBg}>
+              <div style={{ ...styles.progressBarFill, width: `${renderPercent}%`, background: '#22c55e' }} />
+            </div>
+          </div>
+          <button
+            style={styles.bannerCancelBtn}
+            onClick={handleCancelRender}
+            aria-label="Cancel active render"
+          >
+            <XCircle size={13} aria-hidden="true" />
+            Cancel
+          </button>
+        </div>
+      )}
+
+      {renderStatus === 'COMPLETED' && (
+        <div style={styles.renderSuccessBanner} role="status">
+          <CheckCircle2 size={14} aria-hidden="true" style={{ color: '#22c55e' }} />
+          <span>Render completed: {renderOutputs.length > 0 ? `${renderOutputs.length} vertical MP4s saved to out/renders/${activeJobId}` : 'Branded vertical MP4 saved to out/renders/'}</span>
         </div>
       )}
 
@@ -498,6 +617,7 @@ export default function HighlightReviewWorkspace() {
         vod={selectedVod}
         jobId={activeJobId}
         onConfirmExport={handleConfirmExport}
+        onStartRender={handleStartRender}
       />
     </div>
   );
@@ -604,6 +724,49 @@ const styles = {
     cursor: 'not-allowed',
     background: '#27272a',
     border: '1px solid #3f3f46',
+  },
+  renderBtn: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: 6,
+    background: '#16a34a',
+    border: '1px solid #22c55e',
+    color: '#ffffff',
+    padding: '6px 12px',
+    borderRadius: 4,
+    fontSize: 12,
+    fontWeight: 600,
+    cursor: 'pointer',
+    transition: 'all 0.15s ease',
+  },
+  renderBanner: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    background: '#042f2e',
+    borderBottom: '1px solid #14b8a6',
+    padding: '8px 18px',
+    color: '#ccfbf1',
+    flexShrink: 0,
+  },
+  renderStageBadge: {
+    fontSize: 10,
+    fontWeight: 700,
+    fontFamily: 'monospace',
+    color: '#4ade80',
+    background: '#14532d',
+    padding: '1px 6px',
+    borderRadius: 3,
+  },
+  renderSuccessBanner: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: 6,
+    background: 'rgba(34, 197, 94, 0.15)',
+    borderBottom: '1px solid #22c55e',
+    color: '#4ade80',
+    padding: '6px 18px',
+    fontSize: 11,
   },
   errorAlert: {
     display: 'flex',

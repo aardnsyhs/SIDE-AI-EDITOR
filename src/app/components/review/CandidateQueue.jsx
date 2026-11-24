@@ -172,7 +172,7 @@ export default function CandidateQueue({
                   </div>
 
                   <span style={styles.confidenceScore}>
-                    {Math.round((cand.confidence || 0) * 100)}%
+                    {cand.confidence != null ? `${Math.round(cand.confidence * 100)}%` : 'N/A'}
                   </span>
                 </div>
 

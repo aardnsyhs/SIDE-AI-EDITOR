@@ -326,6 +326,33 @@ def run(args: dict) -> None:
         job.mark_canceled()
         return
 
+    # ---- Stage 5: Candidate Highlight Scoring (Slice 4A) ------------------
+    candidate_ledger_path = None
+    try:
+        from scripts.intelligence.timeline_integrator import TimelineIntegrator
+        from scripts.intelligence.window_clusterer import WindowClusterer
+        from scripts.intelligence.candidate_scorer import CandidateScorer
+
+        integrator = TimelineIntegrator()
+        timeline = integrator.integrate(
+            duration_sec=duration_sec,
+            triage_ledger=ledger.to_dict() if ledger else None,
+            detailed_evidence=audio_evidence_obj.to_dict() if audio_evidence_obj else None,
+            visual_evidence=vis_evidence.to_dict() if 'vis_evidence' in locals() and vis_evidence else None,
+            expected_vod_id=vod_id,
+        )
+
+        clusterer = WindowClusterer()
+        windows = clusterer.cluster_and_window(timeline)
+
+        scorer = CandidateScorer()
+        highlight_ledger = scorer.score_and_rank(windows, timeline)
+
+        candidate_ledger_path = os.path.join(job_dir, "candidate_highlights.json")
+        highlight_ledger.save(candidate_ledger_path)
+    except Exception as exc:
+        emit("warning", {"message": f"Candidate highlight scoring warning: {exc}"})
+
     # ---- Complete ---------------------------------------------------------
     job.mark_completed(
         ledger_path,
@@ -337,6 +364,7 @@ def run(args: dict) -> None:
         "ledger_path": ledger_path,
         "detailed_evidence_path": detailed_evidence_path,
         "visual_evidence_path": visual_evidence_path,
+        "candidate_highlights_path": candidate_ledger_path,
         "summary": summary,
     })
 

@@ -15,6 +15,7 @@ export default function ExportHandoffModal({
   vod = null,
   jobId = null,
   onConfirmExport,
+  onStartRender = null,
 }) {
   const [isExporting, setIsExporting] = useState(false);
   const [exportResult, setExportResult] = useState(null);
@@ -139,9 +140,23 @@ export default function ExportHandoffModal({
         {/* Modal Footer */}
         <div style={styles.footer}>
           {exportResult ? (
-            <button style={styles.primaryBtn} onClick={onClose}>
-              Done
-            </button>
+            <div style={{ display: 'flex', gap: 10, width: '100%', justifyContent: 'flex-end' }}>
+              <button style={styles.cancelBtn} onClick={onClose}>
+                Close
+              </button>
+              {onStartRender && (
+                <button
+                  style={styles.primaryBtn}
+                  onClick={() => {
+                    onClose();
+                    onStartRender();
+                  }}
+                >
+                  <Film size={14} aria-hidden="true" />
+                  <span>Render Branded MP4s Now</span>
+                </button>
+              )}
+            </div>
           ) : (
             <>
               <button style={styles.cancelBtn} onClick={onClose} disabled={isExporting}>

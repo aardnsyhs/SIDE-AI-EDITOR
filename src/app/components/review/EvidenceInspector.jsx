@@ -182,16 +182,24 @@ export default function EvidenceInspector({
               <dl style={styles.metaList}>
                 <div style={styles.metaRow}>
                   <dt style={styles.dt}>Scenario Type:</dt>
-                  <dd style={styles.dd}>{candidate.scenario}</dd>
+                  <dd style={styles.dd}>{candidate.scenario || 'UNKNOWN'}</dd>
                 </div>
                 <div style={styles.metaRow}>
                   <dt style={styles.dt}>Concordance:</dt>
-                  <dd style={styles.dd}>{candidate.concordance || 'CONCORDANT'}</dd>
+                  <dd style={styles.dd}>{candidate.concordance || 'DISCORDANT'}</dd>
                 </div>
                 <div style={styles.metaRow}>
                   <dt style={styles.dt}>Confidence:</dt>
-                  <dd style={styles.dd}>{Math.round((candidate.confidence || 0) * 100)}%</dd>
+                  <dd style={styles.dd}>{candidate.confidence != null ? `${Math.round(candidate.confidence * 100)}%` : 'Unavailable'}</dd>
                 </div>
+                {candidate.actual_pre_margin_sec != null && (
+                  <div style={styles.metaRow}>
+                    <dt style={styles.dt}>Context Margins:</dt>
+                    <dd style={styles.dd}>
+                      +{candidate.actual_pre_margin_sec}s pre / +{candidate.actual_post_margin_sec}s post
+                    </dd>
+                  </div>
+                )}
                 <div style={styles.metaRow}>
                   <dt style={styles.dt}>AI Interval:</dt>
                   <dd style={styles.dd}>
