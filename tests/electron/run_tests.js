@@ -526,6 +526,440 @@ test('source preservation: original file stat and hash remain unmodified', async
   fs.rmSync(tmpDir, { recursive: true });
 });
 
+// ---- Review Workspace & Handoff Contract Tests (Slice 3B.4) ----------------
+
+const {
+  validateReviewState,
+  validateHandoffContract,
+  resolveMediaFile,
+  BRAND_INVARIANTS,
+} = require(path.join(__dirname, '../../electron/review_helpers'));
+
+test('validateReviewState: accepts valid review state', () => {
+  const valid = {
+    version: 1,
+    job_id: 'job_test_001',
+    candidates: {
+      cand_1: {
+        status: 'APPROVED',
+        trim_start_sec: 10.0,
+        trim_end_sec: 45.0,
+        crop_offset_x: 0.52,
+        notes: 'High action pursuit',
+      },
+      cand_2: {
+        status: 'REJECTED',
+        trim_start_sec: 50.0,
+        trim_end_sec: 75.0,
+        crop_offset_x: 0.50,
+      },
+    },
+  };
+  assert.strictEqual(validateReviewState(valid), true);
+});
+
+test('validateReviewState: rejects invalid status', () => {
+  const invalid = {
+    version: 1,
+    job_id: 'job_test_001',
+    candidates: {
+      cand_1: { status: 'MAYBE' },
+    },
+  };
+  assert.throws(() => validateReviewState(invalid), /Invalid status/);
+});
+
+test('validateReviewState: rejects invalid trim bounds (trim_end <= trim_start)', () => {
+  const invalid = {
+    version: 1,
+    job_id: 'job_test_001',
+    candidates: {
+      cand_1: {
+        status: 'APPROVED',
+        trim_start_sec: 30.0,
+        trim_end_sec: 25.0,
+      },
+    },
+  };
+  assert.throws(() => validateReviewState(invalid), /must be greater than trim_start_sec/);
+});
+
+test('validateReviewState: rejects invalid crop offset', () => {
+  const invalid = {
+    version: 1,
+    job_id: 'job_test_001',
+    candidates: {
+      cand_1: {
+        status: 'APPROVED',
+        trim_start_sec: 0.0,
+        trim_end_sec: 15.0,
+        crop_offset_x: 1.5,
+      },
+    },
+  };
+  assert.throws(() => validateReviewState(invalid), /between 0\.0 and 1\.0/);
+});
+
+test('validateHandoffContract: accepts valid handoff payload', () => {
+  const valid = {
+    job_id: 'job_test_001',
+    vod_id: 'vod_123',
+    source_path: 'D:/media/vod.mp4',
+    source_duration_sec: 120.0,
+    approved_candidates: [
+      {
+        candidate_id: 'cand_1',
+        scenario: 'VEHICLE_PURSUIT',
+        confidence: 0.88,
+        original_start_sec: 10.0,
+        original_end_sec: 40.0,
+        trim_start_sec: 12.0,
+        trim_end_sec: 38.0,
+        crop_9_16: {
+          x_offset_pct: 0.5,
+          top_band_px: 460,
+          center_band_px: 1000,
+          bottom_band_px: 460,
+        },
+      },
+    ],
+  };
+  assert.strictEqual(validateHandoffContract(valid, { duration: 120.0 }), true);
+});
+
+test('validateHandoffContract: rejects empty approved candidates', () => {
+  const invalid = {
+    job_id: 'job_test_001',
+    vod_id: 'vod_123',
+    source_path: 'D:/media/vod.mp4',
+    approved_candidates: [],
+  };
+  assert.throws(() => validateHandoffContract(invalid), /at least one approved candidate/);
+});
+
+test('validateHandoffContract: rejects candidate exceeding source duration', () => {
+  const invalid = {
+    job_id: 'job_test_001',
+    vod_id: 'vod_123',
+    source_path: 'D:/media/vod.mp4',
+    approved_candidates: [
+      {
+        candidate_id: 'cand_1',
+        trim_start_sec: 10.0,
+        trim_end_sec: 150.0,
+      },
+    ],
+  };
+  assert.throws(() => validateHandoffContract(invalid, { duration: 60.0 }), /exceeds source duration/);
+});
+
+test('validateHandoffContract: rejects invalid brand layout band coordinates', () => {
+  const invalid = {
+    job_id: 'job_test_001',
+    vod_id: 'vod_123',
+    source_path: 'D:/media/vod.mp4',
+    approved_candidates: [
+      {
+        candidate_id: 'cand_1',
+        trim_start_sec: 5.0,
+        trim_end_sec: 25.0,
+        crop_9_16: {
+          top_band_px: 300, // PRD requires 460
+          center_band_px: 1000,
+          bottom_band_px: 460,
+        },
+      },
+    ],
+  };
+  assert.throws(() => validateHandoffContract(invalid, { duration: 60.0 }), /top_band_px must be 460/);
+});
+
+test('resolveMediaFile: resolves registered VOD path', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'side-media-'));
+  const dummyFile = path.join(tmpDir, 'test_vod.mp4');
+  fs.writeFileSync(dummyFile, 'test-bytes');
+
+  const reg = {
+    version: 1,
+    vods: [{ id: 'vod_safe_1', storedPath: dummyFile }],
+  };
+
+  const resolved = resolveMediaFile('vod-media://vod/vod_safe_1', reg, tmpDir);
+  assert.strictEqual(resolved, path.resolve(dummyFile));
+
+  fs.rmSync(tmpDir, { recursive: true });
+});
+
+test('resolveMediaFile: rejects unknown VOD ID', () => {
+  const reg = { version: 1, vods: [] };
+  const resolved = resolveMediaFile('vod-media://vod/nonexistent', reg, 'D:/media');
+  assert.strictEqual(resolved, null);
+});
+
+test('resolveMediaFile: rejects directory traversal attacks on media endpoint', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'side-media-'));
+  const reg = { version: 1, vods: [] };
+
+  assert.strictEqual(resolveMediaFile('vod-media://media/..%2F..%2Fwindows%2Fsystem.ini', reg, tmpDir), null);
+  assert.strictEqual(resolveMediaFile('vod-media://media/../../secret.txt', reg, tmpDir), null);
+
+  fs.rmSync(tmpDir, { recursive: true });
+});
+
+// ---- Candidate Synthesizer & Review Workflow Tests (Slice 3B.4) ------------
+
+const { synthesizeCandidates } = require(path.join(__dirname, '../../src/app/utils/candidateSynthesizer'));
+
+test('synthesizeCandidates: generates multimodal candidates with attached evidence', () => {
+  const visualEvidence = {
+    correlated_moments: [
+      {
+        moment_id: 'moment_10_40',
+        start_sec: 10.0,
+        end_sec: 40.0,
+        duration_sec: 30.0,
+        scenario_type: 'VEHICLE_PURSUIT',
+        concordance: 'CONCORDANT',
+        overall_confidence: 0.91,
+      },
+    ],
+  };
+
+  const detailedEvidence = {
+    speech_segments: [
+      { start_sec: 12.0, end_sec: 18.0, text: 'Suspect vehicle heading north!' },
+      { start_sec: 25.0, end_sec: 30.0, text: 'Requesting pit maneuver permission.' },
+      { start_sec: 75.0, end_sec: 80.0, text: 'Completely outside moment.' },
+    ],
+    acoustic_events: [
+      { start_sec: 11.0, end_sec: 35.0, display_name: 'Siren', peak_score: 0.94 },
+      { start_sec: 60.0, end_sec: 65.0, display_name: 'Screaming', peak_score: 0.8 },
+    ],
+  };
+
+  const results = synthesizeCandidates(null, detailedEvidence, visualEvidence, null);
+
+  assert.strictEqual(results.length, 1);
+  const m = results[0];
+  assert.strictEqual(m.id, 'moment_10_40');
+  assert.strictEqual(m.scenario, 'VEHICLE_PURSUIT');
+  assert.strictEqual(m.concordance, 'CONCORDANT');
+  assert.strictEqual(m.status, 'PENDING');
+  assert.strictEqual(m.original_start_sec, 10.0);
+  assert.strictEqual(m.original_end_sec, 40.0);
+  assert.strictEqual(m.trim_start_sec, 10.0);
+  assert.strictEqual(m.trim_end_sec, 40.0);
+  assert.strictEqual(m.crop_offset_x, 0.50);
+
+  // Attached evidence in range
+  assert.strictEqual(m.speech_segments.length, 2);
+  assert.strictEqual(m.speech_segments[0].text, 'Suspect vehicle heading north!');
+  assert.strictEqual(m.acoustic_events.length, 1);
+  assert.strictEqual(m.acoustic_events[0].display_name, 'Siren');
+});
+
+test('synthesizeCandidates: fallback to coarse triage intervals when no visual evidence', () => {
+  const triageLedger = {
+    triage_intervals: [
+      {
+        interval_idx: 0,
+        start_sec: 0.0,
+        end_sec: 15.0,
+        duration_sec: 15.0,
+        pacing_tier: 'P1_DENSE',
+        heuristic_score: 0.85,
+      },
+      {
+        interval_idx: 1,
+        start_sec: 15.0,
+        end_sec: 30.0,
+        duration_sec: 15.0,
+        pacing_tier: 'P3_SPARSE', // should be excluded from candidate moments
+        heuristic_score: 0.2,
+      },
+      {
+        interval_idx: 2,
+        start_sec: 30.0,
+        end_sec: 45.0,
+        duration_sec: 15.0,
+        pacing_tier: 'P2_PACED',
+        heuristic_score: 0.65,
+      },
+    ],
+  };
+
+  const results = synthesizeCandidates(triageLedger, null, null, null);
+  assert.strictEqual(results.length, 2);
+  assert.strictEqual(results[0].original_start_sec, 0.0);
+  assert.strictEqual(results[0].scenario, 'CONFRONTATION');
+  assert.strictEqual(results[1].original_start_sec, 30.0);
+  assert.strictEqual(results[1].scenario, 'AMBIENT_TRANSITION');
+});
+
+test('synthesizeCandidates: preserves user review edits without mutating AI bounds', () => {
+  const visualEvidence = {
+    correlated_moments: [
+      {
+        moment_id: 'moment_10_40',
+        start_sec: 10.0,
+        end_sec: 40.0,
+        duration_sec: 30.0,
+        scenario_type: 'COMBAT',
+        concordance: 'CONCORDANT',
+        overall_confidence: 0.88,
+      },
+    ],
+  };
+
+  const reviewState = {
+    candidates: {
+      moment_10_40: {
+        status: 'APPROVED',
+        trim_start_sec: 14.2,
+        trim_end_sec: 36.5,
+        crop_offset_x: 0.68,
+        notes: 'Intense firefight near legion square',
+      },
+    },
+  };
+
+  const results = synthesizeCandidates(null, null, visualEvidence, reviewState);
+  assert.strictEqual(results.length, 1);
+  const m = results[0];
+
+  // Invariant check: AI bounds are NEVER modified
+  assert.strictEqual(m.original_start_sec, 10.0);
+  assert.strictEqual(m.original_end_sec, 40.0);
+
+  // User edits are reflected
+  assert.strictEqual(m.status, 'APPROVED');
+  assert.strictEqual(m.trim_start_sec, 14.2);
+  assert.strictEqual(m.trim_end_sec, 36.5);
+  assert.strictEqual(m.crop_offset_x, 0.68);
+  assert.strictEqual(m.notes, 'Intense firefight near legion square');
+});
+
+test('review workflow: end-to-end load, review, and handoff contract export', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'side-review-test-'));
+  const jobId = 'job_e2e_review_test';
+  const jobDir = path.join(tmpDir, jobId);
+  fs.mkdirSync(jobDir, { recursive: true });
+
+  // 1. Simulate synthesized candidates
+  const visualEvidence = {
+    correlated_moments: [
+      {
+        moment_id: 'mom_1',
+        start_sec: 5.0,
+        end_sec: 35.0,
+        scenario_type: 'VEHICLE_PURSUIT',
+        concordance: 'CONCORDANT',
+        overall_confidence: 0.92,
+      },
+      {
+        moment_id: 'mom_2',
+        start_sec: 40.0,
+        end_sec: 70.0,
+        scenario_type: 'CONFRONTATION',
+        concordance: 'AUDIO_ONLY',
+        overall_confidence: 0.78,
+      },
+    ],
+  };
+
+  const candidates = synthesizeCandidates(null, null, visualEvidence, null);
+  assert.strictEqual(candidates.length, 2);
+
+  // 2. User approves mom_1 with custom trim and crop
+  candidates[0].status = 'APPROVED';
+  candidates[0].trim_start_sec = 8.0;
+  candidates[0].trim_end_sec = 32.0;
+  candidates[0].crop_offset_x = 0.55;
+  candidates[0].notes = 'Great chase sequence';
+
+  // mom_2 remains PENDING or REJECTED
+  candidates[1].status = 'REJECTED';
+
+  // 3. Save review state
+  const reviewStateToSave = {
+    version: 1,
+    job_id: jobId,
+    updated_at: new Date().toISOString(),
+    candidates: {
+      mom_1: {
+        status: candidates[0].status,
+        trim_start_sec: candidates[0].trim_start_sec,
+        trim_end_sec: candidates[0].trim_end_sec,
+        crop_offset_x: candidates[0].crop_offset_x,
+        notes: candidates[0].notes,
+      },
+      mom_2: {
+        status: candidates[1].status,
+      },
+    },
+  };
+
+  assert.strictEqual(validateReviewState(reviewStateToSave), true);
+  const reviewStatePath = path.join(jobDir, 'review_state.json');
+  fs.writeFileSync(reviewStatePath, JSON.stringify(reviewStateToSave, null, 2));
+  assert.strictEqual(fs.existsSync(reviewStatePath), true);
+
+  // 4. Generate handoff contract for approved moments
+  const approvedList = candidates.filter((c) => c.status === 'APPROVED');
+  assert.strictEqual(approvedList.length, 1);
+
+  const handoffPayload = {
+    job_id: jobId,
+    vod_id: 'vod_test_123',
+    source_path: path.join(tmpDir, 'source.mp4'),
+    source_duration_sec: 100.0,
+    approved_candidates: approvedList.map((c) => ({
+      candidate_id: c.id,
+      scenario: c.scenario,
+      confidence: c.confidence,
+      concordance: c.concordance,
+      original_start_sec: c.original_start_sec,
+      original_end_sec: c.original_end_sec,
+      trim_start_sec: c.trim_start_sec,
+      trim_end_sec: c.trim_end_sec,
+      crop_9_16: {
+        x_offset_pct: c.crop_offset_x,
+        top_band_px: BRAND_INVARIANTS.layout.topBandPx,
+        center_band_px: BRAND_INVARIANTS.layout.centerBandPx,
+        bottom_band_px: BRAND_INVARIANTS.layout.bottomBandPx,
+      },
+      watermark: {
+        text: BRAND_INVARIANTS.watermark.text,
+        anchor_y: BRAND_INVARIANTS.watermark.anchorY,
+      },
+      subtitle: {
+        anchor_y: BRAND_INVARIANTS.subtitle.anchorY,
+        font: 'Bungee',
+      },
+      notes: c.notes,
+    })),
+  };
+
+  assert.strictEqual(validateHandoffContract(handoffPayload, { duration: 100.0 }), true);
+  const handoffPath = path.join(jobDir, 'render_handoff.json');
+  fs.writeFileSync(handoffPath, JSON.stringify(handoffPayload, null, 2));
+
+  // 5. Verify exported file
+  assert.strictEqual(fs.existsSync(handoffPath), true);
+  const readBack = JSON.parse(fs.readFileSync(handoffPath, 'utf8'));
+  assert.strictEqual(readBack.approved_candidates.length, 1);
+  assert.strictEqual(readBack.approved_candidates[0].candidate_id, 'mom_1');
+  assert.strictEqual(readBack.approved_candidates[0].trim_start_sec, 8.0);
+  assert.strictEqual(readBack.approved_candidates[0].trim_end_sec, 32.0);
+  assert.strictEqual(readBack.approved_candidates[0].crop_9_16.top_band_px, 460);
+  assert.strictEqual(readBack.approved_candidates[0].crop_9_16.center_band_px, 1000);
+  assert.strictEqual(readBack.approved_candidates[0].crop_9_16.bottom_band_px, 460);
+  assert.strictEqual(readBack.approved_candidates[0].watermark.anchor_y, 428);
+  assert.strictEqual(readBack.approved_candidates[0].subtitle.anchor_y, 1562);
+
+  fs.rmSync(tmpDir, { recursive: true });
+});
+
 // Summary runner
 (async () => {
   let passed = 0;

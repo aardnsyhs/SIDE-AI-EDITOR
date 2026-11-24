@@ -1,11 +1,33 @@
 'use strict';
 
-const { app, BrowserWindow, ipcMain, dialog, Menu } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, Menu, protocol } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
+const {
+  BRAND_INVARIANTS,
+  validateReviewState,
+  validateHandoffContract,
+  resolveMediaFile,
+} = require('./review_helpers');
+
+// Register custom media scheme as privileged for streaming video in renderer
+if (protocol && protocol.registerSchemesAsPrivileged) {
+  protocol.registerSchemesAsPrivileged([
+    {
+      scheme: 'vod-media',
+      privileges: {
+        standard: true,
+        secure: true,
+        supportFetchAPI: true,
+        stream: true,
+        bypassCSP: true,
+      },
+    },
+  ]);
+}
 
 // ---- Paths ----------------------------------------------------------------
 
@@ -546,6 +568,30 @@ function registerAnalysisIpc() {
     }
   });
 
+  // Load detailed audio evidence from a completed/partial job (Slice 3B.2).
+  ipcMain.handle('vod:get-detailed-evidence', async (_e, { jobId }) => {
+    assertSafeJobId(jobId);
+    const evidencePath = path.join(ANALYSIS_CACHE_DIR, jobId, 'detailed_evidence.json');
+    if (!fs.existsSync(evidencePath)) return null;
+    try {
+      return JSON.parse(fs.readFileSync(evidencePath, 'utf8'));
+    } catch {
+      return null;
+    }
+  });
+
+  // Load visual scene and multimodal evidence from a completed/partial job (Slice 3B.3).
+  ipcMain.handle('vod:get-visual-evidence', async (_e, { jobId }) => {
+    assertSafeJobId(jobId);
+    const evidencePath = path.join(ANALYSIS_CACHE_DIR, jobId, 'visual_evidence.json');
+    if (!fs.existsSync(evidencePath)) return null;
+    try {
+      return JSON.parse(fs.readFileSync(evidencePath, 'utf8'));
+    } catch {
+      return null;
+    }
+  });
+
   // Load checkpoint status for a job.
   ipcMain.handle('vod:get-analysis-status', async (_e, { jobId }) => {
     assertSafeJobId(jobId);
@@ -553,6 +599,83 @@ function registerAnalysisIpc() {
     if (!fs.existsSync(cpPath)) return null;
     try {
       return JSON.parse(fs.readFileSync(cpPath, 'utf8'));
+    } catch {
+      return null;
+    }
+  });
+
+  // Load review state (Slice 3B.4)
+  ipcMain.handle('vod:get-review-state', async (_e, { jobId }) => {
+    assertSafeJobId(jobId);
+    const reviewPath = path.join(ANALYSIS_CACHE_DIR, jobId, 'review_state.json');
+    if (!fs.existsSync(reviewPath)) {
+      return {
+        version: 1,
+        job_id: jobId,
+        updated_at: null,
+        candidates: {},
+      };
+    }
+    try {
+      return JSON.parse(fs.readFileSync(reviewPath, 'utf8'));
+    } catch {
+      return {
+        version: 1,
+        job_id: jobId,
+        updated_at: null,
+        candidates: {},
+      };
+    }
+  });
+
+  // Save review state (Slice 3B.4)
+  ipcMain.handle('vod:save-review-state', async (_e, { jobId, reviewState }) => {
+    assertSafeJobId(jobId);
+    validateReviewState(reviewState);
+    const jobDir = path.join(ANALYSIS_CACHE_DIR, jobId);
+    if (!fs.existsSync(jobDir)) fs.mkdirSync(jobDir, { recursive: true });
+    const reviewPath = path.join(jobDir, 'review_state.json');
+    const tmpPath = `${reviewPath}.tmp`;
+    const toSave = {
+      ...reviewState,
+      job_id: jobId,
+      updated_at: new Date().toISOString(),
+    };
+    fs.writeFileSync(tmpPath, JSON.stringify(toSave, null, 2), 'utf8');
+    fs.renameSync(tmpPath, reviewPath);
+    return { ok: true, savedAt: toSave.updated_at };
+  });
+
+  // Export renderer handoff contract (Slice 3B.4)
+  ipcMain.handle('vod:export-renderer-handoff', async (_e, { jobId, handoffData }) => {
+    assertSafeJobId(jobId);
+    validateHandoffContract(handoffData);
+    const jobDir = path.join(ANALYSIS_CACHE_DIR, jobId);
+    if (!fs.existsSync(jobDir)) fs.mkdirSync(jobDir, { recursive: true });
+    const handoffPath = path.join(jobDir, 'render_handoff.json');
+    const tmpPath = `${handoffPath}.tmp`;
+    const toSave = {
+      ...handoffData,
+      job_id: jobId,
+      exported_at: new Date().toISOString(),
+    };
+    fs.writeFileSync(tmpPath, JSON.stringify(toSave, null, 2), 'utf8');
+    fs.renameSync(tmpPath, handoffPath);
+    return {
+      ok: true,
+      handoffPath,
+      exportedAt: toSave.exported_at,
+      candidateCount: toSave.approved_candidates.length,
+    };
+  });
+
+  // Load renderer handoff contract if previously exported (Slice 3B.4)
+  ipcMain.handle('vod:get-renderer-handoff', async (_e, { jobId }) => {
+    assertSafeJobId(jobId);
+    const handoffPath = path.join(ANALYSIS_CACHE_DIR, jobId, 'render_handoff.json');
+    if (!fs.existsSync(handoffPath)) return null;
+    try {
+      return JSON.parse(fs.readFileSync(handoffPath, 'utf8'));
     } catch {
       return null;
     }
@@ -641,7 +764,24 @@ function createWindow() {
   mainWindow.on('closed', () => { mainWindow = null; });
 }
 
+function registerMediaProtocol() {
+  if (!protocol || !protocol.registerFileProtocol) return;
+  protocol.registerFileProtocol('vod-media', (request, callback) => {
+    try {
+      const reg = loadRegistry();
+      const resolved = resolveMediaFile(request.url, reg, MEDIA_DIR);
+      if (resolved && fs.existsSync(resolved)) {
+        return callback({ path: resolved });
+      }
+      return callback({ error: -6 }); // net::ERR_FILE_NOT_FOUND
+    } catch {
+      return callback({ error: -2 }); // net::ERR_FAILED
+    }
+  });
+}
+
 app.whenReady().then(() => {
+  registerMediaProtocol();
   registerIpc();
   registerAnalysisIpc();
   createWindow();
@@ -670,5 +810,11 @@ if (typeof module !== 'undefined' && module.exports) {
     terminateProcessTree,
     terminateAllWorkers,
     _activeWorkers,
+    BRAND_INVARIANTS,
+    validateReviewState,
+    validateHandoffContract,
+    resolveMediaFile,
+    MEDIA_DIR,
+    DATA_DIR,
   };
 }

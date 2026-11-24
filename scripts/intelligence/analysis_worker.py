@@ -64,6 +64,8 @@ from scripts.intelligence.analysis_job import (
     STATE_PREPARING,
     STATE_COARSE_ANALYSIS,
     STATE_TRIAGE,
+    STATE_DETAILED_ANALYSIS,
+    STATE_VISUAL_PROBING,
     STATE_COMPLETED,
 )
 
@@ -220,17 +222,121 @@ def run(args: dict) -> None:
     ledger.save(ledger_path)
 
     summary = ledger.summary()
-    emit_progress(job_id, STATE_TRIAGE, 95.0, json.dumps(summary))
+    emit_progress(job_id, STATE_TRIAGE, 50.0, json.dumps(summary))
+
+    if cancel_event.is_set():
+        job.mark_canceled()
+        return
+
+    # ---- Stage 3: Detailed audio & semantic analysis (Slice 3B.2) ---------
+    detailed_evidence_path = None
+    if has_audio and wav_path and os.path.exists(wav_path):
+        job.transition(STATE_DETAILED_ANALYSIS, "Running detailed audio and semantic analysis")
+        emit_progress(job_id, STATE_DETAILED_ANALYSIS, 52.0, "Detailed audio analysis in progress")
+
+        whisper = None
+        try:
+            from scripts.intelligence.whisper_transcriber import WhisperTranscriber
+            whisper = WhisperTranscriber(model_size_or_path="base", cpu_threads=4)
+        except Exception:
+            pass
+
+        yamnet = None
+        try:
+            from scripts.intelligence.yamnet_classifier import create_default_yamnet_classifier
+            yamnet = create_default_yamnet_classifier()
+        except Exception:
+            pass
+
+        def on_detailed_progress(evt: dict) -> None:
+            raw_pct = evt.get("percent", 0.0)
+            pct = 52.0 + (raw_pct * 0.45)
+            emit_progress(job_id, STATE_DETAILED_ANALYSIS, pct, f"Interval {evt.get('current_interval', 0)} analyzed")
+
+        from scripts.intelligence.detailed_analyzer import DetailedAnalyzer, AnalysisCanceledError
+        analyzer = DetailedAnalyzer(
+            job_dir=job_dir,
+            vod_id=vod_id,
+            job_id=job_id,
+            whisper_transcriber=whisper,
+            yamnet_classifier=yamnet,
+            progress_cb=on_detailed_progress,
+        )
+
+        try:
+            evidence = analyzer.run(ledger, wav_path, cancel_check=cancel_event.is_set)
+            detailed_evidence_path = os.path.join(job_dir, "detailed_evidence.json")
+        except AnalysisCanceledError:
+            job.mark_canceled()
+            return
+        except Exception as exc:
+            job.mark_failed(f"Detailed analysis failed: {exc}")
+            emit("error", {"message": str(exc)})
+            return
+
+    if cancel_event.is_set():
+        job.mark_canceled()
+        return
+
+    # ---- Stage 4: Visual scene probing & multimodal correlation (Slice 3B.3)
+    visual_evidence_path = None
+    if has_video and vod_path and os.path.exists(vod_path):
+        job.transition(STATE_VISUAL_PROBING, "Running visual scene probing and multimodal correlation")
+        emit_progress(job_id, STATE_VISUAL_PROBING, 75.0, "Visual scene probing in progress")
+
+        def on_visual_progress(evt: dict) -> None:
+            raw_pct = evt.get("percent", 0.0)
+            pct = 75.0 + (raw_pct * 0.23)
+            emit_progress(job_id, STATE_VISUAL_PROBING, pct, f"Frame at {evt.get('timestamp_sec', 0.0):.1f}s analyzed")
+
+        from scripts.intelligence.audio_models import DetailedAnalysisEvidence
+        from scripts.intelligence.visual_prober import VisualProber, VisualProbingCanceledError
+
+        prober = VisualProber(
+            job_dir=job_dir,
+            vod_id=vod_id,
+            job_id=job_id,
+            progress_cb=on_visual_progress,
+        )
+
+        audio_evidence_obj = None
+        if detailed_evidence_path and os.path.exists(detailed_evidence_path):
+            try:
+                audio_evidence_obj = DetailedAnalysisEvidence.load(detailed_evidence_path)
+            except Exception:
+                pass
+
+        try:
+            vis_evidence = prober.run(
+                vod_path=vod_path,
+                duration_sec=duration_sec,
+                detailed_audio_evidence=audio_evidence_obj,
+                cancel_check=cancel_event.is_set,
+            )
+            visual_evidence_path = os.path.join(job_dir, "visual_evidence.json")
+        except VisualProbingCanceledError:
+            job.mark_canceled()
+            return
+        except Exception as exc:
+            job.mark_failed(f"Visual scene probing failed: {exc}")
+            emit("error", {"message": str(exc)})
+            return
 
     if cancel_event.is_set():
         job.mark_canceled()
         return
 
     # ---- Complete ---------------------------------------------------------
-    job.mark_completed(ledger_path)
+    job.mark_completed(
+        ledger_path,
+        detailed_evidence_path=detailed_evidence_path,
+        visual_evidence_path=visual_evidence_path,
+    )
     emit("complete", {
         "job_id": job_id,
         "ledger_path": ledger_path,
+        "detailed_evidence_path": detailed_evidence_path,
+        "visual_evidence_path": visual_evidence_path,
         "summary": summary,
     })
 

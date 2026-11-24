@@ -63,6 +63,7 @@ from scripts.intelligence.coarse_analyzer import (
     P1, P2A, P2B, P3,
     IntervalRecord,
     compute_rms_curve,
+    compute_visual_motion_per_second,
 )
 from scripts.intelligence.analysis_job import (
     AnalysisCheckpoint,
@@ -643,3 +644,55 @@ class TestMakeJobDir:
         d1 = make_job_dir(str(tmp_root), "idempotent_job")
         d2 = make_job_dir(str(tmp_root), "idempotent_job")
         assert d1 == d2 and os.path.isdir(d1)
+
+
+# ---------------------------------------------------------------------------
+# 10. Visual motion FFmpeg subprocess regression tests
+# ---------------------------------------------------------------------------
+
+class TestVisualMotionFFmpegDeadlock:
+    """Regression tests for FFmpeg pipe deadlock on inherited stdin."""
+
+    def test_motion_exits_promptly_with_open_stdin_pipe(self):
+        """FFmpeg must not wait on inherited stdin when parent keeps stdin open."""
+        clip_path = "tests/fixtures/test_clip.mp4"
+        code = f"""
+import sys, time
+sys.path.insert(0, ".")
+from scripts.intelligence.coarse_analyzer import compute_visual_motion_per_second
+t0 = time.time()
+motion = compute_visual_motion_per_second(r"{clip_path}", 2.0)
+dt = time.time() - t0
+assert len(motion) == 2, f"Expected 2 frames, got {{len(motion)}}"
+print("SUCCESS", dt)
+"""
+        cmd = [sys.executable, "-c", code]
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        stdout, stderr = proc.communicate(timeout=10)
+        assert proc.returncode == 0, f"Process failed: {stderr}"
+        assert "SUCCESS" in stdout
+
+    def test_motion_cancellation_terminates_ffmpeg(self):
+        """Cancellation event must kill FFmpeg and return immediately."""
+        clip_path = "tests/fixtures/test_clip.mp4"
+        cancel_event = threading.Event()
+        cancel_event.set()
+        t0 = time.time()
+        motion = compute_visual_motion_per_second(clip_path, 2.0, cancel_event=cancel_event)
+        dt = time.time() - t0
+        assert dt < 2.0, f"Canceled motion took too long: {dt}s"
+        assert len(motion) == 2
+
+    def test_motion_corrupt_input_raises_runtime_error(self, tmp_root):
+        """Corrupt media must raise RuntimeError with FFmpeg error details, not swallow silently."""
+        corrupt = tmp_root / "corrupt_video.mp4"
+        corrupt.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"\xff" * 500)
+        with pytest.raises(RuntimeError, match="FFmpeg visual motion decode failed"):
+            compute_visual_motion_per_second(str(corrupt), 2.0)
+

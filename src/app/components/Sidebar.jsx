@@ -1,10 +1,11 @@
 import React from 'react';
 import { NavLink } from 'react-router-dom';
-import { LayoutDashboard, Library, Upload, Settings } from 'lucide-react';
+import { LayoutDashboard, Library, Upload, Settings, Film } from 'lucide-react';
 
 const NAV_ITEMS = [
   { to: '/', icon: LayoutDashboard, label: 'Dashboard', end: true },
   { to: '/library', icon: Library, label: 'VOD Library' },
+  { to: '/review', icon: Film, label: 'Highlight Review' },
   { to: '/import', icon: Upload, label: 'Import VOD' },
   { to: '/settings', icon: Settings, label: 'Settings' },
 ];

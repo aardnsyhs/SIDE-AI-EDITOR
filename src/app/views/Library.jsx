@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { RefreshCw, Trash2, AlertCircle } from 'lucide-react';
+import { useNavigate } from 'react-router-dom';
+import { RefreshCw, Trash2, AlertCircle, Film } from 'lucide-react';
 import MediaPlaceholder from '../components/MediaPlaceholder';
 import StatusBadge from '../components/StatusBadge';
 
@@ -28,6 +29,7 @@ function fmtDate(iso) {
 function VodCard({ vod, onDelete }) {
   const [thumb, setThumb] = useState(null);
   const [deleting, setDeleting] = useState(false);
+  const navigate = useNavigate();
 
   useEffect(() => {
     if (!vod.hasThumbnail || !window.electronAPI) return;
@@ -69,15 +71,25 @@ function VodCard({ vod, onDelete }) {
         </dl>
         <div style={styles.cardFooter}>
           <StatusBadge status={vod.status} />
-          <button
-            style={styles.deleteBtn}
-            onClick={handleDelete}
-            disabled={deleting}
-            aria-label={`Remove ${vod.originalName}`}
-          >
-            <Trash2 size={13} aria-hidden="true" />
-            {deleting ? 'Removing...' : 'Remove'}
-          </button>
+          <div style={styles.footerActions}>
+            <button
+              style={styles.reviewBtn}
+              onClick={() => navigate(`/review?vodId=${encodeURIComponent(vod.id)}`)}
+              aria-label={`Review highlights for ${vod.originalName}`}
+            >
+              <Film size={13} aria-hidden="true" />
+              Review
+            </button>
+            <button
+              style={styles.deleteBtn}
+              onClick={handleDelete}
+              disabled={deleting}
+              aria-label={`Remove ${vod.originalName}`}
+            >
+              <Trash2 size={13} aria-hidden="true" />
+              {deleting ? 'Removing...' : 'Remove'}
+            </button>
+          </div>
         </div>
       </div>
     </article>
@@ -187,6 +199,12 @@ const styles = {
   metaLabel: { fontSize: 11, color: '#555', flexShrink: 0 },
   metaValue: { fontSize: 11, color: '#888', textAlign: 'right', fontVariantNumeric: 'tabular-nums', wordBreak: 'break-word' },
   cardFooter: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginTop: 'auto' },
+  footerActions: { display: 'flex', alignItems: 'center', gap: 6 },
+  reviewBtn: {
+    display: 'flex', alignItems: 'center', gap: 5,
+    background: '#0284c7', border: '1px solid #38bdf8', color: '#ffffff',
+    borderRadius: 4, padding: '4px 8px', fontSize: 11, cursor: 'pointer', fontWeight: 600,
+  },
   deleteBtn: {
     display: 'flex', alignItems: 'center', gap: 5,
     background: 'transparent', border: '1px solid #2a2a2a', color: '#666',

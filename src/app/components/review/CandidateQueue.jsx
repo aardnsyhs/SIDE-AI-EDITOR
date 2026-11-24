@@ -1,0 +1,471 @@
+import React, { useState, useMemo } from 'react';
+import {
+  CheckCircle2,
+  XCircle,
+  Clock,
+  Sparkles,
+  ShieldAlert,
+  Car,
+  Swords,
+  Users,
+  Flame,
+} from 'lucide-react';
+
+function fmtTime(sec) {
+  if (sec == null || isNaN(sec)) return '00:00';
+  const m = Math.floor(sec / 60);
+  const s = Math.floor(sec % 60);
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+function getScenarioIcon(scenario) {
+  switch (scenario) {
+    case 'VEHICLE_PURSUIT':
+      return Car;
+    case 'COMBAT':
+    case 'COLLISION':
+      return Swords;
+    case 'POLICE_ENCOUNTER':
+      return ShieldAlert;
+    case 'GROUP_INTERACTION':
+      return Users;
+    case 'CONFRONTATION':
+      return Flame;
+    default:
+      return Sparkles;
+  }
+}
+
+export default function CandidateQueue({
+  candidates = [],
+  selectedCandidateId = null,
+  onSelectCandidate,
+  onUpdateStatus,
+}) {
+  const [scenarioFilter, setScenarioFilter] = useState('ALL');
+  const [statusFilter, setStatusFilter] = useState('ALL');
+  const [sortBy, setSortBy] = useState('TIME_ASC');
+
+  // Calculate statistics
+  const approvedCount = candidates.filter((c) => c.status === 'APPROVED').length;
+  const pendingCount = candidates.filter((c) => c.status === 'PENDING').length;
+  const rejectedCount = candidates.filter((c) => c.status === 'REJECTED').length;
+
+  const filteredCandidates = useMemo(() => {
+    return candidates
+      .filter((c) => {
+        if (scenarioFilter !== 'ALL' && c.scenario !== scenarioFilter) return false;
+        if (statusFilter !== 'ALL' && c.status !== statusFilter) return false;
+        return true;
+      })
+      .sort((a, b) => {
+        if (sortBy === 'TIME_ASC') return a.trim_start_sec - b.trim_start_sec;
+        if (sortBy === 'TIME_DESC') return b.trim_start_sec - a.trim_start_sec;
+        if (sortBy === 'CONF_DESC') return (b.confidence || 0) - (a.confidence || 0);
+        if (sortBy === 'DUR_DESC') {
+          return (b.trim_end_sec - b.trim_start_sec) - (a.trim_end_sec - a.trim_start_sec);
+        }
+        return 0;
+      });
+  }, [candidates, scenarioFilter, statusFilter, sortBy]);
+
+  return (
+    <div style={styles.container}>
+      {/* Header with summary count */}
+      <div style={styles.header}>
+        <div style={styles.titleRow}>
+          <h2 style={styles.title}>Candidate Moments</h2>
+          <span style={styles.statsBadge}>
+            {approvedCount} Approved / {candidates.length} Total
+          </span>
+        </div>
+
+        {/* Status Filter Tabs */}
+        <div style={styles.tabsRow}>
+          {['ALL', 'PENDING', 'APPROVED', 'REJECTED'].map((st) => (
+            <button
+              key={st}
+              style={{
+                ...styles.tabBtn,
+                ...(statusFilter === st ? styles.activeTabBtn : {}),
+              }}
+              onClick={() => setStatusFilter(st)}
+              aria-label={`Filter by status ${st}`}
+            >
+              {st}
+              {st === 'PENDING' && ` (${pendingCount})`}
+              {st === 'APPROVED' && ` (${approvedCount})`}
+              {st === 'REJECTED' && ` (${rejectedCount})`}
+            </button>
+          ))}
+        </div>
+
+        {/* Scenario Filter and Sort Row */}
+        <div style={styles.subFilterRow}>
+          <select
+            value={scenarioFilter}
+            onChange={(e) => setScenarioFilter(e.target.value)}
+            style={styles.selectInput}
+            aria-label="Filter by scenario type"
+          >
+            <option value="ALL">All Scenarios</option>
+            <option value="VEHICLE_PURSUIT">Vehicle Pursuit</option>
+            <option value="COMBAT">Combat</option>
+            <option value="POLICE_ENCOUNTER">Police Encounter</option>
+            <option value="CONFRONTATION">Confrontation</option>
+            <option value="GROUP_INTERACTION">Group Interaction</option>
+          </select>
+
+          <select
+            value={sortBy}
+            onChange={(e) => setSortBy(e.target.value)}
+            style={styles.selectInput}
+            aria-label="Sort candidates by"
+          >
+            <option value="TIME_ASC">Time (Ascending)</option>
+            <option value="TIME_DESC">Time (Descending)</option>
+            <option value="CONF_DESC">Confidence (High to Low)</option>
+            <option value="DUR_DESC">Duration (Longest First)</option>
+          </select>
+        </div>
+      </div>
+
+      {/* Candidate Cards List */}
+      <div style={styles.listContainer} role="feed" aria-label="Highlight candidate moments">
+        {filteredCandidates.length === 0 ? (
+          <div style={styles.empty}>
+            <p style={styles.emptyText}>No candidates match the selected filters.</p>
+          </div>
+        ) : (
+          filteredCandidates.map((cand) => {
+            const isSelected = cand.id === selectedCandidateId;
+            const Icon = getScenarioIcon(cand.scenario);
+            const duration = Math.max(0, cand.trim_end_sec - cand.trim_start_sec);
+            const isApproved = cand.status === 'APPROVED';
+            const isRejected = cand.status === 'REJECTED';
+
+            return (
+              <div
+                key={cand.id}
+                style={{
+                  ...styles.card,
+                  ...(isSelected ? styles.selectedCard : {}),
+                  ...(isApproved ? styles.approvedCard : {}),
+                  ...(isRejected ? styles.rejectedCard : {}),
+                }}
+                onClick={() => onSelectCandidate && onSelectCandidate(cand)}
+                role="article"
+                aria-label={`${cand.scenario} moment at ${fmtTime(cand.trim_start_sec)}`}
+                tabIndex={0}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    onSelectCandidate && onSelectCandidate(cand);
+                  }
+                }}
+              >
+                {/* Card Top Row: Scenario and Confidence */}
+                <div style={styles.cardTop}>
+                  <div style={styles.scenarioGroup}>
+                    <Icon size={14} aria-hidden="true" style={styles.scenarioIcon} />
+                    <span style={styles.scenarioName}>{cand.scenario}</span>
+                  </div>
+
+                  <span style={styles.confidenceScore}>
+                    {Math.round((cand.confidence || 0) * 100)}%
+                  </span>
+                </div>
+
+                {/* Card Middle: Time bounds and duration */}
+                <div style={styles.cardMid}>
+                  <div style={styles.timeSpan}>
+                    <Clock size={12} aria-hidden="true" style={styles.timeIcon} />
+                    <span>{fmtTime(cand.trim_start_sec)} - {fmtTime(cand.trim_end_sec)}</span>
+                  </div>
+
+                  <span style={styles.durationBadge}>
+                    {duration.toFixed(1)}s
+                  </span>
+                </div>
+
+                {/* Speech text preview snippet if available */}
+                {cand.speech_segments && cand.speech_segments.length > 0 && (
+                  <p style={styles.speechSnippet}>
+                    &ldquo;{cand.speech_segments[0].text}&rdquo;
+                  </p>
+                )}
+
+                {/* Card Bottom: Concordance & Decision Buttons */}
+                <div style={styles.cardBottom}>
+                  <span style={styles.concordanceBadge}>
+                    {cand.concordance || 'CONCORDANT'}
+                  </span>
+
+                  <div style={styles.actionsGroup}>
+                    <button
+                      style={{
+                        ...styles.actionBtn,
+                        ...(isApproved ? styles.approvedBtnActive : styles.approveBtn),
+                      }}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onUpdateStatus && onUpdateStatus(cand.id, isApproved ? 'PENDING' : 'APPROVED');
+                      }}
+                      title={isApproved ? 'Mark as Pending' : 'Approve for Rendering'}
+                      aria-label={`Approve ${cand.scenario} moment`}
+                    >
+                      <CheckCircle2 size={14} aria-hidden="true" />
+                      <span>{isApproved ? 'Approved' : 'Approve'}</span>
+                    </button>
+
+                    <button
+                      style={{
+                        ...styles.actionBtn,
+                        ...(isRejected ? styles.rejectedBtnActive : styles.rejectBtn),
+                      }}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onUpdateStatus && onUpdateStatus(cand.id, isRejected ? 'PENDING' : 'REJECTED');
+                      }}
+                      title={isRejected ? 'Mark as Pending' : 'Reject moment'}
+                      aria-label={`Reject ${cand.scenario} moment`}
+                    >
+                      <XCircle size={14} aria-hidden="true" />
+                      <span>{isRejected ? 'Rejected' : 'Reject'}</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            );
+          })
+        )}
+      </div>
+    </div>
+  );
+}
+
+const styles = {
+  container: {
+    display: 'flex',
+    flexDirection: 'column',
+    background: '#111113',
+    border: '1px solid #27272a',
+    borderRadius: 8,
+    height: '100%',
+    overflow: 'hidden',
+  },
+  header: {
+    padding: '12px 14px',
+    borderBottom: '1px solid #27272a',
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 10,
+    background: '#161618',
+  },
+  titleRow: {
+    display: 'flex',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+  },
+  title: {
+    fontSize: 14,
+    fontWeight: 700,
+    color: '#f4f4f5',
+    margin: 0,
+  },
+  statsBadge: {
+    fontSize: 11,
+    fontFamily: 'monospace',
+    color: '#38bdf8',
+    background: '#082f49',
+    padding: '2px 6px',
+    borderRadius: 4,
+    border: '1px solid #0284c7',
+  },
+  tabsRow: {
+    display: 'flex',
+    borderRadius: 4,
+    overflow: 'hidden',
+    border: '1px solid #27272a',
+  },
+  tabBtn: {
+    flex: 1,
+    background: '#18181b',
+    border: 'none',
+    borderRight: '1px solid #27272a',
+    color: '#a1a1aa',
+    padding: '4px 6px',
+    fontSize: 10,
+    fontWeight: 600,
+    cursor: 'pointer',
+    textAlign: 'center',
+  },
+  activeTabBtn: {
+    background: '#0284c7',
+    color: '#ffffff',
+  },
+  subFilterRow: {
+    display: 'flex',
+    gap: 6,
+  },
+  selectInput: {
+    flex: 1,
+    background: '#1c1c1f',
+    border: '1px solid #27272a',
+    borderRadius: 4,
+    color: '#e4e4e7',
+    fontSize: 11,
+    padding: '4px 6px',
+    outline: 'none',
+  },
+  listContainer: {
+    flex: 1,
+    overflowY: 'auto',
+    padding: '10px 12px',
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 8,
+  },
+  empty: {
+    padding: 24,
+    textAlign: 'center',
+  },
+  emptyText: {
+    color: '#71717a',
+    fontSize: 12,
+  },
+  card: {
+    background: '#18181b',
+    border: '1px solid #27272a',
+    borderRadius: 6,
+    padding: '10px 12px',
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 6,
+    cursor: 'pointer',
+    transition: 'border-color 0.15s, background 0.15s',
+  },
+  selectedCard: {
+    borderColor: '#38bdf8',
+    background: '#13212e',
+    boxShadow: '0 0 8px rgba(56, 189, 248, 0.25)',
+  },
+  approvedCard: {
+    borderLeft: '3px solid #22c55e',
+  },
+  rejectedCard: {
+    opacity: 0.6,
+    borderLeft: '3px solid #ef4444',
+  },
+  cardTop: {
+    display: 'flex',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+  },
+  scenarioGroup: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: 6,
+  },
+  scenarioIcon: {
+    color: '#38bdf8',
+  },
+  scenarioName: {
+    fontSize: 12,
+    fontWeight: 700,
+    color: '#f4f4f5',
+    letterSpacing: '0.02em',
+  },
+  confidenceScore: {
+    fontSize: 11,
+    fontFamily: 'monospace',
+    fontWeight: 700,
+    color: '#22c55e',
+    background: '#052e16',
+    border: '1px solid #14532d',
+    padding: '1px 5px',
+    borderRadius: 3,
+  },
+  cardMid: {
+    display: 'flex',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+  },
+  timeSpan: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: 4,
+    fontSize: 11,
+    color: '#a1a1aa',
+    fontFamily: 'monospace',
+  },
+  timeIcon: {
+    color: '#71717a',
+  },
+  durationBadge: {
+    fontSize: 11,
+    fontFamily: 'monospace',
+    color: '#f4f4f5',
+    background: '#27272a',
+    padding: '1px 5px',
+    borderRadius: 3,
+  },
+  speechSnippet: {
+    fontSize: 11,
+    fontStyle: 'italic',
+    color: '#d4d4d8',
+    margin: '2px 0',
+    whiteSpace: 'nowrap',
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+  },
+  cardBottom: {
+    display: 'flex',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginTop: 2,
+    paddingTop: 6,
+    borderTop: '1px solid #27272a',
+  },
+  concordanceBadge: {
+    fontSize: 9,
+    fontFamily: 'monospace',
+    color: '#a1a1aa',
+    letterSpacing: '0.04em',
+  },
+  actionsGroup: {
+    display: 'flex',
+    gap: 4,
+  },
+  actionBtn: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: 3,
+    padding: '2px 6px',
+    borderRadius: 3,
+    fontSize: 10,
+    fontWeight: 600,
+    cursor: 'pointer',
+    border: '1px solid transparent',
+  },
+  approveBtn: {
+    background: '#1c1c1f',
+    color: '#a1a1aa',
+    borderColor: '#27272a',
+  },
+  approvedBtnActive: {
+    background: '#15803d',
+    color: '#ffffff',
+    borderColor: '#22c55e',
+  },
+  rejectBtn: {
+    background: '#1c1c1f',
+    color: '#a1a1aa',
+    borderColor: '#27272a',
+  },
+  rejectedBtnActive: {
+    background: '#b91c1c',
+    color: '#ffffff',
+    borderColor: '#ef4444',
+  },
+};

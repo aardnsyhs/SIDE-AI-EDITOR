@@ -1,0 +1,426 @@
+import React, { useRef, useState, useEffect, useCallback } from 'react';
+import {
+  Play,
+  Pause,
+  SkipBack,
+  SkipForward,
+  Volume2,
+  VolumeX,
+  Sliders,
+  Eye,
+  EyeOff,
+  Repeat,
+} from 'lucide-react';
+import CropGuide916 from './CropGuide916';
+
+export default function MasterPlayer({
+  src,
+  trimStartSec = 0,
+  trimEndSec = 30,
+  cropOffsetX = 0.5,
+  onChangeCropOffsetX,
+  onTimeUpdate,
+  seekTargetSec = null,
+}) {
+  const videoRef = useRef(null);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [currentTime, setCurrentTime] = useState(0);
+  const [duration, setDuration] = useState(0);
+  const [isMuted, setIsMuted] = useState(false);
+  const [playbackRate, setPlaybackRate] = useState(1.0);
+  const [loopTrim, setLoopTrim] = useState(false);
+  const [showGuides, setShowGuides] = useState(true);
+  const [showCropGuide, setShowCropGuide] = useState(true);
+  const [videoError, setVideoError] = useState(null);
+
+  // Sync external seek targets (e.g. clicking transcript or timeline)
+  useEffect(() => {
+    if (seekTargetSec != null && videoRef.current) {
+      videoRef.current.currentTime = seekTargetSec;
+      setCurrentTime(seekTargetSec);
+    }
+  }, [seekTargetSec]);
+
+  // Handle video element time updates
+  const handleTimeUpdate = useCallback(() => {
+    if (!videoRef.current) return;
+    const t = videoRef.current.currentTime;
+    setCurrentTime(t);
+    if (onTimeUpdate) onTimeUpdate(t);
+
+    // Loop within trim bounds if enabled
+    if (loopTrim && t >= trimEndSec) {
+      videoRef.current.currentTime = Math.max(0, trimStartSec);
+    }
+  }, [loopTrim, trimStartSec, trimEndSec, onTimeUpdate]);
+
+  const togglePlay = useCallback(() => {
+    if (!videoRef.current) return;
+    if (videoRef.current.paused) {
+      // If playhead is outside or at end of trim, jump to trimStart
+      if (videoRef.current.currentTime >= trimEndSec || videoRef.current.currentTime < trimStartSec) {
+        videoRef.current.currentTime = Math.max(0, trimStartSec);
+      }
+      videoRef.current.play().then(() => setIsPlaying(true)).catch(() => {});
+    } else {
+      videoRef.current.pause();
+      setIsPlaying(false);
+    }
+  }, [trimStartSec, trimEndSec]);
+
+  // Frame stepping (at 60fps, 1 frame ≈ 0.016667s)
+  const stepFrame = useCallback((frames) => {
+    if (!videoRef.current) return;
+    videoRef.current.pause();
+    setIsPlaying(false);
+    const frameDuration = 1 / 60;
+    const target = Math.max(0, Math.min(duration, videoRef.current.currentTime + frames * frameDuration));
+    videoRef.current.currentTime = target;
+    setCurrentTime(target);
+    if (onTimeUpdate) onTimeUpdate(target);
+  }, [duration, onTimeUpdate]);
+
+  const jumpToIn = useCallback(() => {
+    if (!videoRef.current) return;
+    videoRef.current.currentTime = Math.max(0, trimStartSec);
+    setCurrentTime(trimStartSec);
+    if (onTimeUpdate) onTimeUpdate(trimStartSec);
+  }, [trimStartSec, onTimeUpdate]);
+
+  const jumpToOut = useCallback(() => {
+    if (!videoRef.current) return;
+    videoRef.current.currentTime = Math.min(duration, trimEndSec);
+    setCurrentTime(trimEndSec);
+    if (onTimeUpdate) onTimeUpdate(trimEndSec);
+  }, [duration, trimEndSec, onTimeUpdate]);
+
+  const changeRate = (rate) => {
+    if (!videoRef.current) return;
+    videoRef.current.playbackRate = rate;
+    setPlaybackRate(rate);
+  };
+
+  const toggleMute = () => {
+    if (!videoRef.current) return;
+    videoRef.current.muted = !videoRef.current.muted;
+    setIsMuted(videoRef.current.muted);
+  };
+
+  // Keyboard shortcut listener: Space to toggle play/pause
+  useEffect(() => {
+    const handleKeyDown = (e) => {
+      // Ignore if focus is in an input or textarea
+      if (['INPUT', 'TEXTAREA'].includes(e.target.tagName)) return;
+      if (e.code === 'Space') {
+        e.preventDefault();
+        togglePlay();
+      } else if (e.code === 'ArrowLeft') {
+        e.preventDefault();
+        stepFrame(-1);
+      } else if (e.code === 'ArrowRight') {
+        e.preventDefault();
+        stepFrame(1);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [togglePlay, stepFrame]);
+
+  return (
+    <div style={styles.playerContainer}>
+      {/* Video Viewport Area with 9:16 Crop Overlay */}
+      <div style={styles.viewport}>
+        {src ? (
+          <video
+            ref={videoRef}
+            src={src}
+            style={styles.videoElement}
+            onTimeUpdate={handleTimeUpdate}
+            onLoadedMetadata={() => {
+              if (videoRef.current) {
+                setDuration(videoRef.current.duration || 0);
+                setVideoError(null);
+              }
+            }}
+            onError={() => {
+              setVideoError('Unable to load video source for playback');
+            }}
+            playsInline
+          />
+        ) : (
+          <div style={styles.noSource}>
+            <p>No video source loaded</p>
+          </div>
+        )}
+
+        {videoError && (
+          <div style={styles.errorOverlay}>
+            <p style={styles.errorText}>{videoError}</p>
+          </div>
+        )}
+
+        {/* 9:16 Portrait Framing Guide Overlay */}
+        <CropGuide916
+          cropOffsetX={cropOffsetX}
+          onChangeCropOffsetX={onChangeCropOffsetX}
+          showOverlay={showCropGuide}
+          showGuides={showGuides}
+        />
+      </div>
+
+      {/* Primary Transport Controls */}
+      <div style={styles.controlsBar}>
+        <div style={styles.transportGroup}>
+          <button
+            style={styles.iconBtn}
+            onClick={jumpToIn}
+            title="Jump to Trim In"
+            aria-label="Jump to Trim In"
+          >
+            <span style={styles.btnText}>In</span>
+          </button>
+
+          <button
+            style={styles.iconBtn}
+            onClick={() => stepFrame(-1)}
+            title="Step Back 1 Frame (Left Arrow)"
+            aria-label="Step Back 1 Frame"
+          >
+            <SkipBack size={15} aria-hidden="true" />
+          </button>
+
+          <button
+            style={{ ...styles.iconBtn, ...styles.playBtn }}
+            onClick={togglePlay}
+            title={isPlaying ? 'Pause (Space)' : 'Play (Space)'}
+            aria-label={isPlaying ? 'Pause video' : 'Play video'}
+          >
+            {isPlaying ? <Pause size={18} aria-hidden="true" /> : <Play size={18} aria-hidden="true" />}
+          </button>
+
+          <button
+            style={styles.iconBtn}
+            onClick={() => stepFrame(1)}
+            title="Step Forward 1 Frame (Right Arrow)"
+            aria-label="Step Forward 1 Frame"
+          >
+            <SkipForward size={15} aria-hidden="true" />
+          </button>
+
+          <button
+            style={styles.iconBtn}
+            onClick={jumpToOut}
+            title="Jump to Trim Out"
+            aria-label="Jump to Trim Out"
+          >
+            <span style={styles.btnText}>Out</span>
+          </button>
+
+          <button
+            style={{
+              ...styles.iconBtn,
+              ...(loopTrim ? styles.activeToggle : {}),
+            }}
+            onClick={() => setLoopTrim((p) => !p)}
+            title="Loop Trim Bounds"
+            aria-label="Loop Trim Bounds"
+          >
+            <Repeat size={15} aria-hidden="true" />
+          </button>
+        </div>
+
+        {/* Crop Offset Slider */}
+        <div style={styles.cropSliderGroup}>
+          <Sliders size={14} aria-hidden="true" style={styles.mutedIcon} />
+          <span style={styles.sliderLabel}>9:16 Crop X:</span>
+          <input
+            type="range"
+            min="0"
+            max="1"
+            step="0.01"
+            value={cropOffsetX}
+            onChange={(e) => onChangeCropOffsetX && onChangeCropOffsetX(parseFloat(e.target.value))}
+            style={styles.rangeInput}
+            aria-label="9:16 Portrait Horizontal Crop Offset"
+          />
+          <span style={styles.sliderValue}>{(cropOffsetX * 100).toFixed(0)}%</span>
+        </div>
+
+        {/* View and Audio Controls */}
+        <div style={styles.auxGroup}>
+          <button
+            style={{ ...styles.iconBtn, ...(showCropGuide ? styles.activeToggle : {}) }}
+            onClick={() => setShowCropGuide((p) => !p)}
+            title="Toggle 9:16 Portrait Mask"
+            aria-label="Toggle 9:16 Portrait Mask"
+          >
+            {showCropGuide ? <Eye size={15} aria-hidden="true" /> : <EyeOff size={15} aria-hidden="true" />}
+          </button>
+
+          {/* Speed Selector */}
+          <div style={styles.rateGroup}>
+            {[0.5, 1.0, 1.5, 2.0].map((rate) => (
+              <button
+                key={rate}
+                style={{
+                  ...styles.rateBtn,
+                  ...(playbackRate === rate ? styles.activeRateBtn : {}),
+                }}
+                onClick={() => changeRate(rate)}
+                aria-label={`Playback speed ${rate}x`}
+              >
+                {rate}x
+              </button>
+            ))}
+          </div>
+
+          <button
+            style={styles.iconBtn}
+            onClick={toggleMute}
+            title={isMuted ? 'Unmute' : 'Mute'}
+            aria-label={isMuted ? 'Unmute' : 'Mute'}
+          >
+            {isMuted ? <VolumeX size={15} aria-hidden="true" /> : <Volume2 size={15} aria-hidden="true" />}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+const styles = {
+  playerContainer: {
+    display: 'flex',
+    flexDirection: 'column',
+    background: '#09090b',
+    border: '1px solid #27272a',
+    borderRadius: 8,
+    overflow: 'hidden',
+  },
+  viewport: {
+    position: 'relative',
+    width: '100%',
+    aspectRatio: '16 / 9',
+    background: '#000000',
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    overflow: 'hidden',
+  },
+  videoElement: {
+    width: '100%',
+    height: '100%',
+    objectFit: 'contain',
+  },
+  noSource: {
+    color: '#71717a',
+    fontSize: 14,
+  },
+  errorOverlay: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    bottom: 0,
+    background: 'rgba(0,0,0,0.85)',
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    zIndex: 10,
+  },
+  errorText: {
+    color: '#ef4444',
+    fontSize: 14,
+    fontWeight: 600,
+  },
+  controlsBar: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    padding: '8px 12px',
+    background: '#121214',
+    borderTop: '1px solid #27272a',
+    flexWrap: 'wrap',
+    gap: 10,
+  },
+  transportGroup: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: 4,
+  },
+  iconBtn: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    width: 32,
+    height: 32,
+    borderRadius: 4,
+    background: '#1c1c1f',
+    border: '1px solid #27272a',
+    color: '#e4e4e7',
+    cursor: 'pointer',
+    transition: 'background 0.15s',
+  },
+  playBtn: {
+    background: '#0284c7',
+    color: '#ffffff',
+    border: '1px solid #38bdf8',
+  },
+  activeToggle: {
+    background: '#075985',
+    color: '#38bdf8',
+    borderColor: '#38bdf8',
+  },
+  btnText: {
+    fontSize: 11,
+    fontWeight: 700,
+  },
+  cropSliderGroup: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: 8,
+  },
+  mutedIcon: {
+    color: '#a1a1aa',
+  },
+  sliderLabel: {
+    fontSize: 12,
+    color: '#a1a1aa',
+  },
+  rangeInput: {
+    width: 100,
+    cursor: 'pointer',
+    accentColor: '#38bdf8',
+  },
+  sliderValue: {
+    fontSize: 12,
+    fontFamily: 'monospace',
+    color: '#38bdf8',
+    minWidth: 32,
+  },
+  auxGroup: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: 8,
+  },
+  rateGroup: {
+    display: 'flex',
+    borderRadius: 4,
+    overflow: 'hidden',
+    border: '1px solid #27272a',
+  },
+  rateBtn: {
+    background: '#1c1c1f',
+    border: 'none',
+    borderRight: '1px solid #27272a',
+    color: '#a1a1aa',
+    padding: '4px 6px',
+    fontSize: 11,
+    cursor: 'pointer',
+  },
+  activeRateBtn: {
+    background: '#0284c7',
+    color: '#ffffff',
+    fontWeight: 600,
+  },
+};

@@ -11,11 +11,20 @@ contextBridge.exposeInMainWorld('electronAPI', {
   getThumbnailData: (vodId) => ipcRenderer.invoke('get-thumbnail-data', vodId),
   getAppInfo: () => ipcRenderer.invoke('get-app-info'),
 
-  // Analysis IPC (Slice 3B.1)
+  // Analysis IPC (Slice 3B.1 & 3B.2 & 3B.3)
   startAnalysis: (params) => ipcRenderer.invoke('vod:start-analysis', params),
   cancelAnalysis: (jobId) => ipcRenderer.invoke('vod:cancel-analysis', { jobId }),
   getTriageLedger: (jobId) => ipcRenderer.invoke('vod:get-triage-ledger', { jobId }),
+  getDetailedEvidence: (jobId) => ipcRenderer.invoke('vod:get-detailed-evidence', { jobId }),
+  getVisualEvidence: (jobId) => ipcRenderer.invoke('vod:get-visual-evidence', { jobId }),
   getAnalysisStatus: (jobId) => ipcRenderer.invoke('vod:get-analysis-status', { jobId }),
+
+  // Review & Renderer Handoff (Slice 3B.4)
+  getReviewState: (jobId) => ipcRenderer.invoke('vod:get-review-state', { jobId }),
+  saveReviewState: (jobId, reviewState) => ipcRenderer.invoke('vod:save-review-state', { jobId, reviewState }),
+  exportRendererHandoff: (jobId, handoffData) => ipcRenderer.invoke('vod:export-renderer-handoff', { jobId, handoffData }),
+  getRendererHandoff: (jobId) => ipcRenderer.invoke('vod:get-renderer-handoff', { jobId }),
+  getVideoUrl: (vodId) => `vod-media://vod/${encodeURIComponent(vodId)}`,
 
   // Push events from main process to renderer (analysis progress, errors, completion)
   onAnalysisEvent: (cb) => {

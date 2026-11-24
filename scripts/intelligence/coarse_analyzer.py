@@ -230,14 +230,16 @@ def compute_visual_motion_per_second(
     That precision requires Slice 3B.3 adaptive 10-fps probing.
     """
     import subprocess
+    import threading
 
     n_seconds = math.ceil(duration_sec)
     motion = np.zeros(n_seconds, dtype=np.float32)
 
     # FFmpeg: decode 1 frame per second, scale to 360p width (preserve aspect),
-    # output raw RGB24 to stdout.
+    # output raw RGB24 to stdout. -nostdin prevents waiting on inherited stdin.
     cmd = [
         "ffmpeg",
+        "-nostdin",
         "-i", vod_path,
         "-vf", "fps=1,scale=640:360",
         "-f", "rawvideo",
@@ -252,14 +254,30 @@ def compute_visual_motion_per_second(
     try:
         proc = subprocess.Popen(
             cmd,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
             bufsize=frame_bytes * 4,
         )
     except FileNotFoundError:
         # FFmpeg not available; return zero motion array (not a fatal error
         # in test environments without video).
         return motion
+
+    stderr_chunks = []
+
+    def _drain_stderr():
+        try:
+            while True:
+                chunk = proc.stderr.read(4096)
+                if not chunk:
+                    break
+                stderr_chunks.append(chunk)
+        except Exception:
+            pass
+
+    t_err = threading.Thread(target=_drain_stderr, daemon=True)
+    t_err.start()
 
     prev_frame = None
     frame_idx = 0
@@ -270,10 +288,25 @@ def compute_visual_motion_per_second(
                 proc.kill()
                 break
 
-            raw = proc.stdout.read(frame_bytes)
-            if len(raw) < frame_bytes:
+            # Read exact frame bytes to handle fragmented pipe chunks
+            raw_parts = []
+            bytes_read = 0
+            while bytes_read < frame_bytes:
+                chunk = proc.stdout.read(frame_bytes - bytes_read)
+                if not chunk:
+                    break
+                raw_parts.append(chunk)
+                bytes_read += len(chunk)
+
+            if bytes_read == 0:
+                # Clean end-of-stream reached
                 break
 
+            if bytes_read < frame_bytes:
+                # Incomplete final read: discard partial data
+                break
+
+            raw = b"".join(raw_parts)
             frame = np.frombuffer(raw, dtype=np.uint8).reshape(-1)
             if prev_frame is not None and frame_idx < n_seconds:
                 diff = np.mean(np.abs(frame.astype(np.int16) - prev_frame.astype(np.int16)))
@@ -284,9 +317,25 @@ def compute_visual_motion_per_second(
     finally:
         try:
             proc.stdout.close()
-            proc.wait(timeout=5)
+        except Exception:
+            pass
+        try:
+            ret = proc.wait(timeout=5)
         except Exception:
             proc.kill()
+            try:
+                ret = proc.wait(timeout=2)
+            except Exception:
+                ret = -1
+
+        t_err.join(timeout=1.0)
+
+    if cancel_event is None or not cancel_event.is_set():
+        if ret is not None and ret != 0:
+            err_msg = b"".join(stderr_chunks).decode("utf-8", errors="replace").strip()
+            raise RuntimeError(
+                f"FFmpeg visual motion decode failed with exit code {ret}: {err_msg}"
+            )
 
     return motion
 

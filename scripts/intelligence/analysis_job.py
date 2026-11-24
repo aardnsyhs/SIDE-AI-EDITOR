@@ -30,6 +30,8 @@ STATE_QUEUED = "QUEUED"
 STATE_PREPARING = "PREPARING"
 STATE_COARSE_ANALYSIS = "COARSE_MULTI_MODAL_ANALYSIS"
 STATE_TRIAGE = "MULTI_MODAL_TRIAGE"
+STATE_DETAILED_ANALYSIS = "DETAILED_ANALYSIS"
+STATE_VISUAL_PROBING = "VISUAL_SCENE_PROBING"
 STATE_COMPLETED = "COMPLETED"
 STATE_PAUSED = "PAUSED"
 STATE_FAILED = "FAILED"
@@ -58,6 +60,8 @@ class AnalysisCheckpoint:
     # Paths to emitted artifacts (set as analysis progresses)
     wav_path: Optional[str] = None
     triage_ledger_path: Optional[str] = None
+    detailed_evidence_path: Optional[str] = None
+    visual_evidence_path: Optional[str] = None
 
     def to_dict(self) -> dict:
         return {
@@ -73,6 +77,8 @@ class AnalysisCheckpoint:
             "updated_at": self.updated_at,
             "wav_path": self.wav_path,
             "triage_ledger_path": self.triage_ledger_path,
+            "detailed_evidence_path": self.detailed_evidence_path,
+            "visual_evidence_path": self.visual_evidence_path,
         }
 
     @classmethod
@@ -90,6 +96,8 @@ class AnalysisCheckpoint:
             updated_at=d.get("updated_at", ""),
             wav_path=d.get("wav_path"),
             triage_ledger_path=d.get("triage_ledger_path"),
+            detailed_evidence_path=d.get("detailed_evidence_path"),
+            visual_evidence_path=d.get("visual_evidence_path"),
         )
 
 
@@ -143,7 +151,14 @@ def cleanup_job_scratch(job_dir: str, *, keep_checkpoint: bool = True) -> None:
 
     preserve = set()
     if keep_checkpoint:
-        preserve.update({"checkpoint.json", "triage_ledger.json"})
+        preserve.update({
+            "checkpoint.json",
+            "triage_ledger.json",
+            "detailed_evidence.json",
+            "detailed_checkpoint.json",
+            "visual_evidence.json",
+            "visual_checkpoint.json",
+        })
 
     for name in os.listdir(job_dir):
         if name in preserve:
@@ -291,13 +306,22 @@ class AnalysisJob:
         self._emit(STATE_CANCELED, 0.0, "Canceled by user")
         cleanup_job_scratch(self.job_dir, keep_checkpoint=False)
 
-    def mark_completed(self, triage_ledger_path: str) -> None:
+    def mark_completed(
+        self,
+        triage_ledger_path: str,
+        detailed_evidence_path: Optional[str] = None,
+        visual_evidence_path: Optional[str] = None,
+    ) -> None:
         with self._lock:
             self.checkpoint.status = STATE_COMPLETED
             self.checkpoint.triage_ledger_path = triage_ledger_path
+            if detailed_evidence_path:
+                self.checkpoint.detailed_evidence_path = detailed_evidence_path
+            if visual_evidence_path:
+                self.checkpoint.visual_evidence_path = visual_evidence_path
             save_checkpoint(self.checkpoint, self.job_dir)
-        self._emit(STATE_COMPLETED, 100.0, "Coarse analysis complete")
-        # Remove the large WAV scratch file; keep the small ledger JSON.
+        self._emit(STATE_COMPLETED, 100.0, "Analysis complete")
+        # Remove the large WAV scratch file; keep the small ledger and evidence JSON.
         cleanup_job_scratch(self.job_dir, keep_checkpoint=True)
 
     # ---- Cancellation -----------------------------------------------------

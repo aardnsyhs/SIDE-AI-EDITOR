@@ -42,6 +42,6 @@ module.exports = {
     port: 3131,
     hot: true,
     static: { directory: path.resolve(__dirname, 'dist/renderer') },
-    headers: { 'Content-Security-Policy': "default-src 'self' 'unsafe-inline' data:" },
+    headers: { 'Content-Security-Policy': "default-src 'self' 'unsafe-inline' data: vod-media: blob:; media-src 'self' vod-media: blob: data:;" },
   },
 };

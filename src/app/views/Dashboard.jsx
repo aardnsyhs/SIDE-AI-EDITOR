@@ -76,6 +76,13 @@ export default function Dashboard() {
                   </span>
                 </div>
                 <StatusBadge status={v.status} />
+                <button
+                  style={styles.reviewBtn}
+                  onClick={() => navigate(`/review?vodId=${encodeURIComponent(v.id)}`)}
+                  aria-label={`Review highlights for ${v.originalName}`}
+                >
+                  Review
+                </button>
                 <span style={styles.recentDate}>{fmtDate(v.importedAt)}</span>
               </li>
             ))}
@@ -124,5 +131,9 @@ const styles = {
   recentName: { fontSize: 13, color: '#e5e5e5', fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
   recentSub: { fontSize: 11, color: '#555', fontVariantNumeric: 'tabular-nums' },
   recentDate: { fontSize: 11, color: '#444', flexShrink: 0 },
+  reviewBtn: {
+    background: '#0284c7', border: '1px solid #38bdf8', color: '#ffffff',
+    borderRadius: 4, padding: '4px 8px', fontSize: 11, cursor: 'pointer', fontWeight: 600,
+  },
   errMsg: { fontSize: 13, color: '#f87171', background: '#450a0a', borderRadius: 6, padding: '10px 14px' },
 };

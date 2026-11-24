@@ -5,6 +5,7 @@ import Dashboard from './views/Dashboard';
 import Library from './views/Library';
 import ImportVod from './views/ImportVod';
 import Settings from './views/Settings';
+import HighlightReviewWorkspace from './views/HighlightReviewWorkspace';
 
 function AppShell() {
   const navigate = useNavigate();
@@ -23,6 +24,7 @@ function AppShell() {
         <Routes>
           <Route path="/" element={<Dashboard />} />
           <Route path="/library" element={<Library />} />
+          <Route path="/review" element={<HighlightReviewWorkspace />} />
           <Route path="/import" element={<ImportVod />} />
           <Route path="/settings" element={<Settings />} />
         </Routes>
