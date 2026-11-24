@@ -3,6 +3,7 @@
 const { app, BrowserWindow, ipcMain, dialog, Menu } = require('electron');
 const path = require('path');
 const fs = require('fs');
+const os = require('os');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
 
@@ -13,8 +14,17 @@ const MEDIA_DIR = path.join(DATA_DIR, 'media');
 const THUMB_DIR = path.join(DATA_DIR, 'thumbnails');
 const REGISTRY_FILE = path.join(DATA_DIR, 'vod-registry.json');
 
+// Analysis cache directory (Slice 3B.1)
+const ANALYSIS_CACHE_DIR = path.join(DATA_DIR, 'vod-analysis');
+const REPO_ROOT = path.resolve(__dirname, '..');
+const SIDE_CACHE_MODEL_DIR = path.join(REPO_ROOT, '.side-cache', 'models');
+
+// Python interpreter in .venv-intelligence (Slice 3B.1 analysis workers)
+const VENV_INTEL_PYTHON = path.join(REPO_ROOT, '.venv-intelligence', 'Scripts', 'python.exe');
+const ANALYSIS_WORKER = path.join(REPO_ROOT, 'scripts', 'intelligence', 'analysis_worker.py');
+
 function ensureDirs() {
-  for (const d of [DATA_DIR, MEDIA_DIR, THUMB_DIR]) {
+  for (const d of [DATA_DIR, MEDIA_DIR, THUMB_DIR, ANALYSIS_CACHE_DIR]) {
     if (!fs.existsSync(d)) fs.mkdirSync(d, { recursive: true });
   }
 }
@@ -171,6 +181,12 @@ function assertSafeDataPath(targetPath) {
   const base = path.resolve(DATA_DIR);
   if (!resolved.startsWith(base + path.sep) && resolved !== base) {
     throw new Error('Target path escapes application data directory');
+  }
+}
+
+function assertSafeJobId(jobId) {
+  if (typeof jobId !== 'string' || !/^job_[a-zA-Z0-9_-]+$/.test(jobId)) {
+    throw new Error(`Invalid job ID: ${jobId}`);
   }
 }
 
@@ -372,6 +388,177 @@ function registerIpc() {
   }));
 }
 
+// ---- Analysis IPC handlers (Slice 3B.1) -----------------------------------
+
+// Map of active analysis workers: job_id -> child_process
+const _activeWorkers = new Map();
+
+function terminateProcessTree(worker) {
+  if (!worker || !worker.pid) return;
+  if (process.platform === 'win32') {
+    try {
+      spawn('taskkill', ['/pid', String(worker.pid), '/T', '/F'], { shell: false, stdio: 'ignore' });
+    } catch {
+      try { worker.kill(); } catch {}
+    }
+  } else {
+    try {
+      worker.kill('SIGTERM');
+    } catch {}
+  }
+}
+
+function terminateAllWorkers() {
+  for (const [jobId, worker] of _activeWorkers.entries()) {
+    try {
+      terminateProcessTree(worker);
+    } catch (err) {
+      console.error(`[main] error terminating worker ${jobId}:`, err);
+    }
+  }
+  _activeWorkers.clear();
+}
+
+function registerAnalysisIpc() {
+  // Start a coarse VOD analysis job.
+  ipcMain.handle('vod:start-analysis', async (_e, params) => {
+    const { vodId, vodPath, durationSec, hasAudio, hasVideo } = params;
+    if (!vodId || !vodPath) throw new Error('vodId and vodPath are required');
+    if (!fs.existsSync(vodPath)) throw new Error(`VOD file not found: ${vodPath}`);
+
+    // Generate a stable job ID: job_{vodId}_{timestamp}
+    const ts = Date.now();
+    const jobId = `job_${vodId}_${ts.toString(36)}`;
+    assertSafeJobId(jobId);
+    const jobDir = path.join(ANALYSIS_CACHE_DIR, jobId);
+    fs.mkdirSync(jobDir, { recursive: true });
+
+    // Write args JSON file for the worker subprocess.
+    const argsData = {
+      job_id: jobId,
+      vod_id: vodId,
+      vod_path: vodPath,
+      duration_sec: durationSec || 0,
+      has_audio: hasAudio !== false,
+      has_video: hasVideo !== false,
+      cache_root: ANALYSIS_CACHE_DIR,
+      model_dir: SIDE_CACHE_MODEL_DIR,
+    };
+    const argsPath = path.join(jobDir, 'worker_args.json');
+    fs.writeFileSync(argsPath, JSON.stringify(argsData, null, 2), 'utf8');
+
+    // Spawn Python analysis worker.
+    const workerEnv = {
+      ...process.env,
+      OMP_NUM_THREADS: '4',
+      MKL_NUM_THREADS: '4',
+      OPENBLAS_NUM_THREADS: '4',
+      PYTHONUNBUFFERED: '1',
+    };
+
+    const worker = spawn(VENV_INTEL_PYTHON, [ANALYSIS_WORKER, argsPath], {
+      env: workerEnv,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      shell: false,
+    });
+
+    _activeWorkers.set(jobId, worker);
+
+    let buffer = '';
+    worker.stdout.on('data', (chunk) => {
+      buffer += chunk.toString('utf8');
+      const lines = buffer.split('\n');
+      buffer = lines.pop(); // keep incomplete last line
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        try {
+          const msg = JSON.parse(trimmed);
+          // Forward progress and completion events to renderer
+          if (mainWindow) {
+            mainWindow.webContents.send('vod:analysis-event', msg);
+          }
+        } catch {
+          // Not JSON: worker debug output, ignore.
+        }
+      }
+    });
+
+    worker.stderr.on('data', (chunk) => {
+      // Log worker errors for debugging; don't forward raw stderr to renderer.
+      const text = chunk.toString('utf8').trim();
+      if (text) console.error(`[worker:${jobId}]`, text);
+    });
+
+    worker.on('close', (code) => {
+      _activeWorkers.delete(jobId);
+      if (code !== 0 && mainWindow) {
+        mainWindow.webContents.send('vod:analysis-event', {
+          event: 'error',
+          data: { job_id: jobId, message: `Worker exited with code ${code}` },
+        });
+      }
+    });
+
+    worker.on('error', (err) => {
+      _activeWorkers.delete(jobId);
+      if (mainWindow) {
+        mainWindow.webContents.send('vod:analysis-event', {
+          event: 'error',
+          data: { job_id: jobId, message: err.message },
+        });
+      }
+    });
+
+    return { jobId, jobDir };
+  });
+
+  // Cancel a running analysis job.
+  ipcMain.handle('vod:cancel-analysis', async (_e, { jobId }) => {
+    assertSafeJobId(jobId);
+    const worker = _activeWorkers.get(jobId);
+    if (worker) {
+      try {
+        worker.stdin.write(JSON.stringify({ command: 'cancel' }) + '\n');
+      } catch {
+        // stdin may already be closed if worker exited
+      }
+      // Give the worker 3 seconds to clean up gracefully, then force kill tree.
+      setTimeout(() => {
+        if (_activeWorkers.has(jobId)) {
+          terminateProcessTree(worker);
+          _activeWorkers.delete(jobId);
+        }
+      }, 3000);
+    }
+    return { ok: true };
+  });
+
+  // Load triage ledger from a completed job.
+  ipcMain.handle('vod:get-triage-ledger', async (_e, { jobId }) => {
+    assertSafeJobId(jobId);
+    const ledgerPath = path.join(ANALYSIS_CACHE_DIR, jobId, 'triage_ledger.json');
+    if (!fs.existsSync(ledgerPath)) return null;
+    try {
+      return JSON.parse(fs.readFileSync(ledgerPath, 'utf8'));
+    } catch {
+      return null;
+    }
+  });
+
+  // Load checkpoint status for a job.
+  ipcMain.handle('vod:get-analysis-status', async (_e, { jobId }) => {
+    assertSafeJobId(jobId);
+    const cpPath = path.join(ANALYSIS_CACHE_DIR, jobId, 'checkpoint.json');
+    if (!fs.existsSync(cpPath)) return null;
+    try {
+      return JSON.parse(fs.readFileSync(cpPath, 'utf8'));
+    } catch {
+      return null;
+    }
+  });
+}
+
 // ---- Menu -----------------------------------------------------------------
 
 function buildMenu(win) {
@@ -456,13 +643,32 @@ function createWindow() {
 
 app.whenReady().then(() => {
   registerIpc();
+  registerAnalysisIpc();
   createWindow();
 });
 
 app.on('window-all-closed', () => {
+  terminateAllWorkers();
   if (process.platform !== 'darwin') app.quit();
+});
+
+app.on('before-quit', () => {
+  terminateAllWorkers();
+});
+
+app.on('will-quit', () => {
+  terminateAllWorkers();
 });
 
 app.on('activate', () => {
   if (mainWindow === null) createWindow();
 });
+
+if (typeof module !== 'undefined' && module.exports) {
+  module.exports = {
+    assertSafeJobId,
+    terminateProcessTree,
+    terminateAllWorkers,
+    _activeWorkers,
+  };
+}

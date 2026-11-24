@@ -120,6 +120,29 @@ function assertSafeDataPath(targetPath, dataDir) {
   }
 }
 
+function assertSafeJobId(jobId) {
+  if (typeof jobId !== 'string' || !/^job_[a-zA-Z0-9_-]+$/.test(jobId)) {
+    throw new Error(`Invalid job ID: ${jobId}`);
+  }
+}
+
+function terminateProcessTree(worker) {
+  if (!worker || !worker.pid) return;
+  worker.terminated = true;
+  if (typeof worker.kill === 'function') {
+    try { worker.kill(); } catch {}
+  }
+}
+
+function terminateAllWorkers(workersMap) {
+  for (const [jobId, worker] of workersMap.entries()) {
+    try {
+      terminateProcessTree(worker);
+    } catch {}
+  }
+  workersMap.clear();
+}
+
 // ---- Tests ----------------------------------------------------------------
 
 const tests = [];
@@ -261,6 +284,105 @@ test('assertSafeDataPath: path traversal is rejected', () => {
   const malicious = path.join(tmpDir, '..', 'escaped.txt');
   assert.throws(() => assertSafeDataPath(malicious, tmpDir), /escapes application data directory/);
   fs.rmSync(tmpDir, { recursive: true });
+});
+
+// assertSafeJobId tests (Task 01)
+test('assertSafeJobId: valid job IDs pass', () => {
+  assert.doesNotThrow(() => assertSafeJobId('job_vod1_123456'));
+  assert.doesNotThrow(() => assertSafeJobId('job_abc-def_ghi-789'));
+  assert.doesNotThrow(() => assertSafeJobId('job_test_VOD_001'));
+});
+
+test('assertSafeJobId: empty or non-string IDs rejected', () => {
+  assert.throws(() => assertSafeJobId(''), /Invalid job ID/);
+  assert.throws(() => assertSafeJobId(null), /Invalid job ID/);
+  assert.throws(() => assertSafeJobId(undefined), /Invalid job ID/);
+  assert.throws(() => assertSafeJobId(12345), /Invalid job ID/);
+});
+
+test('assertSafeJobId: relative and parent traversal rejected', () => {
+  assert.throws(() => assertSafeJobId('../job_123'), /Invalid job ID/);
+  assert.throws(() => assertSafeJobId('../../etc/passwd'), /Invalid job ID/);
+  assert.throws(() => assertSafeJobId('job_123/../../escaped'), /Invalid job ID/);
+});
+
+test('assertSafeJobId: Windows style traversal rejected', () => {
+  assert.throws(() => assertSafeJobId('..\\job_123'), /Invalid job ID/);
+  assert.throws(() => assertSafeJobId('job_123\\..\\..\\escaped'), /Invalid job ID/);
+});
+
+test('assertSafeJobId: absolute paths rejected', () => {
+  assert.throws(() => assertSafeJobId('/job_123'), /Invalid job ID/);
+  assert.throws(() => assertSafeJobId('C:\\job_123'), /Invalid job ID/);
+});
+
+test('assertSafeJobId: special shell characters rejected', () => {
+  assert.throws(() => assertSafeJobId('job_123;rm -rf'), /Invalid job ID/);
+  assert.throws(() => assertSafeJobId('job_123&calc'), /Invalid job ID/);
+  assert.throws(() => assertSafeJobId('job_123$FOO'), /Invalid job ID/);
+  assert.throws(() => assertSafeJobId('job 123'), /Invalid job ID/);
+});
+
+// Worker lifecycle tests (Task 02)
+test('worker lifecycle: terminateProcessTree handles null and dead workers safely', () => {
+  assert.doesNotThrow(() => terminateProcessTree(null));
+  assert.doesNotThrow(() => terminateProcessTree({}));
+  assert.doesNotThrow(() => terminateProcessTree({ pid: 0 }));
+});
+
+test('worker lifecycle: terminateAllWorkers cleans up multiple active workers', () => {
+  const map = new Map();
+  const w1 = { pid: 1001, kill: () => { w1.killed = true; } };
+  const w2 = { pid: 1002, kill: () => { w2.killed = true; } };
+  map.set('job_1', w1);
+  map.set('job_2', w2);
+
+  assert.strictEqual(map.size, 2);
+  terminateAllWorkers(map);
+  assert.strictEqual(map.size, 0);
+  assert.strictEqual(w1.terminated, true);
+  assert.strictEqual(w2.terminated, true);
+});
+
+test('worker lifecycle: repeated terminateAllWorkers is idempotent', () => {
+  const map = new Map();
+  assert.doesNotThrow(() => terminateAllWorkers(map));
+  assert.doesNotThrow(() => terminateAllWorkers(map));
+  assert.strictEqual(map.size, 0);
+});
+
+// Listener isolation test (Task 05)
+test('onAnalysisEvent: listener cleanup removes only specific subscriber without affecting others', () => {
+  const EventEmitter = require('events');
+  const mockIpc = new EventEmitter();
+
+  function subscribe(ipc, cb) {
+    const handler = (_e, msg) => cb(msg);
+    ipc.on('vod:analysis-event', handler);
+    return () => ipc.removeListener('vod:analysis-event', handler);
+  }
+
+  const events1 = [];
+  const events2 = [];
+
+  const unsub1 = subscribe(mockIpc, (msg) => events1.push(msg));
+  const unsub2 = subscribe(mockIpc, (msg) => events2.push(msg));
+
+  mockIpc.emit('vod:analysis-event', null, { stage: 'EVENT_1' });
+  assert.strictEqual(events1.length, 1);
+  assert.strictEqual(events2.length, 1);
+
+  unsub1();
+
+  mockIpc.emit('vod:analysis-event', null, { stage: 'EVENT_2' });
+  assert.strictEqual(events1.length, 1, 'Subscriber 1 should NOT receive event after unsubscribing');
+  assert.strictEqual(events2.length, 2, 'Subscriber 2 MUST continue receiving events');
+
+  assert.doesNotThrow(() => unsub1());
+
+  unsub2();
+  mockIpc.emit('vod:analysis-event', null, { stage: 'EVENT_3' });
+  assert.strictEqual(events2.length, 2, 'Subscriber 2 should NOT receive events after unsubscribing');
 });
 
 // Full SHA-256 and duplicate verification tests

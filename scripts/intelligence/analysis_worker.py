@@ -1,0 +1,255 @@
+"""
+Analysis Worker Entry Point for SIDE AI Video Editor - Phase 3B Slice 3B.1.
+
+This script is spawned by the Electron main process as a child subprocess.
+It runs in .venv-intelligence (Python 3.12.10) with BELOW_NORMAL process
+priority set by the caller.
+
+Communication protocol (stdio JSON lines):
+  Electron -> Worker (stdin):   {"command": "cancel"}
+  Worker -> Electron (stdout):  {"event": "progress", "data": {...}}
+                                 {"event": "complete", "data": {...}}
+                                 {"event": "error",    "data": {"message": "..."}}
+
+Concurrency limits:
+  OMP_NUM_THREADS, MKL_NUM_THREADS, OPENBLAS_NUM_THREADS set to 4 at startup.
+  Windows process priority is set by the Electron caller (BELOW_NORMAL_PRIORITY_CLASS).
+
+Usage:
+    python scripts/intelligence/analysis_worker.py <args_json_path>
+
+args_json_path: path to a JSON file containing:
+    {
+        "job_id": str,
+        "vod_id": str,
+        "vod_path": str,
+        "duration_sec": float,
+        "has_audio": bool,
+        "has_video": bool,
+        "cache_root": str,          # .side-cache/vod-analysis directory
+        "model_dir": str            # .side-cache/models directory
+    }
+"""
+
+import json
+import os
+import sys
+import threading
+
+# Restrict BLAS/OpenMP threads before importing numpy or onnxruntime.
+for _env in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS",
+             "VECLIB_MAXIMUM_THREADS", "NUMEXPR_NUM_THREADS"):
+    os.environ.setdefault(_env, "4")
+
+# Allow importing from project root (D:\SIDE-AI-EDITOR)
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from scripts.intelligence.vod_preparer import (
+    probe_vod,
+    extract_audio,
+    build_chunk_ledger,
+    PrepError,
+    PrepCanceledError,
+    CHUNK_DURATION_S,
+)
+from scripts.intelligence.coarse_analyzer import (
+    run_coarse_analysis,
+)
+from scripts.intelligence.analysis_job import (
+    AnalysisJob,
+    get_or_create_job_dir,
+    load_checkpoint,
+    STATE_PREPARING,
+    STATE_COARSE_ANALYSIS,
+    STATE_TRIAGE,
+    STATE_COMPLETED,
+)
+
+
+# ---------------------------------------------------------------------------
+# Stdio communication helpers
+# ---------------------------------------------------------------------------
+
+_stdout_lock = threading.Lock()
+
+
+def emit(event: str, data: dict) -> None:
+    """Write a single JSON line to stdout (the Electron IPC pipe)."""
+    msg = json.dumps({"event": event, "data": data})
+    with _stdout_lock:
+        sys.stdout.write(msg + "\n")
+        sys.stdout.flush()
+
+
+def emit_progress(job_id: str, stage: str, percent: float, message: str = "",
+                  eta_seconds: float = None) -> None:
+    emit("progress", {
+        "job_id": job_id,
+        "stage": stage,
+        "percent": round(percent, 1),
+        "message": message,
+        "eta_seconds": eta_seconds,
+    })
+
+
+# ---------------------------------------------------------------------------
+# Stdin cancel listener
+# ---------------------------------------------------------------------------
+
+def _listen_for_cancel(cancel_event: threading.Event) -> None:
+    """Block on stdin waiting for {"command": "cancel"} or stdin EOF on parent exit."""
+    try:
+        for line in sys.stdin:
+            try:
+                msg = json.loads(line.strip())
+                if msg.get("command") == "cancel":
+                    cancel_event.set()
+                    return
+            except json.JSONDecodeError:
+                pass
+    except Exception:
+        pass
+    # Stdin closed (e.g. parent Electron process exited) -> cancel cleanly
+    cancel_event.set()
+
+
+# ---------------------------------------------------------------------------
+# Main analysis runner
+# ---------------------------------------------------------------------------
+
+def run(args: dict) -> None:
+    job_id = args["job_id"]
+    vod_id = args["vod_id"]
+    vod_path = args["vod_path"]
+    duration_sec = float(args["duration_sec"])
+    has_audio = bool(args.get("has_audio", True))
+    has_video = bool(args.get("has_video", True))
+    cache_root = args["cache_root"]
+    model_dir = args["model_dir"]
+
+    model_path = os.path.join(model_dir, "silero_vad.onnx")
+    job_dir = get_or_create_job_dir(cache_root, job_id)
+
+    # --- Progress callback wired to emit ---
+    def on_progress(evt: dict) -> None:
+        emit("progress", evt)
+
+    # --- Resume or create job ---
+    total_chunks = len(build_chunk_ledger(duration_sec, CHUNK_DURATION_S))
+    job = AnalysisJob(
+        job_id=job_id,
+        vod_id=vod_id,
+        vod_path=vod_path,
+        job_dir=job_dir,
+        total_chunks=total_chunks,
+        progress_cb=on_progress,
+    )
+
+    # Restore checkpoint if resuming
+    existing_cp = load_checkpoint(job_dir)
+    if existing_cp is not None and existing_cp.status not in {STATE_COMPLETED, "FAILED", "CANCELED"}:
+        job.checkpoint = existing_cp
+        emit_progress(job_id, existing_cp.status, 0.0, "Resuming from checkpoint")
+
+    # --- Cancel listener thread ---
+    cancel_event = job.cancel_event
+    t_cancel = threading.Thread(target=_listen_for_cancel, args=(cancel_event,), daemon=True)
+    t_cancel.start()
+
+    # ---- Stage 1: Prepare and extract audio --------------------------------
+    job.transition(STATE_PREPARING, "Validating VOD and extracting audio")
+    emit_progress(job_id, STATE_PREPARING, 2.0, "Extracting 16 kHz audio")
+
+    wav_path = None
+    if has_audio:
+        wav_path = os.path.join(job_dir, "audio_16k.wav")
+        # Resume: skip extraction if WAV already exists (previous run completed it)
+        if not os.path.exists(wav_path):
+            try:
+                extract_audio(vod_path, wav_path, duration_sec=duration_sec,
+                              cancel_event=cancel_event)
+            except PrepCanceledError:
+                job.mark_canceled()
+                return
+            except PrepError as exc:
+                if cancel_event and cancel_event.is_set():
+                    job.mark_canceled()
+                    return
+                job.mark_failed(str(exc))
+                emit("error", {"message": str(exc)})
+                return
+        job.set_wav_path(wav_path)
+
+    if cancel_event.is_set():
+        job.mark_canceled()
+        return
+
+    emit_progress(job_id, STATE_PREPARING, 10.0, "Audio ready")
+
+    # ---- Stage 2: Coarse multi-modal analysis ------------------------------
+    job.transition(STATE_COARSE_ANALYSIS, "Running VAD and visual motion analysis")
+    emit_progress(job_id, STATE_COARSE_ANALYSIS, 12.0, "Coarse analysis in progress")
+
+    try:
+        ledger = run_coarse_analysis(
+            vod_path=vod_path,
+            wav_path=wav_path,
+            duration_sec=duration_sec,
+            model_path=model_path,
+            cancel_event=cancel_event,
+            has_audio=has_audio,
+            has_video=has_video,
+        )
+    except Exception as exc:
+        job.mark_failed(f"Coarse analysis failed: {exc}")
+        emit("error", {"message": str(exc)})
+        return
+
+    if cancel_event.is_set():
+        job.mark_canceled()
+        return
+
+    emit_progress(job_id, STATE_COARSE_ANALYSIS, 85.0, "Coarse analysis complete")
+
+    # ---- Stage 2C: Triage persistence -------------------------------------
+    job.transition(STATE_TRIAGE, "Writing triage ledger")
+
+    ledger_path = os.path.join(job_dir, "triage_ledger.json")
+    ledger.save(ledger_path)
+
+    summary = ledger.summary()
+    emit_progress(job_id, STATE_TRIAGE, 95.0, json.dumps(summary))
+
+    if cancel_event.is_set():
+        job.mark_canceled()
+        return
+
+    # ---- Complete ---------------------------------------------------------
+    job.mark_completed(ledger_path)
+    emit("complete", {
+        "job_id": job_id,
+        "ledger_path": ledger_path,
+        "summary": summary,
+    })
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+if __name__ == "__main__":
+    if len(sys.argv) < 2:
+        print("Usage: python analysis_worker.py <args_json_path>", file=sys.stderr)
+        sys.exit(1)
+
+    args_path = sys.argv[1]
+    if not os.path.exists(args_path):
+        print(f"Args file not found: {args_path}", file=sys.stderr)
+        sys.exit(1)
+
+    with open(args_path, encoding="utf-8") as fh:
+        args_data = json.load(fh)
+
+    run(args_data)

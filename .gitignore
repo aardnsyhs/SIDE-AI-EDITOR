@@ -13,6 +13,7 @@ __pycache__/
 out/
 dist/
 cache/
+.side-cache/
 .remotion/
 *.raw
 *.tmp
