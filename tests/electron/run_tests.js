@@ -2252,6 +2252,695 @@ test('phase 4c.1: trim intersection, VOD-to-clip conversion, 60fps frames, and h
   assert.strictEqual(validateHandoffContract(handoffPayload, { duration: 40.0 }), true);
 });
 
+// ---- Phase 4C.2: Interactive Subtitle Editor UI, Word-Level Sync & Lifecycle Safety Tests ----
+
+const {
+  resetSubtitleCardToAi,
+  findActiveSubtitleSync,
+  nudgeSubtitleCardTiming,
+  resolveSplitTargetSec,
+  suggestManualCardBounds,
+  getSubtitleCardWarnings,
+} = require(path.join(__dirname, '../../src/app/utils/subtitleUtils'));
+
+const {
+  buildReviewStatePayload,
+  createReviewPersistenceController,
+  mergeLoadedCandidatesWithLocalEdits,
+} = require(path.join(__dirname, '../../src/app/utils/reviewPersistence'));
+
+function loadJsxComponentForTest(relPath) {
+  const absPath = path.resolve(__dirname, relPath);
+  const Module = require('module');
+  const babel = require('@babel/core');
+  const mod = new Module(absPath, module);
+  mod.filename = absPath;
+  mod.paths = Module._nodeModulePaths(path.dirname(absPath));
+  const src = fs.readFileSync(absPath, 'utf8');
+  const compiled = babel.transformSync(src, {
+    filename: absPath,
+    presets: [
+      ['@babel/preset-env', { modules: 'commonjs' }],
+      ['@babel/preset-react', { runtime: 'automatic' }],
+    ],
+  });
+  const localRequire = (reqPath) => {
+    if (reqPath.startsWith('.')) {
+      const candidate = path.resolve(path.dirname(absPath), reqPath);
+      if (fs.existsSync(candidate + '.jsx')) {
+        return loadJsxComponentForTest(path.relative(__dirname, candidate + '.jsx'));
+      }
+      return require(candidate);
+    }
+    return require(reqPath);
+  };
+  const fn = new Function('exports', 'require', 'module', '__filename', '__dirname', compiled.code);
+  fn(mod.exports, localRequire, mod, absPath, path.dirname(absPath));
+  return mod.exports.default || mod.exports;
+}
+
+const React = require('react');
+const { renderToStaticMarkup } = require('react-dom/server');
+
+test('phase 4c.2: inline text editing commits changes and drops stale word timings', () => {
+  const initial = [
+    {
+      id: 'sub-1',
+      start_sec: 10.0,
+      end_sec: 13.0,
+      text: 'warga stop sini',
+      source: 'ai',
+      words: [
+        { word: 'warga', start_sec: 10.0, end_sec: 10.8 },
+        { word: 'stop', start_sec: 11.0, end_sec: 11.8 },
+        { word: 'sini', start_sec: 12.0, end_sec: 12.9 },
+      ],
+    },
+  ];
+  const edited = updateSubtitleCard(initial, 'sub-1', { text: 'warga berhenti sekarang' });
+  assert.strictEqual(edited[0].text, 'warga berhenti sekarang');
+  assert.strictEqual(edited[0].words, undefined);
+  assert.throws(() => updateSubtitleCard(initial, 'sub-1', { text: '   ' }), /cannot be empty/);
+});
+
+test('phase 4c.2: adding manual cards sorts chronologically and enforces non-overlap validation', () => {
+  const base = [
+    { id: 'sub-1', start_sec: 10.0, end_sec: 12.0, text: 'kartu satu', source: 'ai' },
+    { id: 'sub-2', start_sec: 16.0, end_sec: 18.0, text: 'kartu dua', source: 'ai' },
+  ];
+  const middle = createManualSubtitleCard({ start_sec: 13.0, end_sec: 15.0, text: 'sisipan manual' }, base);
+  const sorted = insertSubtitleCardSorted(base, middle);
+  assert.deepStrictEqual(sorted.map((c) => c.id), ['sub-1', 'sub-manual-1', 'sub-2']);
+  assert.strictEqual(sorted[1].source, 'manual');
+
+  const badOverlap = createManualSubtitleCard({ start_sec: 11.5, end_sec: 14.0, text: 'tabrakan' }, base);
+  assert.throws(() => insertSubtitleCardSorted(base, badOverlap), /Overlapping/);
+});
+
+test('phase 4c.2: deleting cards removes target and preserves explicit empty array', () => {
+  const cards = [
+    { id: 'sub-1', start_sec: 5.0, end_sec: 7.0, text: 'satu', source: 'ai' },
+    { id: 'sub-2', start_sec: 8.0, end_sec: 10.0, text: 'dua', source: 'ai' },
+  ];
+  const afterFirst = deleteSubtitleCard(cards, 'sub-1');
+  assert.strictEqual(afterFirst.length, 1);
+  assert.strictEqual(afterFirst[0].id, 'sub-2');
+
+  const afterAll = deleteSubtitleCard(afterFirst, 'sub-2');
+  assert.deepStrictEqual(afterAll, []);
+  assert.throws(() => deleteSubtitleCard(afterAll, 'missing'), /not found/);
+});
+
+test('phase 4c.2: splitting cards at midpoint and playhead distributes text and words cleanly', () => {
+  const cards = [
+    {
+      id: 'sub-1',
+      start_sec: 10.0,
+      end_sec: 14.0,
+      text: 'satu dua tiga empat',
+      source: 'ai',
+      words: [
+        { word: 'satu', start_sec: 10.0, end_sec: 10.8 },
+        { word: 'dua', start_sec: 10.9, end_sec: 11.7 },
+        { word: 'tiga', start_sec: 12.1, end_sec: 12.9 },
+        { word: 'empat', start_sec: 13.0, end_sec: 13.9 },
+      ],
+    },
+  ];
+  const splitPlay = splitSubtitleCard(cards, 'sub-1', 12.0);
+  assert.strictEqual(splitPlay.length, 2);
+  assert.strictEqual(splitPlay[0].text, 'satu dua');
+  assert.strictEqual(splitPlay[0].end_sec, 12.0);
+  assert.strictEqual(splitPlay[0].words.length, 2);
+  assert.strictEqual(splitPlay[1].text, 'tiga empat');
+  assert.strictEqual(splitPlay[1].start_sec, 12.0);
+  assert.strictEqual(splitPlay[1].words.length, 2);
+
+  // Single-word card rejects splitting cleanly
+  assert.throws(
+    () => splitSubtitleCard([{ id: 's1', start_sec: 1.0, end_sec: 3.0, text: 'GASPOLL', source: 'manual' }], 's1', 2.0),
+    /at least 2 words/
+  );
+});
+
+test('phase 4c.2: merging cards combines text, preserves bounds, and concats word timings', () => {
+  const cards = [
+    {
+      id: 'sub-1',
+      start_sec: 10.0,
+      end_sec: 12.0,
+      text: 'ayo jalan',
+      source: 'ai',
+      words: [
+        { word: 'ayo', start_sec: 10.0, end_sec: 10.8 },
+        { word: 'jalan', start_sec: 10.9, end_sec: 11.8 },
+      ],
+    },
+    {
+      id: 'sub-2',
+      start_sec: 12.2,
+      end_sec: 14.0,
+      text: 'ke kota',
+      source: 'manual',
+      words: [
+        { word: 'ke', start_sec: 12.2, end_sec: 12.8 },
+        { word: 'kota', start_sec: 12.9, end_sec: 13.9 },
+      ],
+    },
+  ];
+  const merged = mergeSubtitleCards(cards, 'sub-1');
+  assert.strictEqual(merged.length, 1);
+  assert.strictEqual(merged[0].start_sec, 10.0);
+  assert.strictEqual(merged[0].end_sec, 14.0);
+  assert.strictEqual(merged[0].text, 'ayo jalan ke kota');
+  assert.strictEqual(merged[0].source, 'manual');
+  assert.strictEqual(merged[0].words.length, 4);
+  assert.throws(() => mergeSubtitleCards(merged, 'sub-1'), /missing following card/);
+});
+
+test('phase 4c.2: resetting AI-derived cards restores original AI timing, text, and words', () => {
+  const speechSegments = [
+    {
+      start_sec: 10.0,
+      end_sec: 14.0,
+      text: 'polisi datang cepat',
+      words: [
+        { word: 'polisi', start_sec: 10.2, end_sec: 11.0 },
+        { word: 'datang', start_sec: 11.2, end_sec: 12.0 },
+        { word: 'cepat', start_sec: 12.2, end_sec: 13.5 },
+      ],
+    },
+  ];
+  const aiCards = buildSubtitleCardsFromSpeech(speechSegments);
+  let edited = updateSubtitleCard(aiCards, 'sub-1', { text: 'edited manual text', start_sec: 10.5, end_sec: 13.0 });
+  assert.strictEqual(edited[0].words, undefined);
+
+  const restored = resetSubtitleCardToAi(edited, 'sub-1', speechSegments);
+  assert.strictEqual(restored[0].text, 'polisi datang cepat');
+  assert.strictEqual(restored[0].start_sec, 10.2);
+  assert.strictEqual(restored[0].end_sec, 13.5);
+  assert.strictEqual(restored[0].words.length, 3);
+
+  const withManual = insertSubtitleCardSorted(
+    restored,
+    createManualSubtitleCard({ start_sec: 14.0, end_sec: 16.0, text: 'tambahan' }, restored)
+  );
+  assert.throws(() => resetSubtitleCardToAi(withManual, 'sub-manual-1', speechSegments), /Original AI content unavailable/);
+});
+
+test('phase 4c.2: start/end timing edits and 0.1s increments enforce valid bounds', () => {
+  const cards = [
+    {
+      id: 'sub-1',
+      start_sec: 10.0,
+      end_sec: 12.0,
+      text: 'cek waktu',
+      source: 'ai',
+      words: [
+        { word: 'cek', start_sec: 10.1, end_sec: 10.8 },
+        { word: 'waktu', start_sec: 11.0, end_sec: 11.9 },
+      ],
+    },
+    { id: 'sub-2', start_sec: 12.1, end_sec: 14.0, text: 'berikut', source: 'ai' },
+  ];
+
+  // Widening start by -0.1s preserves valid word timings
+  const widened = nudgeSubtitleCardTiming(cards, 'sub-1', 'start_sec', -0.1);
+  assert.strictEqual(widened[0].start_sec, 9.9);
+  assert.strictEqual(widened[0].words.length, 2);
+
+  // Pushing end into adjacent card (+0.2s -> 12.2s > 12.1s) rejects overlap cleanly
+  assert.throws(() => nudgeSubtitleCardTiming(widened, 'sub-1', 'end_sec', 0.2), /Overlapping/);
+
+  // Shrinking below minimum 0.1s card duration fails validation
+  assert.throws(() => updateSubtitleCard(cards, 'sub-1', { end_sec: 10.05 }), /Duration too short/);
+
+  // Warning detection flags long lines and out-of-trim cards
+  const warnLong = getSubtitleCardWarnings(
+    { id: 'w1', start_sec: 35.0, end_sec: 37.0, text: 'teks sangat panjang sekali melebihi batas karakter ideal', source: 'manual' },
+    10.0,
+    25.0
+  );
+  assert.ok(warnLong.some((w) => w.code === 'OUTSIDE_TRIM'));
+  assert.ok(warnLong.some((w) => w.code === 'LINE_TOO_LONG'));
+});
+
+test('phase 4c.2: playhead-based split and manual bound suggestion respect card and gap limits', () => {
+  const cards = [
+    { id: 'sub-1', start_sec: 10.0, end_sec: 14.0, text: 'kiri kanan', source: 'ai' },
+    { id: 'sub-2', start_sec: 17.0, end_sec: 19.0, text: 'lanjut bro', source: 'ai' },
+  ];
+
+  // Playhead inside split bounds -> split uses exact playhead
+  const inside = resolveSplitTargetSec(cards[0], 11.35);
+  assert.strictEqual(inside.canSplit, true);
+  assert.strictEqual(inside.usesPlayhead, true);
+  assert.strictEqual(inside.targetSec, 11.35);
+
+  // Playhead outside card -> falls back to midpoint
+  const outside = resolveSplitTargetSec(cards[0], 20.0);
+  assert.strictEqual(outside.canSplit, true);
+  assert.strictEqual(outside.usesPlayhead, false);
+  assert.strictEqual(outside.targetSec, 12.0);
+
+  // Manual slot suggestion picks non-overlapping gap at playhead 14.5
+  const suggested = suggestManualCardBounds(cards, 14.5, 10.0, 25.0, 60.0);
+  assert.strictEqual(suggested.start_sec, 14.5);
+  assert.strictEqual(suggested.end_sec, 16.5);
+  const manual = createManualSubtitleCard({ ...suggested, text: 'jeda aman' }, cards);
+  const inserted = insertSubtitleCardSorted(cards, manual);
+  assert.strictEqual(inserted.length, 3);
+});
+
+test('phase 4c.2: active-card playback synchronization matches half-open bounds cleanly', () => {
+  const cards = [
+    { id: 'sub-1', start_sec: 10.0, end_sec: 12.0, text: 'satu', source: 'ai' },
+    { id: 'sub-2', start_sec: 12.0, end_sec: 15.0, text: 'dua', source: 'ai' },
+  ];
+
+  assert.deepStrictEqual(findActiveSubtitleSync(cards, 9.5), { activeCardId: null, activeCardIndex: -1, activeWordIndex: -1 });
+  assert.strictEqual(findActiveSubtitleSync(cards, 10.0).activeCardId, 'sub-1');
+  assert.strictEqual(findActiveSubtitleSync(cards, 11.99).activeCardId, 'sub-1');
+  // At exact boundary 12.0s, half-open [10,12) hands off cleanly to sub-2 without double activation
+  assert.strictEqual(findActiveSubtitleSync(cards, 12.0).activeCardId, 'sub-2');
+  assert.strictEqual(findActiveSubtitleSync(cards, 15.0).activeCardId, null);
+});
+
+test('phase 4c.2: active-word synchronization and SubtitleEditorPanel highlight rendering', () => {
+  const cards = [
+    {
+      id: 'sub-1',
+      start_sec: 10.0,
+      end_sec: 13.0,
+      text: 'gas pol terus',
+      source: 'ai',
+      words: [
+        { word: 'gas', start_sec: 10.0, end_sec: 10.8 },
+        { word: 'pol', start_sec: 11.0, end_sec: 11.8 },
+        { word: 'terus', start_sec: 12.0, end_sec: 12.9 },
+      ],
+    },
+  ];
+  const syncWord1 = findActiveSubtitleSync(cards, 11.25);
+  assert.strictEqual(syncWord1.activeCardId, 'sub-1');
+  assert.strictEqual(syncWord1.activeWordIndex, 1);
+
+  const SubtitleEditorPanel = loadJsxComponentForTest('../../src/app/components/review/SubtitleEditorPanel.jsx');
+  const html = renderToStaticMarkup(
+    React.createElement(SubtitleEditorPanel, {
+      candidate: {
+        id: 'cand-sync',
+        trim_start_sec: 8.0,
+        trim_end_sec: 16.0,
+        speech_segments: [{ start_sec: 10.0, end_sec: 13.0, text: 'gas pol terus', words: cards[0].words }],
+        subtitle_cards: cards,
+        has_custom_subtitles: false,
+      },
+      currentPlaySec: 11.25,
+      onSeek: () => {},
+      onUpdateSubtitleCards: () => {},
+    })
+  );
+  assert.ok(html.includes('PLAYING'));
+  assert.ok(html.includes('Seek to word pol at 11.00 seconds'));
+  assert.ok(html.includes('text-decoration:underline'));
+
+  // EvidenceInspector includes Subtitles tab alongside immutable Dialogue tab
+  const EvidenceInspector = loadJsxComponentForTest('../../src/app/components/review/EvidenceInspector.jsx');
+  const inspectorHtml = renderToStaticMarkup(
+    React.createElement(EvidenceInspector, {
+      candidate: {
+        id: 'cand-sync',
+        scenario: 'VEHICLE_PURSUIT',
+        concordance: 'CONCORDANT',
+        trim_start_sec: 8.0,
+        trim_end_sec: 16.0,
+        speech_segments: [{ start_sec: 10.0, end_sec: 13.0, text: 'gas pol terus' }],
+        acoustic_events: [],
+        subtitle_cards: cards,
+      },
+      currentPlaySec: 11.25,
+      onSeek: () => {},
+      onUpdateNotes: () => {},
+      onUpdateSubtitleCards: () => {},
+    })
+  );
+  assert.ok(inspectorHtml.includes('Subtitles (1)'));
+  assert.ok(inspectorHtml.includes('Dialogue (1)'));
+});
+
+test('phase 4c.2: click-to-seek renders card/word seek triggers and monotonic repeated seeks', () => {
+  const seekLog = [];
+  let seq = 0;
+  function emitSeek(sec) {
+    seq += 1;
+    seekLog.push({ sec, seq });
+  }
+  emitSeek(12.0);
+  emitSeek(12.0);
+  assert.strictEqual(seekLog.length, 2);
+  assert.notStrictEqual(seekLog[0].seq, seekLog[1].seq);
+
+  const SubtitleEditorPanel = loadJsxComponentForTest('../../src/app/components/review/SubtitleEditorPanel.jsx');
+  const html = renderToStaticMarkup(
+    React.createElement(SubtitleEditorPanel, {
+      candidate: {
+        id: 'cand-seek',
+        trim_start_sec: 10.0,
+        trim_end_sec: 20.0,
+        speech_segments: [],
+        subtitle_cards: [
+          {
+            id: 'sub-1',
+            start_sec: 12.0,
+            end_sec: 14.5,
+            text: 'belok kiri',
+            source: 'ai',
+            words: [
+              { word: 'belok', start_sec: 12.0, end_sec: 13.0 },
+              { word: 'kiri', start_sec: 13.1, end_sec: 14.4 },
+            ],
+          },
+        ],
+      },
+      currentPlaySec: 12.2,
+      onSeek: emitSeek,
+      onUpdateSubtitleCards: () => {},
+    })
+  );
+  assert.ok(html.includes('aria-label="Seek to subtitle card 1 at 12.00 seconds"'));
+  assert.ok(html.includes('aria-label="Seek to word kiri at 13.10 seconds"'));
+});
+
+test('phase 4c.2: behavior without word-level timing retains card sync without inventing words', () => {
+  const segOnlyCard = [
+    { id: 'sub-1', start_sec: 20.0, end_sec: 24.0, text: 'kalimat tanpa kata', source: 'ai' },
+  ];
+  const sync = findActiveSubtitleSync(segOnlyCard, 21.5);
+  assert.strictEqual(sync.activeCardId, 'sub-1');
+  assert.strictEqual(sync.activeWordIndex, -1);
+  assert.strictEqual(segOnlyCard[0].words, undefined);
+
+  const SubtitleEditorPanel = loadJsxComponentForTest('../../src/app/components/review/SubtitleEditorPanel.jsx');
+  const html = renderToStaticMarkup(
+    React.createElement(SubtitleEditorPanel, {
+      candidate: {
+        id: 'cand-no-words',
+        trim_start_sec: 18.0,
+        trim_end_sec: 26.0,
+        speech_segments: [{ start_sec: 20.0, end_sec: 24.0, text: 'kalimat tanpa kata' }],
+        subtitle_cards: segOnlyCard,
+      },
+      currentPlaySec: 21.5,
+      onSeek: () => {},
+      onUpdateSubtitleCards: () => {},
+    })
+  );
+  assert.ok(html.includes('PLAYING'));
+  assert.ok(html.includes('Card sync only (no word timestamps)'));
+  assert.ok(!html.includes('aria-label="Word timestamps"'));
+});
+
+test('phase 4c.2: zero-speech manual editing empty state, full CRUD, and handoff export', () => {
+  const visual = {
+    correlated_moments: [
+      { moment_id: 'cand_zero', start_sec: 10.0, end_sec: 30.0, scenario_type: 'VEHICLE_PURSUIT', overall_confidence: 0.75 },
+    ],
+  };
+  const cands = synthesizeCandidates(null, null, visual, null);
+  assert.strictEqual(cands[0].speech_segments.length, 0);
+  assert.deepStrictEqual(cands[0].subtitle_cards, []);
+
+  const SubtitleEditorPanel = loadJsxComponentForTest('../../src/app/components/review/SubtitleEditorPanel.jsx');
+  const emptyHtml = renderToStaticMarkup(
+    React.createElement(SubtitleEditorPanel, {
+      candidate: cands[0],
+      currentPlaySec: 12.0,
+      onSeek: () => {},
+      onUpdateSubtitleCards: () => {},
+    })
+  );
+  assert.ok(emptyHtml.includes('Zero-speech clip: no detected speech.'));
+  assert.ok(emptyHtml.includes('Add Manual Subtitle'));
+
+  // Full manual edit cycle: create -> edit -> split -> merge -> delete -> export
+  let cards = insertSubtitleCardSorted([], createManualSubtitleCard({ start_sec: 12.0, end_sec: 16.0, text: 'sirine keras banget' }, []));
+  cards = updateSubtitleCard(cards, cards[0].id, { text: 'kejar terus pak' });
+  cards = splitSubtitleCard(cards, cards[0].id, 14.0);
+  assert.strictEqual(cards.length, 2);
+  cards = mergeSubtitleCards(cards, cards[0].id);
+  assert.strictEqual(cards.length, 1);
+
+  const projected = projectSubtitleCardsForHandoff(cards, 10.0, 25.0, 60);
+  assert.strictEqual(projected.length, 1);
+  assert.strictEqual(projected[0].source, 'manual');
+  assert.strictEqual(projected[0].text, 'KEJAR TERUS PAK');
+  assert.strictEqual(projected[0].startFrame, 120);
+  assert.strictEqual(projected[0].endFrame, 360);
+
+  const deletedAll = deleteSubtitleCard(cards, cards[0].id);
+  assert.deepStrictEqual(deletedAll, []);
+});
+
+test('phase 4c.2: review-state persistence, validation, and full reload roundtrip', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'side-p4c2-roundtrip-'));
+  const reviewPath = path.join(tmpDir, 'review_state.json');
+
+  const persistence = createReviewPersistenceController({
+    saveFn: async (jobId, payload) => {
+      validateReviewState(payload);
+      fs.writeFileSync(reviewPath, JSON.stringify(payload, null, 2), 'utf8');
+    },
+  });
+
+  const detailed = {
+    intervals: [
+      { interval_index: 0, speech_segments: [{ start_sec: 5.0, end_sec: 9.0, text: 'awal mula cerita' }] },
+    ],
+  };
+  const visual = {
+    correlated_moments: [
+      { moment_id: 'c_rt', start_sec: 5.0, end_sec: 20.0, scenario_type: 'COMBAT', overall_confidence: 0.85 },
+    ],
+  };
+
+  const cands = synthesizeCandidates(null, detailed, visual, null);
+  cands[0].subtitle_cards = updateSubtitleCard(cands[0].subtitle_cards, 'sub-1', { text: 'teks editor final' });
+  cands[0].has_custom_subtitles = true;
+
+  await persistence.scheduleSave('job_rt', cands, 'sub-1');
+  await persistence.flush('job_rt');
+
+  const diskReview = JSON.parse(fs.readFileSync(reviewPath, 'utf8'));
+  const reloaded = synthesizeCandidates(null, detailed, visual, diskReview);
+  assert.strictEqual(reloaded[0].has_custom_subtitles, true);
+  assert.strictEqual(reloaded[0].subtitle_cards[0].text, 'teks editor final');
+
+  fs.rmSync(tmpDir, { recursive: true });
+});
+
+test('phase 4c.2: explicit empty subtitle_cards array survives persistence and export', async () => {
+  const detailed = {
+    speech_segments: [{ start_sec: 10.0, end_sec: 14.0, text: 'jangan munculkan lagi' }],
+  };
+  const visual = {
+    correlated_moments: [{ moment_id: 'c_empty', start_sec: 10.0, end_sec: 20.0, scenario_type: 'CONFRONTATION', overall_confidence: 0.9 }],
+  };
+  const cands = synthesizeCandidates(null, detailed, visual, null);
+  cands[0].status = 'APPROVED';
+  cands[0].subtitle_cards = deleteSubtitleCard(cands[0].subtitle_cards, 'sub-1');
+  cands[0].has_custom_subtitles = true;
+
+  const payload = buildReviewStatePayload('job_empty_p4c2', cands);
+  assert.strictEqual(validateReviewState(payload), true);
+  assert.deepStrictEqual(payload.candidates.c_empty.subtitle_cards, []);
+
+  const reloaded = synthesizeCandidates(null, detailed, visual, payload);
+  assert.strictEqual(reloaded[0].has_custom_subtitles, true);
+  assert.deepStrictEqual(reloaded[0].subtitle_cards, []);
+
+  const projected = projectSubtitleCardsForHandoff(reloaded[0].subtitle_cards, 10.0, 20.0, 60);
+  assert.deepStrictEqual(projected, []);
+});
+
+test('phase 4c.2: stale async save isolation, candidate switch, and analysis event protection', async () => {
+  const savedWrites = [];
+  let releaseFirstWrite;
+  let callNum = 0;
+
+  const persistence = createReviewPersistenceController({
+    saveFn: async (jobId, payload) => {
+      callNum += 1;
+      const myCall = callNum;
+      if (myCall === 1) {
+        await new Promise((resolve) => { releaseFirstWrite = resolve; });
+      }
+      savedWrites.push(payload.candidates.cand_1.subtitle_cards[0].text);
+    },
+  });
+
+  const makeCands = (text) => ([
+    {
+      id: 'cand_1',
+      status: 'APPROVED',
+      trim_start_sec: 10.0,
+      trim_end_sec: 20.0,
+      crop_offset_x: 0.5,
+      notes: '',
+      has_custom_subtitles: true,
+      subtitle_cards: [{ id: 'sub-1', start_sec: 11.0, end_sec: 13.0, text, source: 'manual' }],
+    },
+  ]);
+
+  // Trigger write 1 (blocks on slow I/O), then rapid edits 2 and 3 while write 1 is in flight
+  const p1 = persistence.scheduleSave('job_race', makeCands('edit_1_stale'), 'cand_1');
+  const p2 = persistence.scheduleSave('job_race', makeCands('edit_2_skipped'), 'cand_1');
+  const p3 = persistence.scheduleSave('job_race', makeCands('edit_3_newest'), 'cand_1');
+
+  // While write 1 hasn't settled, merging against stale background analysis load protects cand_1's edit_3_newest
+  const revSnapshot = 0;
+  const dirtyIds = persistence.getDirtyCandidateIds('job_race', revSnapshot);
+  assert.strictEqual(dirtyIds.has('cand_1'), true);
+
+  const staleLoadedFromAnalysis = makeCands('stale_disk_or_ai');
+  const protectedMerge = mergeLoadedCandidatesWithLocalEdits(
+    staleLoadedFromAnalysis,
+    makeCands('edit_3_newest'),
+    dirtyIds
+  );
+  assert.strictEqual(protectedMerge[0].subtitle_cards[0].text, 'edit_3_newest');
+
+  releaseFirstWrite();
+  await Promise.all([p1, p2, p3]);
+  await persistence.flush('job_race');
+
+  // Single-flight coalesced edit_2_skipped and wrote edit_3_newest last
+  assert.deepStrictEqual(savedWrites, ['edit_1_stale', 'edit_3_newest']);
+});
+
+test('phase 4c.2: pending-save flushing before export guarantees latest subtitle cards in handoff', async () => {
+  const persistedOnDisk = new Map();
+  const persistence = createReviewPersistenceController({
+    saveFn: async (jobId, payload) => {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      persistedOnDisk.set(jobId, JSON.parse(JSON.stringify(payload)));
+    },
+  });
+
+  const cands = [
+    {
+      id: 'cand_exp',
+      status: 'APPROVED',
+      trim_start_sec: 10.0,
+      trim_end_sec: 20.0,
+      crop_offset_x: 0.5,
+      notes: '',
+      has_custom_subtitles: true,
+      subtitle_cards: [
+        { id: 'sub-1', start_sec: 12.0, end_sec: 15.0, text: 'sebelum export', source: 'manual' },
+      ],
+    },
+  ];
+
+  // Queue delayed save right before flushing for export
+  const pendingPromise = persistence.scheduleSave('job_exp', cands, 'cand_exp');
+  assert.strictEqual(persistedOnDisk.has('job_exp'), false);
+
+  await persistence.flush('job_exp');
+  await pendingPromise;
+  assert.strictEqual(
+    persistedOnDisk.get('job_exp').candidates.cand_exp.subtitle_cards[0].text,
+    'sebelum export'
+  );
+
+  const handoffCards = projectSubtitleCardsForHandoff(cands[0].subtitle_cards, 10.0, 20.0, 60);
+  const handoff = {
+    job_id: 'job_exp',
+    vod_id: 'vod_exp',
+    source_path: 'D:/media/vod_exp.mp4',
+    source_duration_sec: 40.0,
+    approved_candidates: [
+      {
+        candidate_id: 'cand_exp',
+        trim_start_sec: 10.0,
+        trim_end_sec: 20.0,
+        crop_9_16: { x_offset_pct: 0.5, top_band_px: 460, center_band_px: 1000, bottom_band_px: 460 },
+        subtitle_cards: handoffCards,
+      },
+    ],
+  };
+  assert.strictEqual(validateHandoffContract(handoff, { duration: 40.0 }), true);
+  assert.strictEqual(handoff.approved_candidates[0].subtitle_cards[0].text, 'SEBELUM EXPORT');
+});
+
+test('phase 4c.2: full editing session preserves AI detailed_evidence and speech_segments immutability', () => {
+  const detailedEvidence = {
+    schema_kind: 'detailed_analysis_evidence',
+    intervals: [
+      {
+        interval_index: 0,
+        speech_segments: [
+          {
+            start_sec: 10.0,
+            end_sec: 15.0,
+            text: 'original ai dialogue satu dua',
+            words: [
+              { word: 'original', start_sec: 10.0, end_sec: 11.0 },
+              { word: 'ai', start_sec: 11.1, end_sec: 12.0 },
+              { word: 'dialogue', start_sec: 12.1, end_sec: 13.0 },
+              { word: 'satu', start_sec: 13.1, end_sec: 14.0 },
+              { word: 'dua', start_sec: 14.1, end_sec: 14.9 },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+  const visualEvidence = {
+    correlated_moments: [
+      { moment_id: 'cand_imm', start_sec: 10.0, end_sec: 25.0, scenario_type: 'POLICE_ENCOUNTER', overall_confidence: 0.92 },
+    ],
+  };
+  const evidenceSnapshot = JSON.stringify(detailedEvidence);
+  const cands = synthesizeCandidates(null, detailedEvidence, visualEvidence, null);
+  const segSnapshot = JSON.stringify(cands[0].speech_segments);
+
+  let cards = updateSubtitleCard(cands[0].subtitle_cards, 'sub-1', { text: 'user rewritten line' });
+  cards = nudgeSubtitleCardTiming(cards, 'sub-1', 'end_sec', 0.1);
+  cards = insertSubtitleCardSorted(cards, createManualSubtitleCard({ start_sec: 16.0, end_sec: 18.0, text: 'extra note' }, cards));
+  cards = mergeSubtitleCards(cards, 'sub-1');
+  cards = splitSubtitleCard(cards, 'sub-1', 14.0);
+  cards = deleteSubtitleCard(cards, cards[1].id);
+  projectSubtitleCardsForHandoff(cards, 10.0, 25.0, 60);
+
+  assert.strictEqual(JSON.stringify(detailedEvidence), evidenceSnapshot);
+  assert.strictEqual(JSON.stringify(cands[0].speech_segments), segSnapshot);
+});
+
+test('phase 4c.2 regression: HighlightReviewWorkspace mounts cleanly inside MemoryRouter context', () => {
+  const { MemoryRouter, Routes, Route } = require('react-router-dom');
+  const HighlightReviewWorkspace = loadJsxComponentForTest('../../src/app/views/HighlightReviewWorkspace.jsx');
+
+  const html = renderToStaticMarkup(
+    React.createElement(
+      MemoryRouter,
+      { initialEntries: ['/review?vodId=vod_smoke_reg&jobId=job_smoke_reg'] },
+      React.createElement(
+        Routes,
+        null,
+        React.createElement(Route, {
+          path: '/review',
+          element: React.createElement(HighlightReviewWorkspace),
+        })
+      )
+    )
+  );
+
+  assert.ok(html.includes('Highlight Review Workspace'));
+  assert.ok(html.includes('Candidate Moments'));
+  assert.ok(html.includes('Select a candidate moment to inspect evidence and edit subtitles.'));
+});
+
 // Summary runner
 (async () => {
   let passed = 0;

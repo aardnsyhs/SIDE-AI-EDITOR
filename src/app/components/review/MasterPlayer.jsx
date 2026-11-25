@@ -33,13 +33,17 @@ export default function MasterPlayer({
   const [showCropGuide, setShowCropGuide] = useState(true);
   const [videoError, setVideoError] = useState(null);
 
-  // Sync external seek targets (e.g. clicking transcript or timeline)
+  // Sync external seek targets even when seeking repeatedly to the same second.
   useEffect(() => {
-    if (seekTargetSec != null && videoRef.current) {
-      videoRef.current.currentTime = seekTargetSec;
-      setCurrentTime(seekTargetSec);
+    const resolvedSec = seekTargetSec && typeof seekTargetSec === 'object'
+      ? seekTargetSec.sec
+      : seekTargetSec;
+    if (typeof resolvedSec === 'number' && Number.isFinite(resolvedSec) && videoRef.current) {
+      videoRef.current.currentTime = resolvedSec;
+      setCurrentTime(resolvedSec);
+      if (onTimeUpdate) onTimeUpdate(resolvedSec);
     }
-  }, [seekTargetSec]);
+  }, [seekTargetSec, onTimeUpdate]);
 
   // Handle video element time updates
   const handleTimeUpdate = useCallback(() => {
@@ -106,11 +110,20 @@ export default function MasterPlayer({
     setIsMuted(videoRef.current.muted);
   };
 
-  // Keyboard shortcut listener: Space to toggle play/pause
+  // Keyboard shortcut listener: Space to toggle play/pause without hijacking focused controls
   useEffect(() => {
     const handleKeyDown = (e) => {
-      // Ignore if focus is in an input or textarea
-      if (['INPUT', 'TEXTAREA'].includes(e.target.tagName)) return;
+      const target = e.target;
+      const tag = target && target.tagName ? target.tagName.toUpperCase() : '';
+      const role = target && typeof target.getAttribute === 'function' ? target.getAttribute('role') : null;
+      if (
+        ['INPUT', 'TEXTAREA', 'SELECT', 'BUTTON', 'A'].includes(tag) ||
+        role === 'button' ||
+        role === 'tab' ||
+        (target && target.isContentEditable)
+      ) {
+        return;
+      }
       if (e.code === 'Space') {
         e.preventDefault();
         togglePlay();
@@ -136,6 +149,10 @@ export default function MasterPlayer({
             src={src}
             style={styles.videoElement}
             onTimeUpdate={handleTimeUpdate}
+            onSeeked={handleTimeUpdate}
+            onPlay={() => setIsPlaying(true)}
+            onPause={() => setIsPlaying(false)}
+            onEnded={() => setIsPlaying(false)}
             onLoadedMetadata={() => {
               if (videoRef.current) {
                 setDuration(videoRef.current.duration || 0);

@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import {
+  Captions,
   MessageSquare,
   Activity,
   Layers,
@@ -7,6 +8,7 @@ import {
   ShieldCheck,
   Clock,
 } from 'lucide-react';
+import SubtitleEditorPanel from './SubtitleEditorPanel';
 
 function fmtTime(sec) {
   if (sec == null || isNaN(sec)) return '00:00.0';
@@ -18,21 +20,27 @@ function fmtTime(sec) {
 
 export default function EvidenceInspector({
   candidate,
+  currentPlaySec = 0,
+  totalDurationSec = null,
   onSeek,
   onUpdateNotes,
+  onUpdateSubtitleCards,
+  subtitleSaveState = { status: 'IDLE', error: null },
+  registerDraftFlush,
 }) {
-  const [activeTab, setActiveTab] = useState('TRANSCRIPT');
+  const [activeTab, setActiveTab] = useState('SUBTITLES');
 
   if (!candidate) {
     return (
       <div style={styles.emptyContainer}>
-        <p style={styles.emptyText}>Select a candidate moment to inspect evidence.</p>
+        <p style={styles.emptyText}>Select a candidate moment to inspect evidence and edit subtitles.</p>
       </div>
     );
   }
 
   const speechSegments = candidate.speech_segments || [];
   const acousticEvents = candidate.acoustic_events || [];
+  const subtitleCards = candidate.subtitle_cards || [];
 
   return (
     <div style={styles.container}>
@@ -51,8 +59,20 @@ export default function EvidenceInspector({
       </div>
 
       {/* Tab navigation */}
-      <div style={styles.navTabs} role="tablist" aria-label="Evidence categories">
+      <div style={styles.navTabs} role="tablist" aria-label="Evidence and editor categories">
         <button
+          type="button"
+          style={{ ...styles.tabBtn, ...(activeTab === 'SUBTITLES' ? styles.activeTabBtn : {}) }}
+          onClick={() => setActiveTab('SUBTITLES')}
+          role="tab"
+          aria-selected={activeTab === 'SUBTITLES'}
+        >
+          <Captions size={13} aria-hidden="true" />
+          <span>Subtitles ({subtitleCards.length})</span>
+        </button>
+
+        <button
+          type="button"
           style={{ ...styles.tabBtn, ...(activeTab === 'TRANSCRIPT' ? styles.activeTabBtn : {}) }}
           onClick={() => setActiveTab('TRANSCRIPT')}
           role="tab"
@@ -63,6 +83,7 @@ export default function EvidenceInspector({
         </button>
 
         <button
+          type="button"
           style={{ ...styles.tabBtn, ...(activeTab === 'ACOUSTIC' ? styles.activeTabBtn : {}) }}
           onClick={() => setActiveTab('ACOUSTIC')}
           role="tab"
@@ -73,6 +94,7 @@ export default function EvidenceInspector({
         </button>
 
         <button
+          type="button"
           style={{ ...styles.tabBtn, ...(activeTab === 'SYNTHESIS' ? styles.activeTabBtn : {}) }}
           onClick={() => setActiveTab('SYNTHESIS')}
           role="tab"
@@ -83,6 +105,7 @@ export default function EvidenceInspector({
         </button>
 
         <button
+          type="button"
           style={{ ...styles.tabBtn, ...(activeTab === 'NOTES' ? styles.activeTabBtn : {}) }}
           onClick={() => setActiveTab('NOTES')}
           role="tab"
@@ -95,7 +118,20 @@ export default function EvidenceInspector({
 
       {/* Tab Panels */}
       <div style={styles.contentBody}>
-        {/* Tab 1: Transcript */}
+        {/* Tab 0: Interactive Subtitle Editor (Slice 4C.2) */}
+        {activeTab === 'SUBTITLES' && (
+          <SubtitleEditorPanel
+            candidate={candidate}
+            currentPlaySec={currentPlaySec}
+            totalDurationSec={totalDurationSec}
+            onSeek={onSeek}
+            onUpdateSubtitleCards={onUpdateSubtitleCards}
+            subtitleSaveState={subtitleSaveState}
+            registerDraftFlush={registerDraftFlush}
+          />
+        )}
+
+        {/* Tab 1: Immutable AI Transcript */}
         {activeTab === 'TRANSCRIPT' && (
           <div style={styles.tabContent}>
             {speechSegments.length === 0 ? (
@@ -323,14 +359,15 @@ const styles = {
     display: 'flex',
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 4,
-    padding: '8px 4px',
+    gap: 3,
+    padding: '8px 3px',
     background: 'transparent',
     border: 'none',
     borderBottom: '2px solid transparent',
     color: '#a1a1aa',
-    fontSize: 11,
+    fontSize: 10,
     fontWeight: 600,
+    whiteSpace: 'nowrap',
     cursor: 'pointer',
     transition: 'color 0.15s, border-color 0.15s',
   },

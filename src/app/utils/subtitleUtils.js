@@ -529,11 +529,194 @@ function projectSubtitleCardsForHandoff(cards, trimStartSec, trimEndSec, fps = 6
   return projected;
 }
 
+const MAX_RECOMMENDED_CHARS = 32;
+
+function resetSubtitleCardToAi(cards, cardId, speechSegments) {
+  const aiCards = buildSubtitleCardsFromSpeech(speechSegments || []);
+  const aiMatch = aiCards.find((c) => c.id === cardId);
+  if (!aiMatch) {
+    throw new Error(`Original AI content unavailable for subtitle card "${cardId}"`);
+  }
+
+  const next = cloneSubtitleCards(cards);
+  const idx = next.findIndex((c) => c.id === cardId);
+  if (idx === -1) {
+    throw new Error(`Subtitle card "${cardId}" not found`);
+  }
+
+  next[idx] = cloneSubtitleCards([aiMatch])[0];
+  validateSubtitleCards(next);
+  return next;
+}
+
+function findActiveSubtitleSync(cards, playSec) {
+  if (!Array.isArray(cards) || cards.length === 0 || typeof playSec !== 'number' || !Number.isFinite(playSec)) {
+    return { activeCardId: null, activeCardIndex: -1, activeWordIndex: -1 };
+  }
+
+  let activeCardIndex = -1;
+  for (let i = 0; i < cards.length; i++) {
+    const card = cards[i];
+    if (!card) continue;
+    if (playSec >= card.start_sec - WORD_EPSILON && playSec < card.end_sec) {
+      // Avoid matching next card early when adjacent cards touch without a gap.
+      if (playSec < card.start_sec && i > 0 && cards[i - 1] && playSec < cards[i - 1].end_sec) {
+        continue;
+      }
+      activeCardIndex = i;
+      break;
+    }
+  }
+
+  if (activeCardIndex === -1) {
+    return { activeCardId: null, activeCardIndex: -1, activeWordIndex: -1 };
+  }
+
+  const activeCard = cards[activeCardIndex];
+  let activeWordIndex = -1;
+  if (Array.isArray(activeCard.words)) {
+    for (let j = 0; j < activeCard.words.length; j++) {
+      const w = activeCard.words[j];
+      if (!w) continue;
+      if (playSec >= w.start_sec - WORD_EPSILON && playSec < w.end_sec) {
+        if (playSec < w.start_sec && j > 0 && activeCard.words[j - 1] && playSec < activeCard.words[j - 1].end_sec) {
+          continue;
+        }
+        activeWordIndex = j;
+        break;
+      }
+    }
+  }
+
+  return {
+    activeCardId: activeCard.id,
+    activeCardIndex,
+    activeWordIndex,
+  };
+}
+
+function nudgeSubtitleCardTiming(cards, cardId, field, deltaSec) {
+  if (field !== 'start_sec' && field !== 'end_sec') {
+    throw new Error(`Invalid timing field "${field}"`);
+  }
+  if (typeof deltaSec !== 'number' || !Number.isFinite(deltaSec)) {
+    throw new Error('Timing adjustment deltaSec must be a finite number');
+  }
+  const current = Array.isArray(cards) ? cards.find((c) => c.id === cardId) : null;
+  if (!current) {
+    throw new Error(`Subtitle card "${cardId}" not found`);
+  }
+  const nextValue = roundSec(current[field] + deltaSec);
+  return updateSubtitleCard(cards, cardId, { [field]: nextValue });
+}
+
+function resolveSplitTargetSec(card, playheadSec) {
+  if (!card || typeof card !== 'object') {
+    return { canSplit: false, usesPlayhead: false, targetSec: null, reason: 'No card selected' };
+  }
+  const words = typeof card.text === 'string' ? card.text.trim().split(/\s+/).filter(Boolean) : [];
+  if (words.length < 2) {
+    return { canSplit: false, usesPlayhead: false, targetSec: null, reason: 'Needs at least 2 words to split' };
+  }
+  const duration = Number(card.end_sec) - Number(card.start_sec);
+  if (!Number.isFinite(duration) || duration < (2 * MIN_CARD_DURATION_SEC) - EPSILON) {
+    return { canSplit: false, usesPlayhead: false, targetSec: null, reason: 'Card duration too short to split' };
+  }
+
+  if (
+    typeof playheadSec === 'number' &&
+    Number.isFinite(playheadSec) &&
+    playheadSec >= card.start_sec + MIN_CARD_DURATION_SEC - EPSILON &&
+    playheadSec <= card.end_sec - MIN_CARD_DURATION_SEC + EPSILON
+  ) {
+    return { canSplit: true, usesPlayhead: true, targetSec: roundSec(playheadSec), reason: null };
+  }
+
+  return {
+    canSplit: true,
+    usesPlayhead: false,
+    targetSec: roundSec((card.start_sec + card.end_sec) / 2),
+    reason: null,
+  };
+}
+
+function suggestManualCardBounds(cards, playheadSec, trimStartSec = 0, trimEndSec = 30, totalDurationSec = null) {
+  const safeTrimStart = Number.isFinite(Number(trimStartSec)) ? Math.max(0, Number(trimStartSec)) : 0;
+  const rawAnchor = Number.isFinite(playheadSec) && playheadSec >= 0 ? playheadSec : safeTrimStart;
+  const anchor = roundSec(rawAnchor);
+  const maxVod = Number.isFinite(Number(totalDurationSec)) && Number(totalDurationSec) > 0
+    ? Number(totalDurationSec)
+    : Infinity;
+
+  const sorted = Array.isArray(cards)
+    ? cards.slice().sort((a, b) => a.start_sec - b.start_sec)
+    : [];
+
+  if (sorted.length === 0) {
+    const limit = Number.isFinite(Number(trimEndSec)) && Number(trimEndSec) > anchor ? Number(trimEndSec) : maxVod;
+    const end = roundSec(Math.min(limit, Math.max(anchor + MIN_CARD_DURATION_SEC, anchor + 2.0)));
+    return {
+      start_sec: anchor,
+      end_sec: Math.max(roundSec(anchor + MIN_CARD_DURATION_SEC), end),
+    };
+  }
+
+  // Build sorted candidate gaps between existing cards, preferring a gap at or after the playhead.
+  const gaps = [];
+  let cursor = 0;
+  for (const c of sorted) {
+    if (c.start_sec - cursor >= MIN_CARD_DURATION_SEC - EPSILON) {
+      gaps.push({ start: roundSec(cursor), end: roundSec(c.start_sec) });
+    }
+    cursor = Math.max(cursor, c.end_sec);
+  }
+  gaps.push({ start: roundSec(cursor), end: maxVod });
+
+  const containingOrNext = gaps.find((g) => anchor < g.end - MIN_CARD_DURATION_SEC + EPSILON && Math.max(anchor, g.start) + MIN_CARD_DURATION_SEC <= g.end + EPSILON);
+  const chosen = containingOrNext || gaps[gaps.length - 1];
+  const slotStart = roundSec(Math.max(chosen.start, containingOrNext && anchor >= chosen.start ? anchor : chosen.start));
+  const rawEnd = Math.min(chosen.end, slotStart + 2.0);
+  const slotEnd = roundSec(Math.max(slotStart + MIN_CARD_DURATION_SEC, Number.isFinite(rawEnd) ? rawEnd : slotStart + 2.0));
+  return { start_sec: slotStart, end_sec: slotEnd };
+}
+
+function getSubtitleCardWarnings(card, trimStartSec, trimEndSec) {
+  if (!card || typeof card !== 'object') return [];
+  const warnings = [];
+  const tStart = Number(trimStartSec);
+  const tEnd = Number(trimEndSec);
+  if (Number.isFinite(tStart) && Number.isFinite(tEnd) && tEnd > tStart) {
+    const overlap = Math.min(tEnd, card.end_sec) - Math.max(tStart, card.start_sec);
+    if (overlap < MIN_INTERSECTION_SEC - EPSILON) {
+      warnings.push({
+        code: 'OUTSIDE_TRIM',
+        message: 'Outside active trim bounds; excluded from rendered output unless trim changes.',
+      });
+    } else if (card.start_sec < tStart - EPSILON || card.end_sec > tEnd + EPSILON) {
+      warnings.push({
+        code: 'CLIPPED_BY_TRIM',
+        message: 'Partially outside trim bounds; rendered card will be clipped to trim limits.',
+      });
+    }
+  }
+
+  const trimmed = typeof card.text === 'string' ? card.text.trim() : '';
+  const wordCount = trimmed ? trimmed.split(/\s+/).length : 0;
+  if (trimmed.length > MAX_RECOMMENDED_CHARS || wordCount > MAX_WORDS_PER_CARD) {
+    warnings.push({
+      code: 'LINE_TOO_LONG',
+      message: `Long line (${trimmed.length} chars, ${wordCount} words); recommended <= ${MAX_WORDS_PER_CARD} words / ${MAX_RECOMMENDED_CHARS} chars.`,
+    });
+  }
+  return warnings;
+}
+
 module.exports = {
   MIN_CARD_DURATION_SEC,
   MIN_INTERSECTION_SEC,
   MIN_WORDS_PER_CARD,
   MAX_WORDS_PER_CARD,
+  MAX_RECOMMENDED_CHARS,
   cloneSubtitleCards,
   extractSpeechSegments,
   extractAcousticEvents,
@@ -546,5 +729,11 @@ module.exports = {
   splitSubtitleCard,
   mergeSubtitleCards,
   deleteSubtitleCard,
+  resetSubtitleCardToAi,
+  findActiveSubtitleSync,
+  nudgeSubtitleCardTiming,
+  resolveSplitTargetSec,
+  suggestManualCardBounds,
+  getSubtitleCardWarnings,
   projectSubtitleCardsForHandoff,
 };

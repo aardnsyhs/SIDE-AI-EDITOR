@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { useSearchParams, useNavigate } from 'react-router-dom';
 import {
   Film,
@@ -21,6 +21,10 @@ import EvidenceInspector from '../components/review/EvidenceInspector';
 import ExportHandoffModal from '../components/review/ExportHandoffModal';
 import { synthesizeCandidates } from '../utils/candidateSynthesizer';
 import { projectSubtitleCardsForHandoff } from '../utils/subtitleUtils';
+import {
+  createReviewPersistenceController,
+  mergeLoadedCandidatesWithLocalEdits,
+} from '../utils/reviewPersistence';
 
 export function formatAnalysisStage(stage) {
   if (!stage) return 'Preparing';
@@ -70,6 +74,7 @@ export default function HighlightReviewWorkspace() {
   const [detailedEvidence, setDetailedEvidence] = useState(null);
   const [visualEvidence, setVisualEvidence] = useState(null);
   const [reviewState, setReviewState] = useState(null);
+  const [subtitleSaveState, setSubtitleSaveState] = useState({ status: 'IDLE', error: null });
 
   // Synthesized Candidates
   const [candidates, setCandidates] = useState([]);
@@ -81,6 +86,35 @@ export default function HighlightReviewWorkspace() {
 
   // Export Modal
   const [isExportModalOpen, setIsExportModalOpen] = useState(false);
+
+  // Synchronous mirrors and guards to flush drafts cleanly and block stale overwrites
+  const candidatesRef = useRef([]);
+  const activeJobIdRef = useRef(activeJobId);
+  activeJobIdRef.current = activeJobId;
+  const selectedCandidateIdRef = useRef(selectedCandidateId);
+  selectedCandidateIdRef.current = selectedCandidateId;
+  const loadSeqRef = useRef(0);
+  const seekSeqRef = useRef(0);
+  const draftFlushRef = useRef(null);
+
+  const persistenceRef = useRef(null);
+  if (!persistenceRef.current) {
+    persistenceRef.current = createReviewPersistenceController({
+      saveFn: async (jobId, payload) => {
+        if (!window.electronAPI) return { ok: false, skipped: true };
+        return await window.electronAPI.saveReviewState(jobId, payload);
+      },
+      onStatusChange: ({ jobId, status, error: saveErr }) => {
+        if (jobId === activeJobIdRef.current) {
+          setSubtitleSaveState({ status, error: saveErr || null });
+        }
+      },
+    });
+  }
+
+  const registerDraftFlush = useCallback((fn) => {
+    draftFlushRef.current = fn;
+  }, []);
 
   // Load VOD library on mount
   useEffect(() => {
@@ -101,12 +135,18 @@ export default function HighlightReviewWorkspace() {
   // Load intelligence evidence and review state for the selected VOD
   const loadWorkspaceData = useCallback(async (overrideJobId) => {
     if (!selectedVod || !window.electronAPI) return;
+    const seq = ++loadSeqRef.current;
     setIsLoading(true);
     setError(null);
 
     try {
-      // Determine active jobId: either explicit override, activeJobId, or fallback derived from vodId
-      const targetJobId = (typeof overrideJobId === 'string' ? overrideJobId : null) || activeJobId || `job_${selectedVod.id}_acceptance`;
+      const targetJobId = (typeof overrideJobId === 'string' ? overrideJobId : null) || activeJobIdRef.current || `job_${selectedVod.id}_acceptance`;
+
+      // Flush pending saves on reload/analysis completion for the active job before reading disk state.
+      if (persistenceRef.current.hasPendingWork(targetJobId)) {
+        await persistenceRef.current.flush(targetJobId).catch(() => {});
+      }
+      const revAtStart = persistenceRef.current.getLatestRevision(targetJobId);
 
       const [ledger, detailed, visual, revState, highlights] = await Promise.all([
         window.electronAPI.getTriageLedger(targetJobId).catch(() => null),
@@ -116,25 +156,40 @@ export default function HighlightReviewWorkspace() {
         (window.electronAPI.getCandidateHighlights ? window.electronAPI.getCandidateHighlights(targetJobId) : Promise.resolve(null)).catch(() => null),
       ]);
 
+      if (loadSeqRef.current !== seq) return;
+
       setTriageLedger(ledger);
       setDetailedEvidence(detailed);
       setVisualEvidence(visual);
       setReviewState(revState || { version: 1, job_id: targetJobId, candidates: {} });
       setActiveJobId(targetJobId);
+      activeJobIdRef.current = targetJobId;
 
-      // Synthesize candidate moments
       const synth = synthesizeCandidates(ledger, detailed, visual, revState, highlights);
-      setCandidates(synth);
+      const protectedIds = persistenceRef.current.getDirtyCandidateIds(targetJobId, revAtStart);
+      const mergedCandidates = mergeLoadedCandidatesWithLocalEdits(synth, candidatesRef.current, protectedIds);
+      candidatesRef.current = mergedCandidates;
+      setCandidates(mergedCandidates);
 
-      if (synth.length > 0) {
-        setSelectedCandidateId(synth[0].id);
+      if (mergedCandidates.length > 0) {
+        const currentSelected = selectedCandidateIdRef.current;
+        const stillExists = currentSelected && mergedCandidates.some((c) => c.id === currentSelected);
+        if (!stillExists) {
+          setSelectedCandidateId(mergedCandidates[0].id);
+        }
+      } else {
+        setSelectedCandidateId(null);
       }
     } catch (err) {
-      setError(`Failed to load review data: ${err.message}`);
+      if (loadSeqRef.current === seq) {
+        setError(`Failed to load review data: ${err.message}`);
+      }
     } finally {
-      setIsLoading(false);
+      if (loadSeqRef.current === seq) {
+        setIsLoading(false);
+      }
     }
-  }, [selectedVod, activeJobId]);
+  }, [selectedVod]);
 
   useEffect(() => {
     loadWorkspaceData();
@@ -202,9 +257,14 @@ export default function HighlightReviewWorkspace() {
         setAnalysisPercent(100);
         setAnalysisStage('COMPLETED');
         setAnalysisMessage('Analysis complete');
-        const completedJobId = msg.data?.job_id || activeJobId;
+        const completedJobId = msg.data?.job_id || activeJobIdRef.current;
         if (completedJobId) {
+          activeJobIdRef.current = completedJobId;
           setActiveJobId(completedJobId);
+        }
+        // Flush any valid inline subtitle draft before reloading so analysis completion never drops user edits.
+        if (draftFlushRef.current) {
+          draftFlushRef.current();
         }
         loadWorkspaceData(completedJobId);
       } else if (msg.event === 'paused') {
@@ -264,58 +324,59 @@ export default function HighlightReviewWorkspace() {
     return candidates.find((c) => c.id === selectedCandidateId) || null;
   }, [candidates, selectedCandidateId]);
 
-  // Persist review state updates to backend
-  const persistReviewState = useCallback(async (updatedCandidates) => {
-    if (!activeJobId || !window.electronAPI) return;
-    const candidatesDict = {};
-    for (const c of updatedCandidates) {
-      candidatesDict[c.id] = {
-        status: c.status,
-        trim_start_sec: c.trim_start_sec,
-        trim_end_sec: c.trim_end_sec,
-        crop_offset_x: c.crop_offset_x,
-        notes: c.notes,
-        ...(c.has_custom_subtitles ? { subtitle_cards: c.subtitle_cards || [] } : {}),
-      };
+  // Apply candidate review updates synchronously to candidatesRef and queue serialized persistence
+  const applyCandidatesUpdate = useCallback((updater, editedCandidateId = null) => {
+    const prev = candidatesRef.current;
+    const next = typeof updater === 'function' ? updater(prev) : updater;
+    candidatesRef.current = next;
+    setCandidates(next);
+    const targetJobId = activeJobIdRef.current;
+    if (targetJobId && window.electronAPI) {
+      persistenceRef.current.scheduleSave(targetJobId, next, editedCandidateId).catch((err) => {
+        console.error('Failed to save review state:', err);
+      });
     }
-    const statePayload = {
-      version: 1,
-      job_id: activeJobId,
-      candidates: candidatesDict,
-    };
-    try {
-      await window.electronAPI.saveReviewState(activeJobId, statePayload);
-    } catch (err) {
-      console.error('Failed to save review state:', err);
+  }, []);
+
+  // Commit any active inline draft and flush pending async saves before navigation/export
+  const flushPendingEditsBeforeAction = useCallback(async ({ throwOnDraftError = true } = {}) => {
+    if (draftFlushRef.current) {
+      const draftResult = draftFlushRef.current();
+      if (draftResult && draftResult.ok === false) {
+        if (throwOnDraftError) {
+          throw new Error(draftResult.error || 'Fix subtitle validation errors before continuing.');
+        }
+        setError(draftResult.error || 'Fix subtitle validation errors before continuing.');
+        return null;
+      }
     }
-  }, [activeJobId]);
+    const targetJobId = activeJobIdRef.current;
+    if (targetJobId && window.electronAPI) {
+      await persistenceRef.current.flush(targetJobId);
+    }
+    return candidatesRef.current;
+  }, []);
 
   // Update candidate status (PENDING / APPROVED / REJECTED)
   const handleUpdateStatus = (candidateId, newStatus) => {
-    setCandidates((prev) => {
-      const next = prev.map((c) => (c.id === candidateId ? { ...c, status: newStatus } : c));
-      persistReviewState(next);
-      return next;
-    });
+    applyCandidatesUpdate(
+      (prev) => prev.map((c) => (c.id === candidateId ? { ...c, status: newStatus } : c)),
+      candidateId
+    );
   };
 
   // Update trim bounds
   const handleTrimChange = ({ trimStartSec, trimEndSec }) => {
     if (!selectedCandidateId) return;
-    setCandidates((prev) => {
-      const next = prev.map((c) => {
-        if (c.id === selectedCandidateId) {
-          return {
-            ...c,
-            trim_start_sec: trimStartSec,
-            trim_end_sec: trimEndSec,
-          };
-        }
-        return c;
-      });
-      persistReviewState(next);
-      return next;
-    });
+    applyCandidatesUpdate(
+      (prev) =>
+        prev.map((c) =>
+          c.id === selectedCandidateId
+            ? { ...c, trim_start_sec: trimStartSec, trim_end_sec: trimEndSec }
+            : c
+        ),
+      selectedCandidateId
+    );
   };
 
   // Reset trim bounds to original AI detection interval
@@ -330,48 +391,94 @@ export default function HighlightReviewWorkspace() {
   // Update 9:16 crop horizontal offset
   const handleChangeCropOffsetX = (newOffset) => {
     if (!selectedCandidateId) return;
-    setCandidates((prev) => {
-      const next = prev.map((c) => (c.id === selectedCandidateId ? { ...c, crop_offset_x: newOffset } : c));
-      persistReviewState(next);
-      return next;
-    });
+    applyCandidatesUpdate(
+      (prev) =>
+        prev.map((c) => (c.id === selectedCandidateId ? { ...c, crop_offset_x: newOffset } : c)),
+      selectedCandidateId
+    );
   };
 
   // Update notes
   const handleUpdateNotes = (notes) => {
     if (!selectedCandidateId) return;
-    setCandidates((prev) => {
-      const next = prev.map((c) => (c.id === selectedCandidateId ? { ...c, notes } : c));
-      persistReviewState(next);
-      return next;
-    });
+    applyCandidatesUpdate(
+      (prev) => prev.map((c) => (c.id === selectedCandidateId ? { ...c, notes } : c)),
+      selectedCandidateId
+    );
   };
 
-  // Programmatic seek helper
-  const handleSeek = (sec) => {
-    setSeekTargetSec(sec);
+  // Update editable subtitle cards for a candidate without touching immutable speech_segments
+  const handleUpdateSubtitleCards = useCallback((candidateId, nextCards, hasCustomSubtitles = true) => {
+    applyCandidatesUpdate(
+      (prev) =>
+        prev.map((c) =>
+          c.id === candidateId
+            ? { ...c, subtitle_cards: nextCards, has_custom_subtitles: Boolean(hasCustomSubtitles) }
+            : c
+        ),
+      candidateId
+    );
+  }, [applyCandidatesUpdate]);
+
+  // Programmatic seek helper using a monotonic sequence so repeated seeks always apply
+  const handleSeek = useCallback((sec) => {
+    const nextSeq = ++seekSeqRef.current;
+    setSeekTargetSec({ sec, seq: nextSeq });
     setCurrentPlaySec(sec);
-  };
+  }, []);
 
-  // Candidate selection from queue
-  const handleSelectCandidate = (cand) => {
+  // Candidate selection from queue (flushes active drafts and queued saves first)
+  const handleSelectCandidate = async (cand) => {
+    try {
+      const flushed = await flushPendingEditsBeforeAction({ throwOnDraftError: true });
+      if (!flushed) return;
+    } catch (err) {
+      setError(err.message);
+      return;
+    }
     setSelectedCandidateId(cand.id);
     handleSeek(cand.trim_start_sec);
   };
 
-  // Confirm export handoff contract
+  // Switch selected VOD safely after flushing pending edits on the previous job
+  const handleSelectVod = async (nextVodId) => {
+    try {
+      await flushPendingEditsBeforeAction({ throwOnDraftError: false });
+    } catch {
+      // Non-fatal on VOD change
+    }
+    setActiveJobId(null);
+    activeJobIdRef.current = null;
+    setSelectedCandidateId(null);
+    setSelectedVodId(nextVodId);
+  };
+
+  // Open export modal after flushing any pending subtitle edits
+  const handleOpenExportModal = async () => {
+    try {
+      await flushPendingEditsBeforeAction({ throwOnDraftError: true });
+      setError(null);
+      setIsExportModalOpen(true);
+    } catch (err) {
+      setError(err.message);
+    }
+  };
+
+  // Confirm export handoff contract using freshly flushed candidate state
   const handleConfirmExport = async () => {
-    if (!selectedVod || !activeJobId || !window.electronAPI) {
+    if (!selectedVod || !activeJobIdRef.current || !window.electronAPI) {
       throw new Error('Missing active VOD or job ID for handoff export');
     }
 
-    const approvedList = candidates.filter((c) => c.status === 'APPROVED');
+    const latestCandidates = await flushPendingEditsBeforeAction({ throwOnDraftError: true });
+    const targetJobId = activeJobIdRef.current;
+    const approvedList = (latestCandidates || candidatesRef.current).filter((c) => c.status === 'APPROVED');
     if (approvedList.length === 0) {
       throw new Error('No candidates approved for export');
     }
 
     const handoffPayload = {
-      job_id: activeJobId,
+      job_id: targetJobId,
       vod_id: selectedVod.id,
       source_path: selectedVod.storedPath || '',
       source_duration_sec: selectedVod.meta?.duration || 0,
@@ -410,7 +517,7 @@ export default function HighlightReviewWorkspace() {
       })),
     };
 
-    return await window.electronAPI.exportRendererHandoff(activeJobId, handoffPayload);
+    return await window.electronAPI.exportRendererHandoff(targetJobId, handoffPayload);
   };
 
   // Start analysis job for currently selected VOD
@@ -547,7 +654,7 @@ export default function HighlightReviewWorkspace() {
           {/* VOD Selector Dropdown */}
           <select
             value={selectedVodId || ''}
-            onChange={(e) => setSelectedVodId(e.target.value)}
+            onChange={(e) => handleSelectVod(e.target.value)}
             style={styles.vodSelect}
             aria-label="Select VOD to review"
           >
@@ -621,7 +728,10 @@ export default function HighlightReviewWorkspace() {
 
           <button
             style={styles.refreshBtn}
-            onClick={() => loadWorkspaceData()}
+            onClick={async () => {
+              await flushPendingEditsBeforeAction({ throwOnDraftError: false });
+              loadWorkspaceData();
+            }}
             title="Reload analysis evidence"
             aria-label="Reload analysis evidence"
           >
@@ -634,7 +744,7 @@ export default function HighlightReviewWorkspace() {
               ...styles.exportBtn,
               ...(approvedCount === 0 ? styles.exportBtnDisabled : {}),
             }}
-            onClick={() => setIsExportModalOpen(true)}
+            onClick={handleOpenExportModal}
             disabled={approvedCount === 0}
             title={approvedCount === 0 ? 'Approve at least 1 candidate to export handoff' : 'Export Handoff Contract'}
             aria-label="Export Handoff Contract for Rendering"
@@ -795,12 +905,17 @@ export default function HighlightReviewWorkspace() {
           />
         </section>
 
-        {/* Right Column: Evidence Inspector */}
-        <section style={styles.rightCol} aria-label="Evidence and transcripts">
+        {/* Right Column: Evidence Inspector & Subtitle Editor */}
+        <section style={styles.rightCol} aria-label="Evidence and subtitle editor">
           <EvidenceInspector
             candidate={selectedCandidate}
+            currentPlaySec={currentPlaySec}
+            totalDurationSec={selectedVod?.meta?.duration || null}
             onSeek={handleSeek}
             onUpdateNotes={handleUpdateNotes}
+            onUpdateSubtitleCards={handleUpdateSubtitleCards}
+            subtitleSaveState={subtitleSaveState}
+            registerDraftFlush={registerDraftFlush}
           />
         </section>
       </div>
@@ -1117,7 +1232,7 @@ const styles = {
   mainGrid: {
     flex: 1,
     display: 'grid',
-    gridTemplateColumns: '320px 1fr 340px',
+    gridTemplateColumns: '310px 1fr clamp(340px, 29vw, 400px)',
     gap: 12,
     padding: 12,
     overflow: 'hidden',
