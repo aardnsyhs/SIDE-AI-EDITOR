@@ -108,6 +108,66 @@ def chunk_speech_to_subtitle_cards(speech_segments: list, trim_start: float, tri
 
     return cards
 
+def resolve_subtitle_cards(candidate: dict, trim_start: float, trim_end: float, fps: int = 60) -> list:
+    """
+    Resolves subtitle cards for rendering:
+    - If `subtitle_cards` is present, uses it as authoritative input (`[]` renders no subtitles).
+    - Only falls back to legacy chunking when `subtitle_cards` is omitted entirely.
+    """
+    if "subtitle_cards" not in candidate:
+        speech_segments = candidate.get("speech_segments") or []
+        return chunk_speech_to_subtitle_cards(speech_segments, trim_start, trim_end, fps=fps)
+
+    raw_cards = candidate["subtitle_cards"]
+    if not isinstance(raw_cards, list):
+        raise ValueError("subtitle_cards must be a list when provided")
+    if len(raw_cards) == 0:
+        return []
+
+    max_frames = max(1, int(round((trim_end - trim_start) * fps)))
+    resolved = []
+    min_start_frame = 0
+
+    for idx, card in enumerate(raw_cards, start=1):
+        if not isinstance(card, dict):
+            raise ValueError(f"subtitle_cards[{idx - 1}] must be an object")
+
+        text = str(card.get("text", "")).strip().upper()
+        if not text:
+            continue
+
+        cid = str(card.get("id") or f"sub-{idx}")
+        if "startFrame" in card and "endFrame" in card:
+            start_frame = max(min_start_frame, int(card["startFrame"]))
+            end_frame = min(max_frames, int(card["endFrame"]))
+            if start_frame >= max_frames or end_frame <= start_frame:
+                continue
+        elif "start_sec" in card and "end_sec" in card:
+            c_start = max(trim_start, float(card["start_sec"]))
+            c_end = min(trim_end, float(card["end_sec"]))
+            if c_end - c_start < 0.05:
+                continue
+            start_frame = max(min_start_frame, int(round((c_start - trim_start) * fps)))
+            end_frame = min(max_frames, max(start_frame + 1, int(round((c_end - trim_start) * fps))))
+            if start_frame >= max_frames or end_frame <= start_frame:
+                continue
+        else:
+            raise ValueError(f"subtitle_cards[{idx - 1}] requires startFrame/endFrame or start_sec/end_sec")
+
+        out_card = {
+            "id": cid,
+            "startFrame": start_frame,
+            "endFrame": end_frame,
+            "text": text,
+        }
+        if isinstance(card.get("words"), list):
+            out_card["words"] = card["words"]
+
+        resolved.append(out_card)
+        min_start_frame = end_frame
+
+    return resolved
+
 def master_candidate_audio(source_path: str, trim_start: float, duration: float, out_audio_path: str) -> bool:
     """
     Applies audio mastering filter chain conforming to config/audio.json:
@@ -418,7 +478,6 @@ def render_candidate(
     trim_end = float(candidate.get("trim_end_sec", trim_start + 5.0))
     duration = max(1.0, trim_end - trim_start)
     crop_offset_x = float(candidate.get("crop_9_16", {}).get("x_offset_pct", 0.50))
-    speech_segments = candidate.get("speech_segments") or []
     watermark_text = candidate.get("watermark", {}).get("text", "[ SIDE ] • oX")
 
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -459,8 +518,8 @@ def render_candidate(
         if not ok_base:
             raise RuntimeError(f"Base video rendering failed for candidate {cid} using {encoder}")
 
-        # Step 3: Subtitle Cards Generation
-        subtitle_cards = chunk_speech_to_subtitle_cards(speech_segments, trim_start, trim_end)
+        # Step 3: Subtitle Cards Resolution (authoritative subtitle_cards or legacy fallback)
+        subtitle_cards = resolve_subtitle_cards(candidate, trim_start, trim_end)
 
         # Step 4: Typography Compositing
         emit("TYPOGRAPHY_COMPOSITING", 65)
@@ -502,6 +561,7 @@ def render_candidate(
             "duration_sec": duration,
             "encoder": actual_encoder,
             "engine": "remotion" if composited else "ffmpeg_ass",
+            "subtitle_count": len(subtitle_cards),
             "qa_passed": qa_passed,
             "qa_result": qa_result
         }

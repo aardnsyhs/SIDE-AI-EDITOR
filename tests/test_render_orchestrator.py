@@ -17,6 +17,7 @@ if str(BASE_DIR) not in sys.path:
 from scripts.render_orchestrator import (
     probe_hardware_encoder,
     chunk_speech_to_subtitle_cards,
+    resolve_subtitle_cards,
     get_layout_config,
     get_typography_config,
     get_audio_config,
@@ -202,3 +203,115 @@ def test_render_handoff_multiple_candidates(tmp_path):
     assert len(summary["renders"]) == 2
     assert (out_dir / "multi_cand_01.mp4").exists()
     assert (out_dir / "multi_cand_02.mp4").exists()
+
+
+def test_resolve_subtitle_cards_omitted_uses_legacy_chunking():
+    cand = {
+        "candidate_id": "legacy_cand",
+        "speech_segments": [
+            {"start_sec": 10.0, "end_sec": 14.0, "text": "satu dua tiga empat lima enam"}
+        ],
+    }
+    cards = resolve_subtitle_cards(cand, trim_start=10.0, trim_end=15.0, fps=60)
+    assert len(cards) == 2
+    assert cards[0]["text"] == "SATU DUA TIGA EMPAT"
+    assert cards[1]["text"] == "LIMA ENAM"
+
+
+def test_resolve_subtitle_cards_populated_overrides_speech_segments():
+    cand = {
+        "candidate_id": "edited_cand",
+        "speech_segments": [
+            {"start_sec": 10.0, "end_sec": 14.0, "text": "raw ai text should be ignored"}
+        ],
+        "subtitle_cards": [
+            {"id": "sub-custom-1", "startFrame": 30, "endFrame": 120, "text": "edited indo rp"},
+            {"id": "sub-custom-2", "startFrame": 150, "endFrame": 240, "text": "gas terus"},
+        ],
+    }
+    cards = resolve_subtitle_cards(cand, trim_start=10.0, trim_end=15.0, fps=60)
+    assert len(cards) == 2
+    assert cards[0] == {"id": "sub-custom-1", "startFrame": 30, "endFrame": 120, "text": "EDITED INDO RP"}
+    assert cards[1] == {"id": "sub-custom-2", "startFrame": 150, "endFrame": 240, "text": "GAS TERUS"}
+
+
+def test_resolve_subtitle_cards_explicit_empty_renders_none():
+    cand = {
+        "candidate_id": "cleared_cand",
+        "speech_segments": [
+            {"start_sec": 10.0, "end_sec": 14.0, "text": "raw ai text should not burn"}
+        ],
+        "subtitle_cards": [],
+    }
+    cards = resolve_subtitle_cards(cand, trim_start=10.0, trim_end=15.0, fps=60)
+    assert cards == []
+
+
+def test_resolve_subtitle_cards_vod_seconds_intersection():
+    cand = {
+        "candidate_id": "vod_sec_cand",
+        "subtitle_cards": [
+            {"id": "s1", "start_sec": 8.0, "end_sec": 12.0, "text": "partial left"},
+            {"id": "s2", "start_sec": 19.0, "end_sec": 22.0, "text": "partial right"},
+            {"id": "s3", "start_sec": 25.0, "end_sec": 27.0, "text": "outside"},
+        ],
+    }
+    cards = resolve_subtitle_cards(cand, trim_start=10.0, trim_end=20.0, fps=60)
+    assert len(cards) == 2
+    assert cards[0]["startFrame"] == 0
+    assert cards[0]["endFrame"] == 120
+    assert cards[0]["text"] == "PARTIAL LEFT"
+    assert cards[1]["startFrame"] == 540
+    assert cards[1]["endFrame"] == 600
+    assert cards[1]["text"] == "PARTIAL RIGHT"
+
+
+def test_resolve_subtitle_cards_invalid_type_raises():
+    with pytest.raises(ValueError, match="must be a list"):
+        resolve_subtitle_cards({"subtitle_cards": None}, trim_start=0.0, trim_end=5.0)
+
+
+@pytest.mark.skipif(not FIXTURE_CLIP.exists(), reason="Fixture test_clip.mp4 not found")
+def test_render_candidate_explicit_empty_and_edited_subtitles(tmp_path):
+    # Edited subtitle_cards overrides speech_segments
+    cand_edited = {
+        "candidate_id": "cand_edited_render",
+        "trim_start_sec": 0.2,
+        "trim_end_sec": 1.4,
+        "crop_9_16": {"x_offset_pct": 0.50},
+        "watermark": {"text": "[ SIDE ] • oX"},
+        "speech_segments": [{"start_sec": 0.3, "end_sec": 1.2, "text": "IGNORED LEGACY TEXT"}],
+        "subtitle_cards": [{"id": "sub-e1", "startFrame": 6, "endFrame": 60, "text": "CUSTOM EDITED LINE"}],
+    }
+    out_dir = tmp_path / "renders_p4c1"
+    res_edited = render_candidate(
+        candidate=cand_edited,
+        source_path=str(FIXTURE_CLIP),
+        output_dir=out_dir,
+        job_id="test_p4c1_edited",
+        engine="ffmpeg",
+        encoder_pref="cpu",
+    )
+    assert res_edited["status"] == "SUCCESS"
+    assert res_edited["subtitle_count"] == 1
+
+    # Explicit empty subtitle_cards renders 0 subtitles even with speech_segments present
+    cand_empty = {
+        "candidate_id": "cand_empty_render",
+        "trim_start_sec": 0.2,
+        "trim_end_sec": 1.4,
+        "crop_9_16": {"x_offset_pct": 0.50},
+        "watermark": {"text": "[ SIDE ] • oX"},
+        "speech_segments": [{"start_sec": 0.3, "end_sec": 1.2, "text": "SHOULD NOT APPEAR"}],
+        "subtitle_cards": [],
+    }
+    res_empty = render_candidate(
+        candidate=cand_empty,
+        source_path=str(FIXTURE_CLIP),
+        output_dir=out_dir,
+        job_id="test_p4c1_empty",
+        engine="ffmpeg",
+        encoder_pref="cpu",
+    )
+    assert res_empty["status"] == "SUCCESS"
+    assert res_empty["subtitle_count"] == 0

@@ -1886,6 +1886,372 @@ test('lifecycle: existing running-worker cancellation still works', () => {
   fs.rmSync(tmpDir, { recursive: true });
 });
 
+// ---- Phase 4C.1: Subtitle Data Model, Validation & Handoff Wiring Tests ----
+
+const {
+  buildSubtitleCardsFromSpeech,
+  validateSubtitleCards,
+  createManualSubtitleCard,
+  insertSubtitleCardSorted,
+  updateSubtitleCard,
+  splitSubtitleCard,
+  mergeSubtitleCards,
+  deleteSubtitleCard,
+  projectSubtitleCardsForHandoff,
+} = require(path.join(__dirname, '../../src/app/utils/subtitleUtils'));
+
+test('phase 4c.1: extracts nested intervals[].speech_segments in candidateSynthesizer', () => {
+  const detailedEvidence = {
+    schema_kind: 'detailed_analysis_evidence',
+    intervals: [
+      {
+        interval_index: 0,
+        start_sec: 10.0,
+        end_sec: 30.0,
+        speech_segments: [
+          {
+            start_sec: 12.0,
+            end_sec: 16.0,
+            text: 'Warga jangan lari ke tol paleto',
+            words: [
+              { word: 'Warga', start_sec: 12.0, end_sec: 12.4, token_probability: 0.9 },
+              { word: 'jangan', start_sec: 12.5, end_sec: 13.0, token_probability: 0.9 },
+              { word: 'lari', start_sec: 13.1, end_sec: 13.5, token_probability: 0.9 },
+              { word: 'ke', start_sec: 13.6, end_sec: 13.8, token_probability: 0.9 },
+              { word: 'tol', start_sec: 13.9, end_sec: 14.3, token_probability: 0.9 },
+              { word: 'paleto', start_sec: 14.4, end_sec: 15.8, token_probability: 0.9 },
+            ],
+          },
+        ],
+        acoustic_events: [{ start_sec: 11.0, end_sec: 14.0, display_name: 'Siren', peak_score: 0.9 }],
+      },
+      {
+        interval_index: 1,
+        start_sec: 30.0,
+        end_sec: 50.0,
+        speech_segments: [
+          { start_sec: 42.0, end_sec: 45.0, text: 'Outside window' },
+        ],
+      },
+    ],
+  };
+
+  const visualEvidence = {
+    correlated_moments: [
+      { moment_id: 'mom_nested_1', start_sec: 10.0, end_sec: 30.0, scenario_type: 'POLICE_ENCOUNTER', overall_confidence: 0.88 },
+    ],
+  };
+
+  const candidates = synthesizeCandidates(null, detailedEvidence, visualEvidence, null);
+  assert.strictEqual(candidates.length, 1);
+  assert.strictEqual(candidates[0].speech_segments.length, 1);
+  assert.strictEqual(candidates[0].speech_segments[0].text, 'Warga jangan lari ke tol paleto');
+  assert.strictEqual(candidates[0].acoustic_events.length, 1);
+  assert.strictEqual(candidates[0].subtitle_cards.length, 1);
+  assert.strictEqual(candidates[0].subtitle_cards[0].start_sec, 12.0);
+  assert.strictEqual(candidates[0].subtitle_cards[0].end_sec, 15.8);
+  assert.strictEqual(candidates[0].has_custom_subtitles, false);
+});
+
+test('phase 4c.1: AI card generation uses word-level timing and 3-6 word grouping', () => {
+  const segs = [
+    {
+      start_sec: 5.0,
+      end_sec: 14.0,
+      text: 'satu dua tiga empat lima enam tujuh delapan sembilan',
+      words: [
+        { word: 'satu', start_sec: 5.1, end_sec: 5.5 },
+        { word: 'dua', start_sec: 5.6, end_sec: 6.0 },
+        { word: 'tiga', start_sec: 6.1, end_sec: 6.5 },
+        { word: 'empat', start_sec: 6.6, end_sec: 7.0 },
+        { word: 'lima', start_sec: 7.5, end_sec: 8.0 },
+        { word: 'enam', start_sec: 8.1, end_sec: 8.5 },
+        { word: 'tujuh', start_sec: 8.6, end_sec: 9.0 },
+        { word: 'delapan', start_sec: 9.1, end_sec: 9.5 },
+        { word: 'sembilan', start_sec: 9.6, end_sec: 10.2 },
+      ],
+    },
+  ];
+
+  const cards = buildSubtitleCardsFromSpeech(segs);
+  // 9 words splits as [4, 5] so every card stays inside 3-6 words.
+  assert.strictEqual(cards.length, 2);
+  assert.strictEqual(cards[0].id, 'sub-1');
+  assert.strictEqual(cards[0].source, 'ai');
+  assert.strictEqual(cards[0].start_sec, 5.1);
+  assert.strictEqual(cards[0].end_sec, 7.0);
+  assert.strictEqual(cards[0].words.length, 4);
+  assert.strictEqual(cards[1].id, 'sub-2');
+  assert.strictEqual(cards[1].start_sec, 7.5);
+  assert.strictEqual(cards[1].end_sec, 10.2);
+  assert.strictEqual(cards[1].words.length, 5);
+  assert.strictEqual(validateSubtitleCards(cards), true);
+});
+
+test('phase 4c.1: deterministic fallback when word-level timing is unavailable', () => {
+  const segs = [
+    { start_sec: 20.0, end_sec: 28.0, text: 'one two three four five six seven eight' },
+  ];
+  const cardsA = buildSubtitleCardsFromSpeech(segs);
+  const cardsB = buildSubtitleCardsFromSpeech(segs);
+
+  assert.deepStrictEqual(cardsA, cardsB);
+  assert.strictEqual(cardsA.length, 2);
+  assert.strictEqual(cardsA[0].start_sec, 20.0);
+  assert.strictEqual(cardsA[0].end_sec, 24.0);
+  assert.strictEqual(cardsA[0].words, undefined);
+  assert.strictEqual(cardsA[1].start_sec, 24.0);
+  assert.strictEqual(cardsA[1].end_sec, 28.0);
+  assert.strictEqual(validateSubtitleCards(cardsA), true);
+});
+
+test('phase 4c.1: manual subtitle card creation on zero-speech candidate', () => {
+  const visualEvidence = {
+    correlated_moments: [
+      { moment_id: 'mom_silent_action', start_sec: 10.0, end_sec: 35.0, scenario_type: 'VEHICLE_PURSUIT', overall_confidence: 0.7 },
+    ],
+  };
+  const cands = synthesizeCandidates(null, null, visualEvidence, null);
+  assert.strictEqual(cands[0].speech_segments.length, 0);
+  assert.deepStrictEqual(cands[0].subtitle_cards, []);
+
+  const manual = createManualSubtitleCard({ start_sec: 12.5, end_sec: 15.0, text: 'KABUR PAK' }, cands[0].subtitle_cards);
+  assert.strictEqual(manual.source, 'manual');
+  const nextCards = insertSubtitleCardSorted(cands[0].subtitle_cards, manual);
+  assert.strictEqual(nextCards.length, 1);
+  assert.strictEqual(nextCards[0].text, 'KABUR PAK');
+  assert.strictEqual(validateSubtitleCards(nextCards), true);
+});
+
+test('phase 4c.1: timestamp, duration, overlap, and word-level validation', () => {
+  assert.throws(() => validateSubtitleCards([
+    { id: 's1', start_sec: -1, end_sec: 2, text: 'bad', source: 'ai' },
+  ]), /start_sec/);
+
+  assert.throws(() => validateSubtitleCards([
+    { id: 's1', start_sec: NaN, end_sec: 2, text: 'bad', source: 'ai' },
+  ]), /start_sec/);
+
+  assert.throws(() => validateSubtitleCards([
+    { id: 's1', start_sec: 5.0, end_sec: 5.05, text: 'short', source: 'manual' },
+  ]), /Duration too short/);
+
+  assert.throws(() => validateSubtitleCards([
+    { id: 's1', start_sec: 5.0, end_sec: 7.0, text: '   ', source: 'manual' },
+  ]), /cannot be empty/);
+
+  assert.throws(() => validateSubtitleCards([
+    { id: 's1', start_sec: 5.0, end_sec: 7.0, text: 'hi', source: 'unknown' },
+  ]), /Invalid source/);
+
+  // Overlap detection
+  assert.throws(() => validateSubtitleCards([
+    { id: 's1', start_sec: 1.0, end_sec: 4.0, text: 'first', source: 'ai' },
+    { id: 's2', start_sec: 3.5, end_sec: 6.0, text: 'second', source: 'ai' },
+  ]), /Overlapping/);
+
+  // Word-level timing out of card bounds
+  assert.throws(() => validateSubtitleCards([
+    {
+      id: 's1',
+      start_sec: 2.0,
+      end_sec: 4.0,
+      text: 'word out',
+      source: 'ai',
+      words: [{ word: 'word', start_sec: 1.5, end_sec: 2.5 }],
+    },
+  ]), /outside card bounds/);
+
+  // Word-level inverted timing
+  assert.throws(() => validateSubtitleCards([
+    {
+      id: 's1',
+      start_sec: 2.0,
+      end_sec: 4.0,
+      text: 'word inv',
+      source: 'ai',
+      words: [{ word: 'word', start_sec: 3.0, end_sec: 2.5 }],
+    },
+  ]), /must be >= start_sec/);
+
+  // Review state validator catches overlapping subtitle cards
+  assert.throws(() => validateReviewState({
+    version: 1,
+    job_id: 'job_val_test',
+    candidates: {
+      c1: {
+        status: 'APPROVED',
+        subtitle_cards: [
+          { id: 's1', start_sec: 1.0, end_sec: 3.0, text: 'A', source: 'ai' },
+          { id: 's2', start_sec: 2.5, end_sec: 4.0, text: 'B', source: 'ai' },
+        ],
+      },
+    },
+  }), /Overlapping/);
+});
+
+test('phase 4c.1: editing utilities, review persistence, explicit empty array, and AI immutability', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'side-p4c1-persist-'));
+  const detailedEvidence = {
+    schema_kind: 'detailed_analysis_evidence',
+    intervals: [
+      {
+        interval_index: 0,
+        speech_segments: [
+          { start_sec: 10.0, end_sec: 14.0, text: 'sultan ketilang di paleto' },
+        ],
+      },
+    ],
+  };
+  const aiSnapshot = JSON.stringify(detailedEvidence);
+
+  const visualEvidence = {
+    correlated_moments: [
+      { moment_id: 'cand_p4c1', start_sec: 10.0, end_sec: 30.0, scenario_type: 'POLICE_ENCOUNTER', overall_confidence: 0.9 },
+    ],
+  };
+
+  // Initial load without subtitle_cards in reviewState -> AI defaults generated
+  const initialCands = synthesizeCandidates(null, detailedEvidence, visualEvidence, null);
+  assert.strictEqual(initialCands[0].subtitle_cards.length, 1);
+  assert.strictEqual(initialCands[0].has_custom_subtitles, false);
+
+  // Edit text, split, merge, then persist to review_state.json
+  let edited = updateSubtitleCard(initialCands[0].subtitle_cards, 'sub-1', { text: 'sultan kena tilang di paleto' });
+  edited = splitSubtitleCard(edited, 'sub-1', 12.0);
+  assert.strictEqual(edited.length, 2);
+  assert.strictEqual(edited[0].id, 'sub-1');
+  edited = mergeSubtitleCards(edited, 'sub-1');
+  assert.strictEqual(edited.length, 1);
+  assert.strictEqual(edited[0].id, 'sub-1');
+  assert.strictEqual(edited[0].text, 'sultan kena tilang di paleto');
+
+  const reviewStatePath = path.join(tmpDir, 'review_state.json');
+  const savedReview = {
+    version: 1,
+    job_id: 'job_p4c1',
+    candidates: {
+      cand_p4c1: {
+        status: 'APPROVED',
+        trim_start_sec: 10.0,
+        trim_end_sec: 25.0,
+        subtitle_cards: edited,
+      },
+    },
+  };
+  assert.strictEqual(validateReviewState(savedReview), true);
+  fs.writeFileSync(reviewStatePath, JSON.stringify(savedReview, null, 2), 'utf8');
+
+  // Reload and verify edits survive even when re-synthesized against AI evidence
+  const reloadedReview = JSON.parse(fs.readFileSync(reviewStatePath, 'utf8'));
+  const reloadedCands = synthesizeCandidates(null, detailedEvidence, visualEvidence, reloadedReview);
+  assert.strictEqual(reloadedCands[0].has_custom_subtitles, true);
+  assert.strictEqual(reloadedCands[0].subtitle_cards[0].text, 'sultan kena tilang di paleto');
+  assert.strictEqual(reloadedCands[0].speech_segments[0].text, 'sultan ketilang di paleto');
+  assert.strictEqual(JSON.stringify(detailedEvidence), aiSnapshot);
+
+  // Explicit empty array survives reload and prevents AI regeneration
+  const clearedCards = deleteSubtitleCard(reloadedCands[0].subtitle_cards, 'sub-1');
+  assert.deepStrictEqual(clearedCards, []);
+  const clearedReview = {
+    version: 1,
+    job_id: 'job_p4c1',
+    candidates: {
+      cand_p4c1: { status: 'APPROVED', trim_start_sec: 10.0, trim_end_sec: 25.0, subtitle_cards: clearedCards },
+    },
+  };
+  assert.strictEqual(validateReviewState(clearedReview), true);
+  const afterClearCands = synthesizeCandidates(null, detailedEvidence, visualEvidence, clearedReview);
+  assert.strictEqual(afterClearCands[0].has_custom_subtitles, true);
+  assert.deepStrictEqual(afterClearCands[0].subtitle_cards, []);
+
+  fs.rmSync(tmpDir, { recursive: true });
+});
+
+test('phase 4c.1: trim intersection, VOD-to-clip conversion, 60fps frames, and handoff validation', () => {
+  const vodCards = [
+    { id: 'c_before', start_sec: 2.0, end_sec: 8.0, text: 'before trim', source: 'ai' },
+    { id: 'c_edge_tiny', start_sec: 9.0, end_sec: 10.02, text: 'negligible edge', source: 'ai' },
+    {
+      id: 'c_left_partial',
+      start_sec: 9.5,
+      end_sec: 12.0,
+      text: 'halo masuk bro',
+      source: 'manual',
+      words: [
+        { word: 'halo', start_sec: 9.5, end_sec: 9.9 },
+        { word: 'masuk', start_sec: 9.9, end_sec: 10.5 },
+        { word: 'bro', start_sec: 11.0, end_sec: 11.8 },
+      ],
+    },
+    { id: 'c_inside', start_sec: 12.5, end_sec: 15.0, text: 'gaspoll terus', source: 'ai' },
+    { id: 'c_right_partial', start_sec: 19.0, end_sec: 23.0, text: 'henti dulu', source: 'manual' },
+    { id: 'c_after', start_sec: 25.0, end_sec: 28.0, text: 'after trim', source: 'ai' },
+  ];
+
+  // Trim interval [10.0, 20.0] -> duration 10.0s (600 frames)
+  const projected = projectSubtitleCardsForHandoff(vodCards, 10.0, 20.0, 60);
+  assert.strictEqual(projected.length, 3);
+
+  assert.strictEqual(projected[0].id, 'c_left_partial');
+  assert.strictEqual(projected[0].vod_start_sec, 10.0);
+  assert.strictEqual(projected[0].vod_end_sec, 12.0);
+  assert.strictEqual(projected[0].start_sec, 0.0);
+  assert.strictEqual(projected[0].end_sec, 2.0);
+  assert.strictEqual(projected[0].startFrame, 0);
+  assert.strictEqual(projected[0].endFrame, 120);
+  assert.strictEqual(projected[0].text, 'HALO MASUK BRO');
+  assert.strictEqual(projected[0].words.length, 2);
+  assert.strictEqual(projected[0].words[0].word, 'MASUK');
+  assert.strictEqual(projected[0].words[0].vod_start_sec, 10.0);
+  assert.strictEqual(projected[0].words[0].vod_end_sec, 10.5);
+  assert.strictEqual(projected[0].words[0].start_sec, 0.0);
+  assert.strictEqual(projected[0].words[0].end_sec, 0.5);
+  assert.strictEqual(projected[0].words[0].startFrame, 0);
+  assert.strictEqual(projected[0].words[0].endFrame, 30);
+  assert.strictEqual(projected[0].words[1].word, 'BRO');
+  assert.strictEqual(projected[0].words[1].vod_start_sec, 11.0);
+  assert.strictEqual(projected[0].words[1].startFrame, 60);
+  assert.strictEqual(projected[0].words[1].endFrame, 108);
+
+  assert.strictEqual(projected[1].id, 'c_inside');
+  assert.strictEqual(projected[1].start_sec, 2.5);
+  assert.strictEqual(projected[1].end_sec, 5.0);
+  assert.strictEqual(projected[1].startFrame, 150);
+  assert.strictEqual(projected[1].endFrame, 300);
+  assert.strictEqual(projected[1].text, 'GASPOLL TERUS');
+
+  assert.strictEqual(projected[2].id, 'c_right_partial');
+  assert.strictEqual(projected[2].vod_start_sec, 19.0);
+  assert.strictEqual(projected[2].vod_end_sec, 20.0);
+  assert.strictEqual(projected[2].start_sec, 9.0);
+  assert.strictEqual(projected[2].end_sec, 10.0);
+  assert.strictEqual(projected[2].startFrame, 540);
+  assert.strictEqual(projected[2].endFrame, 600);
+  assert.strictEqual(projected[2].text, 'HENTI DULU');
+
+  const handoffPayload = {
+    job_id: 'job_handoff_p4c1',
+    vod_id: 'vod_1',
+    source_path: 'D:/media/vod.mp4',
+    source_duration_sec: 40.0,
+    approved_candidates: [
+      {
+        candidate_id: 'cand_1',
+        trim_start_sec: 10.0,
+        trim_end_sec: 20.0,
+        crop_9_16: { x_offset_pct: 0.5, top_band_px: 460, center_band_px: 1000, bottom_band_px: 460 },
+        subtitle_cards: projected,
+      },
+    ],
+  };
+  assert.strictEqual(validateHandoffContract(handoffPayload, { duration: 40.0 }), true);
+
+  // Explicit empty subtitle_cards array passes handoff contract validation
+  handoffPayload.approved_candidates[0].subtitle_cards = [];
+  assert.strictEqual(validateHandoffContract(handoffPayload, { duration: 40.0 }), true);
+});
+
 // Summary runner
 (async () => {
   let passed = 0;

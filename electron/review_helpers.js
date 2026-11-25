@@ -7,6 +7,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const { validateSubtitleCards } = require('../src/app/utils/subtitleUtils');
 
 // Visual brand invariants according to PRD.md and layout.json / typography.json
 const BRAND_INVARIANTS = {
@@ -65,6 +66,9 @@ function validateReviewState(state) {
     }
     if (c.crop_offset_x != null && (typeof c.crop_offset_x !== 'number' || c.crop_offset_x < 0 || c.crop_offset_x > 1.0)) {
       throw new Error(`Invalid crop_offset_x for candidate ${cid}: must be between 0.0 and 1.0`);
+    }
+    if (Object.prototype.hasOwnProperty.call(c, 'subtitle_cards') && c.subtitle_cards !== undefined) {
+      validateSubtitleCards(c.subtitle_cards);
     }
   }
 
@@ -129,6 +133,44 @@ function validateHandoffContract(handoff, sourceMeta = null) {
     }
     if (crop.bottom_band_px != null && crop.bottom_band_px !== BRAND_INVARIANTS.layout.bottomBandPx) {
       throw new Error(`Candidate ${cand.candidate_id} bottom_band_px must be ${BRAND_INVARIANTS.layout.bottomBandPx}`);
+    }
+
+    if (Object.prototype.hasOwnProperty.call(cand, 'subtitle_cards') && cand.subtitle_cards !== undefined) {
+      if (!Array.isArray(cand.subtitle_cards)) {
+        throw new Error(`Candidate ${cand.candidate_id} subtitle_cards must be an array`);
+      }
+      const maxFrames = Math.ceil(duration * BRAND_INVARIANTS.canvas.fps) + 1;
+      let prevEndFrame = 0;
+      const seenCardIds = new Set();
+      for (let i = 0; i < cand.subtitle_cards.length; i++) {
+        const sc = cand.subtitle_cards[i];
+        if (!sc || typeof sc !== 'object') {
+          throw new Error(`Candidate ${cand.candidate_id} subtitle_cards[${i}] must be an object`);
+        }
+        if (typeof sc.id !== 'string' || !sc.id.trim()) {
+          throw new Error(`Candidate ${cand.candidate_id} subtitle_cards[${i}] missing valid id`);
+        }
+        if (seenCardIds.has(sc.id)) {
+          throw new Error(`Candidate ${cand.candidate_id} has duplicate subtitle card id "${sc.id}"`);
+        }
+        seenCardIds.add(sc.id);
+        if (typeof sc.text !== 'string' || !sc.text.trim()) {
+          throw new Error(`Candidate ${cand.candidate_id} subtitle card "${sc.id}" has empty text`);
+        }
+        if (sc.source !== undefined && sc.source !== 'ai' && sc.source !== 'manual') {
+          throw new Error(`Candidate ${cand.candidate_id} subtitle card "${sc.id}" has invalid source "${sc.source}"`);
+        }
+        if (!Number.isInteger(sc.startFrame) || sc.startFrame < 0) {
+          throw new Error(`Candidate ${cand.candidate_id} subtitle card "${sc.id}" has invalid startFrame`);
+        }
+        if (!Number.isInteger(sc.endFrame) || sc.endFrame <= sc.startFrame || sc.endFrame > maxFrames) {
+          throw new Error(`Candidate ${cand.candidate_id} subtitle card "${sc.id}" has invalid endFrame`);
+        }
+        if (sc.startFrame < prevEndFrame) {
+          throw new Error(`Candidate ${cand.candidate_id} subtitle card "${sc.id}" overlaps previous card frames`);
+        }
+        prevEndFrame = sc.endFrame;
+      }
     }
   });
 

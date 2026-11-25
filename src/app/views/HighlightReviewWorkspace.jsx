@@ -20,6 +20,7 @@ import CandidateQueue from '../components/review/CandidateQueue';
 import EvidenceInspector from '../components/review/EvidenceInspector';
 import ExportHandoffModal from '../components/review/ExportHandoffModal';
 import { synthesizeCandidates } from '../utils/candidateSynthesizer';
+import { projectSubtitleCardsForHandoff } from '../utils/subtitleUtils';
 
 export function formatAnalysisStage(stage) {
   if (!stage) return 'Preparing';
@@ -274,6 +275,7 @@ export default function HighlightReviewWorkspace() {
         trim_end_sec: c.trim_end_sec,
         crop_offset_x: c.crop_offset_x,
         notes: c.notes,
+        ...(c.has_custom_subtitles ? { subtitle_cards: c.subtitle_cards || [] } : {}),
       };
     }
     const statePayload = {
@@ -396,6 +398,11 @@ export default function HighlightReviewWorkspace() {
           anchor_y: 1562,
           font: 'Bungee',
         },
+        subtitle_cards: projectSubtitleCardsForHandoff(
+          c.subtitle_cards || [],
+          c.trim_start_sec,
+          c.trim_end_sec
+        ),
         speech_text: (c.speech_segments || []).map((s) => s.text).join(' '),
         speech_segments: c.speech_segments || [],
         acoustic_events: c.acoustic_events || [],

@@ -1,13 +1,43 @@
+'use strict';
+
 /**
  * Candidate Synthesizer for SIDE AI Review Workspace.
  * Merges multi-stage intelligence artifacts into reviewable candidate moments
  * while preserving original AI evidence bounds alongside user review edits.
- *
- * Supports Phase 4A canonical candidate highlights with backward-compatible
- * fallback to Slice 3B.3 multimodal moments and Slice 3B.1 coarse triage intervals.
  */
 
-export function synthesizeCandidates(
+const {
+  extractSpeechSegments,
+  extractAcousticEvents,
+  buildSubtitleCardsFromSpeech,
+  cloneSubtitleCards,
+} = require('./subtitleUtils');
+
+function cloneSpeechSegment(seg) {
+  const copy = { ...seg };
+  if (Array.isArray(seg.words)) {
+    copy.words = seg.words.map((w) => ({ ...w }));
+  }
+  return copy;
+}
+
+function resolveCandidateSubtitles(relatedSpeech, userReview) {
+  const hasExplicitUserSubtitles = Boolean(
+    userReview &&
+    Object.prototype.hasOwnProperty.call(userReview, 'subtitle_cards') &&
+    Array.isArray(userReview.subtitle_cards)
+  );
+  const subtitleCards = hasExplicitUserSubtitles
+    ? cloneSubtitleCards(userReview.subtitle_cards)
+    : buildSubtitleCardsFromSpeech(relatedSpeech);
+
+  return {
+    subtitle_cards: subtitleCards,
+    has_custom_subtitles: hasExplicitUserSubtitles,
+  };
+}
+
+function synthesizeCandidates(
   triageLedger,
   detailedEvidence,
   visualEvidence,
@@ -17,15 +47,19 @@ export function synthesizeCandidates(
   const candidates = [];
   const existingReviews = reviewState?.candidates || {};
 
-  const speechSegments = detailedEvidence?.speech_segments || [];
-  const acousticEvents = detailedEvidence?.acoustic_events || [];
+  const speechSegments = extractSpeechSegments(detailedEvidence);
+  const acousticEvents = extractAcousticEvents(detailedEvidence);
 
   function getSpeechInRange(start, end) {
-    return speechSegments.filter((s) => s.start_sec <= end && s.end_sec >= start);
+    return speechSegments
+      .filter((s) => s.start_sec < end && s.end_sec > start)
+      .map(cloneSpeechSegment);
   }
 
   function getAcousticsInRange(start, end) {
-    return acousticEvents.filter((a) => a.start_sec <= end && a.end_sec >= start);
+    return acousticEvents
+      .filter((a) => a.start_sec < end && a.end_sec > start)
+      .map((a) => ({ ...a }));
   }
 
   // Path 0: Canonical Candidate Highlights (Phase 4 Slice 4A)
@@ -57,11 +91,12 @@ export function synthesizeCandidates(
         : Math.max(0.0, Math.round((winEnd - coreEnd) * 1000) / 1000);
 
       const relatedSpeech = (c.speech_segments && c.speech_segments.length > 0)
-        ? c.speech_segments
+        ? c.speech_segments.map(cloneSpeechSegment)
         : getSpeechInRange(winStart, winEnd);
       const relatedAcoustics = (c.acoustic_events && c.acoustic_events.length > 0)
-        ? c.acoustic_events
+        ? c.acoustic_events.map((a) => ({ ...a }))
         : getAcousticsInRange(winStart, winEnd);
+      const subtitleState = resolveCandidateSubtitles(relatedSpeech, userReview);
 
       candidates.push({
         id,
@@ -98,6 +133,8 @@ export function synthesizeCandidates(
         speech_summary: c.speech_summary || '',
         speech_segments: relatedSpeech,
         acoustic_events: relatedAcoustics,
+        subtitle_cards: subtitleState.subtitle_cards,
+        has_custom_subtitles: subtitleState.has_custom_subtitles,
         provenance: c.provenance || { source: 'UNIFIED_CANDIDATE_SCORER_4A' },
       });
     }
@@ -119,6 +156,7 @@ export function synthesizeCandidates(
 
       const relatedSpeech = getSpeechInRange(m.start_sec, m.end_sec);
       const relatedAcoustics = getAcousticsInRange(m.start_sec, m.end_sec);
+      const subtitleState = resolveCandidateSubtitles(relatedSpeech, userReview);
 
       candidates.push({
         id,
@@ -146,6 +184,8 @@ export function synthesizeCandidates(
         speech_summary: m.speech_summary || '',
         speech_segments: relatedSpeech,
         acoustic_events: relatedAcoustics,
+        subtitle_cards: subtitleState.subtitle_cards,
+        has_custom_subtitles: subtitleState.has_custom_subtitles,
         reasoning_tags: m.reasoning ? [m.reasoning] : [],
         provenance: m.provenance || { source: 'MULTIMODAL_INTELLIGENCE' },
       });
@@ -168,6 +208,7 @@ export function synthesizeCandidates(
 
       const relatedSpeech = getSpeechInRange(iv.start_sec, iv.end_sec);
       const relatedAcoustics = getAcousticsInRange(iv.start_sec, iv.end_sec);
+      const subtitleState = resolveCandidateSubtitles(relatedSpeech, userReview);
 
       candidates.push({
         id,
@@ -194,6 +235,8 @@ export function synthesizeCandidates(
         notes: userReview.notes || '',
         speech_segments: relatedSpeech,
         acoustic_events: relatedAcoustics,
+        subtitle_cards: subtitleState.subtitle_cards,
+        has_custom_subtitles: subtitleState.has_custom_subtitles,
         provenance: iv.provenance || { source: 'COARSE_TRIAGE' },
       });
     }
@@ -208,6 +251,4 @@ export function synthesizeCandidates(
   });
 }
 
-if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { synthesizeCandidates };
-}
+module.exports = { synthesizeCandidates };

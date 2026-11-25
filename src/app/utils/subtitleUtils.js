@@ -1,0 +1,550 @@
+'use strict';
+
+const MIN_CARD_DURATION_SEC = 0.1;
+const MIN_INTERSECTION_SEC = 0.05;
+const EPSILON = 1e-6;
+const WORD_EPSILON = 1e-3;
+const TARGET_WORDS_PER_CARD = 4;
+const MIN_WORDS_PER_CARD = 3;
+const MAX_WORDS_PER_CARD = 6;
+const VALID_SOURCES = new Set(['ai', 'manual']);
+
+function roundSec(value) {
+  return Math.round(value * 1000) / 1000;
+}
+
+function splitTokensIntoGroups(tokens) {
+  if (!Array.isArray(tokens) || tokens.length === 0) return [];
+  if (tokens.length <= MAX_WORDS_PER_CARD) return [tokens.slice()];
+
+  const groups = [];
+  for (let i = 0; i < tokens.length; i += TARGET_WORDS_PER_CARD) {
+    groups.push(tokens.slice(i, i + TARGET_WORDS_PER_CARD));
+  }
+
+  // Rebalance tiny trailing tails (< 3 words) into the prior card to keep 3-6 words per card.
+  if (groups.length >= 2) {
+    const last = groups[groups.length - 1];
+    const prev = groups[groups.length - 2];
+    if (last.length < MIN_WORDS_PER_CARD && prev.length + last.length <= MAX_WORDS_PER_CARD) {
+      groups[groups.length - 2] = prev.concat(last);
+      groups.pop();
+    }
+  }
+  return groups;
+}
+
+function cloneWord(w) {
+  const copy = {
+    word: String(w.word),
+    start_sec: Number(w.start_sec),
+    end_sec: Number(w.end_sec),
+  };
+  if (w.token_probability !== undefined) copy.token_probability = w.token_probability;
+  if (w.alignment_status !== undefined) copy.alignment_status = w.alignment_status;
+  return copy;
+}
+
+function cloneSubtitleCards(cards) {
+  if (!Array.isArray(cards)) return [];
+  return cards.map((card) => {
+    const copy = {
+      id: card.id,
+      start_sec: card.start_sec,
+      end_sec: card.end_sec,
+      text: card.text,
+      source: card.source || 'ai',
+    };
+    if (Array.isArray(card.words)) {
+      copy.words = card.words.map(cloneWord);
+    }
+    return copy;
+  });
+}
+
+function extractSpeechSegments(detailedEvidence) {
+  if (!detailedEvidence || typeof detailedEvidence !== 'object') return [];
+
+  const collected = [];
+  if (Array.isArray(detailedEvidence.speech_segments)) {
+    collected.push(...detailedEvidence.speech_segments);
+  }
+  if (Array.isArray(detailedEvidence.intervals)) {
+    for (const iv of detailedEvidence.intervals) {
+      if (iv && Array.isArray(iv.speech_segments)) {
+        collected.push(...iv.speech_segments);
+      }
+    }
+  }
+
+  if (collected.length <= 1) return collected;
+
+  const seen = new Set();
+  const deduped = [];
+  for (const seg of collected) {
+    if (!seg || typeof seg !== 'object') continue;
+    const key = `${seg.start_sec}|${seg.end_sec}|${String(seg.text || '').trim()}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    deduped.push(seg);
+  }
+  return deduped.sort((a, b) => Number(a.start_sec || 0) - Number(b.start_sec || 0));
+}
+
+function extractAcousticEvents(detailedEvidence) {
+  if (!detailedEvidence || typeof detailedEvidence !== 'object') return [];
+
+  const collected = [];
+  if (Array.isArray(detailedEvidence.acoustic_events)) {
+    collected.push(...detailedEvidence.acoustic_events);
+  }
+  if (Array.isArray(detailedEvidence.intervals)) {
+    for (const iv of detailedEvidence.intervals) {
+      if (iv && Array.isArray(iv.acoustic_events)) {
+        collected.push(...iv.acoustic_events);
+      }
+    }
+  }
+  return collected;
+}
+
+function buildSubtitleCardsFromSpeech(speechSegments) {
+  if (!Array.isArray(speechSegments) || speechSegments.length === 0) return [];
+
+  const sortedSegments = speechSegments
+    .filter((seg) => seg && typeof seg === 'object' && typeof seg.text === 'string' && seg.text.trim().length > 0)
+    .map((seg) => ({
+      ...seg,
+      start_sec: Number(seg.start_sec),
+      end_sec: Number(seg.end_sec),
+    }))
+    .filter((seg) => Number.isFinite(seg.start_sec) && Number.isFinite(seg.end_sec) && seg.start_sec >= 0 && seg.end_sec > seg.start_sec)
+    .sort((a, b) => a.start_sec - b.start_sec);
+
+  const cards = [];
+  let nextCardNum = 1;
+  let prevEndSec = 0;
+
+  for (const seg of sortedSegments) {
+    const validWords = Array.isArray(seg.words)
+      ? seg.words
+          .filter(
+            (w) =>
+              w &&
+              typeof w === 'object' &&
+              typeof w.word === 'string' &&
+              w.word.trim().length > 0 &&
+              Number.isFinite(Number(w.start_sec)) &&
+              Number.isFinite(Number(w.end_sec)) &&
+              Number(w.start_sec) >= 0 &&
+              Number(w.end_sec) >= Number(w.start_sec)
+          )
+          .map((w) => ({
+            ...w,
+            word: w.word.trim(),
+            start_sec: Number(w.start_sec),
+            end_sec: Number(w.end_sec),
+          }))
+      : [];
+
+    if (validWords.length > 0) {
+      const wordGroups = splitTokensIntoGroups(validWords);
+      for (const group of wordGroups) {
+        const rawStart = group[0].start_sec;
+        const rawEnd = group[group.length - 1].end_sec;
+        const cStart = roundSec(Math.max(0, prevEndSec, rawStart));
+        const cEnd = roundSec(Math.max(cStart + MIN_CARD_DURATION_SEC, rawEnd));
+
+        let wordFloor = cStart;
+        const clampedWords = group.map((w) => {
+          const wStart = roundSec(Math.max(wordFloor, Math.min(cEnd, w.start_sec)));
+          const wEnd = roundSec(Math.max(wStart, Math.min(cEnd, w.end_sec)));
+          wordFloor = wStart;
+          const out = { word: w.word, start_sec: wStart, end_sec: wEnd };
+          if (w.token_probability !== undefined) out.token_probability = w.token_probability;
+          if (w.alignment_status !== undefined) out.alignment_status = w.alignment_status;
+          return out;
+        });
+
+        cards.push({
+          id: `sub-${nextCardNum++}`,
+          start_sec: cStart,
+          end_sec: cEnd,
+          text: group.map((w) => w.word).join(' '),
+          words: clampedWords,
+          source: 'ai',
+        });
+        prevEndSec = cEnd;
+      }
+    } else {
+      const tokens = seg.text.trim().split(/\s+/).filter(Boolean);
+      const tokenGroups = splitTokensIntoGroups(tokens);
+      const totalTokens = tokens.length;
+      const segStart = Math.max(prevEndSec, seg.start_sec);
+      const segDur = Math.max(tokenGroups.length * MIN_CARD_DURATION_SEC, seg.end_sec - segStart);
+      let cursor = segStart;
+
+      tokenGroups.forEach((group, idx) => {
+        const proportion = totalTokens > 0 ? group.length / totalTokens : 1 / tokenGroups.length;
+        const cStart = roundSec(cursor);
+        const rawEnd = idx === tokenGroups.length - 1 ? segStart + segDur : cursor + segDur * proportion;
+        const cEnd = roundSec(Math.max(cStart + MIN_CARD_DURATION_SEC, rawEnd));
+
+        cards.push({
+          id: `sub-${nextCardNum++}`,
+          start_sec: cStart,
+          end_sec: cEnd,
+          text: group.join(' '),
+          source: 'ai',
+        });
+        cursor = cEnd;
+        prevEndSec = cEnd;
+      });
+    }
+  }
+
+  return cards;
+}
+
+function validateWordTimings(words, cardStart, cardEnd, cardLabel) {
+  if (!Array.isArray(words)) {
+    throw new Error(`Invalid words for ${cardLabel}: must be an array`);
+  }
+  let prevStart = -Infinity;
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i];
+    if (!w || typeof w !== 'object') {
+      throw new Error(`Invalid word entry at index ${i} in ${cardLabel}`);
+    }
+    if (typeof w.word !== 'string' || w.word.trim().length === 0) {
+      throw new Error(`Word entry at index ${i} in ${cardLabel} must have non-empty text`);
+    }
+    if (typeof w.start_sec !== 'number' || !Number.isFinite(w.start_sec) || w.start_sec < 0) {
+      throw new Error(`Invalid word start_sec at index ${i} in ${cardLabel}`);
+    }
+    if (typeof w.end_sec !== 'number' || !Number.isFinite(w.end_sec) || w.end_sec < w.start_sec) {
+      throw new Error(`Invalid word end_sec at index ${i} in ${cardLabel}: must be >= start_sec`);
+    }
+    if (w.start_sec < cardStart - WORD_EPSILON || w.end_sec > cardEnd + WORD_EPSILON) {
+      throw new Error(`Word timing at index ${i} in ${cardLabel} falls outside card bounds`);
+    }
+    if (w.start_sec < prevStart - WORD_EPSILON) {
+      throw new Error(`Word timings in ${cardLabel} must be in chronological order`);
+    }
+    prevStart = w.start_sec;
+  }
+}
+
+function validateSubtitleCard(card, index = 0) {
+  const label = card && card.id ? `subtitle card "${card.id}"` : `subtitle card at index ${index}`;
+  if (!card || typeof card !== 'object') {
+    throw new Error(`${label} must be an object`);
+  }
+  if (typeof card.id !== 'string' || card.id.trim().length === 0) {
+    throw new Error(`Subtitle card at index ${index} requires a non-empty string id`);
+  }
+  if (!VALID_SOURCES.has(card.source)) {
+    throw new Error(`Invalid source "${card.source}" for ${label}: must be "ai" or "manual"`);
+  }
+  if (typeof card.text !== 'string' || card.text.trim().length === 0) {
+    throw new Error(`Subtitle text cannot be empty for ${label}`);
+  }
+  if (typeof card.start_sec !== 'number' || !Number.isFinite(card.start_sec) || card.start_sec < 0) {
+    throw new Error(`Invalid start_sec for ${label}: must be a finite number >= 0`);
+  }
+  if (typeof card.end_sec !== 'number' || !Number.isFinite(card.end_sec) || card.end_sec <= card.start_sec) {
+    throw new Error(`Invalid end_sec for ${label}: must be greater than start_sec`);
+  }
+  if (card.end_sec - card.start_sec < MIN_CARD_DURATION_SEC - EPSILON) {
+    throw new Error(`Duration too short for ${label}: minimum is ${MIN_CARD_DURATION_SEC}s`);
+  }
+  if (card.words !== undefined && card.words !== null) {
+    validateWordTimings(card.words, card.start_sec, card.end_sec, label);
+  }
+  return true;
+}
+
+function validateSubtitleCards(cards) {
+  if (!Array.isArray(cards)) {
+    throw new Error('subtitle_cards must be an array');
+  }
+  const seenIds = new Set();
+  for (let i = 0; i < cards.length; i++) {
+    const card = cards[i];
+    validateSubtitleCard(card, i);
+    if (seenIds.has(card.id)) {
+      throw new Error(`Duplicate subtitle card id "${card.id}"`);
+    }
+    seenIds.add(card.id);
+    if (i > 0) {
+      const prev = cards[i - 1];
+      if (card.start_sec < prev.end_sec - EPSILON) {
+        throw new Error(`Overlapping or out-of-order subtitle card "${card.id}" (${card.start_sec}s < ${prev.end_sec}s)`);
+      }
+    }
+  }
+  return true;
+}
+
+function nextUniqueCardId(cards, prefix = 'sub-manual-') {
+  const existing = new Set((cards || []).map((c) => c.id));
+  let idx = 1;
+  while (existing.has(`${prefix}${idx}`)) {
+    idx++;
+  }
+  return `${prefix}${idx}`;
+}
+
+function createManualSubtitleCard({ id, start_sec, end_sec, text }, existingCards = []) {
+  const card = {
+    id: id && String(id).trim() ? String(id).trim() : nextUniqueCardId(existingCards),
+    start_sec: roundSec(Number(start_sec)),
+    end_sec: roundSec(Number(end_sec)),
+    text: typeof text === 'string' ? text.trim() : '',
+    source: 'manual',
+  };
+  validateSubtitleCard(card);
+  return card;
+}
+
+function insertSubtitleCardSorted(cards, newCard) {
+  const next = cloneSubtitleCards(cards);
+  next.push(newCard);
+  next.sort((a, b) => a.start_sec - b.start_sec);
+  validateSubtitleCards(next);
+  return next;
+}
+
+function updateSubtitleCard(cards, cardId, patch) {
+  const next = cloneSubtitleCards(cards);
+  const idx = next.findIndex((c) => c.id === cardId);
+  if (idx === -1) {
+    throw new Error(`Subtitle card "${cardId}" not found`);
+  }
+
+  const current = next[idx];
+  const updated = {
+    ...current,
+    ...(patch.text !== undefined ? { text: String(patch.text) } : {}),
+    ...(patch.start_sec !== undefined ? { start_sec: roundSec(Number(patch.start_sec)) } : {}),
+    ...(patch.end_sec !== undefined ? { end_sec: roundSec(Number(patch.end_sec)) } : {}),
+    ...(patch.source !== undefined ? { source: patch.source } : {}),
+  };
+
+  // Drop stale word timings when text is rewritten or card boundaries shrink past words.
+  if (patch.text !== undefined && patch.text.trim() !== current.text.trim()) {
+    delete updated.words;
+  } else if (Array.isArray(updated.words)) {
+    const outOfBounds = updated.words.some(
+      (w) => w.start_sec < updated.start_sec - WORD_EPSILON || w.end_sec > updated.end_sec + WORD_EPSILON
+    );
+    if (outOfBounds) delete updated.words;
+  }
+
+  next[idx] = updated;
+  validateSubtitleCards(next);
+  return next;
+}
+
+function splitSubtitleCard(cards, cardId, splitSec = null) {
+  const next = cloneSubtitleCards(cards);
+  const idx = next.findIndex((c) => c.id === cardId);
+  if (idx === -1) {
+    throw new Error(`Subtitle card "${cardId}" not found`);
+  }
+
+  const card = next[idx];
+  const cutSec = roundSec(splitSec == null ? (card.start_sec + card.end_sec) / 2 : Number(splitSec));
+  if (!Number.isFinite(cutSec) || cutSec - card.start_sec < MIN_CARD_DURATION_SEC - EPSILON || card.end_sec - cutSec < MIN_CARD_DURATION_SEC - EPSILON) {
+    throw new Error(`Cannot split "${cardId}" at ${cutSec}s: each half must be at least ${MIN_CARD_DURATION_SEC}s`);
+  }
+
+  const words = card.text.trim().split(/\s+/).filter(Boolean);
+  if (words.length < 2) {
+    throw new Error(`Cannot split "${cardId}": requires at least 2 words`);
+  }
+
+  let splitWordIdx = Math.max(1, Math.min(words.length - 1, Math.round(((cutSec - card.start_sec) / (card.end_sec - card.start_sec)) * words.length)));
+  if (Array.isArray(card.words) && card.words.length === words.length) {
+    const timedIdx = card.words.findIndex((w) => w.start_sec >= cutSec);
+    if (timedIdx > 0 && timedIdx < words.length) {
+      splitWordIdx = timedIdx;
+    }
+  }
+
+  const secondId = nextUniqueCardId(next, `${card.id}-part-`);
+  const firstCard = {
+    id: card.id,
+    start_sec: card.start_sec,
+    end_sec: cutSec,
+    text: words.slice(0, splitWordIdx).join(' '),
+    source: card.source,
+  };
+  const secondCard = {
+    id: secondId,
+    start_sec: cutSec,
+    end_sec: card.end_sec,
+    text: words.slice(splitWordIdx).join(' '),
+    source: card.source,
+  };
+
+  if (Array.isArray(card.words) && card.words.length === words.length) {
+    const wFirst = card.words.slice(0, splitWordIdx).map((w) => ({
+      ...cloneWord(w),
+      start_sec: roundSec(Math.max(firstCard.start_sec, Math.min(cutSec, w.start_sec))),
+      end_sec: roundSec(Math.max(firstCard.start_sec, Math.min(cutSec, w.end_sec))),
+    }));
+    const wSecond = card.words.slice(splitWordIdx).map((w) => ({
+      ...cloneWord(w),
+      start_sec: roundSec(Math.max(cutSec, Math.min(secondCard.end_sec, w.start_sec))),
+      end_sec: roundSec(Math.max(cutSec, Math.min(secondCard.end_sec, w.end_sec))),
+    }));
+    firstCard.words = wFirst;
+    secondCard.words = wSecond;
+  }
+
+  next.splice(idx, 1, firstCard, secondCard);
+  validateSubtitleCards(next);
+  return next;
+}
+
+function mergeSubtitleCards(cards, firstCardId) {
+  const next = cloneSubtitleCards(cards);
+  const idx = next.findIndex((c) => c.id === firstCardId);
+  if (idx === -1 || idx >= next.length - 1) {
+    throw new Error(`Cannot merge "${firstCardId}": missing following card`);
+  }
+
+  const first = next[idx];
+  const second = next[idx + 1];
+  const merged = {
+    id: first.id,
+    start_sec: first.start_sec,
+    end_sec: second.end_sec,
+    text: `${first.text.trim()} ${second.text.trim()}`.trim(),
+    source: first.source === 'manual' || second.source === 'manual' ? 'manual' : 'ai',
+  };
+  if (Array.isArray(first.words) && Array.isArray(second.words)) {
+    merged.words = first.words.map(cloneWord).concat(second.words.map(cloneWord));
+  }
+
+  next.splice(idx, 2, merged);
+  validateSubtitleCards(next);
+  return next;
+}
+
+function deleteSubtitleCard(cards, cardId) {
+  const next = cloneSubtitleCards(cards);
+  const idx = next.findIndex((c) => c.id === cardId);
+  if (idx === -1) {
+    throw new Error(`Subtitle card "${cardId}" not found`);
+  }
+  next.splice(idx, 1);
+  return next;
+}
+
+function projectSubtitleCardsForHandoff(cards, trimStartSec, trimEndSec, fps = 60) {
+  if (!Array.isArray(cards) || cards.length === 0) return [];
+  const trimStart = Number(trimStartSec);
+  const trimEnd = Number(trimEndSec);
+  if (!Number.isFinite(trimStart) || !Number.isFinite(trimEnd) || trimEnd <= trimStart) {
+    throw new Error('Invalid trim bounds for subtitle handoff projection');
+  }
+
+  const maxClipFrames = Math.max(1, Math.round((trimEnd - trimStart) * fps));
+  const projected = [];
+  let minStartFrame = 0;
+
+  for (const card of cards) {
+    if (!card || typeof card !== 'object') continue;
+    const text = typeof card.text === 'string' ? card.text.trim().toUpperCase() : '';
+    if (!text) continue;
+
+    const cStart = Number(card.start_sec);
+    const cEnd = Number(card.end_sec);
+    if (!Number.isFinite(cStart) || !Number.isFinite(cEnd) || cEnd <= cStart) continue;
+
+    const clampedStart = Math.max(trimStart, cStart);
+    const clampedEnd = Math.min(trimEnd, cEnd);
+    if (clampedEnd - clampedStart < MIN_INTERSECTION_SEC - EPSILON) {
+      continue;
+    }
+
+    const relStartSec = roundSec(clampedStart - trimStart);
+    const relEndSec = roundSec(clampedEnd - trimStart);
+    const startFrame = Math.max(minStartFrame, Math.round(relStartSec * fps));
+    const endFrame = Math.min(maxClipFrames, Math.max(startFrame + 1, Math.round(relEndSec * fps)));
+    if (startFrame >= maxClipFrames || endFrame <= startFrame) {
+      continue;
+    }
+
+    const outCard = {
+      id: card.id,
+      start_sec: relStartSec,
+      end_sec: relEndSec,
+      vod_start_sec: roundSec(clampedStart),
+      vod_end_sec: roundSec(clampedEnd),
+      startFrame,
+      endFrame,
+      text,
+      source: card.source || 'ai',
+    };
+
+    if (Array.isArray(card.words)) {
+      const projectedWords = [];
+      for (const w of card.words) {
+        if (!w || typeof w.word !== 'string' || !w.word.trim()) continue;
+        const rawWStart = Number(w.start_sec);
+        const rawWEnd = Number(w.end_sec);
+        if (!Number.isFinite(rawWStart) || !Number.isFinite(rawWEnd) || rawWEnd < rawWStart) continue;
+        // Skip words that lie completely outside the clamped trim intersection.
+        if (rawWEnd < clampedStart - EPSILON || rawWStart > clampedEnd + EPSILON) continue;
+        if (rawWEnd > rawWStart && (rawWEnd <= clampedStart + EPSILON || rawWStart >= clampedEnd - EPSILON)) continue;
+
+        const wStart = Math.max(clampedStart, rawWStart);
+        const wEnd = Math.min(clampedEnd, rawWEnd);
+        if (wEnd < wStart) continue;
+
+        const wfStart = Math.max(startFrame, Math.round((wStart - trimStart) * fps));
+        const wfEnd = Math.min(endFrame, Math.max(wfStart, Math.round((wEnd - trimStart) * fps)));
+        projectedWords.push({
+          word: w.word.trim().toUpperCase(),
+          start_sec: roundSec(wStart - trimStart),
+          end_sec: roundSec(wEnd - trimStart),
+          vod_start_sec: roundSec(wStart),
+          vod_end_sec: roundSec(wEnd),
+          startFrame: wfStart,
+          endFrame: wfEnd,
+        });
+      }
+      if (projectedWords.length > 0) {
+        outCard.words = projectedWords;
+      }
+    }
+
+    projected.push(outCard);
+    minStartFrame = endFrame;
+  }
+
+  return projected;
+}
+
+module.exports = {
+  MIN_CARD_DURATION_SEC,
+  MIN_INTERSECTION_SEC,
+  MIN_WORDS_PER_CARD,
+  MAX_WORDS_PER_CARD,
+  cloneSubtitleCards,
+  extractSpeechSegments,
+  extractAcousticEvents,
+  buildSubtitleCardsFromSpeech,
+  validateSubtitleCard,
+  validateSubtitleCards,
+  createManualSubtitleCard,
+  insertSubtitleCardSorted,
+  updateSubtitleCard,
+  splitSubtitleCard,
+  mergeSubtitleCards,
+  deleteSubtitleCard,
+  projectSubtitleCardsForHandoff,
+};
