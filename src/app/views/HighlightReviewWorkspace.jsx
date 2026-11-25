@@ -12,6 +12,7 @@ import {
   Sparkles,
   XCircle,
   Clock,
+  Pause,
 } from 'lucide-react';
 import MasterPlayer from '../components/review/MasterPlayer';
 import TrimTimeline from '../components/review/TrimTimeline';
@@ -19,6 +20,38 @@ import CandidateQueue from '../components/review/CandidateQueue';
 import EvidenceInspector from '../components/review/EvidenceInspector';
 import ExportHandoffModal from '../components/review/ExportHandoffModal';
 import { synthesizeCandidates } from '../utils/candidateSynthesizer';
+
+export function formatAnalysisStage(stage) {
+  if (!stage) return 'Preparing';
+  switch (stage.toUpperCase()) {
+    case 'PREPARING':
+      return 'Stage 0: Preparing Media';
+    case 'COARSE_MULTI_MODAL_ANALYSIS':
+      return 'Stage 1: Coarse Multi-Modal Analysis';
+    case 'MULTI_MODAL_TRIAGE':
+      return 'Stage 2: Multi-Modal Triage';
+    case 'DETAILED_ANALYSIS':
+      return 'Stage 3: Detailed Speech & Acoustic Analysis';
+    case 'VISUAL_SCENE_PROBING':
+      return 'Stage 4: Visual Scene Probing';
+    case 'HIGHLIGHT_SCORING':
+      return 'Stage 5: Candidate Highlight Scoring';
+    case 'COMPLETED':
+      return 'Analysis Completed';
+    case 'PAUSED':
+      return 'Analysis Paused';
+    case 'PAUSING':
+      return 'Pausing Analysis...';
+    case 'CANCELING':
+      return 'Canceling Analysis...';
+    case 'CANCELED':
+      return 'Analysis Canceled';
+    case 'FAILED':
+      return 'Analysis Failed';
+    default:
+      return stage.replace(/_/g, ' ');
+  }
+}
 
 export default function HighlightReviewWorkspace() {
   const [searchParams] = useSearchParams();
@@ -65,14 +98,14 @@ export default function HighlightReviewWorkspace() {
   }, [vods, selectedVodId]);
 
   // Load intelligence evidence and review state for the selected VOD
-  const loadWorkspaceData = useCallback(async () => {
+  const loadWorkspaceData = useCallback(async (overrideJobId) => {
     if (!selectedVod || !window.electronAPI) return;
     setIsLoading(true);
     setError(null);
 
     try {
-      // Determine active jobId: either query param or fallback derived from vodId
-      const targetJobId = activeJobId || `job_${selectedVod.id}_acceptance`;
+      // Determine active jobId: either explicit override, activeJobId, or fallback derived from vodId
+      const targetJobId = (typeof overrideJobId === 'string' ? overrideJobId : null) || activeJobId || `job_${selectedVod.id}_acceptance`;
 
       const [ledger, detailed, visual, revState, highlights] = await Promise.all([
         window.electronAPI.getTriageLedger(targetJobId).catch(() => null),
@@ -106,7 +139,29 @@ export default function HighlightReviewWorkspace() {
     loadWorkspaceData();
   }, [loadWorkspaceData]);
 
-  // Analysis Worker Controls (Slice 3B.4)
+  // Query active worker when selected VOD changes to restore active worker state or clear it
+  useEffect(() => {
+    if (!selectedVod || !window.electronAPI || !window.electronAPI.getActiveAnalysis) return;
+    let isCurrent = true;
+    window.electronAPI.getActiveAnalysis({ vodId: selectedVod.id })
+      .then((active) => {
+        if (!isCurrent) return;
+        if (active && active.active) {
+          setIsAnalyzing(true);
+          setAnalysisStatus('RUNNING');
+          setActiveJobId(active.jobId);
+        } else {
+          setIsAnalyzing(false);
+          setAnalysisStatus('IDLE');
+        }
+      })
+      .catch(() => {});
+    return () => {
+      isCurrent = false;
+    };
+  }, [selectedVod]);
+
+  // Analysis Worker Controls (Slice 3B.4 & Phase 4B)
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [analysisPercent, setAnalysisPercent] = useState(0);
   const [analysisStage, setAnalysisStage] = useState('');
@@ -126,6 +181,12 @@ export default function HighlightReviewWorkspace() {
     if (!window.electronAPI) return;
     const cleanup = window.electronAPI.onAnalysisEvent((msg) => {
       if (!msg) return;
+      const eventJobId = msg.data?.job_id;
+      // Stale event isolation: ignore events from jobs other than activeJobId if activeJobId is known
+      if (eventJobId && activeJobId && eventJobId !== activeJobId) {
+        return;
+      }
+
       if (msg.event === 'progress') {
         setIsAnalyzing(true);
         setAnalysisStatus('RUNNING');
@@ -133,24 +194,37 @@ export default function HighlightReviewWorkspace() {
         if (data.percent != null) setAnalysisPercent(Math.round(data.percent));
         if (data.stage) setAnalysisStage(data.stage);
         if (data.message) setAnalysisMessage(data.message);
+        if (data.job_id && !activeJobId) setActiveJobId(data.job_id);
       } else if (msg.event === 'complete') {
         setIsAnalyzing(false);
         setAnalysisStatus('COMPLETED');
         setAnalysisPercent(100);
+        setAnalysisStage('COMPLETED');
         setAnalysisMessage('Analysis complete');
-        loadWorkspaceData();
-      } else if (msg.event === 'error') {
+        const completedJobId = msg.data?.job_id || activeJobId;
+        if (completedJobId) {
+          setActiveJobId(completedJobId);
+        }
+        loadWorkspaceData(completedJobId);
+      } else if (msg.event === 'paused') {
         setIsAnalyzing(false);
-        setAnalysisStatus('FAILED');
-        setError(msg.data?.message || 'Worker error');
+        setAnalysisStatus('PAUSED');
+        setAnalysisStage('PAUSED');
+        setAnalysisMessage(msg.data?.message || 'Analysis paused by user');
       } else if (msg.event === 'canceled') {
         setIsAnalyzing(false);
         setAnalysisStatus('CANCELED');
-        setAnalysisMessage('Worker execution canceled');
+        setAnalysisStage('CANCELED');
+        setAnalysisMessage(msg.data?.message || 'Worker execution canceled');
+      } else if (msg.event === 'error') {
+        setIsAnalyzing(false);
+        setAnalysisStatus('FAILED');
+        setAnalysisStage('FAILED');
+        setError(msg.data?.message || 'Worker error');
       }
     });
     return cleanup;
-  }, [loadWorkspaceData]);
+  }, [loadWorkspaceData, activeJobId]);
 
   // Subscribe to render progress events from main process
   useEffect(() => {
@@ -357,17 +431,66 @@ export default function HighlightReviewWorkspace() {
     }
   };
 
-  // Cancel currently running analysis job
+  // Pause currently running analysis job
+  const handlePauseAnalysis = async () => {
+    if (!activeJobId || !window.electronAPI || !window.electronAPI.pauseAnalysis) return;
+    const prevStage = analysisStage;
+    const prevStatus = analysisStatus;
+    setAnalysisStage('PAUSING');
+    setAnalysisMessage('Pausing analysis...');
+    try {
+      await window.electronAPI.pauseAnalysis(activeJobId);
+      // Authoritative transition to PAUSED confirmed by onAnalysisEvent
+    } catch (err) {
+      setError(`Failed to pause analysis: ${err.message}`);
+      setAnalysisStage(prevStage);
+      setAnalysisStatus(prevStatus);
+    }
+  };
+
+  // Resume paused analysis job
+  const handleResumeAnalysis = async () => {
+    if (!selectedVod || !activeJobId || !window.electronAPI) return;
+    setIsAnalyzing(true);
+    setAnalysisStatus('RUNNING');
+    setAnalysisMessage('Resuming analysis worker...');
+    setError(null);
+    try {
+      const res = await window.electronAPI.startAnalysis({
+        vodId: selectedVod.id,
+        vodPath: selectedVod.storedPath,
+        durationSec: selectedVod.meta?.duration || 0,
+        hasAudio: true,
+        hasVideo: true,
+        resumeJobId: activeJobId,
+      });
+      setActiveJobId(res.jobId);
+    } catch (err) {
+      setIsAnalyzing(false);
+      setAnalysisStatus('FAILED');
+      setError(`Failed to resume analysis: ${err.message}`);
+    }
+  };
+
+  // Cancel currently running or paused analysis job
   const handleCancelAnalysis = async () => {
     if (!activeJobId || !window.electronAPI) return;
-    setAnalysisMessage('Sending cancellation signal...');
+    const prevStage = analysisStage;
+    const prevStatus = analysisStatus;
+    setAnalysisStage('CANCELING');
+    setAnalysisMessage('Canceling analysis...');
     try {
-      await window.electronAPI.cancelAnalysis(activeJobId);
-      setIsAnalyzing(false);
-      setAnalysisStatus('CANCELED');
-      setAnalysisMessage('Analysis canceled by user');
+      const res = await window.electronAPI.cancelAnalysis(activeJobId);
+      if (res && res.ok === false) {
+        setError(res.error || 'Failed to cancel analysis');
+        setAnalysisStage(prevStage);
+        setAnalysisStatus(prevStatus);
+      }
+      // Authoritative transition to CANCELED confirmed by onAnalysisEvent
     } catch (err) {
       setError(`Failed to cancel analysis: ${err.message}`);
+      setAnalysisStage(prevStage);
+      setAnalysisStatus(prevStatus);
     }
   };
 
@@ -431,15 +554,51 @@ export default function HighlightReviewWorkspace() {
 
         <div style={styles.headerRight}>
           {isAnalyzing ? (
-            <button
-              style={styles.cancelJobBtn}
-              onClick={handleCancelAnalysis}
-              title="Cancel running analysis job"
-              aria-label="Cancel running analysis job"
-            >
-              <XCircle size={14} aria-hidden="true" />
-              <span>Cancel Analysis</span>
-            </button>
+            <div style={{ display: 'flex', gap: '6px' }}>
+              <button
+                style={styles.pauseJobBtn}
+                onClick={handlePauseAnalysis}
+                disabled={analysisStage === 'PAUSING' || analysisStage === 'CANCELING'}
+                title="Pause running analysis job"
+                aria-label="Pause running analysis job"
+              >
+                <Pause size={14} aria-hidden="true" />
+                <span>{analysisStage === 'PAUSING' ? 'Pausing...' : 'Pause'}</span>
+              </button>
+              <button
+                style={styles.cancelJobBtn}
+                onClick={handleCancelAnalysis}
+                disabled={analysisStage === 'CANCELING'}
+                title="Cancel running analysis job"
+                aria-label="Cancel running analysis job"
+              >
+                <XCircle size={14} aria-hidden="true" />
+                <span>{analysisStage === 'CANCELING' ? 'Canceling...' : 'Cancel Analysis'}</span>
+              </button>
+            </div>
+          ) : analysisStatus === 'PAUSED' ? (
+            <div style={{ display: 'flex', gap: '6px' }}>
+              <button
+                style={styles.resumeJobBtn}
+                onClick={handleResumeAnalysis}
+                disabled={analysisStage === 'CANCELING'}
+                title="Resume paused analysis job"
+                aria-label="Resume paused analysis job"
+              >
+                <Play size={14} aria-hidden="true" />
+                <span>Resume</span>
+              </button>
+              <button
+                style={styles.cancelJobBtn}
+                onClick={handleCancelAnalysis}
+                disabled={analysisStage === 'CANCELING'}
+                title="Cancel paused analysis job"
+                aria-label="Cancel paused analysis job"
+              >
+                <XCircle size={14} aria-hidden="true" />
+                <span>{analysisStage === 'CANCELING' ? 'Canceling...' : 'Cancel'}</span>
+              </button>
+            </div>
           ) : (
             <button
               style={styles.runAnalysisBtn}
@@ -455,7 +614,7 @@ export default function HighlightReviewWorkspace() {
 
           <button
             style={styles.refreshBtn}
-            onClick={loadWorkspaceData}
+            onClick={() => loadWorkspaceData()}
             title="Reload analysis evidence"
             aria-label="Reload analysis evidence"
           >
@@ -494,26 +653,56 @@ export default function HighlightReviewWorkspace() {
       </header>
 
       {/* Analysis Progress Banner */}
-      {(isAnalyzing || analysisStatus === 'RUNNING') && (
-        <div style={styles.analysisBanner} role="status" aria-live="polite">
+      {(isAnalyzing || analysisStatus === 'RUNNING' || analysisStatus === 'PAUSED' || analysisStage === 'PAUSING' || analysisStage === 'CANCELING') && (
+        <div style={analysisStatus === 'PAUSED' ? styles.analysisPausedBanner : styles.analysisBanner} role="status" aria-live="polite">
           <div style={styles.bannerInfo}>
             <div style={styles.bannerTitleRow}>
-              <span style={styles.stageBadge}>{analysisStage || 'ANALYZING'}</span>
+              <span style={analysisStatus === 'PAUSED' ? styles.stageBadgePaused : styles.stageBadge}>{formatAnalysisStage(analysisStage)}</span>
               <span style={styles.bannerPercent}>{analysisPercent}%</span>
               <span style={styles.bannerMsg}>{analysisMessage}</span>
             </div>
             <div style={styles.progressBarBg}>
-              <div style={{ ...styles.progressBarFill, width: `${analysisPercent}%` }} />
+              <div style={{
+                ...styles.progressBarFill,
+                width: `${analysisPercent}%`,
+                background: analysisStatus === 'PAUSED' ? '#eab308' : '#38bdf8',
+              }} />
             </div>
           </div>
-          <button
-            style={styles.bannerCancelBtn}
-            onClick={handleCancelAnalysis}
-            aria-label="Cancel active analysis"
-          >
-            <XCircle size={13} aria-hidden="true" />
-            Cancel
-          </button>
+          <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
+            {isAnalyzing && analysisStage !== 'PAUSING' && analysisStage !== 'CANCELING' && (
+              <button
+                style={styles.bannerPauseBtn}
+                onClick={handlePauseAnalysis}
+                aria-label="Pause active analysis"
+                title="Pause active analysis"
+              >
+                <Pause size={13} aria-hidden="true" />
+                Pause
+              </button>
+            )}
+            {analysisStatus === 'PAUSED' && analysisStage !== 'CANCELING' && (
+              <button
+                style={styles.bannerResumeBtn}
+                onClick={handleResumeAnalysis}
+                aria-label="Resume paused analysis"
+                title="Resume paused analysis"
+              >
+                <Play size={13} aria-hidden="true" />
+                Resume
+              </button>
+            )}
+            <button
+              style={styles.bannerCancelBtn}
+              onClick={handleCancelAnalysis}
+              disabled={analysisStage === 'CANCELING'}
+              aria-label="Cancel active analysis"
+              title="Cancel active analysis"
+            >
+              <XCircle size={13} aria-hidden="true" />
+              {analysisStage === 'CANCELING' ? 'Canceling...' : 'Cancel'}
+            </button>
+          </div>
         </div>
       )}
 
@@ -693,6 +882,32 @@ const styles = {
     fontWeight: 600,
     cursor: 'pointer',
   },
+  pauseJobBtn: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: 6,
+    background: '#78350f',
+    border: '1px solid #f59e0b',
+    color: '#fef3c7',
+    padding: '6px 12px',
+    borderRadius: 4,
+    fontSize: 12,
+    fontWeight: 600,
+    cursor: 'pointer',
+  },
+  resumeJobBtn: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: 6,
+    background: '#064e3b',
+    border: '1px solid #10b981',
+    color: '#ecfdf5',
+    padding: '6px 12px',
+    borderRadius: 4,
+    fontSize: 12,
+    fontWeight: 600,
+    cursor: 'pointer',
+  },
   refreshBtn: {
     display: 'flex',
     alignItems: 'center',
@@ -787,6 +1002,15 @@ const styles = {
     borderBottom: '1px solid #0284c7',
     padding: '8px 18px',
   },
+  analysisPausedBanner: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 16,
+    background: '#422006',
+    borderBottom: '1px solid #eab308',
+    padding: '8px 18px',
+  },
   bannerInfo: {
     flex: 1,
     display: 'flex',
@@ -804,6 +1028,15 @@ const styles = {
     fontFamily: 'monospace',
     color: '#38bdf8',
     background: '#0c4a6e',
+    padding: '1px 6px',
+    borderRadius: 3,
+  },
+  stageBadgePaused: {
+    fontSize: 10,
+    fontWeight: 700,
+    fontFamily: 'monospace',
+    color: '#facc15',
+    background: '#713f12',
     padding: '1px 6px',
     borderRadius: 3,
   },
@@ -827,6 +1060,30 @@ const styles = {
     height: '100%',
     background: '#38bdf8',
     transition: 'width 0.2s',
+  },
+  bannerPauseBtn: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: 4,
+    background: '#78350f',
+    border: '1px solid #f59e0b',
+    color: '#fde68a',
+    padding: '4px 8px',
+    borderRadius: 4,
+    fontSize: 11,
+    cursor: 'pointer',
+  },
+  bannerResumeBtn: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: 4,
+    background: '#064e3b',
+    border: '1px solid #10b981',
+    color: '#a7f3d0',
+    padding: '4px 8px',
+    borderRadius: 4,
+    fontSize: 11,
+    cursor: 'pointer',
   },
   bannerCancelBtn: {
     display: 'flex',

@@ -66,7 +66,12 @@ from scripts.intelligence.analysis_job import (
     STATE_TRIAGE,
     STATE_DETAILED_ANALYSIS,
     STATE_VISUAL_PROBING,
+    STATE_HIGHLIGHT_SCORING,
     STATE_COMPLETED,
+    STATE_PAUSED,
+    STATE_FAILED,
+    STATE_CANCELED,
+    TERMINAL_STATES,
 )
 
 
@@ -97,24 +102,44 @@ def emit_progress(job_id: str, stage: str, percent: float, message: str = "",
 
 
 # ---------------------------------------------------------------------------
-# Stdin cancel listener
+# Stdin command listener
 # ---------------------------------------------------------------------------
 
-def _listen_for_cancel(cancel_event: threading.Event) -> None:
-    """Block on stdin waiting for {"command": "cancel"} or stdin EOF on parent exit."""
+def _listen_for_commands(cancel_event: threading.Event, pause_event: threading.Event, stream=None) -> None:
+    """Block on stream (default sys.stdin) waiting for JSON commands or EOF on parent exit."""
+    if stream is None:
+        stream = sys.stdin
     try:
-        for line in sys.stdin:
+        for line in stream:
             try:
                 msg = json.loads(line.strip())
-                if msg.get("command") == "cancel":
+                cmd = msg.get("command")
+                if cmd == "cancel":
                     cancel_event.set()
                     return
+                elif cmd == "pause":
+                    pause_event.set()
+                elif cmd == "resume":
+                    pause_event.clear()
             except json.JSONDecodeError:
                 pass
     except Exception:
         pass
     # Stdin closed (e.g. parent Electron process exited) -> cancel cleanly
     cancel_event.set()
+
+
+def handle_flow_control(cancel_event: threading.Event, pause_event: threading.Event, job: AnalysisJob) -> bool:
+    """Check cancel/pause events. Marks job and emits event if triggered. Returns False if interrupted."""
+    if cancel_event.is_set():
+        job.mark_canceled()
+        emit("canceled", {"job_id": job.job_id, "vod_id": job.vod_id, "message": "Analysis canceled by user"})
+        return False
+    if pause_event.is_set():
+        job.mark_paused()
+        emit("paused", {"job_id": job.job_id, "vod_id": job.vod_id, "message": "Analysis paused by user"})
+        return False
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -151,14 +176,25 @@ def run(args: dict) -> None:
 
     # Restore checkpoint if resuming
     existing_cp = load_checkpoint(job_dir)
-    if existing_cp is not None and existing_cp.status not in {STATE_COMPLETED, "FAILED", "CANCELED"}:
+    if existing_cp is not None:
+        if existing_cp.status in TERMINAL_STATES:
+            emit("error", {
+                "job_id": job_id,
+                "vod_id": vod_id,
+                "message": f"Cannot resume job in terminal state: {existing_cp.status}",
+            })
+            return
         job.checkpoint = existing_cp
         emit_progress(job_id, existing_cp.status, 0.0, "Resuming from checkpoint")
 
-    # --- Cancel listener thread ---
+    # --- Command listener thread ---
     cancel_event = job.cancel_event
-    t_cancel = threading.Thread(target=_listen_for_cancel, args=(cancel_event,), daemon=True)
-    t_cancel.start()
+    pause_event = threading.Event()
+    t_cmd = threading.Thread(target=_listen_for_commands, args=(cancel_event, pause_event), daemon=True)
+    t_cmd.start()
+
+    def check_flow() -> bool:
+        return handle_flow_control(cancel_event, pause_event, job)
 
     # ---- Stage 1: Prepare and extract audio --------------------------------
     job.transition(STATE_PREPARING, "Validating VOD and extracting audio")
@@ -174,18 +210,19 @@ def run(args: dict) -> None:
                               cancel_event=cancel_event)
             except PrepCanceledError:
                 job.mark_canceled()
+                emit("canceled", {"job_id": job_id, "vod_id": vod_id, "message": "Audio preparation canceled"})
                 return
             except PrepError as exc:
                 if cancel_event and cancel_event.is_set():
                     job.mark_canceled()
+                    emit("canceled", {"job_id": job_id, "vod_id": vod_id, "message": "Audio preparation canceled"})
                     return
                 job.mark_failed(str(exc))
-                emit("error", {"message": str(exc)})
+                emit("error", {"job_id": job_id, "vod_id": vod_id, "message": str(exc)})
                 return
         job.set_wav_path(wav_path)
 
-    if cancel_event.is_set():
-        job.mark_canceled()
+    if not check_flow():
         return
 
     emit_progress(job_id, STATE_PREPARING, 10.0, "Audio ready")
@@ -206,11 +243,10 @@ def run(args: dict) -> None:
         )
     except Exception as exc:
         job.mark_failed(f"Coarse analysis failed: {exc}")
-        emit("error", {"message": str(exc)})
+        emit("error", {"job_id": job_id, "vod_id": vod_id, "message": str(exc)})
         return
 
-    if cancel_event.is_set():
-        job.mark_canceled()
+    if not check_flow():
         return
 
     emit_progress(job_id, STATE_COARSE_ANALYSIS, 85.0, "Coarse analysis complete")
@@ -224,8 +260,7 @@ def run(args: dict) -> None:
     summary = ledger.summary()
     emit_progress(job_id, STATE_TRIAGE, 50.0, json.dumps(summary))
 
-    if cancel_event.is_set():
-        job.mark_canceled()
+    if not check_flow():
         return
 
     # ---- Stage 3: Detailed audio & semantic analysis (Slice 3B.2) ---------
@@ -268,14 +303,14 @@ def run(args: dict) -> None:
             detailed_evidence_path = os.path.join(job_dir, "detailed_evidence.json")
         except AnalysisCanceledError:
             job.mark_canceled()
+            emit("canceled", {"job_id": job_id, "vod_id": vod_id, "message": "Detailed analysis canceled"})
             return
         except Exception as exc:
             job.mark_failed(f"Detailed analysis failed: {exc}")
-            emit("error", {"message": str(exc)})
+            emit("error", {"job_id": job_id, "vod_id": vod_id, "message": str(exc)})
             return
 
-    if cancel_event.is_set():
-        job.mark_canceled()
+    if not check_flow():
         return
 
     # ---- Stage 4: Visual scene probing & multimodal correlation (Slice 3B.3)
@@ -316,18 +351,21 @@ def run(args: dict) -> None:
             visual_evidence_path = os.path.join(job_dir, "visual_evidence.json")
         except VisualProbingCanceledError:
             job.mark_canceled()
+            emit("canceled", {"job_id": job_id, "vod_id": vod_id, "message": "Visual probing canceled"})
             return
         except Exception as exc:
             job.mark_failed(f"Visual scene probing failed: {exc}")
-            emit("error", {"message": str(exc)})
+            emit("error", {"job_id": job_id, "vod_id": vod_id, "message": str(exc)})
             return
 
-    if cancel_event.is_set():
-        job.mark_canceled()
+    if not check_flow():
         return
 
-    # ---- Stage 5: Candidate Highlight Scoring (Slice 4A) ------------------
+    # ---- Stage 5: Candidate Highlight Scoring (Slice 4A & 4B) ------------
     candidate_ledger_path = None
+    job.transition(STATE_HIGHLIGHT_SCORING, "Scoring and ranking highlight candidates")
+    emit_progress(job_id, STATE_HIGHLIGHT_SCORING, 90.0, "Integrating multi-modal timeline")
+
     try:
         from scripts.intelligence.timeline_integrator import TimelineIntegrator
         from scripts.intelligence.window_clusterer import WindowClusterer
@@ -342,25 +380,39 @@ def run(args: dict) -> None:
             expected_vod_id=vod_id,
         )
 
+        if not check_flow():
+            return
+
+        emit_progress(job_id, STATE_HIGHLIGHT_SCORING, 94.0, "Clustering candidate windows")
         clusterer = WindowClusterer()
         windows = clusterer.cluster_and_window(timeline)
 
+        if not check_flow():
+            return
+
+        emit_progress(job_id, STATE_HIGHLIGHT_SCORING, 97.0, f"Scoring {len(windows)} candidate windows")
         scorer = CandidateScorer()
         highlight_ledger = scorer.score_and_rank(windows, timeline)
 
         candidate_ledger_path = os.path.join(job_dir, "candidate_highlights.json")
         highlight_ledger.save(candidate_ledger_path)
+        emit_progress(job_id, STATE_HIGHLIGHT_SCORING, 99.0, f"Generated {len(highlight_ledger.candidates)} candidates")
     except Exception as exc:
         emit("warning", {"message": f"Candidate highlight scoring warning: {exc}"})
+
+    if not check_flow():
+        return
 
     # ---- Complete ---------------------------------------------------------
     job.mark_completed(
         ledger_path,
         detailed_evidence_path=detailed_evidence_path,
         visual_evidence_path=visual_evidence_path,
+        candidate_highlights_path=candidate_ledger_path,
     )
     emit("complete", {
         "job_id": job_id,
+        "vod_id": vod_id,
         "ledger_path": ledger_path,
         "detailed_evidence_path": detailed_evidence_path,
         "visual_evidence_path": visual_evidence_path,

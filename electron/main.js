@@ -412,10 +412,12 @@ function registerIpc() {
   }));
 }
 
-// ---- Analysis IPC handlers (Slice 3B.1) -----------------------------------
+// ---- Analysis IPC handlers (Slice 3B.1 & Phase 4B) -----------------------
 
 // Map of active analysis workers: job_id -> child_process
 const _activeWorkers = new Map();
+// Map of active analysis workers: vod_id -> job_id
+const _activeWorkersByVod = new Map();
 // Map of active render processes: job_id -> child_process
 const _activeRenderers = new Map();
 
@@ -434,15 +436,18 @@ function terminateProcessTree(worker) {
   }
 }
 
-function terminateAllWorkers() {
-  for (const [jobId, worker] of _activeWorkers.entries()) {
+function terminateAllWorkers(workersMap = _activeWorkers) {
+  for (const [jobId, worker] of workersMap.entries()) {
     try {
       terminateProcessTree(worker);
     } catch (err) {
       console.error(`[main] error terminating worker ${jobId}:`, err);
     }
   }
-  _activeWorkers.clear();
+  workersMap.clear();
+  if (workersMap === _activeWorkers) {
+    _activeWorkersByVod.clear();
+  }
 
   for (const [jobId, renderer] of _activeRenderers.entries()) {
     try {
@@ -457,13 +462,61 @@ function terminateAllWorkers() {
 function registerAnalysisIpc() {
   // Start a coarse VOD analysis job.
   ipcMain.handle('vod:start-analysis', async (_e, params) => {
-    const { vodId, vodPath, durationSec, hasAudio, hasVideo } = params;
+    const { vodId, vodPath, durationSec, hasAudio, hasVideo, resumeJobId } = params;
     if (!vodId || !vodPath) throw new Error('vodId and vodPath are required');
     if (!fs.existsSync(vodPath)) throw new Error(`VOD file not found: ${vodPath}`);
 
-    // Generate a stable job ID: job_{vodId}_{timestamp}
-    const ts = Date.now();
-    const jobId = `job_${vodId}_${ts.toString(36)}`;
+    // Prevent duplicate concurrent workers for the same VOD
+    const existingJobId = _activeWorkersByVod.get(vodId);
+    if (existingJobId) {
+      const existingWorker = _activeWorkers.get(existingJobId);
+      if (existingWorker && existingWorker.exitCode === null && !existingWorker.killed) {
+        throw new Error(`An analysis worker is already active for this VOD (job: ${existingJobId})`);
+      } else {
+        _activeWorkersByVod.delete(vodId);
+        _activeWorkers.delete(existingJobId);
+      }
+    }
+
+    // Validate resumeJobId if provided
+    if (resumeJobId) {
+      assertSafeJobId(resumeJobId);
+      const resumeChkPath = path.join(ANALYSIS_CACHE_DIR, resumeJobId, 'checkpoint.json');
+      if (!fs.existsSync(resumeChkPath)) {
+        throw new Error(`Cannot resume job ${resumeJobId}: checkpoint file not found`);
+      }
+      let cp;
+      try {
+        cp = JSON.parse(fs.readFileSync(resumeChkPath, 'utf8'));
+      } catch (err) {
+        throw new Error(`Cannot resume job ${resumeJobId}: corrupt checkpoint (${err.message})`);
+      }
+      if (cp.job_id && cp.job_id !== resumeJobId) {
+        throw new Error(`Cannot resume job ${resumeJobId}: checkpoint job_id mismatch`);
+      }
+      if (cp.vod_id && cp.vod_id !== vodId) {
+        throw new Error(`Cannot resume job ${resumeJobId}: checkpoint vod_id mismatch`);
+      }
+      if (cp.status === 'CANCELED') {
+        throw new Error(`Cannot resume job ${resumeJobId}: job has been canceled`);
+      }
+      if (cp.status === 'COMPLETED') {
+        throw new Error(`Cannot resume job ${resumeJobId}: job has already completed`);
+      }
+      if (cp.status === 'FAILED') {
+        throw new Error(`Cannot resume job ${resumeJobId}: job has failed`);
+      }
+      if (cp.status !== 'PAUSED') {
+        throw new Error(`Cannot resume job ${resumeJobId}: job is not in PAUSED state (${cp.status})`);
+      }
+    }
+
+    // Generate or use resumed job ID: job_{vodId}_{timestamp}
+    let jobId = resumeJobId;
+    if (!jobId) {
+      const ts = Date.now();
+      jobId = `job_${vodId}_${ts.toString(36)}`;
+    }
     assertSafeJobId(jobId);
     const jobDir = path.join(ANALYSIS_CACHE_DIR, jobId);
     fs.mkdirSync(jobDir, { recursive: true });
@@ -498,6 +551,7 @@ function registerAnalysisIpc() {
     });
 
     _activeWorkers.set(jobId, worker);
+    _activeWorkersByVod.set(vodId, jobId);
 
     let buffer = '';
     worker.stdout.on('data', (chunk) => {
@@ -509,7 +563,7 @@ function registerAnalysisIpc() {
         if (!trimmed) continue;
         try {
           const msg = JSON.parse(trimmed);
-          // Forward progress and completion events to renderer
+          // Forward progress, pause, cancel, and completion events to renderer
           if (mainWindow) {
             mainWindow.webContents.send('vod:analysis-event', msg);
           }
@@ -527,20 +581,26 @@ function registerAnalysisIpc() {
 
     worker.on('close', (code) => {
       _activeWorkers.delete(jobId);
+      if (_activeWorkersByVod.get(vodId) === jobId) {
+        _activeWorkersByVod.delete(vodId);
+      }
       if (code !== 0 && mainWindow) {
         mainWindow.webContents.send('vod:analysis-event', {
           event: 'error',
-          data: { job_id: jobId, message: `Worker exited with code ${code}` },
+          data: { job_id: jobId, vod_id: vodId, message: `Worker exited with code ${code}` },
         });
       }
     });
 
     worker.on('error', (err) => {
       _activeWorkers.delete(jobId);
+      if (_activeWorkersByVod.get(vodId) === jobId) {
+        _activeWorkersByVod.delete(vodId);
+      }
       if (mainWindow) {
         mainWindow.webContents.send('vod:analysis-event', {
           event: 'error',
-          data: { job_id: jobId, message: err.message },
+          data: { job_id: jobId, vod_id: vodId, message: err.message },
         });
       }
     });
@@ -548,11 +608,13 @@ function registerAnalysisIpc() {
     return { jobId, jobDir };
   });
 
-  // Cancel a running analysis job.
+  // Cancel an analysis job (running or paused).
   ipcMain.handle('vod:cancel-analysis', async (_e, { jobId }) => {
     assertSafeJobId(jobId);
     const worker = _activeWorkers.get(jobId);
-    if (worker) {
+    const isLiveWorker = !!(worker && worker.exitCode === null && !worker.killed);
+
+    if (isLiveWorker) {
       try {
         worker.stdin.write(JSON.stringify({ command: 'cancel' }) + '\n');
       } catch {
@@ -563,10 +625,159 @@ function registerAnalysisIpc() {
         if (_activeWorkers.has(jobId)) {
           terminateProcessTree(worker);
           _activeWorkers.delete(jobId);
+          for (const [vId, jId] of _activeWorkersByVod.entries()) {
+            if (jId === jobId) _activeWorkersByVod.delete(vId);
+          }
         }
       }, 3000);
+      return { ok: true, jobId, status: 'cancel_requested' };
+    }
+
+    // No active worker process: handle paused, canceled, or stale checkpoint.
+    const jobDir = path.join(ANALYSIS_CACHE_DIR, jobId);
+    const chkPath = path.join(jobDir, 'checkpoint.json');
+    if (!fs.existsSync(chkPath)) {
+      _activeWorkers.delete(jobId);
+      return { ok: false, jobId, error: `Checkpoint not found for job ${jobId}` };
+    }
+
+    let cp;
+    try {
+      cp = JSON.parse(fs.readFileSync(chkPath, 'utf8'));
+    } catch (err) {
+      _activeWorkers.delete(jobId);
+      return { ok: false, jobId, error: `Corrupt checkpoint for job ${jobId}: ${err.message}` };
+    }
+
+    // Verify job identity provenance
+    if (cp.job_id && cp.job_id !== jobId) {
+      return {
+        ok: false,
+        jobId,
+        error: `Checkpoint job_id mismatch: expected ${jobId}, found ${cp.job_id}`,
+      };
+    }
+    const vodId = cp.vod_id || null;
+
+    const cleanVodMapping = () => {
+      if (vodId && _activeWorkersByVod.get(vodId) === jobId) {
+        _activeWorkersByVod.delete(vodId);
+      }
+      _activeWorkers.delete(jobId);
+    };
+
+    if (cp.status === 'PAUSED') {
+      // Eligible state for paused-job checkpoint mutation
+      cp.status = 'CANCELED';
+      cp.updated_at = new Date().toISOString();
+      const tmpPath = chkPath + '.tmp';
+      fs.writeFileSync(tmpPath, JSON.stringify(cp, null, 2), 'utf8');
+      fs.renameSync(tmpPath, chkPath);
+
+      cleanVodMapping();
+
+      if (mainWindow) {
+        mainWindow.webContents.send('vod:analysis-event', {
+          event: 'canceled',
+          data: {
+            job_id: jobId,
+            vod_id: vodId,
+            message: 'Analysis canceled by user',
+          },
+        });
+      }
+      return { ok: true, jobId, status: 'CANCELED' };
+    }
+
+    if (cp.status === 'CANCELED') {
+      // Idempotent success: already canceled
+      cleanVodMapping();
+      return { ok: true, jobId, status: 'CANCELED' };
+    }
+
+    if (cp.status === 'COMPLETED') {
+      // Unrelated terminal state: must remain COMPLETED
+      return {
+        ok: false,
+        jobId,
+        status: 'COMPLETED',
+        error: `Cannot cancel job ${jobId}: job has already completed`,
+      };
+    }
+
+    if (cp.status === 'FAILED') {
+      // Unrelated terminal state: must remain FAILED
+      return {
+        ok: false,
+        jobId,
+        status: 'FAILED',
+        error: `Cannot cancel job ${jobId}: job has already failed`,
+      };
+    }
+
+    // RUNNING or other in-progress status with no active worker process.
+    // Stale/orphaned state: explicitly mark as FAILED rather than treating as confirmed paused.
+    cp.status = 'FAILED';
+    cp.error = 'Worker process not active for running job';
+    cp.updated_at = new Date().toISOString();
+    const tmpPath = chkPath + '.tmp';
+    fs.writeFileSync(tmpPath, JSON.stringify(cp, null, 2), 'utf8');
+    fs.renameSync(tmpPath, chkPath);
+
+    cleanVodMapping();
+
+    if (mainWindow) {
+      mainWindow.webContents.send('vod:analysis-event', {
+        event: 'error',
+        data: {
+          job_id: jobId,
+          vod_id: vodId,
+          message: 'Worker process not active for running job',
+        },
+      });
+    }
+    return {
+      ok: false,
+      jobId,
+      status: 'FAILED',
+      error: 'Worker process not active for running job',
+    };
+  });
+
+  // Pause a running analysis job.
+  ipcMain.handle('vod:pause-analysis', async (_e, { jobId }) => {
+    assertSafeJobId(jobId);
+    const worker = _activeWorkers.get(jobId);
+    if (worker) {
+      try {
+        worker.stdin.write(JSON.stringify({ command: 'pause' }) + '\n');
+      } catch {}
     }
     return { ok: true };
+  });
+
+  // Query whether an active analysis job is running.
+  ipcMain.handle('vod:get-active-analysis', async (_e, { vodId, jobId } = {}) => {
+    if (jobId) {
+      assertSafeJobId(jobId);
+      const worker = _activeWorkers.get(jobId);
+      const isAnalyzing = !!(worker && worker.exitCode === null && !worker.killed);
+      return { isAnalyzing, jobId, vodId: null };
+    }
+    if (vodId) {
+      const activeJobId = _activeWorkersByVod.get(vodId);
+      if (activeJobId) {
+        const worker = _activeWorkers.get(activeJobId);
+        const isAnalyzing = !!(worker && worker.exitCode === null && !worker.killed);
+        if (isAnalyzing) {
+          return { isAnalyzing: true, jobId: activeJobId, vodId };
+        } else {
+          _activeWorkersByVod.delete(vodId);
+          _activeWorkers.delete(activeJobId);
+        }
+      }
+    }
+    return { isAnalyzing: false, jobId: null, vodId: null };
   });
 
   // Load triage ledger from a completed job.

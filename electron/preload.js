@@ -11,9 +11,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
   getThumbnailData: (vodId) => ipcRenderer.invoke('get-thumbnail-data', vodId),
   getAppInfo: () => ipcRenderer.invoke('get-app-info'),
 
-  // Analysis IPC (Slice 3B.1 & 3B.2 & 3B.3)
+  // Analysis IPC (Slice 3B.1 & 3B.2 & 3B.3 & Phase 4B)
   startAnalysis: (params) => ipcRenderer.invoke('vod:start-analysis', params),
   cancelAnalysis: (jobId) => ipcRenderer.invoke('vod:cancel-analysis', { jobId }),
+  pauseAnalysis: (jobId) => ipcRenderer.invoke('vod:pause-analysis', { jobId }),
+  getActiveAnalysis: (params) => ipcRenderer.invoke('vod:get-active-analysis', params),
   getTriageLedger: (jobId) => ipcRenderer.invoke('vod:get-triage-ledger', { jobId }),
   getDetailedEvidence: (jobId) => ipcRenderer.invoke('vod:get-detailed-evidence', { jobId }),
   getVisualEvidence: (jobId) => ipcRenderer.invoke('vod:get-visual-evidence', { jobId }),

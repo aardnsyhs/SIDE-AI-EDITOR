@@ -45,7 +45,7 @@ function parseProbedMeta(raw) {
 function loadRegistry(regFile) {
   try {
     if (fs.existsSync(regFile)) return JSON.parse(fs.readFileSync(regFile, 'utf8'));
-  } catch {}
+  } catch { }
   return { version: 1, vods: [] };
 }
 
@@ -130,7 +130,7 @@ function terminateProcessTree(worker) {
   if (!worker || !worker.pid) return;
   worker.terminated = true;
   if (typeof worker.kill === 'function') {
-    try { worker.kill(); } catch {}
+    try { worker.kill(); } catch { }
   }
 }
 
@@ -138,7 +138,7 @@ function terminateAllWorkers(workersMap) {
   for (const [jobId, worker] of workersMap.entries()) {
     try {
       terminateProcessTree(worker);
-    } catch {}
+    } catch { }
   }
   workersMap.clear();
 }
@@ -1060,6 +1060,828 @@ test('render handoff and output discovery contract validation', () => {
   assert.strictEqual(outputs[0].filename, 'cand_1.mp4');
   assert.strictEqual(outputs[1].filename, 'cand_2.mp4');
   assert.strictEqual(outputs[0].sizeBytes > 0, true);
+
+  fs.rmSync(tmpDir, { recursive: true });
+});
+
+// ---- Phase 4B: Worker Lifecycle, Progress & Review Workspace Unit Tests ----
+
+function formatAnalysisStage(stage) {
+  if (!stage) return 'Preparing';
+  switch (stage.toUpperCase()) {
+    case 'PREPARING':
+      return 'Stage 0: Preparing Media';
+    case 'COARSE_MULTI_MODAL_ANALYSIS':
+      return 'Stage 1: Coarse Multi-Modal Analysis';
+    case 'MULTI_MODAL_TRIAGE':
+      return 'Stage 2: Multi-Modal Triage';
+    case 'DETAILED_ANALYSIS':
+      return 'Stage 3: Detailed Speech & Acoustic Analysis';
+    case 'VISUAL_SCENE_PROBING':
+      return 'Stage 4: Visual Scene Probing';
+    case 'HIGHLIGHT_SCORING':
+      return 'Stage 5: Candidate Highlight Scoring';
+    case 'COMPLETED':
+      return 'Analysis Completed';
+    case 'PAUSED':
+      return 'Analysis Paused';
+    case 'PAUSING':
+      return 'Pausing Analysis...';
+    case 'CANCELING':
+      return 'Canceling Analysis...';
+    case 'CANCELED':
+      return 'Analysis Canceled';
+    case 'FAILED':
+      return 'Analysis Failed';
+    default:
+      return stage.replace(/_/g, ' ');
+  }
+}
+
+function createWorkerManager(cacheDir) {
+  const activeWorkers = new Map();
+  const activeWorkersByVod = new Map();
+
+  function startAnalysis({ vodId, jobId, worker, resumeJobId }) {
+    if (activeWorkersByVod.has(vodId)) {
+      const existingJobId = activeWorkersByVod.get(vodId);
+      const existingWorker = activeWorkers.get(existingJobId);
+      if (existingWorker && !existingWorker.killed && !existingWorker.terminated && existingWorker.exitCode === null) {
+        throw new Error(`An analysis worker is already active for this VOD (job: ${existingJobId})`);
+      }
+      activeWorkersByVod.delete(vodId);
+      if (existingJobId) activeWorkers.delete(existingJobId);
+    }
+
+    if (resumeJobId && cacheDir) {
+      const chkPath = path.join(cacheDir, resumeJobId, 'checkpoint.json');
+      if (!fs.existsSync(chkPath)) {
+        throw new Error(`Cannot resume job ${resumeJobId}: checkpoint file not found`);
+      }
+      const cp = JSON.parse(fs.readFileSync(chkPath, 'utf8'));
+      if (cp.job_id && cp.job_id !== resumeJobId) {
+        throw new Error(`Cannot resume job ${resumeJobId}: checkpoint job_id mismatch`);
+      }
+      if (cp.vod_id && cp.vod_id !== vodId) {
+        throw new Error(`Cannot resume job ${resumeJobId}: checkpoint vod_id mismatch`);
+      }
+      if (cp.status === 'CANCELED') {
+        throw new Error(`Cannot resume job ${resumeJobId}: job has been canceled`);
+      }
+      if (cp.status === 'COMPLETED') {
+        throw new Error(`Cannot resume job ${resumeJobId}: job has already completed`);
+      }
+      if (cp.status === 'FAILED') {
+        throw new Error(`Cannot resume job ${resumeJobId}: job has failed`);
+      }
+      if (cp.status !== 'PAUSED') {
+        throw new Error(`Cannot resume job ${resumeJobId}: job is not in PAUSED state (${cp.status})`);
+      }
+    }
+
+    activeWorkers.set(jobId, worker);
+    activeWorkersByVod.set(vodId, jobId);
+    return { jobId };
+  }
+
+  function getActiveAnalysis({ vodId, jobId }) {
+    if (vodId) {
+      const activeJobId = activeWorkersByVod.get(vodId);
+      if (activeJobId) {
+        const worker = activeWorkers.get(activeJobId);
+        if (worker && !worker.killed && !worker.terminated && worker.exitCode === null) {
+          return { active: true, jobId: activeJobId, vodId, pid: worker.pid };
+        }
+      }
+      return { active: false };
+    }
+    if (jobId) {
+      const worker = activeWorkers.get(jobId);
+      if (worker && !worker.killed && !worker.terminated && worker.exitCode === null) {
+        return { active: true, jobId, pid: worker.pid };
+      }
+      return { active: false };
+    }
+    return { active: false };
+  }
+
+  function pauseAnalysis(jobId) {
+    const worker = activeWorkers.get(jobId);
+    if (!worker || worker.killed || worker.terminated) {
+      throw new Error(`Cannot pause: no active worker process found for job ${jobId}`);
+    }
+    if (worker.stdin && typeof worker.stdin.write === 'function') {
+      worker.stdin.write(JSON.stringify({ command: 'pause' }) + '\n');
+    }
+    return { ok: true, jobId, status: 'pause_requested' };
+  }
+
+  function cancelAnalysis(jobId) {
+    const worker = activeWorkers.get(jobId);
+    const isLiveWorker = !!(worker && !worker.killed && !worker.terminated && worker.exitCode === null);
+    if (isLiveWorker) {
+      if (worker.stdin && typeof worker.stdin.write === 'function') {
+        worker.stdin.write(JSON.stringify({ command: 'cancel' }) + '\n');
+      }
+      return { ok: true, jobId, status: 'cancel_requested', signalSent: true };
+    }
+
+    if (cacheDir) {
+      const chkPath = path.join(cacheDir, jobId, 'checkpoint.json');
+      if (!fs.existsSync(chkPath)) {
+        activeWorkers.delete(jobId);
+        return { ok: false, jobId, error: `Checkpoint not found for job ${jobId}` };
+      }
+
+      const cp = JSON.parse(fs.readFileSync(chkPath, 'utf8'));
+      if (cp.job_id && cp.job_id !== jobId) {
+        return {
+          ok: false,
+          jobId,
+          error: `Checkpoint job_id mismatch: expected ${jobId}, found ${cp.job_id}`,
+        };
+      }
+      const vodId = cp.vod_id || null;
+
+      const cleanVodMapping = () => {
+        if (vodId && activeWorkersByVod.get(vodId) === jobId) {
+          activeWorkersByVod.delete(vodId);
+        }
+        activeWorkers.delete(jobId);
+      };
+
+      if (cp.status === 'PAUSED') {
+        cp.status = 'CANCELED';
+        cp.updated_at = new Date().toISOString();
+        fs.writeFileSync(chkPath, JSON.stringify(cp, null, 2), 'utf8');
+        cleanVodMapping();
+        return { ok: true, jobId, status: 'CANCELED', signalSent: false };
+      }
+
+      if (cp.status === 'CANCELED') {
+        cleanVodMapping();
+        return { ok: true, jobId, status: 'CANCELED', signalSent: false };
+      }
+
+      if (cp.status === 'COMPLETED') {
+        return {
+          ok: false,
+          jobId,
+          status: 'COMPLETED',
+          error: `Cannot cancel job ${jobId}: job has already completed`,
+          signalSent: false,
+        };
+      }
+
+      if (cp.status === 'FAILED') {
+        return {
+          ok: false,
+          jobId,
+          status: 'FAILED',
+          error: `Cannot cancel job ${jobId}: job has already failed`,
+          signalSent: false,
+        };
+      }
+
+      // Stale RUNNING or active checkpoint with no live worker process:
+      // Must not be silently treated as confirmed paused job. Explicitly mark as FAILED.
+      cp.status = 'FAILED';
+      cp.error = 'Worker process not active for running job';
+      cp.updated_at = new Date().toISOString();
+      fs.writeFileSync(chkPath, JSON.stringify(cp, null, 2), 'utf8');
+      cleanVodMapping();
+      return {
+        ok: false,
+        jobId,
+        status: 'FAILED',
+        error: 'Worker process not active for running job',
+        signalSent: false,
+      };
+    }
+
+    if (!worker || worker.exitCode !== null || worker.killed) {
+      activeWorkers.delete(jobId);
+    }
+
+    return { ok: true, jobId, status: 'CANCELED', signalSent: false };
+  }
+
+  return { activeWorkers, activeWorkersByVod, startAnalysis, getActiveAnalysis, pauseAnalysis, cancelAnalysis };
+}
+
+test('formatAnalysisStage: maps all pipeline stages and terminal states to clean labels', () => {
+  assert.strictEqual(formatAnalysisStage('PREPARING'), 'Stage 0: Preparing Media');
+  assert.strictEqual(formatAnalysisStage('COARSE_MULTI_MODAL_ANALYSIS'), 'Stage 1: Coarse Multi-Modal Analysis');
+  assert.strictEqual(formatAnalysisStage('MULTI_MODAL_TRIAGE'), 'Stage 2: Multi-Modal Triage');
+  assert.strictEqual(formatAnalysisStage('DETAILED_ANALYSIS'), 'Stage 3: Detailed Speech & Acoustic Analysis');
+  assert.strictEqual(formatAnalysisStage('VISUAL_SCENE_PROBING'), 'Stage 4: Visual Scene Probing');
+  assert.strictEqual(formatAnalysisStage('HIGHLIGHT_SCORING'), 'Stage 5: Candidate Highlight Scoring');
+  assert.strictEqual(formatAnalysisStage('COMPLETED'), 'Analysis Completed');
+  assert.strictEqual(formatAnalysisStage('PAUSED'), 'Analysis Paused');
+  assert.strictEqual(formatAnalysisStage('CANCELED'), 'Analysis Canceled');
+  assert.strictEqual(formatAnalysisStage('FAILED'), 'Analysis Failed');
+  assert.strictEqual(formatAnalysisStage(null), 'Preparing');
+  assert.strictEqual(formatAnalysisStage('CUSTOM_PHASE'), 'CUSTOM PHASE');
+});
+
+test('worker lifecycle: prevent duplicate active worker for same VOD', () => {
+  const manager = createWorkerManager();
+  const worker1 = { pid: 101, killed: false, terminated: false, exitCode: null };
+  const worker2 = { pid: 102, killed: false, terminated: false, exitCode: null };
+
+  // First worker starts cleanly
+  manager.startAnalysis({ vodId: 'vod_alpha', jobId: 'job_alpha_01', worker: worker1 });
+  assert.strictEqual(manager.activeWorkersByVod.get('vod_alpha'), 'job_alpha_01');
+
+  // Attempt duplicate for same VOD must throw
+  assert.throws(() => {
+    manager.startAnalysis({ vodId: 'vod_alpha', jobId: 'job_alpha_02', worker: worker2 });
+  }, /already active for this VOD/);
+
+  // Different VOD starts without issue
+  const worker3 = { pid: 103, killed: false, terminated: false, exitCode: null };
+  manager.startAnalysis({ vodId: 'vod_beta', jobId: 'job_beta_01', worker: worker3 });
+  assert.strictEqual(manager.activeWorkersByVod.get('vod_beta'), 'job_beta_01');
+});
+
+test('worker lifecycle: allow new worker after previous worker exits', () => {
+  const manager = createWorkerManager();
+  const worker1 = { pid: 201, killed: false, terminated: false, exitCode: null };
+  manager.startAnalysis({ vodId: 'vod_gamma', jobId: 'job_gamma_01', worker: worker1 });
+
+  // Simulate worker exit
+  worker1.exitCode = 0;
+
+  // Next worker for same VOD should now succeed
+  const worker2 = { pid: 202, killed: false, terminated: false, exitCode: null };
+  const res = manager.startAnalysis({ vodId: 'vod_gamma', jobId: 'job_gamma_02', worker: worker2 });
+  assert.strictEqual(res.jobId, 'job_gamma_02');
+  assert.strictEqual(manager.activeWorkersByVod.get('vod_gamma'), 'job_gamma_02');
+});
+
+test('worker lifecycle: getActiveAnalysis queries running worker state', () => {
+  const manager = createWorkerManager();
+  const worker = { pid: 301, killed: false, terminated: false, exitCode: null };
+  manager.startAnalysis({ vodId: 'vod_delta', jobId: 'job_delta_01', worker });
+
+  // Query by VOD ID
+  const vodQuery = manager.getActiveAnalysis({ vodId: 'vod_delta' });
+  assert.strictEqual(vodQuery.active, true);
+  assert.strictEqual(vodQuery.jobId, 'job_delta_01');
+  assert.strictEqual(vodQuery.pid, 301);
+
+  // Query by Job ID
+  const jobQuery = manager.getActiveAnalysis({ jobId: 'job_delta_01' });
+  assert.strictEqual(jobQuery.active, true);
+  assert.strictEqual(jobQuery.pid, 301);
+
+  // Query non-existent
+  const missingVod = manager.getActiveAnalysis({ vodId: 'vod_unknown' });
+  assert.strictEqual(missingVod.active, false);
+
+  const missingJob = manager.getActiveAnalysis({ jobId: 'job_unknown' });
+  assert.strictEqual(missingJob.active, false);
+});
+
+test('worker lifecycle: pauseAnalysis writes JSON command to worker stdin', () => {
+  const manager = createWorkerManager();
+  let writtenData = '';
+  const worker = {
+    pid: 401,
+    killed: false,
+    terminated: false,
+    exitCode: null,
+    stdin: {
+      write: (data) => {
+        writtenData += data;
+      },
+    },
+  };
+  manager.startAnalysis({ vodId: 'vod_epsilon', jobId: 'job_eps_01', worker });
+
+  const res = manager.pauseAnalysis('job_eps_01');
+  assert.strictEqual(res.ok, true);
+  assert.strictEqual(res.status, 'pause_requested');
+  assert.strictEqual(writtenData, '{"command":"pause"}\n');
+});
+
+test('onAnalysisEvent: isolates progress events by job_id', () => {
+  const activeJobId = 'job_target_001';
+  let processedEvent = null;
+
+  function handleEvent(msg) {
+    if (!msg) return;
+    const eventJobId = msg.data?.job_id;
+    if (eventJobId && activeJobId && eventJobId !== activeJobId) {
+      return; // Filtered out
+    }
+    processedEvent = msg;
+  }
+
+  // Event from different job must be ignored
+  handleEvent({
+    event: 'progress',
+    data: { job_id: 'job_stale_999', percent: 45, stage: 'MULTI_MODAL_TRIAGE' },
+  });
+  assert.strictEqual(processedEvent, null);
+
+  // Event from active job must pass through
+  handleEvent({
+    event: 'progress',
+    data: { job_id: 'job_target_001', percent: 94, stage: 'HIGHLIGHT_SCORING' },
+  });
+  assert.notStrictEqual(processedEvent, null);
+  assert.strictEqual(processedEvent.data.percent, 94);
+  assert.strictEqual(processedEvent.data.stage, 'HIGHLIGHT_SCORING');
+});
+
+test('onAnalysisEvent: transitions correctly on complete, canceled, paused, and error', () => {
+  let state = { isAnalyzing: false, status: 'IDLE', percent: 0, stage: '', message: '' };
+
+  function reducer(msg) {
+    if (msg.event === 'progress') {
+      state.isAnalyzing = true;
+      state.status = 'RUNNING';
+      state.percent = Math.round(msg.data.percent);
+      state.stage = msg.data.stage;
+      state.message = msg.data.message;
+    } else if (msg.event === 'complete') {
+      state.isAnalyzing = false;
+      state.status = 'COMPLETED';
+      state.percent = 100;
+      state.stage = 'COMPLETED';
+      state.message = 'Analysis complete';
+    } else if (msg.event === 'paused') {
+      state.isAnalyzing = false;
+      state.status = 'PAUSED';
+      state.stage = 'PAUSED';
+      state.message = msg.data?.message || 'Analysis paused by user';
+    } else if (msg.event === 'canceled') {
+      state.isAnalyzing = false;
+      state.status = 'CANCELED';
+      state.stage = 'CANCELED';
+      state.message = msg.data?.message || 'Worker execution canceled';
+    } else if (msg.event === 'error') {
+      state.isAnalyzing = false;
+      state.status = 'FAILED';
+      state.stage = 'FAILED';
+      state.message = msg.data?.message || 'Worker error';
+    }
+  }
+
+  // 1. Progress in Stage 5
+  reducer({
+    event: 'progress',
+    data: { job_id: 'job_1', percent: 97.2, stage: 'HIGHLIGHT_SCORING', message: 'Scoring candidate windows' },
+  });
+  assert.strictEqual(state.isAnalyzing, true);
+  assert.strictEqual(state.status, 'RUNNING');
+  assert.strictEqual(state.percent, 97);
+  assert.strictEqual(state.stage, 'HIGHLIGHT_SCORING');
+
+  // 2. Pause
+  reducer({ event: 'paused', data: { job_id: 'job_1', message: 'Analysis paused by user' } });
+  assert.strictEqual(state.isAnalyzing, false);
+  assert.strictEqual(state.status, 'PAUSED');
+
+  // 3. Resume & complete
+  reducer({ event: 'complete', data: { job_id: 'job_1' } });
+  assert.strictEqual(state.isAnalyzing, false);
+  assert.strictEqual(state.status, 'COMPLETED');
+  assert.strictEqual(state.percent, 100);
+
+  // 4. Cancel
+  reducer({ event: 'canceled', data: { job_id: 'job_1' } });
+  assert.strictEqual(state.status, 'CANCELED');
+
+  // 5. Error
+  reducer({ event: 'error', data: { job_id: 'job_1', message: 'Out of memory' } });
+  assert.strictEqual(state.status, 'FAILED');
+  assert.strictEqual(state.message, 'Out of memory');
+});
+
+// ---- Phase 4B Targeted Paused-Cancel Regression Tests ----
+
+test('lifecycle: running worker -> Pause -> confirmed PAUSED', () => {
+  const manager = createWorkerManager();
+  let written = '';
+  const worker = {
+    pid: 501,
+    killed: false,
+    terminated: false,
+    exitCode: null,
+    stdin: { write: (d) => { written += d; } },
+  };
+  manager.startAnalysis({ vodId: 'vod_p1', jobId: 'job_p1', worker });
+  const res = manager.pauseAnalysis('job_p1');
+  assert.strictEqual(res.ok, true);
+  assert.strictEqual(written, '{"command":"pause"}\n');
+
+  // Authoritative event confirmation
+  let uiState = { status: 'RUNNING', stage: 'PAUSING' };
+  function onEvent(msg) {
+    if (msg.event === 'paused') {
+      uiState.status = 'PAUSED';
+      uiState.stage = 'PAUSED';
+    }
+  }
+  onEvent({ event: 'paused', data: { job_id: 'job_p1' } });
+  assert.strictEqual(uiState.status, 'PAUSED');
+  assert.strictEqual(uiState.stage, 'PAUSED');
+});
+
+test('lifecycle: paused worker -> Cancel -> persisted CANCELED', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'side-cancel-test-'));
+  const jobDir = path.join(tmpDir, 'job_paused_01');
+  fs.mkdirSync(jobDir, { recursive: true });
+
+  const chkPath = path.join(jobDir, 'checkpoint.json');
+  fs.writeFileSync(chkPath, JSON.stringify({
+    job_id: 'job_paused_01',
+    vod_id: 'vod_target',
+    status: 'PAUSED',
+  }, null, 2));
+
+  const manager = createWorkerManager(tmpDir);
+  // Worker process has already exited after pause
+  const res = manager.cancelAnalysis('job_paused_01');
+  assert.strictEqual(res.ok, true);
+  assert.strictEqual(res.status, 'CANCELED');
+
+  // Verify checkpoint.json on disk updated to CANCELED
+  const readBack = JSON.parse(fs.readFileSync(chkPath, 'utf8'));
+  assert.strictEqual(readBack.status, 'CANCELED');
+  assert.ok(readBack.updated_at);
+
+  fs.rmSync(tmpDir, { recursive: true });
+});
+
+test('lifecycle: paused worker -> Cancel -> Resume attempt is rejected', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'side-resume-test-'));
+  const jobDir = path.join(tmpDir, 'job_paused_02');
+  fs.mkdirSync(jobDir, { recursive: true });
+
+  const chkPath = path.join(jobDir, 'checkpoint.json');
+  fs.writeFileSync(chkPath, JSON.stringify({
+    job_id: 'job_paused_02',
+    vod_id: 'vod_target_2',
+    status: 'PAUSED',
+  }, null, 2));
+
+  const manager = createWorkerManager(tmpDir);
+  manager.cancelAnalysis('job_paused_02');
+
+  // Resume attempt on canceled job must throw
+  const worker = { pid: 601, killed: false, terminated: false, exitCode: null };
+  assert.throws(() => {
+    manager.startAnalysis({
+      vodId: 'vod_target_2',
+      jobId: 'job_paused_02',
+      resumeJobId: 'job_paused_02',
+      worker,
+    });
+  }, /Cannot resume job.*canceled/);
+
+  fs.rmSync(tmpDir, { recursive: true });
+});
+
+test('lifecycle: repeated cancellation remains safe and idempotent', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'side-idem-test-'));
+  const jobDir = path.join(tmpDir, 'job_idem_01');
+  fs.mkdirSync(jobDir, { recursive: true });
+
+  const chkPath = path.join(jobDir, 'checkpoint.json');
+  fs.writeFileSync(chkPath, JSON.stringify({
+    job_id: 'job_idem_01',
+    vod_id: 'vod_idem',
+    status: 'PAUSED',
+  }, null, 2));
+
+  const manager = createWorkerManager(tmpDir);
+  const res1 = manager.cancelAnalysis('job_idem_01');
+  assert.strictEqual(res1.ok, true);
+
+  const res2 = manager.cancelAnalysis('job_idem_01');
+  assert.strictEqual(res2.ok, true);
+
+  const readBack = JSON.parse(fs.readFileSync(chkPath, 'utf8'));
+  assert.strictEqual(readBack.status, 'CANCELED');
+
+  fs.rmSync(tmpDir, { recursive: true });
+});
+
+test('lifecycle: canceling an old job cannot affect a newer job on the same VOD', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'side-ownership-test-'));
+  const jobDir1 = path.join(tmpDir, 'job_old_1');
+  fs.mkdirSync(jobDir1, { recursive: true });
+  fs.writeFileSync(path.join(jobDir1, 'checkpoint.json'), JSON.stringify({
+    job_id: 'job_old_1',
+    vod_id: 'vod_shared',
+    status: 'PAUSED',
+  }));
+
+  const manager = createWorkerManager(tmpDir);
+  // Worker 2 is currently running for the same VOD
+  const worker2 = { pid: 702, killed: false, terminated: false, exitCode: null };
+  manager.startAnalysis({ vodId: 'vod_shared', jobId: 'job_new_2', worker: worker2 });
+  assert.strictEqual(manager.activeWorkersByVod.get('vod_shared'), 'job_new_2');
+
+  // Cancel old job
+  const res = manager.cancelAnalysis('job_old_1');
+  assert.strictEqual(res.ok, true);
+
+  // Newer worker mapping MUST remain untouched
+  assert.strictEqual(manager.activeWorkersByVod.get('vod_shared'), 'job_new_2');
+  assert.strictEqual(manager.activeWorkers.has('job_new_2'), true);
+
+  fs.rmSync(tmpDir, { recursive: true });
+});
+
+test('lifecycle: UI does not display terminal PAUSED/CANCELED status before confirmation', async () => {
+  let uiState = { status: 'RUNNING', stage: 'RUNNING', error: null };
+
+  // Simulated pause click handler
+  async function handlePauseClick(api) {
+    const prevStage = uiState.stage;
+    const prevStatus = uiState.status;
+    uiState.stage = 'PAUSING';
+    try {
+      await api.pause();
+      // Terminal state NOT set here; wait for onEvent
+    } catch (err) {
+      uiState.error = 'Failed to pause analysis: ' + (err.message || 'Unknown error');
+      uiState.stage = prevStage;
+      uiState.status = prevStatus;
+    }
+  }
+
+  // Simulated cancel click handler
+  async function handleCancelClick(api) {
+    const prevStage = uiState.stage;
+    const prevStatus = uiState.status;
+    uiState.stage = 'CANCELING';
+    try {
+      await api.cancel();
+      // Terminal state NOT set here; wait for onEvent
+    } catch (err) {
+      uiState.error = 'Failed to cancel analysis: ' + (err.message || 'Unknown error');
+      uiState.stage = prevStage;
+      uiState.status = prevStatus;
+    }
+  }
+
+  // 1. Pause clicked: stage is PAUSING, status is still RUNNING
+  let pauseResolved = false;
+  const mockApi = {
+    pause: () => new Promise((r) => { pauseResolved = true; r(); }),
+    cancel: () => Promise.resolve(),
+  };
+
+  await handlePauseClick(mockApi);
+  assert.strictEqual(pauseResolved, true);
+  assert.strictEqual(uiState.stage, 'PAUSING');
+  assert.strictEqual(uiState.status, 'RUNNING'); // NOT terminal PAUSED yet
+
+  // 2. Authoritative event arrives
+  uiState.status = 'PAUSED';
+  uiState.stage = 'PAUSED';
+  assert.strictEqual(uiState.status, 'PAUSED');
+
+  // 3. Cancel clicked: stage is CANCELING, status is still PAUSED
+  await handleCancelClick(mockApi);
+  assert.strictEqual(uiState.stage, 'CANCELING');
+  assert.strictEqual(uiState.status, 'PAUSED'); // NOT terminal CANCELED yet
+
+  // 4. Authoritative event arrives
+  uiState.status = 'CANCELED';
+  uiState.stage = 'CANCELED';
+  assert.strictEqual(uiState.status, 'CANCELED');
+
+  // 5. Error handling: if API fails, terminal state is never displayed
+  uiState = { status: 'RUNNING', stage: 'COARSE_MULTI_MODAL_ANALYSIS', error: null };
+  const failingApi = {
+    cancel: () => Promise.reject(new Error('IPC failed')),
+  };
+  await handleCancelClick(failingApi);
+  assert.strictEqual(uiState.status, 'RUNNING');
+  assert.strictEqual(uiState.stage, 'COARSE_MULTI_MODAL_ANALYSIS');
+  assert.strictEqual(uiState.error, 'Failed to cancel analysis: IPC failed');
+});
+
+test('lifecycle: canceling a completed job does not overwrite COMPLETED', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'side-complete-cancel-'));
+  const jobDir = path.join(tmpDir, 'job_completed_01');
+  fs.mkdirSync(jobDir, { recursive: true });
+
+  const chkPath = path.join(jobDir, 'checkpoint.json');
+  fs.writeFileSync(chkPath, JSON.stringify({
+    job_id: 'job_completed_01',
+    vod_id: 'vod_done',
+    status: 'COMPLETED',
+    updated_at: '2026-11-24T12:00:00.000Z',
+  }, null, 2));
+
+  const manager = createWorkerManager(tmpDir);
+  const res = manager.cancelAnalysis('job_completed_01');
+  assert.strictEqual(res.ok, false);
+  assert.strictEqual(res.status, 'COMPLETED');
+  assert.match(res.error, /already completed/);
+
+  // Checkpoint MUST remain COMPLETED and unmodified
+  const readBack = JSON.parse(fs.readFileSync(chkPath, 'utf8'));
+  assert.strictEqual(readBack.status, 'COMPLETED');
+  assert.strictEqual(readBack.updated_at, '2026-11-24T12:00:00.000Z');
+
+  fs.rmSync(tmpDir, { recursive: true });
+});
+
+test('lifecycle: canceling a failed job does not overwrite FAILED', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'side-failed-cancel-'));
+  const jobDir = path.join(tmpDir, 'job_failed_01');
+  fs.mkdirSync(jobDir, { recursive: true });
+
+  const chkPath = path.join(jobDir, 'checkpoint.json');
+  fs.writeFileSync(chkPath, JSON.stringify({
+    job_id: 'job_failed_01',
+    vod_id: 'vod_err',
+    status: 'FAILED',
+    error: 'Out of memory during triage',
+    updated_at: '2026-11-24T12:00:00.000Z',
+  }, null, 2));
+
+  const manager = createWorkerManager(tmpDir);
+  const res = manager.cancelAnalysis('job_failed_01');
+  assert.strictEqual(res.ok, false);
+  assert.strictEqual(res.status, 'FAILED');
+  assert.match(res.error, /already failed/);
+
+  // Checkpoint MUST remain FAILED and unmodified
+  const readBack = JSON.parse(fs.readFileSync(chkPath, 'utf8'));
+  assert.strictEqual(readBack.status, 'FAILED');
+  assert.strictEqual(readBack.error, 'Out of memory during triage');
+  assert.strictEqual(readBack.updated_at, '2026-11-24T12:00:00.000Z');
+
+  fs.rmSync(tmpDir, { recursive: true });
+});
+
+test('lifecycle: stale RUNNING checkpoint with no active worker is handled safely', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'side-stale-running-'));
+  const jobDir = path.join(tmpDir, 'job_stale_01');
+  fs.mkdirSync(jobDir, { recursive: true });
+
+  const chkPath = path.join(jobDir, 'checkpoint.json');
+  fs.writeFileSync(chkPath, JSON.stringify({
+    job_id: 'job_stale_01',
+    vod_id: 'vod_stale',
+    status: 'COARSE_MULTI_MODAL_ANALYSIS',
+  }, null, 2));
+
+  const manager = createWorkerManager(tmpDir);
+  // No active worker process in manager.activeWorkers
+  const res = manager.cancelAnalysis('job_stale_01');
+  assert.strictEqual(res.ok, false);
+  assert.strictEqual(res.status, 'FAILED');
+  assert.match(res.error, /Worker process not active/);
+
+  // Checkpoint MUST be explicitly marked FAILED rather than silently treated as paused
+  const readBack = JSON.parse(fs.readFileSync(chkPath, 'utf8'));
+  assert.strictEqual(readBack.status, 'FAILED');
+  assert.match(readBack.error, /Worker process not active/);
+
+  // Subsequent resume attempt MUST be rejected
+  const worker = { pid: 901, killed: false, terminated: false, exitCode: null };
+  assert.throws(() => {
+    manager.startAnalysis({
+      vodId: 'vod_stale',
+      jobId: 'job_stale_01',
+      resumeJobId: 'job_stale_01',
+      worker,
+    });
+  }, /Cannot resume job.*failed/);
+
+  fs.rmSync(tmpDir, { recursive: true });
+});
+
+test('lifecycle: concurrent or sequential cancel/resume cannot violate terminal-state guarantees', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'side-race-term-'));
+  const manager = createWorkerManager(tmpDir);
+
+  // 1. Paused job -> Cancel -> Resume attempt fails with canceled error
+  const jobDir1 = path.join(tmpDir, 'job_race_01');
+  fs.mkdirSync(jobDir1, { recursive: true });
+  fs.writeFileSync(path.join(jobDir1, 'checkpoint.json'), JSON.stringify({
+    job_id: 'job_race_01',
+    vod_id: 'vod_race_1',
+    status: 'PAUSED',
+  }));
+
+  const cancelRes = manager.cancelAnalysis('job_race_01');
+  assert.strictEqual(cancelRes.ok, true);
+  assert.strictEqual(cancelRes.status, 'CANCELED');
+
+  const worker1 = { pid: 911, killed: false, terminated: false, exitCode: null };
+  assert.throws(() => {
+    manager.startAnalysis({
+      vodId: 'vod_race_1',
+      jobId: 'job_race_01',
+      resumeJobId: 'job_race_01',
+      worker: worker1,
+    });
+  }, /Cannot resume job.*canceled/);
+
+  // 2. Completed job cannot be canceled or resumed
+  const jobDir2 = path.join(tmpDir, 'job_race_02');
+  fs.mkdirSync(jobDir2, { recursive: true });
+  fs.writeFileSync(path.join(jobDir2, 'checkpoint.json'), JSON.stringify({
+    job_id: 'job_race_02',
+    vod_id: 'vod_race_2',
+    status: 'COMPLETED',
+  }));
+
+  const compCancelRes = manager.cancelAnalysis('job_race_02');
+  assert.strictEqual(compCancelRes.ok, false);
+  assert.strictEqual(compCancelRes.status, 'COMPLETED');
+
+  assert.throws(() => {
+    manager.startAnalysis({
+      vodId: 'vod_race_2',
+      jobId: 'job_race_02',
+      resumeJobId: 'job_race_02',
+      worker: worker1,
+    });
+  }, /Cannot resume job.*completed/);
+
+  // 3. Resume launched first -> active worker -> cancel routes to live worker
+  const jobDir3 = path.join(tmpDir, 'job_race_03');
+  fs.mkdirSync(jobDir3, { recursive: true });
+  fs.writeFileSync(path.join(jobDir3, 'checkpoint.json'), JSON.stringify({
+    job_id: 'job_race_03',
+    vod_id: 'vod_race_3',
+    status: 'PAUSED',
+  }));
+
+  let cancelCmdWritten = false;
+  const liveWorker = {
+    pid: 912,
+    killed: false,
+    terminated: false,
+    exitCode: null,
+    stdin: { write: (d) => { if (d.includes('cancel')) cancelCmdWritten = true; } },
+  };
+  manager.startAnalysis({
+    vodId: 'vod_race_3',
+    jobId: 'job_race_03',
+    resumeJobId: 'job_race_03',
+    worker: liveWorker,
+  });
+  assert.strictEqual(manager.activeWorkers.has('job_race_03'), true);
+
+  const activeCancelRes = manager.cancelAnalysis('job_race_03');
+  assert.strictEqual(activeCancelRes.ok, true);
+  assert.strictEqual(activeCancelRes.signalSent, true);
+  assert.strictEqual(cancelCmdWritten, true);
+
+  fs.rmSync(tmpDir, { recursive: true });
+});
+
+test('lifecycle: existing running-worker cancellation still works', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'side-running-cancel-'));
+  const jobDir = path.join(tmpDir, 'job_run_01');
+  fs.mkdirSync(jobDir, { recursive: true });
+
+  const chkPath = path.join(jobDir, 'checkpoint.json');
+  fs.writeFileSync(chkPath, JSON.stringify({
+    job_id: 'job_run_01',
+    vod_id: 'vod_running',
+    status: 'COARSE_MULTI_MODAL_ANALYSIS',
+  }, null, 2));
+
+  const manager = createWorkerManager(tmpDir);
+  let written = '';
+  const worker = {
+    pid: 801,
+    killed: false,
+    terminated: false,
+    exitCode: null,
+    stdin: {
+      write: (d) => {
+        written += d;
+        // In real execution, worker process receives cancel command and transitions checkpoint
+        const cp = JSON.parse(fs.readFileSync(chkPath, 'utf8'));
+        cp.status = 'CANCELED';
+        fs.writeFileSync(chkPath, JSON.stringify(cp, null, 2), 'utf8');
+      },
+    },
+  };
+  manager.startAnalysis({ vodId: 'vod_running', jobId: 'job_run_01', worker });
+
+  const res = manager.cancelAnalysis('job_run_01');
+  assert.strictEqual(res.ok, true);
+  assert.strictEqual(res.signalSent, true);
+  assert.strictEqual(written, '{"command":"cancel"}\n');
+
+  const readBack = JSON.parse(fs.readFileSync(chkPath, 'utf8'));
+  assert.strictEqual(readBack.status, 'CANCELED');
 
   fs.rmSync(tmpDir, { recursive: true });
 });

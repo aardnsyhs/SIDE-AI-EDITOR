@@ -32,6 +32,7 @@ STATE_COARSE_ANALYSIS = "COARSE_MULTI_MODAL_ANALYSIS"
 STATE_TRIAGE = "MULTI_MODAL_TRIAGE"
 STATE_DETAILED_ANALYSIS = "DETAILED_ANALYSIS"
 STATE_VISUAL_PROBING = "VISUAL_SCENE_PROBING"
+STATE_HIGHLIGHT_SCORING = "HIGHLIGHT_SCORING"
 STATE_COMPLETED = "COMPLETED"
 STATE_PAUSED = "PAUSED"
 STATE_FAILED = "FAILED"
@@ -62,6 +63,7 @@ class AnalysisCheckpoint:
     triage_ledger_path: Optional[str] = None
     detailed_evidence_path: Optional[str] = None
     visual_evidence_path: Optional[str] = None
+    candidate_highlights_path: Optional[str] = None
 
     def to_dict(self) -> dict:
         return {
@@ -79,6 +81,7 @@ class AnalysisCheckpoint:
             "triage_ledger_path": self.triage_ledger_path,
             "detailed_evidence_path": self.detailed_evidence_path,
             "visual_evidence_path": self.visual_evidence_path,
+            "candidate_highlights_path": self.candidate_highlights_path,
         }
 
     @classmethod
@@ -98,6 +101,7 @@ class AnalysisCheckpoint:
             triage_ledger_path=d.get("triage_ledger_path"),
             detailed_evidence_path=d.get("detailed_evidence_path"),
             visual_evidence_path=d.get("visual_evidence_path"),
+            candidate_highlights_path=d.get("candidate_highlights_path"),
         )
 
 
@@ -306,11 +310,18 @@ class AnalysisJob:
         self._emit(STATE_CANCELED, 0.0, "Canceled by user")
         cleanup_job_scratch(self.job_dir, keep_checkpoint=False)
 
+    def mark_paused(self) -> None:
+        with self._lock:
+            self.checkpoint.status = STATE_PAUSED
+            save_checkpoint(self.checkpoint, self.job_dir)
+        self._emit(STATE_PAUSED, 0.0, "Analysis paused by user")
+
     def mark_completed(
         self,
         triage_ledger_path: str,
         detailed_evidence_path: Optional[str] = None,
         visual_evidence_path: Optional[str] = None,
+        candidate_highlights_path: Optional[str] = None,
     ) -> None:
         with self._lock:
             self.checkpoint.status = STATE_COMPLETED
@@ -319,6 +330,8 @@ class AnalysisJob:
                 self.checkpoint.detailed_evidence_path = detailed_evidence_path
             if visual_evidence_path:
                 self.checkpoint.visual_evidence_path = visual_evidence_path
+            if candidate_highlights_path:
+                self.checkpoint.candidate_highlights_path = candidate_highlights_path
             save_checkpoint(self.checkpoint, self.job_dir)
         self._emit(STATE_COMPLETED, 100.0, "Analysis complete")
         # Remove the large WAV scratch file; keep the small ledger and evidence JSON.
