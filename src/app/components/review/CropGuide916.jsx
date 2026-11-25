@@ -1,35 +1,105 @@
-import React from 'react';
+import React, { useEffect, useRef, useState } from 'react';
+import layoutConfig from '../../../../config/layout.json';
+import typographyConfig from '../../../../config/typography.json';
+import bungeeRegularUrl from '../../../../assets/fonts/Bungee-Regular.ttf';
+import montserratBoldUrl from '../../../../assets/fonts/Montserrat-Bold.ttf';
 
 /**
- * 9:16 Portrait Framing Guide Overlay for 16:9 Source Footage.
- * Renders the deterministic 3-band vertical layout according to PRD.md:
- * - Top blur band: 460px (23.96%)
- * - Center sharp band: 1000px (52.08%)
- * - Bottom blur band: 460px (23.96%)
- * - Watermark anchor: Y=428 (22.29%)
- * - Subtitle anchor: Y=1562 (81.35%)
+ * 9:16 Portrait Framing Guide & Live Subtitle Preview Overlay for 16:9 Source Footage.
+ * Derives canvas geometry, 3-band bounds, watermark, and subtitle typography directly
+ * from config/layout.json and config/typography.json without duplicating constants.
  */
 export default function CropGuide916({
   cropOffsetX = 0.5,
   onChangeCropOffsetX,
   showOverlay = true,
   showGuides = true,
+  activeSubtitleCard = null,
 }) {
+  const cropWindowRef = useRef(null);
+  const [cropHeightPx, setCropHeightPx] = useState(0);
+
+  useEffect(() => {
+    const el = cropWindowRef.current;
+    if (!el) return;
+
+    const updateSize = () => {
+      const rect = el.getBoundingClientRect();
+      if (rect && rect.height > 0) {
+        setCropHeightPx(rect.height);
+      }
+    };
+
+    updateSize();
+    if (typeof ResizeObserver !== 'undefined') {
+      const observer = new ResizeObserver(updateSize);
+      observer.observe(el);
+      return () => observer.disconnect();
+    }
+    window.addEventListener('resize', updateSize);
+    return () => window.removeEventListener('resize', updateSize);
+  }, [showOverlay]);
+
   if (!showOverlay) return null;
 
-  // Portrait width percentage inside a 16:9 container:
-  // (9/16) / (16/9) = 81 / 256 ≈ 31.6406%
-  const PORTRAIT_WIDTH_PCT = 31.6406;
+  const { canvas, bands } = layoutConfig;
+  const subCfg = typographyConfig.subtitles;
+  const wmCfg = typographyConfig.watermark;
+
+  // Portrait width inside a 16:9 viewport: (9/16) / (16/9) = 81 / 256 = 31.640625%.
+  const PORTRAIT_WIDTH_PCT = ((canvas.width / canvas.height) / (16 / 9)) * 100;
   const maxLeftPct = 100 - PORTRAIT_WIDTH_PCT;
   const leftPct = Math.max(0, Math.min(1.0, cropOffsetX)) * maxLeftPct;
 
+  const topBandPct = (bands.top_blur.height / canvas.height) * 100;
+  const centerBandPct = (bands.center_sharp.height / canvas.height) * 100;
+  const bottomBandPct = (bands.bottom_blur.height / canvas.height) * 100;
+
+  // Fallback scale ~0.16 handles pre-layout / SSR frames before ResizeObserver measures height.
+  const previewScale = cropHeightPx > 0 ? cropHeightPx / canvas.height : 0.16;
+
+  const subtitleText =
+    activeSubtitleCard && typeof activeSubtitleCard.text === 'string'
+      ? activeSubtitleCard.text.trim()
+      : '';
+
+  const subtitleShadowFilter = subCfg.shadow && subCfg.shadow.enabled
+    ? `drop-shadow(${subCfg.shadow.offset_x_px}px ${subCfg.shadow.offset_y_px}px ${subCfg.shadow.blur_px}px ${subCfg.shadow.color})`
+    : 'none';
+
+  const watermarkShadow = wmCfg.shadow && wmCfg.shadow.enabled
+    ? '0px 1px 3px rgba(0, 0, 0, 0.6)'
+    : 'none';
+
+  const subtitleSafeWidth = canvas.width - (2 * subCfg.safe_margin_x_px);
+  const effectiveMaxWidth = Math.min(subCfg.max_width_px, subtitleSafeWidth);
+
   return (
-    <div style={styles.overlayContainer} aria-hidden="true">
+    <div style={styles.overlayContainer}>
+      <style>
+        {`
+          @font-face {
+            font-family: '${subCfg.font_family}';
+            src: url('${bungeeRegularUrl}') format('truetype');
+            font-weight: normal;
+            font-style: normal;
+          }
+          @font-face {
+            font-family: '${wmCfg.font_family}';
+            src: url('${montserratBoldUrl}') format('truetype');
+            font-weight: ${wmCfg.font_weight};
+            font-style: normal;
+          }
+        `}
+      </style>
+
       {/* Left shaded letterbox */}
-      <div style={{ ...styles.shade, left: 0, width: `${leftPct}%` }} />
+      <div style={{ ...styles.shade, left: 0, width: `${leftPct}%` }} aria-hidden="true" />
 
       {/* 9:16 Crop Window */}
       <div
+        ref={cropWindowRef}
+        data-testid="crop-window-916"
         style={{
           ...styles.cropWindow,
           left: `${leftPct}%`,
@@ -37,41 +107,94 @@ export default function CropGuide916({
         }}
       >
         {showGuides && (
-          <>
-            {/* Top Blur Band Guide (0 to 23.96%) */}
-            <div style={styles.topBandGuide}>
-              <span style={styles.bandLabel}>TOP BLUR (460px)</span>
+          <div style={styles.guidesWrapper} aria-hidden="true">
+            <div style={{ ...styles.topBandGuide, height: `${topBandPct}%` }}>
+              <span style={styles.bandLabel}>TOP BLUR ({bands.top_blur.height}px)</span>
             </div>
 
-            {/* Watermark Anchor Marker (Y = 428 / 1920 ≈ 22.29%) */}
-            <div style={styles.watermarkMarker}>
-              <div style={styles.watermarkBox}>
-                <span style={styles.watermarkText}>[ SIDE ] • oX</span>
-              </div>
+            <div style={{ ...styles.centerBandGuide, height: `${centerBandPct}%` }}>
+              <span style={styles.centerLabel}>CENTER SHARP ({bands.center_sharp.height}px)</span>
             </div>
 
-            {/* Center Sharp Band Guide (23.96% to 76.04%) */}
-            <div style={styles.centerBandGuide}>
-              <span style={styles.centerLabel}>CENTER SHARP (1000px)</span>
+            <div style={{ ...styles.bottomBandGuide, height: `${bottomBandPct}%` }}>
+              <span style={styles.bandLabel}>BOTTOM BLUR ({bands.bottom_blur.height}px)</span>
             </div>
-
-            {/* Subtitle Anchor Marker (Y = 1562 / 1920 ≈ 81.35%) */}
-            <div style={styles.subtitleMarker}>
-              <div style={styles.subtitleBox}>
-                <span style={styles.subtitleText}>SAMPLE SUBTITLE</span>
-              </div>
-            </div>
-
-            {/* Bottom Blur Band Guide (76.04% to 100%) */}
-            <div style={styles.bottomBandGuide}>
-              <span style={styles.bandLabel}>BOTTOM BLUR (460px)</span>
-            </div>
-          </>
+          </div>
         )}
+
+        {/* Virtual 1080x1920 stage scaled proportionally to preserve frozen brand coordinates */}
+        <div
+          data-testid="preview-stage-1080x1920"
+          style={{
+            position: 'absolute',
+            top: 0,
+            left: 0,
+            width: canvas.width,
+            height: canvas.height,
+            transform: `scale(${previewScale})`,
+            transformOrigin: 'top left',
+            pointerEvents: 'none',
+            zIndex: 3,
+          }}
+        >
+          {showGuides && (
+            <div
+              data-testid="live-watermark-overlay"
+              aria-hidden="true"
+              style={{
+                position: 'absolute',
+                top: wmCfg.anchor_y,
+                left: '50%',
+                transform: 'translate(-50%, -50%)',
+                color: wmCfg.text_color,
+                fontFamily: `'${wmCfg.font_family}', sans-serif`,
+                fontWeight: wmCfg.font_weight,
+                fontSize: wmCfg.font_size_px,
+                letterSpacing: '0.08em',
+                whiteSpace: 'nowrap',
+                userSelect: 'none',
+                textShadow: watermarkShadow,
+              }}
+            >
+              {wmCfg.text}
+            </div>
+          )}
+
+          {subtitleText.length > 0 && (
+            <div
+              data-testid="live-subtitle-overlay"
+              role="region"
+              aria-label="Live 9:16 subtitle preview"
+              style={{
+                position: 'absolute',
+                top: subCfg.anchor_y,
+                left: '50%',
+                transform: 'translate(-50%, -50%)',
+                maxWidth: effectiveMaxWidth,
+                width: `${effectiveMaxWidth}px`,
+                textAlign: subCfg.alignment,
+                fontFamily: `'${subCfg.font_family}', sans-serif`,
+                fontSize: subCfg.font_size_px,
+                lineHeight: subCfg.line_height,
+                color: subCfg.text_color,
+                WebkitTextStroke: `${subCfg.stroke_width_px}px ${subCfg.stroke_color}`,
+                paintOrder: 'stroke fill',
+                filter: subtitleShadowFilter,
+                textTransform: subCfg.casing === 'UPPERCASE' ? 'uppercase' : 'none',
+                whiteSpace: 'pre-wrap',
+                wordBreak: 'break-word',
+                userSelect: 'none',
+              }}
+            >
+              {subtitleText}
+            </div>
+          )}
+        </div>
       </div>
 
       {/* Right shaded letterbox */}
       <div
+        aria-hidden="true"
         style={{
           ...styles.shade,
           left: `${leftPct + PORTRAIT_WIDTH_PCT}%`,
@@ -107,11 +230,18 @@ const styles = {
     borderLeft: '2px solid rgba(56, 189, 248, 0.8)',
     borderRight: '2px solid rgba(56, 189, 248, 0.8)',
     boxShadow: '0 0 20px rgba(0, 0, 0, 0.8)',
+    overflow: 'hidden',
+  },
+  guidesWrapper: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    bottom: 0,
     display: 'flex',
     flexDirection: 'column',
   },
   topBandGuide: {
-    height: '23.96%',
     borderBottom: '1px dashed rgba(255, 255, 255, 0.35)',
     background: 'rgba(255, 255, 255, 0.04)',
     display: 'flex',
@@ -125,28 +255,7 @@ const styles = {
     color: 'rgba(255, 255, 255, 0.6)',
     letterSpacing: '0.05em',
   },
-  watermarkMarker: {
-    position: 'absolute',
-    top: '22.29%',
-    left: '50%',
-    transform: 'translate(-50%, -50%)',
-    zIndex: 3,
-  },
-  watermarkBox: {
-    background: 'rgba(0, 0, 0, 0.75)',
-    border: '1px solid rgba(255, 255, 255, 0.6)',
-    borderRadius: 3,
-    padding: '2px 6px',
-    whiteSpace: 'nowrap',
-  },
-  watermarkText: {
-    fontFamily: 'sans-serif',
-    fontWeight: 700,
-    fontSize: 10,
-    color: '#ffffff',
-  },
   centerBandGuide: {
-    height: '52.08%',
     display: 'flex',
     alignItems: 'center',
     justifyContent: 'center',
@@ -159,32 +268,7 @@ const styles = {
     letterSpacing: '0.06em',
     fontWeight: 600,
   },
-  subtitleMarker: {
-    position: 'absolute',
-    top: '81.35%',
-    left: '50%',
-    transform: 'translate(-50%, -50%)',
-    zIndex: 3,
-    width: '85%',
-    display: 'flex',
-    justifyContent: 'center',
-  },
-  subtitleBox: {
-    background: 'rgba(0, 0, 0, 0.85)',
-    border: '1px solid #facc15',
-    borderRadius: 3,
-    padding: '3px 8px',
-    textAlign: 'center',
-  },
-  subtitleText: {
-    fontFamily: 'Impact, sans-serif',
-    fontSize: 11,
-    letterSpacing: '0.05em',
-    color: '#ffffff',
-    textShadow: '1px 1px 0 #000, -1px -1px 0 #000',
-  },
   bottomBandGuide: {
-    height: '23.96%',
     background: 'rgba(255, 255, 255, 0.04)',
     display: 'flex',
     alignItems: 'flex-end',

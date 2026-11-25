@@ -29,6 +29,13 @@ module.exports = {
           },
         },
       },
+      {
+        test: /\.(ttf|woff2?|otf)$/i,
+        type: 'asset/resource',
+        generator: {
+          filename: 'assets/fonts/[name][ext]',
+        },
+      },
     ],
   },
   plugins: [

@@ -449,6 +449,8 @@ export default function HighlightReviewWorkspace() {
     }
     setActiveJobId(null);
     activeJobIdRef.current = null;
+    candidatesRef.current = [];
+    setCandidates([]);
     setSelectedCandidateId(null);
     setSelectedVodId(nextVodId);
   };
@@ -887,6 +889,7 @@ export default function HighlightReviewWorkspace() {
             trimStartSec={selectedCandidate?.trim_start_sec || 0}
             trimEndSec={selectedCandidate?.trim_end_sec || selectedVod?.meta?.duration || 30}
             cropOffsetX={selectedCandidate?.crop_offset_x ?? 0.50}
+            subtitleCards={selectedCandidate?.subtitle_cards || []}
             onChangeCropOffsetX={handleChangeCropOffsetX}
             onTimeUpdate={setCurrentPlaySec}
             seekTargetSec={seekTargetSec}

@@ -2285,6 +2285,9 @@ function loadJsxComponentForTest(relPath) {
     ],
   });
   const localRequire = (reqPath) => {
+    if (/\.(ttf|woff2?|otf)$/i.test(reqPath)) {
+      return `assets/fonts/${path.basename(reqPath)}`;
+    }
     if (reqPath.startsWith('.')) {
       const candidate = path.resolve(path.dirname(absPath), reqPath);
       if (fs.existsSync(candidate + '.jsx')) {
@@ -2939,6 +2942,103 @@ test('phase 4c.2 regression: HighlightReviewWorkspace mounts cleanly inside Memo
   assert.ok(html.includes('Highlight Review Workspace'));
   assert.ok(html.includes('Candidate Moments'));
   assert.ok(html.includes('Select a candidate moment to inspect evidence and edit subtitles.'));
+});
+
+// ---- Phase 4C.3: Live 9:16 Player Subtitle Overlay Tests ----
+
+test('phase 4c.3: CropGuide916 uses frozen config/typography.json and config/layout.json values and Bungee Regular font', () => {
+  const layoutConfig = require(path.join(__dirname, '../../config/layout.json'));
+  const typoConfig = require(path.join(__dirname, '../../config/typography.json'));
+  const CropGuide916 = loadJsxComponentForTest('../../src/app/components/review/CropGuide916.jsx');
+
+  const html = renderToStaticMarkup(
+    React.createElement(CropGuide916, {
+      cropOffsetX: 0.5,
+      showOverlay: true,
+      showGuides: true,
+      activeSubtitleCard: {
+        id: 'sub-live-1',
+        start_sec: 1.0,
+        end_sec: 3.0,
+        text: 'halo warga paleto',
+        source: 'manual',
+      },
+    })
+  );
+
+  // Uses real Bungee-Regular.ttf @font-face (never Impact approximation)
+  assert.ok(html.includes('Bungee-Regular.ttf'));
+  assert.ok(html.includes(`font-family:'${typoConfig.subtitles.font_family}'`) || html.includes(typoConfig.subtitles.font_family));
+  assert.ok(!html.includes('Impact'));
+  assert.ok(!html.includes('SAMPLE SUBTITLE'));
+
+  // Exact frozen 1080x1920 virtual stage geometry and subtitle anchor_y / font_size / margins
+  assert.ok(html.includes(`width:${layoutConfig.canvas.width}px`));
+  assert.ok(html.includes(`height:${layoutConfig.canvas.height}px`));
+  assert.ok(html.includes(`top:${typoConfig.subtitles.anchor_y}px`));
+  assert.ok(html.includes(`font-size:${typoConfig.subtitles.font_size_px}px`));
+  assert.ok(html.includes(`max-width:${typoConfig.subtitles.max_width_px}px`));
+  assert.ok(html.includes(`text-transform:uppercase`));
+  assert.ok(html.includes(`top:${typoConfig.watermark.anchor_y}px`));
+  assert.ok(html.includes('halo warga paleto'));
+  assert.ok(html.includes(typoConfig.watermark.text));
+});
+
+test('phase 4c.3: CropGuide916 omits subtitle overlay cleanly when activeSubtitleCard is null or empty', () => {
+  const CropGuide916 = loadJsxComponentForTest('../../src/app/components/review/CropGuide916.jsx');
+
+  const nullHtml = renderToStaticMarkup(
+    React.createElement(CropGuide916, {
+      cropOffsetX: 0.5,
+      showOverlay: true,
+      showGuides: true,
+      activeSubtitleCard: null,
+    })
+  );
+  assert.ok(!nullHtml.includes('data-testid="live-subtitle-overlay"'));
+  assert.ok(!nullHtml.includes('SAMPLE SUBTITLE'));
+
+  const blankHtml = renderToStaticMarkup(
+    React.createElement(CropGuide916, {
+      cropOffsetX: 0.5,
+      showOverlay: true,
+      showGuides: true,
+      activeSubtitleCard: { id: 'sub-empty', start_sec: 0, end_sec: 2, text: '   ', source: 'manual' },
+    })
+  );
+  assert.ok(!blankHtml.includes('data-testid="live-subtitle-overlay"'));
+});
+
+test('phase 4c.3: MasterPlayer syncs active subtitle card at initial playback, segment-only, and explicit empty state', () => {
+  const MasterPlayer = loadJsxComponentForTest('../../src/app/components/review/MasterPlayer.jsx');
+
+  // Card covering t=0 displays immediately at initial playhead without word-level timing
+  const withCardAtZero = renderToStaticMarkup(
+    React.createElement(MasterPlayer, {
+      src: 'vod-media://vod/vod_test',
+      trimStartSec: 0,
+      trimEndSec: 15,
+      cropOffsetX: 0.5,
+      subtitleCards: [
+        { id: 'sub-0', start_sec: 0.0, end_sec: 3.0, text: 'kalimat pembuka rp', source: 'ai' },
+      ],
+    })
+  );
+  assert.ok(withCardAtZero.includes('data-testid="live-subtitle-overlay"'));
+  assert.ok(withCardAtZero.includes('kalimat pembuka rp'));
+
+  // Explicit empty subtitle_cards renders zero overlay subtitle elements
+  const withEmptyArray = renderToStaticMarkup(
+    React.createElement(MasterPlayer, {
+      src: 'vod-media://vod/vod_test',
+      trimStartSec: 0,
+      trimEndSec: 15,
+      cropOffsetX: 0.5,
+      subtitleCards: [],
+    })
+  );
+  assert.ok(!withEmptyArray.includes('data-testid="live-subtitle-overlay"'));
+  assert.ok(!withEmptyArray.includes('SAMPLE SUBTITLE'));
 });
 
 // Summary runner

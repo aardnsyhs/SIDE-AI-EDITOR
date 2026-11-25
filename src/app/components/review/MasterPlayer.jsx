@@ -1,4 +1,4 @@
-import React, { useRef, useState, useEffect, useCallback } from 'react';
+import React, { useRef, useState, useEffect, useCallback, useMemo } from 'react';
 import {
   Play,
   Pause,
@@ -12,17 +12,20 @@ import {
   Repeat,
 } from 'lucide-react';
 import CropGuide916 from './CropGuide916';
+import { findActiveSubtitleSync } from '../../utils/subtitleUtils';
 
 export default function MasterPlayer({
   src,
   trimStartSec = 0,
   trimEndSec = 30,
   cropOffsetX = 0.5,
+  subtitleCards = [],
   onChangeCropOffsetX,
   onTimeUpdate,
   seekTargetSec = null,
 }) {
   const videoRef = useRef(null);
+  const lastSyncTimeRef = useRef(0);
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
@@ -33,6 +36,23 @@ export default function MasterPlayer({
   const [showCropGuide, setShowCropGuide] = useState(true);
   const [videoError, setVideoError] = useState(null);
 
+  const sortedSubtitleCards = useMemo(() => {
+    if (!Array.isArray(subtitleCards) || subtitleCards.length === 0) return [];
+    return subtitleCards.slice().sort((a, b) => a.start_sec - b.start_sec);
+  }, [subtitleCards]);
+
+  const activeSubtitleCard = useMemo(() => {
+    const { activeCardIndex } = findActiveSubtitleSync(sortedSubtitleCards, currentTime);
+    return activeCardIndex >= 0 ? sortedSubtitleCards[activeCardIndex] : null;
+  }, [sortedSubtitleCards, currentTime]);
+
+  // Reset player position and playing state when the VOD source changes.
+  useEffect(() => {
+    lastSyncTimeRef.current = 0;
+    setIsPlaying(false);
+    setCurrentTime(0);
+  }, [src]);
+
   // Sync external seek targets even when seeking repeatedly to the same second.
   useEffect(() => {
     const resolvedSec = seekTargetSec && typeof seekTargetSec === 'object'
@@ -40,6 +60,7 @@ export default function MasterPlayer({
       : seekTargetSec;
     if (typeof resolvedSec === 'number' && Number.isFinite(resolvedSec) && videoRef.current) {
       videoRef.current.currentTime = resolvedSec;
+      lastSyncTimeRef.current = resolvedSec;
       setCurrentTime(resolvedSec);
       if (onTimeUpdate) onTimeUpdate(resolvedSec);
     }
@@ -49,14 +70,42 @@ export default function MasterPlayer({
   const handleTimeUpdate = useCallback(() => {
     if (!videoRef.current) return;
     const t = videoRef.current.currentTime;
+    lastSyncTimeRef.current = t;
     setCurrentTime(t);
     if (onTimeUpdate) onTimeUpdate(t);
 
     // Loop within trim bounds if enabled
     if (loopTrim && t >= trimEndSec) {
-      videoRef.current.currentTime = Math.max(0, trimStartSec);
+      const next = Math.max(0, trimStartSec);
+      videoRef.current.currentTime = next;
+      lastSyncTimeRef.current = next;
     }
   }, [loopTrim, trimStartSec, trimEndSec, onTimeUpdate]);
+
+  // Tighten active subtitle overlay timing (~30Hz) while video is actively playing.
+  useEffect(() => {
+    if (!isPlaying) return undefined;
+    let rafId = null;
+    const tick = () => {
+      const v = videoRef.current;
+      if (v && !v.paused) {
+        const t = v.currentTime;
+        if (Math.abs(t - lastSyncTimeRef.current) >= 0.03) {
+          lastSyncTimeRef.current = t;
+          setCurrentTime(t);
+          if (onTimeUpdate) onTimeUpdate(t);
+          if (loopTrim && t >= trimEndSec) {
+            v.currentTime = Math.max(0, trimStartSec);
+          }
+        }
+      }
+      rafId = window.requestAnimationFrame(tick);
+    };
+    rafId = window.requestAnimationFrame(tick);
+    return () => {
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+    };
+  }, [isPlaying, loopTrim, trimStartSec, trimEndSec, onTimeUpdate]);
 
   const togglePlay = useCallback(() => {
     if (!videoRef.current) return;
@@ -176,12 +225,13 @@ export default function MasterPlayer({
           </div>
         )}
 
-        {/* 9:16 Portrait Framing Guide Overlay */}
+        {/* 9:16 Portrait Framing Guide & Live Subtitle Overlay */}
         <CropGuide916
           cropOffsetX={cropOffsetX}
           onChangeCropOffsetX={onChangeCropOffsetX}
           showOverlay={showCropGuide}
           showGuides={showGuides}
+          activeSubtitleCard={activeSubtitleCard}
         />
       </div>
 
