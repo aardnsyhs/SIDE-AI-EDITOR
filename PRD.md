@@ -101,20 +101,20 @@ The software must run reliably on the actual target development machine:
   - **Top Tier (460 px):** Blurred gameplay background or secondary camera context.
   - **Middle Tier (1000 px):** Crisp 16:9 gameplay footage scaled to 1080 px width, centered vertically at Y=460 to Y=1460.
   - **Bottom Tier (460 px):** Blurred background mirroring or facecam inset.
-- **Brand Typography Invariants:**
-  - **Watermark:** Text `@side.ox`, font `Montserrat-Bold.ttf`, font size 38 px, centered horizontally, baseline Y=428, opacity 0.85.
-  - **Subtitles:** Font `Bungee-Regular.ttf`, font size 54 px, stroke width 6.0 px (pure black `#000000`), fill color pure white `#FFFFFF` or highlight yellow `#FFE600`, anchor Y=1562 (TikTok safe zone compliance).
+- **Brand Typography Invariants (`config/typography.json` as Single Source of Truth):**
+  - **Watermark:** Text `[ SIDE ] • oX`, font `Montserrat-Bold.ttf`, font size `38 px`, font weight `700`, centered horizontally, baseline `Y=428`, opacity `0.90`, shadow disabled (`none`).
+  - **Subtitles:** Font `Bungee-Regular.ttf`, font size `54 px`, stroke width `6.0 px` (pure black `#000000`), fill color pure white `#FFFFFF` (or highlight yellow `#FFE600`), directional shadow enabled (`offset_x_px: 3`, `offset_y_px: 3`, `blur_px: 4`, alpha `0.70`, `rgba(0, 0, 0, 0.70)`), anchor `Y=1562` (TikTok safe zone compliance), preview, Remotion, and FFmpeg ASS paths must follow `config/typography.json`.
 - **Audio Standards:**
-  - Integrated loudness: Target -16.0 LUFS (+/- 1.0 LUFS).
-  - True peak ceiling: -1.5 dBFS max.
-  - Stereo 48 kHz AAC at 192 kbps.
+  - Integrated loudness target: `-16.0 LUFS` (+/- `1.0 LU`), evaluated only when audio meets measurement eligibility (see Gate 4).
+  - True peak ceiling: `-2.5 dBTP` max.
+  - Stereo `48000 Hz` (`48 kHz`) AAC at `192 kbps`.
 
 ### 3.7 Automated QA Verification (7-Gate Architecture)
 Rendered outputs must pass 7 automated checks before final export:
-1. **Gate 1 - Container and Codec:** MP4 container, H.264 video, AAC audio.
+1. **Gate 1 - Container and Codec:** MP4 container, H.264 video, AAC audio (`48000 Hz` stereo at `192 kbps`).
 2. **Gate 2 - Geometry:** Exactly 1080x1920 pixels, aspect ratio 9:16.
 3. **Gate 3 - Frame Rate:** 60.0 fps (+/- 0.1 fps), no dropped frames.
-4. **Gate 4 - Audio Compliance:** Integrated loudness within [-17.0, -15.0] LUFS, true peak <= -1.5 dBFS.
+4. **Gate 4 - Audio Compliance:** True peak `<= -2.5 dBTP`, stereo `48000 Hz` AAC at `192 kbps` independently verifiable, and integrated loudness within `[-17.0, -15.0] LUFS` (`-16.0 LUFS +/- 1.0 LU`). Integrated loudness gating must not automatically fail for silent, near-silent, or unsuitable short audio samples; a suitable audio-measurement eligibility rule is required in the QA validator (Stage 3) while true peak and stream properties remain strictly verified.
 5. **Gate 5 - Watermark Detection:** Watermark verified at Y=428 with minimum confidence 0.90.
 6. **Gate 6 - Subtitle Safe Zone:** Subtitle bounding boxes strictly within Y=1400 to Y=1680, no overlap with TikTok system UI.
 7. **Gate 7 - Duration Check:** Clip duration between 15.0 and 90.0 seconds.
@@ -167,8 +167,8 @@ To prevent scope creep and unapproved mandates, criteria are classified into two
 The following core specifications are authoritative and verified:
 - **Geometry & Frame Rate:** 1080x1920 (9:16 vertical), 60.0 fps constant frame rate, BT.709, YUV420p.
 - **Three-Band Layout:** Top blur band 460 px, center sharp gameplay 1000 px (Y=460 to Y=1460), bottom blur band 460 px.
-- **Typography Invariants:** Watermark `Montserrat-Bold.ttf` 38 px at Y=428; Subtitles `Bungee-Regular.ttf` 54 px with 6.0 px solid black outline at Y=1562 (TikTok safe zone).
-- **Audio Standards:** Integrated loudness target -16.0 LUFS (+/- 1.0 LUFS), true peak ceiling -1.5 dBFS max.
+- **Typography Invariants (`config/typography.json` as SSOT):** Watermark `[ SIDE ] • oX` (`Montserrat-Bold.ttf` 38 px, weight 700, at Y=428, opacity 0.90, shadow disabled); Subtitles `Bungee-Regular.ttf` 54 px with `6.0 px` solid black (`#000000`) outline and directional shadow enabled (`offset_x: 3px`, `offset_y: 3px`, `blur: 4px`, alpha `0.70`) at Y=1562 (TikTok safe zone).
+- **Audio Standards:** Integrated loudness target `-16.0 LUFS` (+/- `1.0 LU`, subject to eligibility rules on silent/short clips), true peak ceiling `-2.5 dBTP` max, stereo `48000 Hz` AAC at `192 kbps`.
 - **Deterministic Rendering:** Local Intel QSV (`h264_qsv`) hardware acceleration with CPU (`libx264`) fallback.
 - **Automated QA Validation:** 7-gate compliance architecture ([scripts/qa_validate.py](file:///D:/SIDE-AI-EDITOR/scripts/qa_validate.py)).
 - **Human Review Requirement:** Mandatory user preview and cut confirmation before timeline assembly and rendering.
@@ -183,11 +183,11 @@ The following targets are proposed design benchmarks. They are not yet approved 
    - **Measurement Method:** Measure wall-clock time from ingest initiation to highlight candidate scoring on a representative 60-minute local GTA V RP VOD recording.  
    - **Current Status:** Unverified. Requires empirical benchmarking once Phase 3 analysis pipelines are prototyped.
 
-2. **Rendering Throughput: 1.0x Real-Time**  
-   - **Classification:** `PROPOSED: REQUIRES BENCHMARK AND USER APPROVAL`  
-   - **Target:** A 60-second clip renders in <= 60 seconds on Intel UHD integrated graphics.  
-   - **Measurement Method:** Measure wall-clock duration of `qsv_pipeline.py` rendering a 60-second 1080x1920 60fps clip with 3-band blur, watermark, and subtitles.  
-   - **Current Status:** Unverified on full composition. Requires benchmark against Remotion / FFmpeg QSV stack on actual hardware.
+2. **Rendering Throughput: 1.0x Real-Time**
+   - **Classification:** `PROPOSED: REQUIRES BENCHMARK AND USER APPROVAL`
+   - **Target:** A 60-second clip renders through the complete production rendering pipeline in <= 60 seconds wall-clock time on Intel Core i3-1215U and Intel UHD integrated graphics.
+   - **Measurement Method:** Measure and report the complete end-to-end production rendering pipeline (audio mastering, 3-band base video, typography/subtitle compositing, packaging, and QA validation) independently for each engine: (1) Remotion and (2) FFmpeg QSV + ASS (`render_orchestrator.py`), using a 60-second 1080x1920 60fps clip. Base-only `qsv_pipeline.py` runs do not represent full composition throughput.
+   - **Current Status:** Unverified for both Remotion and FFmpeg QSV + ASS. Neither engine may be claimed to meet `1.0x` real-time until Stage 4 produces valid empirical benchmark evidence.
 
 3. **Multi-Clip QA Gate Acceptance: 3 Distinct Test Clips**  
    - **Classification:** `PROPOSED: REQUIRES BENCHMARK AND USER APPROVAL`  

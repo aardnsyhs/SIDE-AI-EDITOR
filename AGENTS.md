@@ -42,7 +42,7 @@ The repository enforces a strict two-plane architecture:
 - Consumes user-approved timeline decisions and generates final audiovisual deliverables.
 - Enforces exact pixel coordinates, typography metrics, and audio mastering thresholds.
 - Consumes configuration files as the Single Source of Truth (`config/layout.json`, `config/typography.json`, `config/audio.json`).
-- Executes through FFmpeg (Intel QSV hardware acceleration) and Remotion React compositor (`scripts/qsv_pipeline.py`, `src/`).
+- Executes through FFmpeg (Intel QSV hardware acceleration) and Remotion React compositor (`scripts/render_orchestrator.py`, `scripts/qsv_pipeline.py`, `src/`).
 
 AI models must never bypass deterministic specifications or hardcode visual parameters into renderers.
 
@@ -69,16 +69,18 @@ The `@side.ox` visual identity has been calibrated against empirical ground trut
   - Font Size: `54px` (single-line glyph height $35.5 \pm 2$px).
   - Outline Stroke: `6.0px` solid black (`#000000`).
   - Anchor: `anchor_y: 1562` (card center $Y=1562 \pm 1.5$px).
-  - Directional Shadow: Disabled (`none`).
+  - Directional Shadow: Enabled (`offset_x_px: 3`, `offset_y_px: 3`, `blur_px: 4`, alpha `0.70`, `rgba(0, 0, 0, 0.70)`).
+  - Authoritative SSOT: `config/typography.json` governs live preview, Remotion, and FFmpeg ASS paths.
   - Safe Margins: Max width 920px (80px horizontal padding).
-- **Audio Mastering:**
-  - Integrated Loudness: -16.0 LUFS ($\pm 0.5$ LUFS).
-  - True Peak: -2.5 dBFS maximum.
+- **Audio Mastering (Reconciled Approved Target):**
+  - Stream Format Target: `48000 Hz` (48 kHz) stereo AAC at `192 kbps`.
+  - Integrated Loudness Target: `-16.0 LUFS` ($\pm 1.0$ LU; Stage 3 QA must apply an audio-measurement eligibility rule for silent, near-silent, or unsuitable short samples while keeping codec, sample rate, channel count, bitrate, and true peak strictly enforced).
+  - True Peak Ceiling: `-2.5 dBTP` maximum.
   - Background Music: Sidechain ducked under speech (-18 dB to -24 dB relative).
 
 Agents must never alter visual geometry, typography anchors, or outline stroke weights in `config/typography.json` or `config/layout.json` unless explicitly authorized for calibration.
 
-> **Known Pre-Existing Typography Conflict:** `config/typography.json` sets `stroke_width_px: 6.0` and `shadow.enabled: true`, whereas Section 4 lists directional shadow disabled (`none`), `scripts/render_orchestrator.py` passes Remotion overrides `subtitleStrokeWidth: 3.0` and `subtitleShadow: false` (while its FFmpeg ASS fallback sets `Outline=6, Shadow=3`), and `scripts/qa_validate.py` validates `shadow.enabled: true` in config alongside `3px` pixel stroke checks. Phase 4C must NOT resolve this conflict by altering `config/typography.json`, `config/layout.json`, `config/audio.json`, or existing calibration behavior, and must not claim pixel-perfect preview parity for stroke/shadow behavior. The Bungee Regular font requirement for Phase 4C preview is approved independently of calibration.
+> **Reconciled Specification vs Remaining Implementation Gaps (Stage 1 Baseline):** `config/typography.json` (`stroke_width_px: 6.0`, directional shadow enabled with `offset_x_px: 3`, `offset_y_px: 3`, `blur_px: 4`, alpha `0.70`) is the authoritative Single Source of Truth for preview, Remotion, and FFmpeg ASS. Watermark `[ SIDE ] • oX` (`0.90` opacity) and target audio mastering (`48000 Hz` stereo AAC `192 kbps`, `-16.0 LUFS +/- 1.0 LU`, `-2.5 dBTP` ceiling) are reconciled in `PRD.md` and `AGENTS.md`. However, current implementation code and runtime audio config still have open Stage 2-3 gaps (`scripts/render_orchestrator.py` passes `subtitleStrokeWidth: 3.0` and `subtitleShadow: False` to Remotion, hardcodes ASS styles and `-ar 44100`; `config/audio.json` sets `44100 Hz` and `0.5` LU tolerance; `scripts/qa_validate.py` checks `3px` pixel stroke, `-1.0` dBFS peak, and fixed `t=2.0s` frames). Do NOT alter `config/typography.json` or `config/layout.json`, and do NOT treat implementation reconciliation as complete until Stages 2-4 are authorized and executed.
 
 ---
 
@@ -146,7 +148,7 @@ Documented Exceptions Recorded at Acceptance:
 1. **Preview/Renderer Typography Mismatch:** Live 9:16 preview reads `config/typography.json` directly (`6px` black stroke, shadow enabled), whereas `render_orchestrator.py` overrides Remotion to `subtitleStrokeWidth: 3.0` and `subtitleShadow: False`. This conflict was not modified in Phase 4C.
 2. **Intentional Empty Subtitle QA Handling:** `subtitle_cards: []` renders zero subtitle pixels cleanly, but `qa_validate.py` still expects subtitle glyphs at its fixed sample timestamp and may fail intentional empty-subtitle outputs.
 3. **Throughput Not Benchmarked:** Short functional QA renders verify visual and container correctness only and do not establish empirical throughput compliance for `PRD.md` Section 6.3 targets.
-4. **PRD vs Implementation Baseline Drift:** `PRD.md` lists `@side.ox` watermark at opacity `0.85`, `48 kHz` AAC audio, `6.0px` subtitle stroke, and full 7-gate `qa_validate.py` pass expectations, whereas the frozen baseline and current renderer emit `[ SIDE ] • oX` watermark at opacity `0.90`, `44.1 kHz` AAC audio, and `3.0px` Remotion overrides that fail existing `qa_validate.py` stroke-mode checks. These conflicts remain unresolved without modifying `PRD.md` or frozen configs.
+4. **PRD vs Implementation Baseline Drift:** At Phase 4C closure, `PRD.md` listed `@side.ox` watermark at opacity `0.85`, `48 kHz` AAC audio, `6.0px` subtitle stroke, and full 7-gate `qa_validate.py` pass expectations, whereas the frozen baseline and current renderer emitted `[ SIDE ] • oX` watermark at opacity `0.90`, `44.1 kHz` AAC audio, and `3.0px` Remotion overrides that failed existing `qa_validate.py` stroke-mode checks. (Note: Stage 1 subsequently aligned `PRD.md` and `AGENTS.md` specifications on `[ SIDE ] • oX` / `0.90`, `config/typography.json` as SSOT, `48000 Hz` / `-16.0 LUFS +/- 1.0 LU` / `-2.5 dBTP` audio, and separate Remotion vs FFmpeg QSV + ASS `1.0x` benchmark reporting; runtime implementation, `config/audio.json`, QA validation, and benchmarking remain open for Stages 2-4.)
 
 Acceptance Boundary:
 - **Phase 4C functional acceptance:** ACCEPTED.
