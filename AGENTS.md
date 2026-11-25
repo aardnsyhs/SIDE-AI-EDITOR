@@ -93,7 +93,7 @@ Work in this repository proceeds in authorized phases. An agent must never begin
 - **Phase 3 (Local VOD Ingestion & In-App UI):** COMPLETE, ACCEPTED, and FROZEN (Slices 3B.1-3B.4 and Rendering Pipeline Integration accepted).
 - **Phase 4A (Unified Multi-Modal Candidate Scorer):** ACCEPTED and CLOSED.
 - **Phase 4B (Desktop Long-Form Analysis Worker):** ACCEPTED, CLOSED, and COMMITTED (`4726cbb93452eb19f4faec414c69310e79e998ff`).
-- **Phase 4C (In-App Subtitle Timing & Text Editing UI):** SCOPE APPROVED; IMPLEMENTATION NOT YET AUTHORIZED.
+- **Phase 4C (In-App Subtitle Timing & Text Editing UI):** ACCEPTED WITH DOCUMENTED EXCEPTIONS; CLOSED AND COMMITTED (`0f8b343d101f31190bc0eaf9495dc445a0a44ac6`, `42cafcd832fee71208eaed84b71ce79f7a6adf50`, `1482a6ec1766365690ad45a0c6bf2b183c40c0c4`).
 - **Phase 4D (Multi-Hour Empirical Highlight Acceptance):** PENDING AUTHORIZATION (Strictly not authorized).
 - **Phase 5 (End-to-End Pipeline Integration):** PENDING AUTHORIZATION.
 
@@ -121,27 +121,43 @@ Remaining Limitations Recorded During Acceptance:
 1. Abnormal process termination detection (e.g., SIGKILL or power interruption) occurs when the job is next interacted with or canceled.
 2. Multi-hour highlight discovery quality has not yet been empirically accepted.
 
-### Phase 4C Approved Scope & Boundaries (Implementation Not Yet Authorized)
-`PRD.md` (Sections 2, 3.5, 3.6, and 3.7) establishes the underlying product requirements: human subtitle modification during clip review, editable subtitle preview with word-by-word timestamps, and deterministic subtitle rendering compliance. Building on those PRD requirements, the user has approved the derived Phase 4C implementation scope below (implementation remains pending explicit authorization):
+### Phase 4C Milestone Closure & Documented Exceptions
+**Milestone Status:** `ACCEPTED WITH DOCUMENTED EXCEPTIONS`
 
-Approved Implementation Slices:
-1. **Slice 4C.1: Subtitle Data Model, Validation & Render Orchestrator Wiring**
-   - Fix the nested `intervals[].speech_segments` fallback defect in `candidateSynthesizer.js`.
-   - Persist subtitle edits in `review_state.json` and `render_handoff.json` separately from immutable AI evidence artifacts.
-   - Use VOD-absolute seconds as the canonical editing coordinate system, converting to clip-relative 60fps frames at handoff/render time.
-   - Preserve backward compatibility for legacy render handoffs, and treat explicit empty `subtitle_cards: []` as an intentional user clearing of subtitles.
-2. **Slice 4C.2: Interactive Subtitle Editor UI & Word-Level Sync**
-   - Keep the existing three-column review workspace (`HighlightReviewWorkspace.jsx`) and existing review-state / render-handoff architecture.
-   - Support in-place text/timing edits, word-level sync and click-to-seek, split/merge/add/delete, reset-to-AI, and manual subtitle creation on zero-speech candidates.
-3. **Slice 4C.3: Live 9:16 Player Subtitle Overlay & End-to-End Verification**
-   - Render live active subtitle preview at `Y=1562` inside the 9:16 crop overlay using Bungee Regular (reusing the existing font asset if possible; modify Webpack asset handling only if technically necessary; do not use Impact/system-font approximation as the final implementation).
-   - Verify end-to-end persistence, handoff, and rendering without mutating original AI evidence artifacts.
+Completed Implementation Slices and Dedicated Commits:
+1. **Slice 4C.1 (`0f8b343d101f31190bc0eaf9495dc445a0a44ac6`): Subtitle Data Model, Validation & Render Orchestrator Wiring**
+   - Extracts nested `intervals[].speech_segments` in `candidateSynthesizer.js` while keeping AI evidence artifacts immutable.
+   - Uses VOD-absolute seconds as the canonical subtitle editing coordinate system, projecting to clip-relative 60fps frames at handoff/render time (`subtitleUtils.js`, `review_helpers.js`, `render_orchestrator.py`).
+   - Preserves backward compatibility for legacy render handoffs and treats explicit empty `subtitle_cards: []` as intentional subtitle clearing.
+2. **Slice 4C.2 (`42cafcd832fee71208eaed84b71ce79f7a6adf50`): Interactive Subtitle Editor UI & Word-Level Sync**
+   - Adds interactive in-place text/timing edits, word-level playback synchronization and click-to-seek, split/merge/delete/reset-to-AI, and manual subtitle creation on zero-speech candidates (`SubtitleEditorPanel.jsx`, `EvidenceInspector.jsx`, `HighlightReviewWorkspace.jsx`).
+   - Persists edits in `review_state.json` via single-flight coalesced saves and pre-export flushing (`reviewPersistence.js`).
+3. **Slice 4C.3 (`1482a6ec1766365690ad45a0c6bf2b183c40c0c4`): Live 9:16 Player Subtitle Overlay & Final MP4 Render QA**
+   - Renders live active subtitles at `Y=1562` inside the scaled `1080x1920` preview stage using bundled `Bungee-Regular.ttf` and `Montserrat-Bold.ttf` (`CropGuide916.jsx`, `MasterPlayer.jsx`, `webpack.electron.js`).
+   - Verified end-to-end persistence, handoff projection, live preview sync, intentional empty-subtitle behavior, and final Remotion + `h264_qsv` MP4 output frames on local GTA V RP footage (`subslice_180s.mp4`).
 
-Explicit Exclusions for Phase 4C:
-- Phase 4D multi-hour empirical highlight acceptance and Phase 5 end-to-end production pipeline integration.
-- Adaptive Editing Intelligence, creator-reference learning, and TikTok analytics or publishing integration.
-- Remote/distributed processing, external media acquisition, full NLE/timeline redesign, karaoke animation, and unrelated visual redesign.
-- Modifications to `config/typography.json`, `config/layout.json`, `config/audio.json`, or existing calibration behavior.
+Verification Evidence Recorded at Closure (`1482a6e`):
+- Electron tests (`tests/electron/run_tests.js`): 93 passed, 0 failed, 0 skipped (93 total).
+- Render orchestrator tests (`tests/test_render_orchestrator.py`): 15 passed, 0 failed, 0 skipped (15 total).
+- Visual calibration checks (`tests/test_visual_calibration.py`): 7 passed, 0 failed, 0 skipped (7 total).
+- Intelligence regression tests (`tests/intelligence/test_phase_4b_worker.py`, `test_candidate_scorer.py`, `test_slice_3b1.py`): 82 passed, 0 failed, 0 skipped (82 total).
+
+Documented Exceptions Recorded at Acceptance:
+1. **Preview/Renderer Typography Mismatch:** Live 9:16 preview reads `config/typography.json` directly (`6px` black stroke, shadow enabled), whereas `render_orchestrator.py` overrides Remotion to `subtitleStrokeWidth: 3.0` and `subtitleShadow: False`. This conflict was not modified in Phase 4C.
+2. **Intentional Empty Subtitle QA Handling:** `subtitle_cards: []` renders zero subtitle pixels cleanly, but `qa_validate.py` still expects subtitle glyphs at its fixed sample timestamp and may fail intentional empty-subtitle outputs.
+3. **Throughput Not Benchmarked:** Short functional QA renders verify visual and container correctness only and do not establish empirical throughput compliance for `PRD.md` Section 6.3 targets.
+4. **PRD vs Implementation Baseline Drift:** `PRD.md` lists `@side.ox` watermark at opacity `0.85`, `48 kHz` AAC audio, `6.0px` subtitle stroke, and full 7-gate `qa_validate.py` pass expectations, whereas the frozen baseline and current renderer emit `[ SIDE ] • oX` watermark at opacity `0.90`, `44.1 kHz` AAC audio, and `3.0px` Remotion overrides that fail existing `qa_validate.py` stroke-mode checks. These conflicts remain unresolved without modifying `PRD.md` or frozen configs.
+
+Acceptance Boundary:
+- **Phase 4C functional acceptance:** ACCEPTED.
+- **Phase 4C milestone governance:** CLOSED WITH DOCUMENTED EXCEPTIONS.
+- **Full production/PRD conformance:** NOT CLAIMED.
+- **Outstanding production reconciliation:** OPEN; requires separate future authorization.
+
+Deferred Scope (Strictly Not Authorized):
+- Phase 4D (Multi-Hour Empirical Highlight Acceptance) and Phase 5 (End-to-End Pipeline Integration).
+- Phase 2B (External Media Acquisition) and Phase 2C (Empirical Benchmarking).
+- Adaptive Editing Intelligence, creator-reference learning, TikTok analytics or publishing integration, and remote/cloud processing.
 
 External reference acquisition is a supporting research subsystem, not a blocking prerequisite for the core editor MVP. Agents must focus on the primary product goal: local VOD editing.
 
