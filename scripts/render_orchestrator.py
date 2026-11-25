@@ -12,6 +12,7 @@ Pipeline Architecture:
 """
 
 import os
+import re
 import sys
 import json
 import time
@@ -21,6 +22,189 @@ import subprocess
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent.parent
+_HEX_COLOR_RE = re.compile(r"^#([0-9a-fA-F]{6})$")
+_RGBA_COLOR_RE = re.compile(
+    r"^rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})(?:\s*,\s*([0-9]*\.?[0-9]+))?\s*\)$"
+)
+
+
+def _require_number(mapping: dict, key: str, ctx: str, *, min_val: float = None, max_val: float = None) -> float:
+    if key not in mapping or isinstance(mapping[key], bool) or not isinstance(mapping[key], (int, float)):
+        raise ValueError(f"{ctx}.{key} must be a numeric value")
+    val = float(mapping[key])
+    if min_val is not None and val < min_val:
+        raise ValueError(f"{ctx}.{key} must be >= {min_val}, got {val}")
+    if max_val is not None and val > max_val:
+        raise ValueError(f"{ctx}.{key} must be <= {max_val}, got {val}")
+    return val
+
+
+def _require_str(mapping: dict, key: str, ctx: str) -> str:
+    val = mapping.get(key)
+    if not isinstance(val, str) or not val.strip():
+        raise ValueError(f"{ctx}.{key} must be a non-empty string")
+    return val.strip()
+
+
+def css_color_to_ass(color_str: str, opacity_override: float = None) -> str:
+    """
+    Converts CSS #RRGGBB or rgb()/rgba() color strings to ASS &HAABBGGRR format.
+    In ASS, AA=00 is fully opaque and AA=FF is fully transparent.
+    """
+    if not isinstance(color_str, str) or not color_str.strip():
+        raise ValueError("Color value must be a non-empty string")
+    raw = color_str.strip()
+
+    hex_match = _HEX_COLOR_RE.match(raw)
+    if hex_match:
+        rgb = hex_match.group(1)
+        r, g, b = int(rgb[0:2], 16), int(rgb[2:4], 16), int(rgb[4:6], 16)
+        alpha = 1.0 if opacity_override is None else opacity_override
+    else:
+        rgba_match = _RGBA_COLOR_RE.match(raw)
+        if not rgba_match:
+            raise ValueError(f"Unsupported color format for ASS conversion: {color_str!r}")
+        r, g, b = int(rgba_match.group(1)), int(rgba_match.group(2)), int(rgba_match.group(3))
+        if not (0 <= r <= 255 and 0 <= g <= 255 and 0 <= b <= 255):
+            raise ValueError(f"RGB channels out of range [0, 255]: {color_str!r}")
+        parsed_alpha = float(rgba_match.group(4)) if rgba_match.group(4) is not None else 1.0
+        alpha = parsed_alpha if opacity_override is None else opacity_override
+
+    if not (0.0 <= alpha <= 1.0):
+        raise ValueError(f"Opacity/alpha out of range [0.0, 1.0]: {alpha}")
+    ass_alpha = min(255, max(0, int((round(1.0 - alpha, 6) * 255.0) + 0.5)))
+    return f"&H{ass_alpha:02X}{b:02X}{g:02X}{r:02X}"
+
+
+def resolve_typography_settings(typo_cfg: dict = None) -> dict:
+    """
+    Validates and normalizes typography settings from config/typography.json.
+    Fails closed with ValueError when required properties are missing or malformed.
+    """
+    cfg = get_typography_config() if typo_cfg is None else typo_cfg
+    if not isinstance(cfg, dict):
+        raise ValueError("typography configuration must be a JSON object")
+
+    sub = cfg.get("subtitles")
+    wm = cfg.get("watermark")
+    if not isinstance(sub, dict):
+        raise ValueError("typography.subtitles configuration missing or invalid")
+    if not isinstance(wm, dict):
+        raise ValueError("typography.watermark configuration missing or invalid")
+
+    sub_shadow = sub.get("shadow")
+    if not isinstance(sub_shadow, dict) or not isinstance(sub_shadow.get("enabled"), bool):
+        raise ValueError("typography.subtitles.shadow.enabled must be a boolean")
+    if sub_shadow["enabled"]:
+        offset_x = _require_number(sub_shadow, "offset_x_px", "typography.subtitles.shadow", min_val=0.0)
+        offset_y = _require_number(sub_shadow, "offset_y_px", "typography.subtitles.shadow", min_val=0.0)
+        blur_px = _require_number(sub_shadow, "blur_px", "typography.subtitles.shadow", min_val=0.0)
+        shadow_color = _require_str(sub_shadow, "color", "typography.subtitles.shadow")
+        css_color_to_ass(shadow_color)
+    else:
+        offset_x = 0.0
+        offset_y = 0.0
+        blur_px = 0.0
+        shadow_color = "rgba(0, 0, 0, 0)"
+
+    wm_shadow = wm.get("shadow")
+    if not isinstance(wm_shadow, dict) or not isinstance(wm_shadow.get("enabled"), bool):
+        raise ValueError("typography.watermark.shadow.enabled must be a boolean")
+
+    sub_text_color = _require_str(sub, "text_color", "typography.subtitles")
+    sub_stroke_color = _require_str(sub, "stroke_color", "typography.subtitles")
+    css_color_to_ass(sub_text_color)
+    css_color_to_ass(sub_stroke_color)
+    wm_text_color = _require_str(wm, "text_color", "typography.watermark")
+    css_color_to_ass(wm_text_color)
+
+    return {
+        "subtitles": {
+            "font_family": _require_str(sub, "font_family", "typography.subtitles"),
+            "anchor_y": _require_number(sub, "anchor_y", "typography.subtitles", min_val=0.0),
+            "font_size_px": _require_number(sub, "font_size_px", "typography.subtitles", min_val=1.0),
+            "text_color": sub_text_color,
+            "stroke_color": sub_stroke_color,
+            "stroke_width_px": _require_number(sub, "stroke_width_px", "typography.subtitles", min_val=0.0),
+            "safe_margin_x_px": _require_number(sub, "safe_margin_x_px", "typography.subtitles", min_val=0.0),
+            "shadow": {
+                "enabled": sub_shadow["enabled"],
+                "offset_x_px": offset_x,
+                "offset_y_px": offset_y,
+                "blur_px": blur_px,
+                "color": shadow_color,
+            },
+        },
+        "watermark": {
+            "text": _require_str(wm, "text", "typography.watermark"),
+            "font_family": _require_str(wm, "font_family", "typography.watermark"),
+            "font_weight": int(_require_number(wm, "font_weight", "typography.watermark", min_val=100.0)),
+            "anchor_y": _require_number(wm, "anchor_y", "typography.watermark", min_val=0.0),
+            "font_size_px": _require_number(wm, "font_size_px", "typography.watermark", min_val=1.0),
+            "opacity": _require_number(wm, "opacity", "typography.watermark", min_val=0.0, max_val=1.0),
+            "text_color": wm_text_color,
+            "shadow_enabled": wm_shadow["enabled"],
+        },
+    }
+
+
+def resolve_audio_settings(audio_cfg: dict = None) -> dict:
+    """
+    Validates and normalizes audio mastering settings from config/audio.json.
+    """
+    cfg = get_audio_config() if audio_cfg is None else audio_cfg
+    if not isinstance(cfg, dict):
+        raise ValueError("audio configuration must be a JSON object")
+
+    master = cfg.get("mastering")
+    if not isinstance(master, dict):
+        raise ValueError("audio.mastering configuration missing or invalid")
+
+    sample_rate = _require_number(master, "sample_rate_hz", "audio.mastering", min_val=8000.0)
+    channels = _require_number(master, "channels", "audio.mastering", min_val=1.0)
+
+    vocal = cfg.get("vocal_chain") if isinstance(cfg.get("vocal_chain"), dict) else {}
+    comp = vocal.get("compressor") if isinstance(vocal.get("compressor"), dict) else {}
+
+    return {
+        "integrated_lufs": _require_number(master, "integrated_lufs", "audio.mastering"),
+        "lufs_tolerance": _require_number(master, "lufs_tolerance", "audio.mastering", min_val=0.0),
+        "true_peak_limit_dbfs": _require_number(master, "true_peak_limit_dbfs", "audio.mastering"),
+        "lra_max": _require_number(master, "lra_max", "audio.mastering", min_val=0.1),
+        "sample_rate_hz": int(sample_rate),
+        "channels": int(channels),
+        "codec": _require_str(master, "codec", "audio.mastering"),
+        "bitrate": _require_str(master, "bitrate", "audio.mastering"),
+        "highpass_hz": int(vocal.get("highpass_hz", 80)),
+        "comp_threshold_db": float(comp.get("threshold_db", -20.0)),
+        "comp_ratio": float(comp.get("ratio", 2.5)),
+        "comp_attack_ms": float(comp.get("attack_ms", 20.0)),
+        "comp_release_ms": float(comp.get("release_ms", 150.0)),
+        "comp_makeup_db": float(comp.get("makeup_gain_db", 2.0)),
+    }
+
+
+def build_audio_filter_chain(audio_settings: dict) -> str:
+    """Builds the deterministic FFmpeg audio processing chain from resolved settings."""
+    return (
+        f"highpass=f={audio_settings['highpass_hz']},"
+        f"acompressor=threshold={audio_settings['comp_threshold_db']:g}dB:"
+        f"ratio={audio_settings['comp_ratio']:g}:"
+        f"attack={audio_settings['comp_attack_ms']:g}:"
+        f"release={audio_settings['comp_release_ms']:g}:"
+        f"makeup={audio_settings['comp_makeup_db']:g}dB,"
+        f"loudnorm=I={audio_settings['integrated_lufs']}:TP={audio_settings['true_peak_limit_dbfs']}:LRA={audio_settings['lra_max']}"
+    )
+
+
+def build_audio_output_args(audio_settings: dict) -> list:
+    """Builds the FFmpeg audio codec, bitrate, sample rate, and channel arguments."""
+    return [
+        "-c:a", audio_settings["codec"],
+        "-b:a", audio_settings["bitrate"],
+        "-ar", str(audio_settings["sample_rate_hz"]),
+        "-ac", str(audio_settings["channels"]),
+    ]
 
 def load_json(rel_path: str) -> dict:
     full_path = BASE_DIR / rel_path
@@ -168,34 +352,36 @@ def resolve_subtitle_cards(candidate: dict, trim_start: float, trim_end: float, 
 
     return resolved
 
-def master_candidate_audio(source_path: str, trim_start: float, duration: float, out_audio_path: str) -> bool:
-    """
-    Applies audio mastering filter chain conforming to config/audio.json:
-    - Highpass 80Hz, EQ, compression
-    - EBU R128 Loudness Normalization: -16.0 LUFS (+/- 0.5 LUFS), True Peak <= -2.5 dBFS
-    - Stereo AAC at 192k bitrate, 44100 Hz
-    """
-    cfg = get_audio_config()
-    master = cfg.get("mastering", {})
-    lufs = master.get("integrated_lufs", -16.0)
-    tp = master.get("true_peak_limit_dbfs", -2.5)
-
-    audio_filter = f"highpass=f=80,acompressor=threshold=-20dB:ratio=2.5:attack=20:release=150:makeup=2dB,loudnorm=I={lufs}:TP={tp}:LRA=3.5"
-
+def build_audio_master_command(
+    source_path: str,
+    trim_start: float,
+    duration: float,
+    out_audio_path: str,
+    audio_settings: dict = None
+) -> list:
+    """Builds the FFmpeg command for mastering candidate audio from config/audio.json."""
+    settings = resolve_audio_settings() if audio_settings is None else audio_settings
+    audio_filter = build_audio_filter_chain(settings)
     cmd = [
         "ffmpeg", "-y",
         "-ss", str(trim_start),
         "-t", str(duration),
         "-i", source_path,
         "-af", audio_filter,
-        "-c:a", "aac",
-        "-b:a", "192k",
-        "-ar", "44100",
-        "-ac", "2",
+        *build_audio_output_args(settings),
         "-vn",
-        out_audio_path
+        out_audio_path,
     ]
+    return cmd
 
+
+def master_candidate_audio(source_path: str, trim_start: float, duration: float, out_audio_path: str) -> bool:
+    """
+    Applies audio mastering filter chain conforming to config/audio.json:
+    - Highpass 80Hz, compression, and EBU R128 loudnorm (-16.0 LUFS +/- 1.0 LU, TP <= -2.5 dBTP)
+    - Stereo AAC at 192 kbps, 48000 Hz
+    """
+    cmd = build_audio_master_command(source_path, trim_start, duration, out_audio_path)
     res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     return res.returncode == 0
 
@@ -290,41 +476,62 @@ def render_qsv_base_video(
 
     return False, encoder
 
+def build_remotion_props(
+    base_video_filename: str,
+    duration_sec: float,
+    subtitles: list,
+    watermark_text: str = None,
+    typo_cfg: dict = None
+) -> dict:
+    """
+    Builds Remotion composition props using config/typography.json as the
+    authoritative Single Source of Truth (no conflicting hardcoded overrides).
+    """
+    typo = resolve_typography_settings(typo_cfg)
+    sub = typo["subtitles"]
+    wm = typo["watermark"]
+    duration_frames = max(1, int(round(duration_sec * 60)))
+
+    return {
+        "sourceVideoSrc": base_video_filename,
+        "precomposited": True,
+        "durationInSeconds": duration_sec,
+        "durationInFrames": duration_frames,
+        "subtitles": subtitles,
+        "watermarkText": watermark_text if watermark_text is not None else wm["text"],
+        "typographyOverrides": {
+            "watermarkFontSize": wm["font_size_px"],
+            "watermarkOpacity": wm["opacity"],
+            "watermarkShadow": wm["shadow_enabled"],
+            "subtitleFontSize": sub["font_size_px"],
+            "subtitleStrokeWidth": sub["stroke_width_px"],
+            "subtitleShadow": sub["shadow"]["enabled"],
+        },
+    }
+
+
 def render_typography_remotion(
     base_video_filename: str,
     duration_sec: float,
     subtitles: list,
     out_video_path: str,
     props_json_path: str,
-    watermark_text: str = "[ SIDE ] • oX"
+    watermark_text: str = None
 ) -> bool:
     """
-    Renders typography overlay via Remotion React compositor:
-    - Bungee Regular 54px subtitles at Y: 1562 with 6px black stroke
-    - Montserrat Bold 38px watermark at Y: 428
+    Renders typography overlay via Remotion React compositor using config/typography.json.
     """
-    duration_frames = max(1, int(round(duration_sec * 60)))
-    props = {
-        "sourceVideoSrc": base_video_filename,
-        "precomposited": True,
-        "durationInSeconds": duration_sec,
-        "durationInFrames": duration_frames,
-        "subtitles": subtitles,
-        "watermarkText": watermark_text,
-        "typographyOverrides": {
-            "watermarkFontSize": 38,
-            "watermarkOpacity": 0.90,
-            "watermarkShadow": False,
-            "subtitleFontSize": 54,
-            "subtitleStrokeWidth": 3.0,
-            "subtitleShadow": False
-        }
-    }
+    props = build_remotion_props(
+        base_video_filename=base_video_filename,
+        duration_sec=duration_sec,
+        subtitles=subtitles,
+        watermark_text=watermark_text,
+    )
+    duration_frames = props["durationInFrames"]
     with open(props_json_path, "w", encoding="utf-8") as f:
         json.dump(props, f, indent=2)
 
     npx_cmd = "npx.cmd" if sys.platform == "win32" else "npx"
-    # Pass path relative to BASE_DIR or absolute
     rel_props_path = os.path.relpath(props_json_path, str(BASE_DIR)).replace("\\", "/")
     cmd = [
         npx_cmd, "remotion", "render",
@@ -340,25 +547,52 @@ def render_typography_remotion(
 
 def create_ass_subtitle_file(subtitles: list, watermark_text: str, duration_sec: float, ass_path: str):
     """
-    Generates an Advanced SubStation Alpha (.ass) subtitle file matching
-    brand invariants for direct FFmpeg rendering fallback.
+    Generates an Advanced SubStation Alpha (.ass) subtitle file derived directly
+    from config/layout.json and config/typography.json.
     """
-    typo = get_typography_config()
-    sub_cfg = typo.get("subtitles", {})
-    wm_cfg = typo.get("watermark", {})
+    layout = get_layout_config()
+    canvas = layout.get("canvas", {})
+    play_res_x = int(canvas.get("width", 1080))
+    play_res_y = int(canvas.get("height", 1920))
+
+    typo = resolve_typography_settings()
+    sub_cfg = typo["subtitles"]
+    wm_cfg = typo["watermark"]
+
+    sub_font_size = int(round(sub_cfg["font_size_px"]))
+    sub_primary = css_color_to_ass(sub_cfg["text_color"])
+    sub_outline_color = css_color_to_ass(sub_cfg["stroke_color"])
+    sub_shadow_cfg = sub_cfg["shadow"]
+    if sub_shadow_cfg["enabled"]:
+        sub_back_color = css_color_to_ass(sub_shadow_cfg["color"])
+        sub_shadow_dist = max(sub_shadow_cfg["offset_x_px"], sub_shadow_cfg["offset_y_px"])
+    else:
+        sub_back_color = "&HFF000000"
+        sub_shadow_dist = 0.0
+
+    sub_margin_x = int(round(sub_cfg["safe_margin_x_px"]))
+    sub_margin_v = max(0, int(round(play_res_y - sub_cfg["anchor_y"] - (sub_font_size * 0.37))))
+
+    wm_font_size = int(round(wm_cfg["font_size_px"]))
+    wm_bold = -1 if wm_cfg["font_weight"] >= 700 else 0
+    wm_primary = css_color_to_ass(wm_cfg["text_color"], opacity_override=wm_cfg["opacity"])
+    wm_shadow_dist = 1 if wm_cfg["shadow_enabled"] else 0
+    wm_margin_v = max(0, int(round(wm_cfg["anchor_y"] - (wm_font_size * 0.47))))
+
+    resolved_wm_text = watermark_text if watermark_text else wm_cfg["text"]
 
     header = f"""[Script Info]
 Title: SIDE TikTok Vertical Master
 ScriptType: v4.00+
 WrapStyle: 0
 ScaledBorderAndShadow: yes
-PlayResX: 1080
-PlayResY: 1920
+PlayResX: {play_res_x}
+PlayResY: {play_res_y}
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Watermark,Montserrat,38,&H1AFFFFFF,&H00000000,&H00000000,&H00000000,1,0,0,0,100,100,0.5,0,1,0,0,8,80,80,410,1
-Style: Subtitle,Bungee,54,&H00FFFFFF,&H00000000,&H00000000,&HB2000000,0,0,0,0,100,100,0,0,1,6,3,2,80,80,338,1
+Style: Watermark,{wm_cfg["font_family"]},{wm_font_size},{wm_primary},&H00000000,&H00000000,&H00000000,{wm_bold},0,0,0,100,100,0.5,0,1,0,{wm_shadow_dist},8,{sub_margin_x},{sub_margin_x},{wm_margin_v},1
+Style: Subtitle,{sub_cfg["font_family"]},{sub_font_size},{sub_primary},&H00000000,{sub_outline_color},{sub_back_color},0,0,0,0,100,100,0,0,1,{sub_cfg["stroke_width_px"]:g},{sub_shadow_dist:g},2,{sub_margin_x},{sub_margin_x},{sub_margin_v},1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -371,7 +605,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
     lines = [
         header,
-        f"Dialogue: 0,0:00:00.00,{wm_end_str},Watermark,,0,0,0,,{watermark_text}\n"
+        f"Dialogue: 0,0:00:00.00,{wm_end_str},Watermark,,0,0,0,,{resolved_wm_text}\n"
     ]
 
     for card in subtitles:
@@ -397,14 +631,16 @@ def render_typography_ffmpeg_ass(
 ) -> bool:
     """
     Renders typography onto base video directly via FFmpeg libass filter.
-    Fast deterministic path without Chrome headless dependency.
+    Uses repo assets/fonts so Bungee Regular and Montserrat Bold resolve deterministically.
     """
-    # Escape backslashes for FFmpeg filter argument
     escaped_ass = str(Path(ass_path).resolve()).replace("\\", "/").replace(":", "\\:")
+    fonts_dir = (BASE_DIR / "assets/fonts").resolve()
+    escaped_fonts = str(fonts_dir).replace("\\", "/").replace(":", "\\:")
+    vf_arg = f"ass='{escaped_ass}':fontsdir='{escaped_fonts}'" if fonts_dir.exists() else f"ass='{escaped_ass}'"
     cmd = [
         "ffmpeg", "-y",
         "-i", base_video_path,
-        "-vf", f"ass='{escaped_ass}'",
+        "-vf", vf_arg,
         "-c:v", "libx264",
         "-preset", "veryfast",
         "-crf", "18",
@@ -478,7 +714,7 @@ def render_candidate(
     trim_end = float(candidate.get("trim_end_sec", trim_start + 5.0))
     duration = max(1.0, trim_end - trim_start)
     crop_offset_x = float(candidate.get("crop_9_16", {}).get("x_offset_pct", 0.50))
-    watermark_text = candidate.get("watermark", {}).get("text", "[ SIDE ] • oX")
+    watermark_text = (candidate.get("watermark") or {}).get("text") or resolve_typography_settings()["watermark"]["text"]
 
     output_dir.mkdir(parents=True, exist_ok=True)
     final_output_path = output_dir / f"{cid}.mp4"

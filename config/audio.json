@@ -1,11 +1,11 @@
 {
   "mastering": {
     "integrated_lufs": -16.0,
-    "lufs_tolerance": 0.5,
+    "lufs_tolerance": 1.0,
     "true_peak_dbfs": -3.0,
     "true_peak_limit_dbfs": -2.5,
     "lra_max": 3.5,
-    "sample_rate_hz": 44100,
+    "sample_rate_hz": 48000,
     "channels": 2,
     "codec": "aac",
     "bitrate": "192k"

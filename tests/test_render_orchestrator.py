@@ -21,9 +21,14 @@ from scripts.render_orchestrator import (
     get_layout_config,
     get_typography_config,
     get_audio_config,
+    resolve_typography_settings,
+    resolve_audio_settings,
+    build_remotion_props,
+    build_audio_master_command,
     create_ass_subtitle_file,
     render_candidate,
 )
+from scripts.qsv_pipeline import build_qsv_command
 
 FIXTURE_CLIP = BASE_DIR / "tests/fixtures/test_clip.mp4"
 
@@ -47,7 +52,12 @@ def test_single_source_of_truth_configs():
 
     audio = get_audio_config()
     assert audio["mastering"]["integrated_lufs"] == -16.0
+    assert audio["mastering"]["lufs_tolerance"] == 1.0
     assert audio["mastering"]["true_peak_limit_dbfs"] == -2.5
+    assert audio["mastering"]["sample_rate_hz"] == 48000
+    assert audio["mastering"]["channels"] == 2
+    assert audio["mastering"]["codec"] == "aac"
+    assert audio["mastering"]["bitrate"] == "192k"
 
 def test_probe_hardware_encoder():
     encoder = probe_hardware_encoder()
@@ -315,3 +325,122 @@ def test_render_candidate_explicit_empty_and_edited_subtitles(tmp_path):
     )
     assert res_empty["status"] == "SUCCESS"
     assert res_empty["subtitle_count"] == 0
+
+
+def test_remotion_props_use_typography_ssot():
+    props = build_remotion_props(
+        base_video_filename="base.mp4",
+        duration_sec=5.0,
+        subtitles=[{"id": "s1", "startFrame": 0, "endFrame": 60, "text": "TEST"}],
+    )
+    overrides = props["typographyOverrides"]
+    assert props["watermarkText"] == "[ SIDE ] • oX"
+    assert overrides["subtitleFontSize"] == 54.0
+    assert overrides["subtitleStrokeWidth"] == 6.0
+    assert overrides["subtitleShadow"] is True
+    assert overrides["watermarkFontSize"] == 38.0
+    assert overrides["watermarkOpacity"] == 0.90
+    assert overrides["watermarkShadow"] is False
+
+
+def test_remotion_props_follow_typography_config_changes(monkeypatch):
+    import copy
+    modified = copy.deepcopy(get_typography_config())
+    modified["subtitles"]["stroke_width_px"] = 4.5
+    modified["subtitles"]["shadow"]["enabled"] = False
+    modified["watermark"]["opacity"] = 0.80
+    monkeypatch.setattr("scripts.render_orchestrator.get_typography_config", lambda: modified)
+
+    props = build_remotion_props("base.mp4", 4.0, [])
+    overrides = props["typographyOverrides"]
+    assert overrides["subtitleStrokeWidth"] == 4.5
+    assert overrides["subtitleShadow"] is False
+    assert overrides["watermarkOpacity"] == 0.80
+
+
+def test_ass_generation_uses_typography_config_and_converts_alpha(tmp_path, monkeypatch):
+    # Default config produces 6px stroke, 3px shadow, and 70% alpha -> &H4D000000
+    ass_default = tmp_path / "default.ass"
+    create_ass_subtitle_file(
+        [{"id": "s1", "startFrame": 0, "endFrame": 60, "text": "HELLO"}],
+        "[ SIDE ] • oX",
+        duration_sec=2.0,
+        ass_path=str(ass_default),
+    )
+    default_txt = ass_default.read_text(encoding="utf-8")
+    assert "Style: Subtitle,Bungee Regular,54,&H00FFFFFF,&H00000000,&H00000000,&H4D000000,0,0,0,0,100,100,0,0,1,6,3,2,80,80,338,1" in default_txt
+    assert "Style: Watermark,Montserrat,38,&H1AFFFFFF," in default_txt
+
+    # Mutated config changes ASS style output without fixed constants
+    import copy
+    custom = copy.deepcopy(get_typography_config())
+    custom["subtitles"]["stroke_width_px"] = 4.0
+    custom["subtitles"]["font_size_px"] = 48
+    custom["subtitles"]["shadow"] = {"enabled": False, "offset_x_px": 0, "offset_y_px": 0, "blur_px": 0, "color": "rgba(0, 0, 0, 0.70)"}
+    monkeypatch.setattr("scripts.render_orchestrator.get_typography_config", lambda: custom)
+
+    ass_custom = tmp_path / "custom.ass"
+    create_ass_subtitle_file([], "[ SIDE ] • oX", duration_sec=2.0, ass_path=str(ass_custom))
+    custom_txt = ass_custom.read_text(encoding="utf-8")
+    assert "Style: Subtitle,Bungee Regular,48,&H00FFFFFF,&H00000000,&H00000000,&HFF000000,0,0,0,0,100,100,0,0,1,4,0,2,80,80," in custom_txt
+
+
+def test_missing_or_malformed_typography_fails_clearly(tmp_path, monkeypatch):
+    with pytest.raises(ValueError, match="typography.subtitles"):
+        resolve_typography_settings({"watermark": {}})
+
+    bad_shadow = {
+        "subtitles": {
+            "font_family": "Bungee Regular",
+            "anchor_y": 1562,
+            "font_size_px": 54,
+            "text_color": "#FFFFFF",
+            "stroke_color": "#000000",
+            "stroke_width_px": 6.0,
+            "safe_margin_x_px": 80,
+            "shadow": {"enabled": True, "offset_x_px": "bad"},
+        },
+        "watermark": {
+            "text": "[ SIDE ] • oX",
+            "font_family": "Montserrat",
+            "font_weight": 700,
+            "anchor_y": 428,
+            "font_size_px": 38,
+            "opacity": 0.9,
+            "text_color": "rgba(255, 255, 255, 0.90)",
+            "shadow": {"enabled": False},
+        },
+    }
+    with pytest.raises(ValueError, match="offset_x_px"):
+        resolve_typography_settings(bad_shadow)
+
+    monkeypatch.setattr("scripts.render_orchestrator.get_typography_config", lambda: {"subtitles": {}})
+    with pytest.raises(ValueError):
+        build_remotion_props("base.mp4", 2.0, [])
+    with pytest.raises(ValueError):
+        create_ass_subtitle_file([], "[ SIDE ] • oX", 2.0, str(tmp_path / "bad.ass"))
+
+
+def test_audio_commands_consistent_48khz_across_orchestrator_and_qsv():
+    settings = resolve_audio_settings()
+    assert settings["sample_rate_hz"] == 48000
+    assert settings["channels"] == 2
+    assert settings["codec"] == "aac"
+    assert settings["bitrate"] == "192k"
+    assert settings["integrated_lufs"] == -16.0
+    assert settings["lufs_tolerance"] == 1.0
+    assert settings["true_peak_limit_dbfs"] == -2.5
+
+    orch_cmd = build_audio_master_command("in.mp4", 1.0, 4.0, "out.aac")
+    qsv_cmd = build_qsv_command("in.mp4", "out.mp4", start_time="1.0", duration="4.0")
+
+    for cmd in (orch_cmd, qsv_cmd):
+        assert "48000" in cmd
+        assert "44100" not in cmd
+        assert cmd[cmd.index("-ar") + 1] == "48000"
+        assert cmd[cmd.index("-ac") + 1] == "2"
+        assert cmd[cmd.index("-c:a") + 1] == "aac"
+        assert cmd[cmd.index("-b:a") + 1] == "192k"
+        af_val = cmd[cmd.index("-af") + 1]
+        assert "loudnorm=I=-16.0:TP=-2.5:LRA=3.5" in af_val
+        assert "highpass=f=80" in af_val

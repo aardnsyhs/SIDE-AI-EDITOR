@@ -8,22 +8,41 @@ import os
 import sys
 import subprocess
 import json
+from pathlib import Path
+
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+try:
+    from scripts.render_orchestrator import (
+        resolve_audio_settings,
+        build_audio_filter_chain,
+        build_audio_output_args,
+    )
+except ImportError:
+    from render_orchestrator import (
+        resolve_audio_settings,
+        build_audio_filter_chain,
+        build_audio_output_args,
+    )
+
 
 def get_layout_config():
     base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    with open(os.path.join(base_dir, 'config', 'layout.json'), 'r') as f:
+    with open(os.path.join(base_dir, 'config', 'layout.json'), 'r', encoding='utf-8') as f:
         layout = json.load(f)
     return layout
+
 
 def build_qsv_command(input_vod: str, output_path: str, start_time: str = None, duration: str = None) -> list:
     """
     Builds the verified 1080x1920 60fps Intel QSV render command.
-    Consumes config/layout.json:
-    - Gaussian Blur sigma 12 + brightness -0.02 ambient background (1080x1920)
-    - Center sharp gameplay window (1080x1000 at Y: 460)
-    - Symmetrical 460 / 1000 / 460 layout
+    Consumes config/layout.json for 3-band blur/crop geometry and config/audio.json
+    for 48 kHz stereo AAC mastering (-16 LUFS, TP <= -2.5 dBTP).
     """
     layout = get_layout_config()
+    audio_settings = resolve_audio_settings()
     canvas = layout['canvas']
     bands = layout['bands']
     top_blur = bands['top_blur']
@@ -73,9 +92,8 @@ def build_qsv_command(input_vod: str, output_path: str, start_time: str = None, 
         "-bufsize", "30M",
         "-r", str(canvas.get('fps', 60)),
         "-pix_fmt", canvas.get('pixel_format', 'nv12'),
-        "-c:a", "aac",
-        "-b:a", "192k",
-        "-ar", "44100",
+        "-af", build_audio_filter_chain(audio_settings),
+        *build_audio_output_args(audio_settings),
         "-movflags", "+faststart",
         output_path
     ])
