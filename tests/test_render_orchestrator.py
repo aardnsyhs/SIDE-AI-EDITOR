@@ -25,6 +25,9 @@ from scripts.render_orchestrator import (
     resolve_audio_settings,
     build_remotion_props,
     build_audio_master_command,
+    read_ttf_libass_scale_factor,
+    resolve_font_file_path,
+    verify_post_encode_audio_ceiling,
     create_ass_subtitle_file,
     render_candidate,
 )
@@ -359,7 +362,12 @@ def test_remotion_props_follow_typography_config_changes(monkeypatch):
 
 
 def test_ass_generation_uses_typography_config_and_converts_alpha(tmp_path, monkeypatch):
-    # Default config produces 6px stroke, 3px shadow, and 70% alpha -> &H4D000000
+    # Derived TTF scale factors: Bungee 2574/1000 -> 54px CSS = 139.0 ASS; Montserrat 1219/1000 -> 38px CSS = 46.32 ASS
+    bungee_scale = read_ttf_libass_scale_factor(resolve_font_file_path("Bungee Regular", "assets/fonts/Bungee-Regular.ttf"))
+    mont_scale = read_ttf_libass_scale_factor(resolve_font_file_path("Montserrat", None, 700))
+    assert bungee_scale == pytest.approx(2.574, abs=1e-4)
+    assert mont_scale == pytest.approx(1.219, abs=1e-4)
+
     ass_default = tmp_path / "default.ass"
     create_ass_subtitle_file(
         [{"id": "s1", "startFrame": 0, "endFrame": 60, "text": "HELLO"}],
@@ -368,21 +376,29 @@ def test_ass_generation_uses_typography_config_and_converts_alpha(tmp_path, monk
         ass_path=str(ass_default),
     )
     default_txt = ass_default.read_text(encoding="utf-8")
-    assert "Style: Subtitle,Bungee Regular,54,&H00FFFFFF,&H00000000,&H00000000,&H4D000000,0,0,0,0,100,100,0,0,1,6,3,2,80,80,338,1" in default_txt
-    assert "Style: Watermark,Montserrat,38,&H1AFFFFFF," in default_txt
+    assert "Style: Subtitle,Bungee Regular,139,&H00FFFFFF,&H00000000,&H00000000,&H4D000000,0,0,0,0,100,100,0,0,1,3,3,5,80,80,0,1" in default_txt
+    assert "Style: Watermark,Montserrat,46.32,&H1AFFFFFF,&H00000000,&H00000000,&H00000000,-1,0,0,0,100,100,3.04,0,1,0,0,5,80,80,0,1" in default_txt
+    assert "{\\pos(540,428)}[ SIDE ] • oX" in default_txt
+    assert "{\\pos(540,1562)}HELLO" in default_txt
 
-    # Mutated config changes ASS style output without fixed constants
+    # Mutated config scales subtitle and watermark ASS sizes independently without fixed constants
     import copy
     custom = copy.deepcopy(get_typography_config())
     custom["subtitles"]["stroke_width_px"] = 4.0
     custom["subtitles"]["font_size_px"] = 48
+    custom["subtitles"]["anchor_y"] = 1600
     custom["subtitles"]["shadow"] = {"enabled": False, "offset_x_px": 0, "offset_y_px": 0, "blur_px": 0, "color": "rgba(0, 0, 0, 0.70)"}
+    custom["watermark"]["font_size_px"] = 40
     monkeypatch.setattr("scripts.render_orchestrator.get_typography_config", lambda: custom)
 
     ass_custom = tmp_path / "custom.ass"
-    create_ass_subtitle_file([], "[ SIDE ] • oX", duration_sec=2.0, ass_path=str(ass_custom))
+    create_ass_subtitle_file([{"id": "s2", "startFrame": 0, "endFrame": 30, "text": "TES"}], "[ SIDE ] • oX", duration_sec=2.0, ass_path=str(ass_custom))
     custom_txt = ass_custom.read_text(encoding="utf-8")
-    assert "Style: Subtitle,Bungee Regular,48,&H00FFFFFF,&H00000000,&H00000000,&HFF000000,0,0,0,0,100,100,0,0,1,4,0,2,80,80," in custom_txt
+    expected_sub = f"{round(48 * bungee_scale, 2):g}"
+    expected_wm = f"{round(40 * mont_scale, 2):g}"
+    assert f"Style: Subtitle,Bungee Regular,{expected_sub},&H00FFFFFF,&H00000000,&H00000000,&HFF000000,0,0,0,0,100,100,0,0,1,2,0,5,80,80,0,1" in custom_txt
+    assert f"Style: Watermark,Montserrat,{expected_wm}," in custom_txt
+    assert "{\\pos(540,1600)}TES" in custom_txt
 
 
 def test_missing_or_malformed_typography_fails_clearly(tmp_path, monkeypatch):
@@ -414,6 +430,14 @@ def test_missing_or_malformed_typography_fails_clearly(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="offset_x_px"):
         resolve_typography_settings(bad_shadow)
 
+    bad_ttf = tmp_path / "not_a_font.ttf"
+    bad_ttf.write_bytes(b"<!DOCTYPE html>not a font")
+    with pytest.raises(ValueError, match="Invalid font file signature"):
+        read_ttf_libass_scale_factor(bad_ttf)
+
+    with pytest.raises(FileNotFoundError):
+        resolve_font_file_path("Bungee Regular", "assets/fonts/nonexistent.ttf")
+
     monkeypatch.setattr("scripts.render_orchestrator.get_typography_config", lambda: {"subtitles": {}})
     with pytest.raises(ValueError):
         build_remotion_props("base.mp4", 2.0, [])
@@ -430,6 +454,7 @@ def test_audio_commands_consistent_48khz_across_orchestrator_and_qsv():
     assert settings["integrated_lufs"] == -16.0
     assert settings["lufs_tolerance"] == 1.0
     assert settings["true_peak_limit_dbfs"] == -2.5
+    assert settings["internal_true_peak_dbtp"] == -3.2
 
     orch_cmd = build_audio_master_command("in.mp4", 1.0, 4.0, "out.aac")
     qsv_cmd = build_qsv_command("in.mp4", "out.mp4", start_time="1.0", duration="4.0")
@@ -442,5 +467,36 @@ def test_audio_commands_consistent_48khz_across_orchestrator_and_qsv():
         assert cmd[cmd.index("-c:a") + 1] == "aac"
         assert cmd[cmd.index("-b:a") + 1] == "192k"
         af_val = cmd[cmd.index("-af") + 1]
-        assert "loudnorm=I=-16.0:TP=-2.5:LRA=3.5" in af_val
+        assert "loudnorm=I=-16.0:TP=-3.2:LRA=3.5" in af_val
+        assert "alimiter=limit=" in af_val
         assert "highpass=f=80" in af_val
+
+
+def test_post_encode_true_peak_verification_catches_and_accepts(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        "scripts.render_orchestrator.measure_decoded_audio_ebur128",
+        lambda _p: {"integrated_lufs": -16.1, "lra_lu": 3.2, "true_peak_dbtp": -2.3},
+    )
+    over = verify_post_encode_audio_ceiling(str(tmp_path / "over.aac"), enforce_lufs_range=True)
+    assert over["true_peak_passed"] is False
+    assert over["passed"] is False
+
+    monkeypatch.setattr(
+        "scripts.render_orchestrator.measure_decoded_audio_ebur128",
+        lambda _p: {"integrated_lufs": -16.1, "lra_lu": 3.2, "true_peak_dbtp": -2.5},
+    )
+    boundary = verify_post_encode_audio_ceiling(str(tmp_path / "ok.aac"), enforce_lufs_range=True)
+    assert boundary["true_peak_passed"] is True
+    assert boundary["lufs_passed"] is True
+    assert boundary["passed"] is True
+
+
+def test_master_candidate_audio_real_aac_stays_under_ceiling(tmp_path):
+    if not FIXTURE_CLIP.exists():
+        pytest.skip("Fixture test_clip.mp4 not found")
+    from scripts.render_orchestrator import master_candidate_audio
+    out_aac = tmp_path / "mastered.aac"
+    assert master_candidate_audio(str(FIXTURE_CLIP), 0.0, 2.0, str(out_aac)) is True
+    post = verify_post_encode_audio_ceiling(str(out_aac), max_true_peak_dbtp=-2.5)
+    assert post["true_peak_passed"] is True
+    assert post["true_peak_dbtp"] <= -2.5

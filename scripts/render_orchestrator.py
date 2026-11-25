@@ -17,11 +17,16 @@ import sys
 import json
 import time
 import shutil
+import struct
 import argparse
 import subprocess
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent.parent
+AAC_TRUE_PEAK_HEADROOM_DB = 0.7
+AAC_RETRY_HEADROOM_DB = 1.2
+CSS_WATERMARK_LETTER_SPACING_EM = 0.08
+LIBASS_EXTERIOR_STROKE_SCALE = 0.5
 _HEX_COLOR_RE = re.compile(r"^#([0-9a-fA-F]{6})$")
 _RGBA_COLOR_RE = re.compile(
     r"^rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})(?:\s*,\s*([0-9]*\.?[0-9]+))?\s*\)$"
@@ -121,6 +126,7 @@ def resolve_typography_settings(typo_cfg: dict = None) -> dict:
     return {
         "subtitles": {
             "font_family": _require_str(sub, "font_family", "typography.subtitles"),
+            "font_file": sub.get("font_file").strip() if isinstance(sub.get("font_file"), str) and sub.get("font_file").strip() else None,
             "anchor_y": _require_number(sub, "anchor_y", "typography.subtitles", min_val=0.0),
             "font_size_px": _require_number(sub, "font_size_px", "typography.subtitles", min_val=1.0),
             "text_color": sub_text_color,
@@ -138,6 +144,7 @@ def resolve_typography_settings(typo_cfg: dict = None) -> dict:
         "watermark": {
             "text": _require_str(wm, "text", "typography.watermark"),
             "font_family": _require_str(wm, "font_family", "typography.watermark"),
+            "font_file": wm.get("font_file").strip() if isinstance(wm.get("font_file"), str) and wm.get("font_file").strip() else None,
             "font_weight": int(_require_number(wm, "font_weight", "typography.watermark", min_val=100.0)),
             "anchor_y": _require_number(wm, "anchor_y", "typography.watermark", min_val=0.0),
             "font_size_px": _require_number(wm, "font_size_px", "typography.watermark", min_val=1.0),
@@ -148,9 +155,86 @@ def resolve_typography_settings(typo_cfg: dict = None) -> dict:
     }
 
 
+def resolve_font_file_path(font_family: str, font_file_rel: str = None, font_weight: int = 400) -> Path:
+    """Resolves the TTF/OTF asset path used to compute exact libass font metrics."""
+    if font_file_rel:
+        candidate = BASE_DIR / font_file_rel
+        if not candidate.exists():
+            raise FileNotFoundError(f"Configured font file not found: {candidate}")
+        return candidate
+
+    fonts_dir = BASE_DIR / "assets/fonts"
+    norm = re.sub(r"[^a-z0-9]+", "", font_family.lower())
+    candidates = []
+    if font_weight >= 700:
+        candidates.append(fonts_dir / f"{font_family.strip().replace(' ', '')}-Bold.ttf")
+        candidates.append(fonts_dir / f"{font_family.strip().replace(' ', '-')}-Bold.ttf")
+    candidates.extend([
+        fonts_dir / f"{font_family.strip().replace(' ', '-')}.ttf",
+        fonts_dir / f"{font_family.strip().replace(' ', '')}-Regular.ttf",
+        fonts_dir / f"{font_family.strip().replace(' ', '')}.ttf",
+    ])
+    for cand in candidates:
+        if cand.exists():
+            return cand
+
+    if fonts_dir.exists():
+        for existing in sorted(fonts_dir.glob("*.ttf")):
+            stem_norm = re.sub(r"[^a-z0-9]+", "", existing.stem.lower())
+            if norm and norm in stem_norm:
+                return existing
+
+    raise FileNotFoundError(f"No font asset found for {font_family!r} in {fonts_dir}")
+
+
+def read_ttf_libass_scale_factor(font_path: Path) -> float:
+    """
+    Computes (winAscent + winDescent) / unitsPerEm from OpenType/TTF binary tables.
+    libass scales ASS Fontsize by OS/2 usWinAscent+usWinDescent (falling back to hhea)
+    rather than CSS EM square, so multiplying CSS px by this factor restores CSS sizing.
+    """
+    data = Path(font_path).read_bytes()
+    if len(data) < 12 or data[:4] not in (b"\x00\x01\x00\x00", b"OTTO", b"true", b"typ1"):
+        raise ValueError(f"Invalid font file signature: {font_path}")
+
+    num_tables = struct.unpack(">H", data[4:6])[0]
+    tables = {}
+    for idx in range(num_tables):
+        off = 12 + idx * 16
+        if off + 16 > len(data):
+            raise ValueError(f"Corrupt font table directory: {font_path}")
+        tag = data[off:off + 4].decode("latin1")
+        t_off, t_len = struct.unpack(">II", data[off + 8:off + 16])
+        if t_off + t_len > len(data):
+            raise ValueError(f"Corrupt font table bounds ({tag}): {font_path}")
+        tables[tag] = data[t_off:t_off + t_len]
+
+    if "head" not in tables or len(tables["head"]) < 20:
+        raise ValueError(f"Font missing valid head table: {font_path}")
+    units_per_em = struct.unpack(">H", tables["head"][18:20])[0]
+    if units_per_em <= 0:
+        raise ValueError(f"Invalid unitsPerEm ({units_per_em}) in {font_path}")
+
+    span = None
+    if "OS/2" in tables and len(tables["OS/2"]) >= 78:
+        win_asc, win_desc = struct.unpack(">HH", tables["OS/2"][74:78])
+        if win_asc + win_desc > 0:
+            span = float(win_asc + win_desc)
+
+    if span is None and "hhea" in tables and len(tables["hhea"]) >= 8:
+        h_asc, h_desc = struct.unpack(">hh", tables["hhea"][4:8])
+        if h_asc - h_desc > 0:
+            span = float(h_asc - h_desc)
+
+    if span is None or span <= 0:
+        raise ValueError(f"Font missing valid vertical ascent/descent metrics: {font_path}")
+    return span / float(units_per_em)
+
+
 def resolve_audio_settings(audio_cfg: dict = None) -> dict:
     """
     Validates and normalizes audio mastering settings from config/audio.json.
+    Preserves official output targets while computing internal AAC headroom.
     """
     cfg = get_audio_config() if audio_cfg is None else audio_cfg
     if not isinstance(cfg, dict):
@@ -162,6 +246,7 @@ def resolve_audio_settings(audio_cfg: dict = None) -> dict:
 
     sample_rate = _require_number(master, "sample_rate_hz", "audio.mastering", min_val=8000.0)
     channels = _require_number(master, "channels", "audio.mastering", min_val=1.0)
+    official_tp = _require_number(master, "true_peak_limit_dbfs", "audio.mastering")
 
     vocal = cfg.get("vocal_chain") if isinstance(cfg.get("vocal_chain"), dict) else {}
     comp = vocal.get("compressor") if isinstance(vocal.get("compressor"), dict) else {}
@@ -169,7 +254,8 @@ def resolve_audio_settings(audio_cfg: dict = None) -> dict:
     return {
         "integrated_lufs": _require_number(master, "integrated_lufs", "audio.mastering"),
         "lufs_tolerance": _require_number(master, "lufs_tolerance", "audio.mastering", min_val=0.0),
-        "true_peak_limit_dbfs": _require_number(master, "true_peak_limit_dbfs", "audio.mastering"),
+        "true_peak_limit_dbfs": official_tp,
+        "internal_true_peak_dbtp": round(official_tp - AAC_TRUE_PEAK_HEADROOM_DB, 2),
         "lra_max": _require_number(master, "lra_max", "audio.mastering", min_val=0.1),
         "sample_rate_hz": int(sample_rate),
         "channels": int(channels),
@@ -184,17 +270,114 @@ def resolve_audio_settings(audio_cfg: dict = None) -> dict:
     }
 
 
-def build_audio_filter_chain(audio_settings: dict) -> str:
-    """Builds the deterministic FFmpeg audio processing chain from resolved settings."""
+def _build_pre_loudnorm_filter(audio_settings: dict) -> str:
     return (
         f"highpass=f={audio_settings['highpass_hz']},"
         f"acompressor=threshold={audio_settings['comp_threshold_db']:g}dB:"
         f"ratio={audio_settings['comp_ratio']:g}:"
         f"attack={audio_settings['comp_attack_ms']:g}:"
         f"release={audio_settings['comp_release_ms']:g}:"
-        f"makeup={audio_settings['comp_makeup_db']:g}dB,"
-        f"loudnorm=I={audio_settings['integrated_lufs']}:TP={audio_settings['true_peak_limit_dbfs']}:LRA={audio_settings['lra_max']}"
+        f"makeup={audio_settings['comp_makeup_db']:g}dB"
     )
+
+
+def build_audio_filter_chain(
+    audio_settings: dict,
+    measured_loudnorm: dict = None,
+    headroom_db: float = AAC_TRUE_PEAK_HEADROOM_DB
+) -> str:
+    """
+    Builds the deterministic FFmpeg audio filter chain with internal AAC true-peak
+    headroom and a true-peak limiter so decoded AAC stays <= official true_peak_limit_dbfs.
+    """
+    official_tp = float(audio_settings["true_peak_limit_dbfs"])
+    internal_tp = round(official_tp - max(0.0, float(headroom_db)), 2)
+    linear_ceiling = min(1.0, max(0.0625, round(10.0 ** (internal_tp / 20.0), 4)))
+
+    pre_chain = _build_pre_loudnorm_filter(audio_settings)
+    ln_filter = (
+        f"loudnorm=I={audio_settings['integrated_lufs']}:"
+        f"TP={internal_tp}:LRA={audio_settings['lra_max']}"
+    )
+    if measured_loudnorm:
+        ln_filter += (
+            f":measured_I={measured_loudnorm['input_i']}:"
+            f"measured_TP={measured_loudnorm['input_tp']}:"
+            f"measured_LRA={measured_loudnorm['input_lra']}:"
+            f"measured_thresh={measured_loudnorm['input_thresh']}:"
+            f"offset={measured_loudnorm['target_offset']}:"
+            f"linear=true"
+        )
+    limiter = f"alimiter=limit={linear_ceiling}:attack=2:release=50:level=disabled"
+    return f"{pre_chain},{ln_filter},{limiter}"
+
+
+def measure_decoded_audio_ebur128(media_path: str, timeout_sec: int = 30) -> dict:
+    """
+    Measures decoded audio EBU R128 integrated loudness (LUFS) and 4x oversampled
+    true peak (dBTP) directly on the encoded media file.
+    """
+    cmd = ["ffmpeg", "-i", str(media_path), "-af", "ebur128=peak=true", "-f", "null", "-"]
+    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=timeout_sec)
+    if res.returncode != 0:
+        raise RuntimeError(f"Audio measurement failed for {media_path}: {res.stderr[-300:]}")
+
+    summary_idx = res.stderr.rfind("Summary:")
+    tail = res.stderr[summary_idx:] if summary_idx >= 0 else res.stderr
+
+    integrated_lufs = None
+    lra_lu = None
+    true_peak_dbtp = None
+    for line in tail.splitlines():
+        m_i = re.search(r"\bI:\s*(-?\d+(?:\.\d+)?)\s*LUFS\b", line)
+        if m_i:
+            integrated_lufs = float(m_i.group(1))
+        m_lra = re.search(r"\bLRA:\s*(-?\d+(?:\.\d+)?)\s*LU\b", line)
+        if m_lra:
+            lra_lu = float(m_lra.group(1))
+        m_pk = re.search(r"\bPeak:\s*(-?\d+(?:\.\d+)?)\s*dBFS\b", line)
+        if m_pk:
+            true_peak_dbtp = float(m_pk.group(1))
+
+    if integrated_lufs is None or true_peak_dbtp is None:
+        raise RuntimeError(f"Could not parse EBU R128 loudness/true-peak summary for {media_path}")
+    return {
+        "integrated_lufs": integrated_lufs,
+        "lra_lu": lra_lu,
+        "true_peak_dbtp": true_peak_dbtp,
+    }
+
+
+def verify_post_encode_audio_ceiling(
+    media_path: str,
+    max_true_peak_dbtp: float = None,
+    target_lufs: float = None,
+    lufs_tolerance: float = None,
+    enforce_lufs_range: bool = False
+) -> dict:
+    """
+    Validates post-encode decoded AAC output against the true-peak ceiling
+    and (optionally) the integrated loudness tolerance window.
+    """
+    settings = resolve_audio_settings()
+    tp_ceiling = float(settings["true_peak_limit_dbfs"] if max_true_peak_dbtp is None else max_true_peak_dbtp)
+    lufs_target = float(settings["integrated_lufs"] if target_lufs is None else target_lufs)
+    lufs_tol = float(settings["lufs_tolerance"] if lufs_tolerance is None else lufs_tolerance)
+
+    measured = measure_decoded_audio_ebur128(media_path)
+    tp_passed = measured["true_peak_dbtp"] <= tp_ceiling
+    lufs_diff = abs(measured["integrated_lufs"] - lufs_target)
+    lufs_passed = (lufs_diff <= lufs_tol) if enforce_lufs_range else True
+
+    return {
+        **measured,
+        "true_peak_ceiling_dbtp": tp_ceiling,
+        "true_peak_passed": tp_passed,
+        "lufs_target": lufs_target,
+        "lufs_tolerance": lufs_tol,
+        "lufs_passed": lufs_passed,
+        "passed": bool(tp_passed and lufs_passed),
+    }
 
 
 def build_audio_output_args(audio_settings: dict) -> list:
@@ -357,11 +540,17 @@ def build_audio_master_command(
     trim_start: float,
     duration: float,
     out_audio_path: str,
-    audio_settings: dict = None
+    audio_settings: dict = None,
+    measured_loudnorm: dict = None,
+    headroom_db: float = AAC_TRUE_PEAK_HEADROOM_DB
 ) -> list:
     """Builds the FFmpeg command for mastering candidate audio from config/audio.json."""
     settings = resolve_audio_settings() if audio_settings is None else audio_settings
-    audio_filter = build_audio_filter_chain(settings)
+    audio_filter = build_audio_filter_chain(
+        settings,
+        measured_loudnorm=measured_loudnorm,
+        headroom_db=headroom_db,
+    )
     cmd = [
         "ffmpeg", "-y",
         "-ss", str(trim_start),
@@ -375,15 +564,66 @@ def build_audio_master_command(
     return cmd
 
 
+def _measure_source_loudnorm_stats(
+    source_path: str,
+    trim_start: float,
+    duration: float,
+    audio_settings: dict,
+    internal_tp: float
+) -> dict | None:
+    pre_chain = _build_pre_loudnorm_filter(audio_settings)
+    pass1_filter = (
+        f"{pre_chain},loudnorm=I={audio_settings['integrated_lufs']}:"
+        f"TP={internal_tp}:LRA={audio_settings['lra_max']}:print_format=json"
+    )
+    cmd = [
+        "ffmpeg", "-ss", str(trim_start), "-t", str(duration),
+        "-i", source_path, "-af", pass1_filter, "-vn", "-f", "null", "-",
+    ]
+    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if res.returncode != 0:
+        return None
+    matches = re.findall(r"\{[^{}]*\"input_i\"[^{}]*\}", res.stderr)
+    if not matches:
+        return None
+    try:
+        parsed = json.loads(matches[-1])
+        required = ("input_i", "input_tp", "input_lra", "input_thresh", "target_offset")
+        if all(k in parsed and parsed[k] not in ("-inf", "inf", None) for k in required):
+            return parsed
+    except Exception:
+        pass
+    return None
+
+
 def master_candidate_audio(source_path: str, trim_start: float, duration: float, out_audio_path: str) -> bool:
     """
-    Applies audio mastering filter chain conforming to config/audio.json:
-    - Highpass 80Hz, compression, and EBU R128 loudnorm (-16.0 LUFS +/- 1.0 LU, TP <= -2.5 dBTP)
-    - Stereo AAC at 192 kbps, 48000 Hz
+    Applies two-pass audio mastering conforming to config/audio.json with internal
+    AAC headroom and post-encode decoded true-peak verification (<= -2.5 dBTP).
     """
-    cmd = build_audio_master_command(source_path, trim_start, duration, out_audio_path)
-    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    return res.returncode == 0
+    settings = resolve_audio_settings()
+    official_tp = float(settings["true_peak_limit_dbfs"])
+
+    for headroom_db in (AAC_TRUE_PEAK_HEADROOM_DB, AAC_RETRY_HEADROOM_DB):
+        internal_tp = round(official_tp - headroom_db, 2)
+        measured = _measure_source_loudnorm_stats(source_path, trim_start, duration, settings, internal_tp)
+        cmd = build_audio_master_command(
+            source_path,
+            trim_start,
+            duration,
+            out_audio_path,
+            audio_settings=settings,
+            measured_loudnorm=measured,
+            headroom_db=headroom_db,
+        )
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if res.returncode != 0:
+            return False
+        post = verify_post_encode_audio_ceiling(out_audio_path, max_true_peak_dbtp=official_tp)
+        if post["true_peak_passed"]:
+            return True
+
+    return False
 
 def render_qsv_base_video(
     source_path: str,
@@ -548,7 +788,7 @@ def render_typography_remotion(
 def create_ass_subtitle_file(subtitles: list, watermark_text: str, duration_sec: float, ass_path: str):
     """
     Generates an Advanced SubStation Alpha (.ass) subtitle file derived directly
-    from config/layout.json and config/typography.json.
+    from config/layout.json, config/typography.json, and binary TTF ascent/descent metrics.
     """
     layout = get_layout_config()
     canvas = layout.get("canvas", {})
@@ -559,9 +799,18 @@ def create_ass_subtitle_file(subtitles: list, watermark_text: str, duration_sec:
     sub_cfg = typo["subtitles"]
     wm_cfg = typo["watermark"]
 
-    sub_font_size = int(round(sub_cfg["font_size_px"]))
+    sub_font_path = resolve_font_file_path(sub_cfg["font_family"], sub_cfg.get("font_file"))
+    sub_scale = read_ttf_libass_scale_factor(sub_font_path)
+    sub_font_size = round(sub_cfg["font_size_px"] * sub_scale, 2)
+
+    wm_font_path = resolve_font_file_path(wm_cfg["font_family"], wm_cfg.get("font_file"), wm_cfg["font_weight"])
+    wm_scale = read_ttf_libass_scale_factor(wm_font_path)
+    wm_font_size = round(wm_cfg["font_size_px"] * wm_scale, 2)
+
     sub_primary = css_color_to_ass(sub_cfg["text_color"])
     sub_outline_color = css_color_to_ass(sub_cfg["stroke_color"])
+    # CSS paint-order: stroke fill renders half of stroke_width_px exterior; ASS Outline is full exterior
+    sub_outline_width = round(sub_cfg["stroke_width_px"] * LIBASS_EXTERIOR_STROKE_SCALE, 2)
     sub_shadow_cfg = sub_cfg["shadow"]
     if sub_shadow_cfg["enabled"]:
         sub_back_color = css_color_to_ass(sub_shadow_cfg["color"])
@@ -571,14 +820,15 @@ def create_ass_subtitle_file(subtitles: list, watermark_text: str, duration_sec:
         sub_shadow_dist = 0.0
 
     sub_margin_x = int(round(sub_cfg["safe_margin_x_px"]))
-    sub_margin_v = max(0, int(round(play_res_y - sub_cfg["anchor_y"] - (sub_font_size * 0.37))))
+    sub_center_y = int(round(sub_cfg["anchor_y"]))
 
-    wm_font_size = int(round(wm_cfg["font_size_px"]))
     wm_bold = -1 if wm_cfg["font_weight"] >= 700 else 0
     wm_primary = css_color_to_ass(wm_cfg["text_color"], opacity_override=wm_cfg["opacity"])
     wm_shadow_dist = 1 if wm_cfg["shadow_enabled"] else 0
-    wm_margin_v = max(0, int(round(wm_cfg["anchor_y"] - (wm_font_size * 0.47))))
+    wm_spacing = round(wm_cfg["font_size_px"] * CSS_WATERMARK_LETTER_SPACING_EM, 2)
+    wm_center_y = int(round(wm_cfg["anchor_y"]))
 
+    center_x = play_res_x // 2
     resolved_wm_text = watermark_text if watermark_text else wm_cfg["text"]
 
     header = f"""[Script Info]
@@ -591,8 +841,8 @@ PlayResY: {play_res_y}
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Watermark,{wm_cfg["font_family"]},{wm_font_size},{wm_primary},&H00000000,&H00000000,&H00000000,{wm_bold},0,0,0,100,100,0.5,0,1,0,{wm_shadow_dist},8,{sub_margin_x},{sub_margin_x},{wm_margin_v},1
-Style: Subtitle,{sub_cfg["font_family"]},{sub_font_size},{sub_primary},&H00000000,{sub_outline_color},{sub_back_color},0,0,0,0,100,100,0,0,1,{sub_cfg["stroke_width_px"]:g},{sub_shadow_dist:g},2,{sub_margin_x},{sub_margin_x},{sub_margin_v},1
+Style: Watermark,{wm_cfg["font_family"]},{wm_font_size:g},{wm_primary},&H00000000,&H00000000,&H00000000,{wm_bold},0,0,0,100,100,{wm_spacing:g},0,1,0,{wm_shadow_dist},5,{sub_margin_x},{sub_margin_x},0,1
+Style: Subtitle,{sub_cfg["font_family"]},{sub_font_size:g},{sub_primary},&H00000000,{sub_outline_color},{sub_back_color},0,0,0,0,100,100,0,0,1,{sub_outline_width:g},{sub_shadow_dist:g},5,{sub_margin_x},{sub_margin_x},0,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -605,7 +855,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
     lines = [
         header,
-        f"Dialogue: 0,0:00:00.00,{wm_end_str},Watermark,,0,0,0,,{resolved_wm_text}\n"
+        f"Dialogue: 0,0:00:00.00,{wm_end_str},Watermark,,0,0,0,,{{\\pos({center_x},{wm_center_y})}}{resolved_wm_text}\n"
     ]
 
     for card in subtitles:
@@ -619,7 +869,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         e_str = f"{e_h:01d}:{e_m:02d}:{e_s:05.2f}"
 
         clean_text = card["text"].replace("\n", "\\N")
-        lines.append(f"Dialogue: 1,{s_str},{e_str},Subtitle,,0,0,0,,{clean_text}\n")
+        lines.append(f"Dialogue: 1,{s_str},{e_str},Subtitle,,0,0,0,,{{\\pos({center_x},{sub_center_y})}}{clean_text}\n")
 
     with open(ass_path, "w", encoding="utf-8") as f:
         f.writelines(lines)
