@@ -24,6 +24,15 @@ import tempfile
 import subprocess
 from pathlib import Path
 
+BASE_DIR = Path(__file__).resolve().parent.parent
+# Bootstrap repo root on sys.path for direct script execution (e.g. spawned by Electron)
+# using normalized comparison so pre-existing PYTHONPATH entries are not duplicated.
+_BASE_DIR_STR = str(BASE_DIR)
+if os.path.normcase(_BASE_DIR_STR) not in {
+    os.path.normcase(os.path.abspath(p)) for p in sys.path if p
+}:
+    sys.path.insert(0, _BASE_DIR_STR)
+
 from scripts.audio_master import (
     build_bgm_input_args,
     build_bgm_sidechain_mix_filter,
@@ -32,7 +41,6 @@ from scripts.audio_master import (
     validate_bgm_asset,
 )
 
-BASE_DIR = Path(__file__).resolve().parent.parent
 AAC_TRUE_PEAK_HEADROOM_DB = 0.7
 AAC_RETRY_HEADROOM_DB = 1.2
 CSS_WATERMARK_LETTER_SPACING_EM = 0.08

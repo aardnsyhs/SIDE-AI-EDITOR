@@ -3226,6 +3226,47 @@ test('Block 1: UI workspace defaults to ffmpeg, blocks false completion on QA fa
   }), /Unsupported BGM audio format/);
 });
 
+test('Release blocker regression: buildRenderWorkerEnv injects PYTHONPATH without duplicates and Python orchestrator launches outside repo root', () => {
+  const { buildRenderWorkerEnv } = require('../../electron/review_helpers');
+  const { spawnSync } = require('child_process');
+  const repoRoot = path.resolve(__dirname, '..', '..');
+
+  const envFresh = buildRenderWorkerEnv({ CUSTOM_FLAG: 'keep_me' }, repoRoot);
+  assert.strictEqual(envFresh.CUSTOM_FLAG, 'keep_me');
+  assert.strictEqual(envFresh.OMP_NUM_THREADS, '4');
+  assert.strictEqual(envFresh.MKL_NUM_THREADS, '4');
+  assert.strictEqual(envFresh.OPENBLAS_NUM_THREADS, '4');
+  assert.strictEqual(envFresh.PYTHONUNBUFFERED, '1');
+  assert.strictEqual(envFresh.PYTHONPATH, repoRoot);
+
+  const existingExtra = path.resolve(os.tmpdir(), 'extra_py_lib');
+  const envMerged = buildRenderWorkerEnv({ PYTHONPATH: existingExtra }, repoRoot);
+  assert.strictEqual(envMerged.PYTHONPATH, `${repoRoot}${path.delimiter}${existingExtra}`);
+
+  const envNoDup = buildRenderWorkerEnv({ PYTHONPATH: `${repoRoot}${path.delimiter}${existingExtra}` }, repoRoot);
+  assert.strictEqual(envNoDup.PYTHONPATH, `${repoRoot}${path.delimiter}${existingExtra}`);
+
+  // Spawn configured project Python with Electron-constructed env from os.tmpdir()
+  const venvPython = path.join(repoRoot, '.venv-intelligence', 'Scripts', 'python.exe');
+  const orchestratorScript = path.join(repoRoot, 'scripts', 'render_orchestrator.py');
+  assert.ok(fs.existsSync(venvPython), 'Configured .venv-intelligence Python must exist');
+  const baseEnvCopy = { ...process.env };
+  delete baseEnvCopy.PYTHONPATH;
+  const workerEnv = buildRenderWorkerEnv(baseEnvCopy, repoRoot);
+  const res = spawnSync(venvPython, [orchestratorScript, '--help'], {
+    cwd: os.tmpdir(),
+    env: workerEnv,
+    encoding: 'utf8',
+    timeout: 30000,
+  });
+  assert.strictEqual(res.status, 0, `Expected exit 0, got ${res.status}: ${res.stderr}`);
+  assert.ok(!String(res.stderr || '').includes('ModuleNotFoundError'), res.stderr);
+  assert.ok(String(res.stdout || '').includes('--handoff'), 'Expected render_orchestrator CLI help output');
+
+  const mainSrc = fs.readFileSync(path.join(repoRoot, 'electron', 'main.js'), 'utf8');
+  assert.ok(mainSrc.includes('buildRenderWorkerEnv(process.env, REPO_ROOT)'));
+});
+
 // Summary runner
 (async () => {
   let passed = 0;

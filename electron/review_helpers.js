@@ -356,6 +356,31 @@ function canSaveApprovedRenderCopy(outputRecord) {
   return Boolean(outputRecord && outputRecord.status === 'SUCCESS' && outputRecord.qa_passed === true);
 }
 
+/**
+ * Build child-process environment for render_orchestrator.py with REPO_ROOT on PYTHONPATH
+ * without duplicating existing PYTHONPATH entries or clobbering parent env vars.
+ */
+function buildRenderWorkerEnv(baseEnv, repoRoot) {
+  const root = path.resolve(repoRoot);
+  const existing = (baseEnv && baseEnv.PYTHONPATH) ? String(baseEnv.PYTHONPATH).trim() : '';
+  const entries = existing ? existing.split(path.delimiter).filter(Boolean) : [];
+  const norm = (p) => (process.platform === 'win32' ? path.resolve(p).toLowerCase() : path.resolve(p));
+  const rootNorm = norm(root);
+  const alreadyPresent = entries.some((entry) => norm(entry) === rootNorm);
+  const pythonPath = alreadyPresent
+    ? existing
+    : (existing ? `${root}${path.delimiter}${existing}` : root);
+
+  return {
+    ...(baseEnv || {}),
+    OMP_NUM_THREADS: '4',
+    MKL_NUM_THREADS: '4',
+    OPENBLAS_NUM_THREADS: '4',
+    PYTHONUNBUFFERED: '1',
+    PYTHONPATH: pythonPath,
+  };
+}
+
 module.exports = {
   BRAND_INVARIANTS,
   DEFAULT_RENDER_ENGINE,
@@ -371,4 +396,5 @@ module.exports = {
   buildRenderCompletionSummary,
   enrichRenderOutputsWithResults,
   canSaveApprovedRenderCopy,
+  buildRenderWorkerEnv,
 };

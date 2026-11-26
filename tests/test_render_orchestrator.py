@@ -983,3 +983,66 @@ def test_render_candidate_fused_ffmpeg_end_to_end_and_timings(tmp_path):
     assert timings["packaging_sec"] == 0.0
     assert timings["fused_video_mux_sec"] > 0.0
     assert timings["total_pipeline_sec"] > 0.0
+
+
+def test_render_orchestrator_subprocess_outside_repo_cwd_and_without_pythonpath(tmp_path):
+    """
+    Reproduce Electron's subprocess launch context:
+    configured project Python, cwd outside repo root, no pre-populated PYTHONPATH,
+    verifying internal scripts.* imports succeed and execution enters render_handoff.
+    """
+    import subprocess
+
+    script_path = BASE_DIR / "scripts" / "render_orchestrator.py"
+    env = os.environ.copy()
+    env.pop("PYTHONPATH", None)
+    env.update({
+        "OMP_NUM_THREADS": "4",
+        "MKL_NUM_THREADS": "4",
+        "OPENBLAS_NUM_THREADS": "4",
+        "PYTHONUNBUFFERED": "1",
+    })
+
+    # 1. CLI entrypoint initializes cleanly from outside repo root
+    help_res = subprocess.run(
+        [sys.executable, str(script_path), "--help"],
+        cwd=str(tmp_path),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert "ModuleNotFoundError" not in help_res.stderr
+    assert help_res.returncode == 0, f"Expected exit 0 from --help, got {help_res.returncode}: {help_res.stderr}"
+
+    # 2. --handoff invocation enters render_handoff past all module imports
+    handoff_file = tmp_path / "render_handoff.json"
+    handoff_file.write_text(
+        json.dumps({
+            "job_id": "job_bootstrap_test",
+            "source_path": str(tmp_path / "missing_source.mp4"),
+            "approved_candidates": [],
+        }),
+        encoding="utf-8",
+    )
+    run_res = subprocess.run(
+        [
+            sys.executable,
+            str(script_path),
+            "--handoff", str(handoff_file),
+            "--output-dir", str(tmp_path / "out"),
+            "--engine", "ffmpeg",
+            "--encoder", "auto",
+        ],
+        cwd=str(tmp_path),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert "ModuleNotFoundError" not in run_res.stderr
+    events = [json.loads(line) for line in run_res.stdout.splitlines() if line.strip().startswith("{")]
+    assert any(
+        ev.get("event") == "error" and "Source VOD file not found" in str(ev.get("message", ""))
+        for ev in events
+    ), f"Expected structured handoff validation error past module init; stdout={run_res.stdout!r}, stderr={run_res.stderr!r}"

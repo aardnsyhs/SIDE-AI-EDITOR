@@ -20,6 +20,7 @@ const {
   buildRenderCompletionSummary,
   enrichRenderOutputsWithResults,
   canSaveApprovedRenderCopy,
+  buildRenderWorkerEnv,
 } = require('./review_helpers');
 
 // Register custom media scheme as privileged for streaming video in renderer
@@ -1056,13 +1057,7 @@ function registerAnalysisIpc() {
     const outDir = path.join(RENDERS_DIR, jobId);
     if (!fs.existsSync(outDir)) fs.mkdirSync(outDir, { recursive: true });
 
-    const workerEnv = {
-      ...process.env,
-      OMP_NUM_THREADS: '4',
-      MKL_NUM_THREADS: '4',
-      OPENBLAS_NUM_THREADS: '4',
-      PYTHONUNBUFFERED: '1',
-    };
+    const workerEnv = buildRenderWorkerEnv(process.env, REPO_ROOT);
 
     const renderArgs = [
       RENDER_ORCHESTRATOR,
