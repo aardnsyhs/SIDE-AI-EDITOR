@@ -1,11 +1,16 @@
-# Production Media & AI Dependencies
+# Production Media & AI Dependencies (.venv-intelligence)
 # Target Python Version: 3.12 (Isolated project venv)
 faster-whisper==1.0.3
 ctranslate2==4.4.0
+setuptools<81
 tensorflow-cpu==2.21.0
 onnxruntime>=1.19.0,<2.0
 numpy>=1.26.0
-pillow>=10.0.0
 soundfile>=0.12.0
-scipy>=1.11.0
-psutil>=7.0.0
+opencv-python==5.1.0.95
+scenedetect==0.7.3
+
+# Optional / Dev-only (excluded from minimal production runtime):
+# psutil>=7.0.0      # Optional benchmark CLI (scripts/intelligence/benchmark_audio.py)
+# pillow>=10.0.0     # Phase 4 forensics optional dependency (.venv-forensics)
+# pytest>=9.0.0      # Test runner (dev/test environments)

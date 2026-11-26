@@ -11,6 +11,7 @@ Covers:
 
 import inspect
 import json
+import subprocess
 import sys
 import zlib
 import struct
@@ -24,6 +25,7 @@ if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
 from scripts import qa_validate as qa
+from scripts import render_orchestrator as ro
 
 
 def _make_probe(
@@ -541,3 +543,96 @@ def test_validate_video_worker_budget_and_corrupt_mp4_fail_closed(tmp_path):
     assert bad_rep["status"] == qa.STATUS_ERROR
     assert bad_rep["passed"] is False
     assert all(not g["passed"] for g in bad_rep["seven_gates"].values())
+
+
+def _render_ass_frame_through_libass(
+    tmp_path: Path,
+    text: str,
+    subtitle_font_size_px: float | None = None,
+    subtitle_font_name: str | None = None,
+    subtitle_pos_y: int | None = None,
+):
+    ass_path = tmp_path / "gate6_fixture.ass"
+    ro.create_ass_subtitle_file(
+        [{"startFrame": 0, "endFrame": 120, "text": text}],
+        "[ SIDE ] \u2022 oX",
+        2.0,
+        str(ass_path),
+    )
+    if subtitle_font_size_px is not None or subtitle_font_name is not None or subtitle_pos_y is not None:
+        font_path = ro.resolve_font_file_path("Bungee", "assets/fonts/Bungee-Regular.ttf")
+        scale = ro.read_ttf_libass_scale_factor(font_path)
+        updated = []
+        for line in ass_path.read_text(encoding="utf-8").splitlines(True):
+            if line.startswith("Style: Subtitle,"):
+                parts = line.split(",")
+                if subtitle_font_name is not None:
+                    parts[1] = subtitle_font_name
+                if subtitle_font_size_px is not None:
+                    parts[2] = f"{round(subtitle_font_size_px * scale, 2):g}"
+                line = ",".join(parts)
+            elif subtitle_pos_y is not None and line.startswith("Dialogue: 1,"):
+                line = line.replace("{\\pos(540,1562)}", f"{{\\pos(540,{subtitle_pos_y})}}")
+            updated.append(line)
+        ass_path.write_text("".join(updated), encoding="utf-8")
+
+    vf = f"geq=r='140+mod(Y,30)':g='140+mod(Y,30)':b='148+mod(Y,30)',{ro.build_ass_filter_arg(str(ass_path))}"
+    cmd = [
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+        "-f", "lavfi", "-i", "color=c=#8C8C94:s=1080x1920:d=1",
+        "-vf", vf, "-vframes", "1", "-f", "image2pipe", "-vcodec", "ppm", "pipe:1",
+    ]
+    res = subprocess.run(cmd, capture_output=True)
+    assert res.returncode == 0, res.stderr.decode(errors="replace")
+    w, h, rows = qa.parse_ppm_bytes(res.stdout)
+    return qa.analyze_frame_pixels(rows, w, h, expected_subtitle_present=True)
+
+
+@pytest.mark.parametrize("subtitle_text", [
+    "HALO DUNIA",
+    "YA, OKE. JADI WAKTU",
+    "TERAKHIR, GUE DAPET PERITANYA,",
+    "gjpqy, bro",
+    "JANGAN GITU, BRO",
+    "SIAP / OKE, GAS;",
+])
+def test_gate6_real_bungee_54px_ass_punctuation_and_descenders_pass(tmp_path, subtitle_text):
+    res = _render_ass_frame_through_libass(tmp_path, subtitle_text)
+    assert res["passed"] is True, f"Expected pass for {subtitle_text!r}, got {res['checks']}"
+    assert res["checks"]["subtitle_line_height_valid"] is True
+    lines = res["measurements"]["subtitle"]["lines"]
+    assert lines
+    assert all(33 <= lb["core_height_px"] <= 44 for lb in lines)
+
+
+def test_gate6_real_ass_oversized_undersized_wrong_font_and_geometry_fail(tmp_path):
+    # Oversized Bungee (64px and 72px) must still fail Gate 6
+    res_64 = _render_ass_frame_through_libass(tmp_path, "HALO DUNIA", subtitle_font_size_px=64.0)
+    assert res_64["passed"] is False
+    assert res_64["checks"]["subtitle_line_height_valid"] is False
+
+    res_72 = _render_ass_frame_through_libass(tmp_path, "JANGAN GITU, BRO", subtitle_font_size_px=72.0)
+    assert res_72["passed"] is False
+    assert res_72["checks"]["subtitle_line_height_valid"] is False
+
+    # Undersized Bungee (40px) must fail Gate 6
+    res_40 = _render_ass_frame_through_libass(tmp_path, "HALO DUNIA", subtitle_font_size_px=40.0)
+    assert res_40["passed"] is False
+    assert res_40["checks"]["subtitle_line_height_valid"] is False
+
+    # Wrong font substituted into Bungee-scaled ASS style produces oversized metrics -> fail
+    res_arial = _render_ass_frame_through_libass(tmp_path, "JANGAN GITU, BRO", subtitle_font_name="Arial")
+    assert res_arial["passed"] is False
+    assert res_arial["checks"]["subtitle_line_height_valid"] is False
+
+    # Incorrect vertical geometry outside safe anchor/zone must fail
+    res_bad_pos = _render_ass_frame_through_libass(tmp_path, "HALO DUNIA", subtitle_pos_y=1700)
+    assert res_bad_pos["passed"] is False
+    assert res_bad_pos["checks"]["subtitle_center_y_valid"] is False
+    assert res_bad_pos["checks"]["subtitle_vertical_safe_zone"] is False
+
+    # Dense oversized uniform block (48px core) fails core cap-body bound
+    w, h, tall_rows = _make_synthetic_frame(subtitle_lines=[(245, 1538, 835, 1586)], stroke_px=3)
+    res_tall_block = qa.analyze_frame_pixels(tall_rows, w, h, expected_subtitle_present=True)
+    assert res_tall_block["passed"] is False
+    assert res_tall_block["checks"]["subtitle_line_height_valid"] is False

@@ -15,14 +15,14 @@ The core product workflow:
 4. Deterministic rendering pipeline applies brand-calibrated typography, 3-band layout, audio normalization, and Intel QSV hardware encoding to produce 9:16 vertical video.
 5. Automated quality assurance validates audio, layout, typography, and container compliance before final export.
 
-For product scope, acceptance criteria, and non-goals, consult the authoritative [PRD.md](file:///D:/SIDE-AI-EDITOR/PRD.md).
+For product scope, acceptance criteria, and non-goals, consult the authoritative [PRD.md](PRD.md).
 
 ---
 
 ## 2. Link to Authoritative Product Requirements
 
 The single source of truth for product definition is:
-- **Product Requirements Document:** [PRD.md](file:///D:/SIDE-AI-EDITOR/PRD.md)
+- **Product Requirements Document:** [PRD.md](PRD.md)
 
 Agents must never expand requirements, add phases, or alter the definition of completion without explicit written authorization from the user.
 
@@ -188,40 +188,40 @@ Deferred Scope (Post-MVP Deferrals, Not Required for Development Freeze):
 
 External reference acquisition is a supporting research subsystem, not a blocking prerequisite for the core editor MVP. Agents must focus on the primary product goal: local VOD editing.
 
-### Block 1, Block 2 & Phase 5 Pre-Freeze Formal Closure (Working Tree Pending Commit)
-**Status:** `ACCEPTED AND CLOSED (WORKING TREE PENDING LOCAL COMMIT & LIVE GUI LAUNCH)`
+### Block 1, Block 2 & Phase 5 Milestone Closure
+**Status:** `ACCEPTED AND CLOSED` (Committed in `4abd0d6`, Electron render subprocess fix committed in `407766d`; post-closure release remediation Stages 1-3 tracked separately)
 
 1. **Desktop Production Workflow & GTA V RP Speech Recovery:**
-   - Default renderer is `ffmpeg` (`engine="ffmpeg"`, FFmpeg fused QSV + ASS) across [main.js](file:///D:/SIDE-AI-EDITOR/electron/main.js), [review_helpers.js](file:///D:/SIDE-AI-EDITOR/electron/review_helpers.js), and [HighlightReviewWorkspace.jsx](file:///D:/SIDE-AI-EDITOR/src/app/views/HighlightReviewWorkspace.jsx), preserving explicit `remotion` selection and CPU `libx264` fallback.
+   - Default renderer is `ffmpeg` (`engine="ffmpeg"`, FFmpeg fused QSV + ASS) across [main.js](electron/main.js), [review_helpers.js](electron/review_helpers.js), and [HighlightReviewWorkspace.jsx](src/app/views/HighlightReviewWorkspace.jsx), preserving explicit `remotion` selection and CPU `libx264` fallback.
    - Main process persists per-job 7-gate QA metadata (`render_results.json`), fails closed on QA failures or missing QA records, and exposes safe `vod:reveal-render-output` and QA-gated `vod:save-render-copy` IPC delivery (`preload.js`).
-   - Offline `Faster-Whisper` (`local_files_only=True`) and selective `P2B_SILENT_ACTION` speech recovery ([detailed_analyzer.py](file:///D:/SIDE-AI-EDITOR/scripts/intelligence/detailed_analyzer.py), [analysis_worker.py](file:///D:/SIDE-AI-EDITOR/scripts/intelligence/analysis_worker.py), [whisper_transcriber.py](file:///D:/SIDE-AI-EDITOR/scripts/intelligence/whisper_transcriber.py)) recovered `21` Indonesian RP speech segments (`299`-`300` words) and `4` scored candidates on `subslice_180s.mp4`.
+   - Offline `Faster-Whisper` (`local_files_only=True`) and selective `P2B_SILENT_ACTION` speech recovery ([detailed_analyzer.py](scripts/intelligence/detailed_analyzer.py), [analysis_worker.py](scripts/intelligence/analysis_worker.py), [whisper_transcriber.py](scripts/intelligence/whisper_transcriber.py)) recovered `21` Indonesian RP speech segments (`299`-`300` words) and `4` scored candidates on `subslice_180s.mp4`.
 
 2. **GTA V RP HUD OCR Qualification (`PRD.md` Section 3.2):**
-   - **Configured/Implemented Categories:** `HUD_KILL_FEED`, `HUD_MONEY_TRANSFER`, `HUD_POLICE_DISPATCH`, and `HUD_CHAT_LOG` in [config/hud_ocr.json](file:///D:/SIDE-AI-EDITOR/config/hud_ocr.json) and [scripts/intelligence/hud_ocr.py](file:///D:/SIDE-AI-EDITOR/scripts/intelligence/hud_ocr.py), wired as supporting evidence only into [visual_prober.py](file:///D:/SIDE-AI-EDITOR/scripts/intelligence/visual_prober.py), [timeline_integrator.py](file:///D:/SIDE-AI-EDITOR/scripts/intelligence/timeline_integrator.py), and [candidate_scorer.py](file:///D:/SIDE-AI-EDITOR/scripts/intelligence/candidate_scorer.py).
+   - **Configured/Implemented Categories:** `HUD_KILL_FEED`, `HUD_MONEY_TRANSFER`, `HUD_POLICE_DISPATCH`, and `HUD_CHAT_LOG` in [config/hud_ocr.json](config/hud_ocr.json) and [scripts/intelligence/hud_ocr.py](scripts/intelligence/hud_ocr.py), wired as supporting evidence only into [visual_prober.py](scripts/intelligence/visual_prober.py), [timeline_integrator.py](scripts/intelligence/timeline_integrator.py), and [candidate_scorer.py](scripts/intelligence/candidate_scorer.py).
    - **Detected on Real Footage (`subslice_180s.mp4`):** `HUD_CHAT_LOG` (`352` deduplicated events) and `HUD_MONEY_TRANSFER` (`18` deduplicated events) verified live across 180s stream footage (`370` total events).
-   - **Tested via Synthetic Fixtures Only:** `HUD_KILL_FEED` and `HUD_POLICE_DISPATCH` verified via [tests/intelligence/test_hud_ocr.py](file:///D:/SIDE-AI-EDITOR/tests/intelligence/test_hud_ocr.py) (`subslice_180s.mp4` contained no active kill-feed or police-dispatch alerts, so real-footage detection of those two categories is not claimed).
+   - **Tested via Synthetic Fixtures Only:** `HUD_KILL_FEED` and `HUD_POLICE_DISPATCH` verified via [tests/intelligence/test_hud_ocr.py](tests/intelligence/test_hud_ocr.py) (`subslice_180s.mp4` contained no active kill-feed or police-dispatch alerts, so real-footage detection of those two categories is not claimed).
    - **Offline Runtime Dependency:** Depends on Windows 11 WinRT `Windows.Media.Ocr.OcrEngine` (`en-GB`/`en-US` installed locally; zero downloads or cloud calls) and fails closed cleanly to empty/`UNCERTAIN` if unavailable.
 
 3. **BGM Sidechain Mixing Qualification (`AGENTS.md` Section 4, `config/audio.json`):**
    - **Semantic Preserved:** BGM mixing capability is mandatory in the application (`config/audio.json` `bgm_mixing.mandatory: true`); attaching a BGM file to an individual render remains optional.
-   - **Verified Implementation:** Local BGM validation (`validate_bgm_asset`), looping/trimming, fades, speech-triggered `sidechaincompress` (`-18 dB` to `-24 dB` relative while speech is active, recovery on pause), and two-pass mastering (`48000 Hz` stereo AAC `192 kbps`, `-16.0 LUFS +/- 1.0 LU`, `<= -2.5 dBTP`) integrated in [scripts/audio_master.py](file:///D:/SIDE-AI-EDITOR/scripts/audio_master.py), [scripts/render_orchestrator.py](file:///D:/SIDE-AI-EDITOR/scripts/render_orchestrator.py), and Electron UI/IPC (`vod:select-bgm-file`).
+   - **Verified Implementation:** Local BGM validation (`validate_bgm_asset`), looping/trimming, fades, speech-triggered `sidechaincompress` (`-18 dB` to `-24 dB` relative while speech is active, recovery on pause), and two-pass mastering (`48000 Hz` stereo AAC `192 kbps`, `-16.0 LUFS +/- 1.0 LU`, `<= -2.5 dBTP`) integrated in [scripts/audio_master.py](scripts/audio_master.py), [scripts/render_orchestrator.py](scripts/render_orchestrator.py), and Electron UI/IPC (`vod:select-bgm-file`).
    - **Media Qualification:** Sidechain attenuation, looping, and mastering were verified on synthetic speech/BGM fixtures (`tests/test_bgm_mixing.py`) and on real GTA V RP dialogue/gameplay audio from `subslice_180s.mp4` mixed with a locally synthesized 12s WAV BGM fixture (`cand_ocr_bgm_pass`: `35.0s`, `h264_qsv`, `-16.1 LUFS`, `-3.1 dBTP`, `7/7` QA gates `PASS`). Verification with a user-selected licensed music track awaits the user's live desktop launch.
 
-4. **Consolidated Verification Baseline Recorded at Closure:**
-   - Full Python suite (`.venv-intelligence\Scripts\python.exe -m pytest tests/ --tb=short`): `357 passed, 0 failed, 44 skipped (401 total)` (all `44` skips are pre-existing optional-fixture skips in `tests/forensics/test_ingestion.py`).
-   - Electron suite (`node tests/electron/run_tests.js`): `95 passed, 0 failed, 0 skipped (95 total)`.
+4. **Consolidated Verification Baseline Recorded at Closure (`4abd0d6`):**
+   - Full Python suite (`.venv-intelligence\Scripts\python.exe -m pytest tests/ --tb=short`): `357 passed, 0 failed, 44 skipped (401 total)` (all `44` skips are pre-existing optional-fixture skips in `tests/forensics/test_ingestion.py`; updated post-Stage 1-2 to `365 passed, 0 failed, 44 skipped`).
+   - Electron suite (`node tests/electron/run_tests.js`): `95 passed, 0 failed, 0 skipped (95 total)` (`96 passed` after `407766d`).
    - Production UI bundle (`npm run app:build`): Webpack build `PASS`.
-   - Note: `tests/test_render_orchestrator.py` and Electron tests validate default single-stream & BGM renders; interactive desktop GUI dialogs (`npm start`) remain unlaunched per freeze preparation constraints.
+   - Note: `tests/test_render_orchestrator.py` and Electron tests validate default single-stream & BGM renders; interactive desktop GUI launch (`npm run app:start`) with user-selected licensed music remains a release-acceptance verification step.
 
 ---
 
 ## 6. Engineering, Environment & Testing Rules
 
 ### Virtual Environments
-- Production & Ingestion: Local `.venv` (Python 3.12).
-- Visual Forensics: Dedicated `.venv-forensics`.
-- Editing Intelligence: Dedicated `.venv-intelligence`.
-- Node.js runtime: v20+ for Remotion compositor (`package.json`).
+- Production & Editing Intelligence (Electron subprocesses): Dedicated `.venv-intelligence` (`Python 3.12.10`, dependencies declared in `requirements.txt`).
+- Root Test / Stdlib Helpers: Local `.venv` (currently `Python 3.15.2` hosting root `pytest`).
+- Visual Forensics: Dedicated `.venv-forensics` (`Python 3.12.10`, Phase 1-2 ingestion lock in `requirements-forensics.lock`).
+- Node.js runtime: v20+ (`v26.13.1` verified) for Electron and Remotion (`package.json`).
 
 ### Hardware Baseline & Execution Limits
 The authoritative development machine profile is:
@@ -274,7 +274,7 @@ External data entering the repository (metadata, crawlers, public URLs, third-pa
 1. **Dirty Working Tree Awareness:** The repository contains pre-existing tracked modifications and untracked research artifacts. Agents must never run destructive commands:
    - FORBIDDEN: `git reset --hard`, `git clean -fd`, `git stash drop`, `git checkout -- .`.
    - FORBIDDEN: `git add -A` or staging unrelated pre-existing modified files.
-2. **Preservation of Tracked Modifications:** Exactly 13 pre-existing tracked modified files must remain intact unless specifically assigned for editing.
+2. **Preservation of Working-Tree Changes:** Agents must preserve all existing user-authorized working-tree modifications unless explicitly assigned for editing.
 3. **Reference Library Invariant:** Exactly 26 reference records in `data/reference-library/` (5 internal ground truth, 21 external records) must be preserved. Internal records must never be modified, deleted, or mixed into external scoring.
 4. **No Autonomous Commits:** Agents must not stage, commit, push, or branch without explicit instruction from the user.
 

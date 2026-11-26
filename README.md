@@ -1,150 +1,133 @@
 # SIDE AI Video Editor
 
-Professional-grade reference-driven AI video editing system for GTA V Roleplay TikTok account [@side.ox](https://www.tiktok.com/@side.ox).
+Private local Windows desktop editor for turning long-form GTA V Roleplay (FiveM) stream VODs into `@side.ox` vertical (9:16) TikTok/Shorts deliverables.
 
-## Directory Structure
-```
-D:\SIDE-AI-EDITOR\
-├── .agents/skills/      # Antigravity project skills (side-editor, ffmpeg, qa)
-├── .venv/               # Isolated local Python 3.12 virtual environment
+For authoritative requirements and governance, see [PRD.md](PRD.md) and [AGENTS.md](AGENTS.md).
+
+---
+
+## Architecture Overview
+
+SIDE separates probabilistic highlight discovery from deterministic mastering and rendering:
+
+1. **Plane 1: Offline Editing Intelligence (`scripts/intelligence/`)**
+   - Coarse audio triage (Silero VAD ONNX), speech recovery (`Faster-Whisper`, `local_files_only=True`), acoustic detection (YAMNet TFLite), visual motion/scene sampling (`cv2`, `scenedetect`), and offline Windows 11 WinRT HUD OCR ([config/hud_ocr.json](config/hud_ocr.json)).
+   - Candidate windows and scoring breakdowns are strictly advisory and require human review before rendering.
+2. **Plane 2: Deterministic Rendering & QA (`scripts/render_orchestrator.py`, `scripts/audio_master.py`, `scripts/qa_validate.py`)**
+   - Default production renderer runs a single-pass FFmpeg `libass` + Intel Quick Sync Video (`h264_qsv`) pipeline with explicit CPU `libx264` fallback.
+   - Remotion (`src/`) remains available as a secondary composition engine.
+   - Audio mastering enforces two-pass EBU R128 loudness normalization with optional local BGM sidechain ducking.
+   - Seven fail-closed QA gates validate every render before approved export copy (`vod:save-render-copy`).
+3. **Desktop UI (`electron/`, `src/app/`)**
+   - React + Electron workspace for local VOD ingest, pause/resume/cancel analysis jobs, candidate triage, 9:16 crop & live `Bungee` subtitle preview, trim timeline, optional BGM attachment, and QA-gated file export.
+
+---
+
+## Visual, Audio, and QA Single Source of Truth
+
+All live previews, Remotion compositions, FFmpeg ASS subtitles, audio graphs, and QA checks read from `config/`:
+
+| Contract | File | Production Invariant |
+|---|---|---|
+| **Canvas & Bands** | [config/layout.json](config/layout.json) | `1080x1920`, `60 fps`, BT.709, `yuv420p`; top blur `460 px` (`gblur=sigma=12`, brightness `-0.02`), center sharp `1000 px` (`Y=460..1460`), bottom blur `460 px` |
+| **Watermark** | [config/typography.json](config/typography.json) | `[ SIDE ] • oX`, `Montserrat` Bold (`700`) `38 px`, `rgba(255, 255, 255, 0.90)`, `anchor_y: 428`, shadow disabled |
+| **Subtitles** | [config/typography.json](config/typography.json) | `Bungee Regular` `54 px`, uppercase, `6.0 px` `#000000` stroke (`paint-order: stroke fill`, `~3.0 px` exterior ASS border), shadow enabled (`3, 3, blur 4`, `0.70` alpha), `anchor_y: 1562`, max width `920 px` (`80 px` side margins) |
+| **Audio Mastering** | [config/audio.json](config/audio.json) | `48000 Hz` stereo AAC `192 kbps`, `-16.0 LUFS` (`+/- 1.0 LU`), True Peak `<= -2.5 dBTP` (target `-3.0`), `LRA <= 3.5`; mandatory BGM sidechain capability (optional per render) |
+| **HUD OCR** | [config/hud_ocr.json](config/hud_ocr.json) | Configured categories: `HUD_KILL_FEED`, `HUD_MONEY_TRANSFER`, `HUD_POLICE_DISPATCH`, `HUD_CHAT_LOG` |
+| **QA Gates** | [scripts/qa_validate.py](scripts/qa_validate.py) | 7 fail-closed gates: Container/Codec, Geometry, Frame Rate, Audio Compliance, Watermark & Blur, Subtitles, Duration (`15.0s-90.0s` production) |
+
+---
+
+## Repository Structure
+
+```text
+SIDE-AI-EDITOR/
+├── AGENTS.md                 # Authoritative governance charter and phase rules
+├── PRD.md                    # Authoritative product requirements
+├── README.md                 # Project overview, workflows, and verification commands
+├── requirements.txt          # Python 3.12 runtime dependencies (.venv-intelligence)
+├── requirements-forensics.lock # Hash-pinned Phase 1-2 forensics lock (.venv-forensics)
+├── package.json              # Electron + Remotion scripts and dependencies
+├── config/                   # Frozen Single Source of Truth JSON specs
 ├── assets/
-│   ├── fonts/           # Verified Bungee-Regular.ttf, Montserrat-Bold.ttf
-│   ├── music/           # Curated royalty-free BGM library (by mood)
-│   └── watermark/       # Watermark reference templates
-├── config/              # Geometry, typography, and audio specifications (Single Source of Truth)
-│   ├── layout.json      # Canvas resolution, 3-band layout, Gaussian blur filters
-│   ├── typography.json  # Watermark & subtitle typography, sizing, colors, anchors
-│   └── audio.json       # Mastering parameters (-16 LUFS, ducking thresholds)
-├── scripts/             # Deterministic pipeline scripts
-│   ├── qsv_pipeline.py  # Hardware QSV 1080x1920 60fps base video generator
-│   ├── audio_master.py  # EBU R128 audio normalization and sidechain ducking
-│   ├── qa_validate.py   # Automated 4-gate compliance and regression validator
-│   └── verify_tape024.py# Visual diagnostics and contact sheet generator
-├── src/                 # Remotion React foundation
-│   ├── components/      # Watermark, Subtitle, BackgroundBlur
-│   ├── types/           # Shared TypeScript interfaces
-│   ├── Composition.tsx  # Dynamic Remotion compositor
-│   ├── Root.tsx         # Root composition registry
-│   └── index.ts         # Remotion entry point
-├── tests/               # Automated regression tests
-│   └── test_visual_calibration.py # Calibration & configuration compliance tests
-├── package.json         # Node.js dependencies
-├── tsconfig.json        # TypeScript configuration
-└── requirements.txt     # Python production dependencies
-```
-
-## Authoritative Visual Specifications (Phase 2C Calibrated)
-- **Canvas:** 1080x1920 @ 60.0 fps (H.264 / Intel QSV, BT.709, YUV420p)
-- **Layout:** Symmetrical 460px top blur / 1000px center sharp / 460px bottom blur
-- **Background Blur:** FFmpeg `gblur=sigma=12` with brightness adjustment `eq=brightness=-0.02` (Single Source of Truth in `config/layout.json`). Obsolete `boxblur=25:25` and `brightness=-0.15` are deprecated and disabled.
-- **Watermark:** `[ SIDE ] • oX`
-  - Font: Montserrat Bold 700 (`assets/fonts/Montserrat-Bold.ttf`)
-  - Sizing: `38px` font size (target width: $251 \pm 5\text{ px}$, height: $35 \pm 4\text{ px}$)
-  - Color & Opacity: `rgba(255, 255, 255, 0.90)` (90% opacity, soft white)
-  - Anchor: `anchor_y: 428` (calibrated to target visual center $X=539.5, Y=430.5$)
-  - Text Shadow: Disabled (`none`)
-- **Subtitles:**
-  - Font: Bungee Regular (`assets/fonts/Bungee-Regular.ttf`)
-  - Sizing: `54px` font size (target single-line glyph height: $35.5 \pm 2\text{ px}$)
-  - Stroke: `3.0px` solid black (`#000000`)
-  - Directional Shadow: Disabled (`none`, eliminates outline bloating)
-  - Anchor: `anchor_y: 1562` (card center $Y=1562.0 \pm 1.5\text{ px}$)
-  - Alignment: Center, uppercase, max width 920px (80px safe horizontal margins)
-- **Mastering:** -16.0 LUFS integrated, -2.5 dBFS True Peak, sidechain ducked BGM
-
-## Single Source of Truth Architecture
-All rendering components dynamically consume the configuration files in `config/`:
-- `config/layout.json` controls canvas geometry, band boundaries, and FFmpeg background blur parameters.
-- `config/typography.json` controls fonts, sizes, colors, anchors, and outline weights.
-- `scripts/qsv_pipeline.py` loads `config/layout.json` dynamically to assemble the FFmpeg filter graph.
-- Remotion components (`Watermark.tsx`, `Subtitle.tsx`, `BackgroundBlur.tsx`) read directly from `config/typography.json` and `config/layout.json`.
-
-## Desktop Application (Phase 3A)
-
-### Prerequisites
-- Node.js 20+ and npm
-- FFmpeg and FFprobe on the system PATH (required for video probing and import)
-- Windows 11
-
-### Launch
-
-**Production mode** (builds renderer then opens Electron):
-```bash
-npm run app:start
-```
-
-**Development mode** (webpack-dev-server + Electron with hot reload):
-```bash
-npm run app:dev
-```
-
-### Local storage structure
-
-The application stores all data under the OS user data directory:
-
-```
-%APPDATA%\side-ai-video-editor\side-editor\
-  vod-registry.json      # VOD library index (atomic writes)
-  media\                 # Copies of imported VOD files
-  thumbnails\            # Extracted JPEG thumbnails (one per VOD)
-```
-
-Original source files are never modified. Each import copies the VOD into `media\`.
-
-### Supported import formats
-
-Any container FFmpeg can demux. Tested: MP4, MKV, MOV, AVI, WebM, TS.
-Formats without a detectable video stream are rejected during validation.
-
-### Running Phase 3A tests
-
-**Full desktop E2E acceptance test** (launches real Electron on Windows, verifies UI, import, integrity, restart persistence, and captures screenshots):
-```bash
-npm run app:acceptance
-```
-
-**Node.js helper unit tests** (no Electron needed):
-```bash
-npm run app:test
-```
-
-**Python import pipeline tests**:
-```bash
-.venv\Scripts\pytest.exe tests/test_import_pipeline.py -v
-```
-
-### Running existing regression tests
-
-Per `AGENTS.md`, execute each suite in its dedicated virtual environment:
-
-**Visual Calibration** (7 tests):
-```bash
-.venv\Scripts\python.exe -m unittest tests/test_visual_calibration.py
-```
-
-**Editing Intelligence** (52 tests):
-```bash
-.venv-intelligence\Scripts\python.exe -m unittest discover tests/intelligence/
-```
-
-**Visual Forensics** (126 tests):
-```bash
-.venv-forensics\Scripts\python.exe -m unittest discover tests/forensics/
+│   ├── fonts/                # Bungee-Regular.ttf, Montserrat-Bold.ttf
+│   ├── music/                # Empty mood directories (no bundled royalty-free tracks)
+│   └── watermark/            # Reference directory
+├── electron/                 # Electron main process, preload bridge, lifecycle helpers
+├── src/
+│   ├── app/                  # React desktop views and highlight review components
+│   └── ...                   # Remotion TypeScript compositions
+├── scripts/
+│   ├── render_orchestrator.py# Default FFmpeg QSV+ASS & Remotion render orchestrator
+│   ├── audio_master.py       # EBU R128 mastering & sidechain BGM filter graphs
+│   ├── qa_validate.py        # 7-gate automated QA validator
+│   ├── qsv_pipeline.py       # Base 3-band video helpers
+│   ├── intelligence/         # Analysis worker, VAD, Whisper, YAMNet, OCR, scorer
+│   └── forensics/            # Visual forensics analyzers
+├── forensics/                # Phase 2 metadata ingestion module & spec
+├── data/reference-library/   # 26 curated reference records (5 internal, 21 external)
+├── docs/
+│   ├── RUNTIME_AND_SETUP.md  # Python 3.12, offline AI models, FFmpeg, OCR, troubleshooting
+│   └── phase-3b-design/      # Historical Nov 2026 Phase 3B architecture specs
+└── tests/                    # Python pytest suites and Electron unit/UI tests
 ```
 
 ---
 
-## How to Run Visual Regression Checks
-1. Run automated configuration regression tests:
-   ```bash
-   .venv\Scripts\python.exe -m unittest tests/test_visual_calibration.py
-   ```
-2. Run full QA validation (container, audio, configuration, and rendered pixel compliance) against rendered output:
-   ```bash
-   .venv\Scripts\python.exe scripts/qa_validate.py "out/Tape #024_Phase2C_FinalCalibration.mp4"
-   ```
+## Quickstart & Commands
 
-## Safe Procedure for Modifying Visual Identity
-1. Always edit `config/typography.json` or `config/layout.json` rather than hardcoding values in scripts or components.
-2. Run `python -m unittest tests/test_visual_calibration.py` to confirm schema and boundary compliance.
-3. Render a test slice and run `python scripts/qa_validate.py <path_to_test.mp4>` to confirm pixel-level conformance before updating production renders.
+For complete first-time environment setup (Python `3.12.10`, offline Whisper weights, `.side-cache/models/`, FFmpeg, and Windows WinRT OCR), see [docs/RUNTIME_AND_SETUP.md](docs/RUNTIME_AND_SETUP.md).
+
+### Desktop App
+
+```bash
+# Build production UI bundle and launch Electron
+npm run app:start
+
+# Development mode (webpack-dev-server + Electron)
+npm run app:dev
+
+# Build production renderer bundle only
+npm run app:build
+```
+
+App state, imported VOD copies, analysis checkpoints, and handoff contracts are stored under:
+```text
+%APPDATA%\side-ai-video-editor\side-editor\
+```
+Original source VOD files are never modified. Rendered outputs and `render_results.json` are written under `out\renders\<jobId>\`.
+
+### CLI QA Validation
+
+```powershell
+.\.venv-intelligence\Scripts\python.exe scripts\qa_validate.py <video.mp4> [--handoff <render_handoff.json> --candidate <candidate_id>]
+```
+
+---
+
+## Verification & Testing
+
+Run tests inside the verified environment without mutating frozen configs:
+
+```powershell
+# Full Python suite (in .venv-intelligence on Python 3.12.10)
+.\.venv-intelligence\Scripts\python.exe -m pytest tests/ --tb=short -q
+
+# Electron helper, security, IPC, and React workspace tests
+npm run app:test
+```
+
+Latest verified test baselines:
+- Python suite (`pytest tests/`): `365 passed, 44 skipped, 0 failed (409 total)` (`44` optional-media skips in `tests/forensics/test_ingestion.py`).
+- Electron suite (`npm run app:test`): `96 passed, 0 failed, 0 skipped (96 total)`.
+
+---
+
+## Current Scope Status & Known Limitations
+
+- **Implemented & Verified:** Local VOD ingest/dedup, bounded offline multi-modal analysis (`subslice_180s.mp4`), interactive review/subtitle editing, FFmpeg fused `h264_qsv` + ASS rendering (`1.1825x` real-time median on 60s reference clip), 7-gate fail-closed QA, and Save-As export delivery.
+- **Partial / Synthetic-Only Verification:**
+  - `HUD_CHAT_LOG` and `HUD_MONEY_TRANSFER` verified on real gameplay (`subslice_180s.mp4`); `HUD_KILL_FEED` and `HUD_POLICE_DISPATCH` verified via synthetic fixtures only.
+  - BGM sidechain mixing verified on synthetic audio and a 12s WAV track mixed with real dialogue; spot-check with user-selected licensed music awaits manual desktop acceptance.
+- **Deferred Post-MVP (`PRD.md` Section 6.3 / `AGENTS.md` Section 5):** Multi-hour `2.0x` real-time analysis benchmark (Phase 4D), double-blind Top-5 editorial accuracy evaluation (Phase 4D), optional facecam inset, and Remotion `1.0x` speed parity (`0.0686x` measured).
+- **Non-Goals (Not Implemented):** Cloud processing, external media downloads/scrapers, TikTok analytics ingestion, autonomous BGM selection, or adaptive creator learning.

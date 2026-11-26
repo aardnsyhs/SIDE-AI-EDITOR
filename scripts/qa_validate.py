@@ -967,6 +967,20 @@ def select_subtitle_sample_timestamps(
     return samples
 
 
+def _is_valid_subtitle_line_box(lb: dict, scale: float) -> bool:
+    """Validates core glyph-body height against calibrated Bungee metrics while allowing bounded punctuation tails."""
+    total_h = int(lb["height_px"])
+    core_h = int(lb.get("core_height_px", total_h))
+    peak = int(lb.get("peak_fill_px", 0))
+    if peak >= round(56 * scale):
+        return (
+            round(33 * scale) <= core_h <= round(44 * scale)
+            and total_h <= round(50 * scale)
+            and (total_h - core_h) <= round(12 * scale)
+        )
+    return round(33 * scale) <= total_h <= round(49 * scale)
+
+
 def _segment_subtitle_lines(row_counts: list[int], y_offset: int, min_rows: int = 8, max_gap: int = 7) -> list[tuple[int, int]]:
     """Groups active bright-fill scanlines into per-line (y_start, y_end) vertical spans."""
     lines: list[tuple[int, int]] = []
@@ -1171,11 +1185,19 @@ def analyze_frame_pixels(
                     lx1 = r_pts[-1]
         if lx1 < lx0:
             continue
+        line_counts = [row_counts[y - sub_scan_y0] for y in range(ly0, ly1 + 1)]
+        peak_fill_px = max(line_counts, default=0)
+        # Exclude <25% sparse punctuation tails (commas, slashes) from glyph-body height.
+        core_thresh = max(14, round(peak_fill_px * 0.25))
+        core_ys = [ly0 + off for off, cnt in enumerate(line_counts) if cnt >= core_thresh]
+        core_height_px = (max(core_ys) - min(core_ys) + 1) if core_ys else (ly1 - ly0 + 1)
         line_boxes.append({
             "x": [lx0, lx1],
             "width_px": lx1 - lx0 + 1,
             "y": [ly0, ly1],
             "height_px": ly1 - ly0 + 1,
+            "core_height_px": core_height_px,
+            "peak_fill_px": peak_fill_px,
             "center_x": round((lx0 + lx1) / 2.0, 1),
             "center_y": round((ly0 + ly1) / 2.0, 1),
         })
@@ -1250,7 +1272,7 @@ def analyze_frame_pixels(
 
     if expected_subtitle_present:
         per_line_heights_ok = bool(line_boxes) and all(
-            round(33 * scale) <= lb["height_px"] <= round(44 * scale) for lb in line_boxes
+            _is_valid_subtitle_line_box(lb, scale) for lb in line_boxes
         )
         expected_pitch = font_size * line_height
         pitch_ok = True if len(line_boxes) <= 1 else all(
