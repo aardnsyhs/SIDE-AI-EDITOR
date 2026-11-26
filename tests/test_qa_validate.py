@@ -1,0 +1,442 @@
+"""
+Automated tests for Stage 3 reconciled 7-gate QA validator (scripts/qa_validate.py).
+
+Covers:
+- Metadata-aware subtitle validation (populated before/after t=2s, explicit empty, missing, invalid, off-interval)
+- Typography alignment (single-line & multiline blocks, line pitch, 6px CSS / ~3px exterior stroke, directional watermark shadow check)
+- Audio stream metadata & decoded EBU R128 loudness / True Peak (48 kHz stereo AAC 182.4..201.6 kbps, [-17, -15] LUFS, <= -2.5 dBTP)
+- Gate 7 production duration bounds (15.0..90.0s) and explicit-only test short-fixture override
+- Honest gate integrity (PASS / FAIL / ERROR / INDETERMINATE)
+"""
+
+import inspect
+import json
+import sys
+import zlib
+import struct
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+if str(BASE_DIR) not in sys.path:
+    sys.path.insert(0, str(BASE_DIR))
+
+from scripts import qa_validate as qa
+
+
+def _make_probe(
+    duration: float = 20.0,
+    width: int = 1080,
+    height: int = 1920,
+    fps: str = "60/1",
+    vcodec: str = "h264",
+    format_name: str = "mov,mp4,m4a,3gp,3g2,mj2",
+    format_bit_rate: str = "8000000",
+    has_audio: bool = True,
+    acodec: str = "aac",
+    sample_rate: str = "48000",
+    channels: int = 2,
+    audio_bit_rate: str | None = "192000",
+) -> dict:
+    streams = [
+        {
+            "codec_type": "video",
+            "codec_name": vcodec,
+            "width": width,
+            "height": height,
+            "avg_frame_rate": fps,
+            "r_frame_rate": fps,
+        }
+    ]
+    if has_audio:
+        astream = {
+            "codec_type": "audio",
+            "codec_name": acodec,
+            "sample_rate": sample_rate,
+            "channels": channels,
+        }
+        if audio_bit_rate is not None:
+            astream["bit_rate"] = audio_bit_rate
+        streams.append(astream)
+    return {
+        "streams": streams,
+        "format": {
+            "format_name": format_name,
+            "duration": str(duration) if duration is not None else None,
+            "bit_rate": format_bit_rate,
+        },
+    }
+
+
+def _make_ebur128_stderr(lufs: str = "-16.0", tp: str = "-3.0", lra: str = "3.2") -> str:
+    return (
+        "[Parsed_ebur128_0 @ 000001] Summary:\n\n"
+        "  Integrated loudness:\n"
+        f"    I:         {lufs} LUFS\n"
+        "    Threshold: -27.0 LUFS\n\n"
+        "  Loudness range:\n"
+        f"    LRA:         {lra} LU\n"
+        "    Threshold: -37.0 LUFS\n\n"
+        "  True peak:\n"
+        f"    Peak:       {tp} dBFS\n"
+    )
+
+
+def _write_rgb_png(path: Path, width: int, height: int, rows: list[bytearray]) -> None:
+    raw = bytearray()
+    for row in rows:
+        raw.append(0)
+        raw.extend(row)
+    comp = zlib.compress(bytes(raw), level=1)
+
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    png_bytes = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", comp) + chunk(b"IEND", b"")
+    path.write_bytes(png_bytes)
+
+
+def _paint_rect(rows: list[bytearray], x0: int, y0: int, x1: int, y1: int, rgb: tuple[int, int, int]) -> None:
+    r, g, b = rgb
+    for y in range(y0, y1):
+        row = rows[y]
+        for x in range(x0, x1):
+            idx = x * 3
+            row[idx] = r
+            row[idx + 1] = g
+            row[idx + 2] = b
+
+
+def _make_synthetic_frame(
+    subtitle_lines: list[tuple[int, int, int, int]] | None = None,
+    stroke_px: int = 3,
+    wm_shadow: bool = False,
+) -> tuple[int, int, list[bytearray]]:
+    w, h = 1080, 1920
+    rows = []
+    # Smooth sky-like gradient background (mean lum > 140, low edge energy >= 0.25)
+    for y in range(h):
+        row = bytearray(w * 3)
+        base = 135 + (y % 40)
+        for x in range(w):
+            v = min(215, base + (x % 3 == 0))
+            row[x * 3] = v
+            row[x * 3 + 1] = v
+            row[x * 3 + 2] = min(225, v + 5)
+        rows.append(row)
+
+    # Watermark matching calibrated dimensions ~258x34 around target (539.5, 430.5)
+    _paint_rect(rows, 410, 413, 668, 447, (240, 240, 240))
+    if wm_shadow:
+        _paint_rect(rows, 412, 447, 670, 452, (10, 10, 10))
+
+    # Paint synthetic outlined subtitle blocks (black border then bright fill)
+    for (x0, y0, x1, y1) in (subtitle_lines or []):
+        if stroke_px > 0:
+            _paint_rect(rows, x0 - stroke_px, y0 - stroke_px, x1 + stroke_px, y1 + stroke_px, (0, 0, 0))
+        _paint_rect(rows, x0, y0, x1, y1, (255, 255, 255))
+
+    return w, h, rows
+
+
+# =====================================================================
+# 1. SUBTITLE METADATA, DYNAMIC TIMING & MULTILINE TYPOGRAPHY TESTS
+# =====================================================================
+
+def test_subtitle_metadata_populated_after_and_before_t2():
+    cards_after = [{"start_sec": 3.0, "end_sec": 6.0, "text": "LATE START SUBTITLE"}]
+    meta_after = qa.resolve_subtitle_metadata(subtitle_cards=cards_after, video_duration_sec=16.0)
+    assert meta_after["state"] == "POPULATED"
+    samples_after = qa.select_subtitle_sample_timestamps(meta_after["cards"], 16.0)
+    assert any(s["expected_present"] and 3.0 <= s["timestamp_sec"] <= 6.0 for s in samples_after)
+    assert any((not s["expected_present"]) and s["reason"] == "off_interval_gap" for s in samples_after)
+    assert all(s["timestamp_sec"] != 2.0 for s in samples_after)
+
+    cards_before = [{"startFrame": 12, "endFrame": 90, "text": "EARLY END SUBTITLE"}]
+    meta_before = qa.resolve_subtitle_metadata(subtitle_cards=cards_before, fps=60.0, video_duration_sec=16.0)
+    assert meta_before["state"] == "POPULATED"
+    samples_before = qa.select_subtitle_sample_timestamps(meta_before["cards"], 16.0)
+    assert any(s["expected_present"] and 0.2 <= s["timestamp_sec"] <= 1.5 for s in samples_before)
+
+
+def test_subtitle_boundary_handling_and_explicit_empty():
+    short_cards = [{"start_sec": 4.9, "end_sec": 5.1, "text": "SHORT FLASH"}]
+    samples = qa.select_subtitle_sample_timestamps(short_cards, 15.0)
+    active = [s for s in samples if s["expected_present"]]
+    assert len(active) == 1
+    assert active[0]["timestamp_sec"] == 5.0  # Clean interior midpoint away from boundary
+
+    meta_empty = qa.resolve_subtitle_metadata(subtitle_cards=[], video_duration_sec=18.0)
+    assert meta_empty["state"] == "EXPLICIT_EMPTY"
+    assert meta_empty["status"] == qa.STATUS_PASS
+    empty_samples = qa.select_subtitle_sample_timestamps([], 18.0)
+    assert len(empty_samples) == 3
+    assert all(not s["expected_present"] for s in empty_samples)
+
+
+def test_missing_and_invalid_subtitle_metadata():
+    missing = qa.resolve_subtitle_metadata()
+    assert missing["state"] == "MISSING"
+    assert missing["status"] == qa.STATUS_INDETERMINATE
+
+    for bad_cards in [
+        "not-a-list",
+        [{"text": "NO TIMING"}],
+        [{"text": "", "startFrame": 0, "endFrame": 60}],
+        [{"text": "BAD ORDER", "startFrame": 120, "endFrame": 60}],
+        [{"text": "NEG START", "start_sec": -1.0, "end_sec": 2.0}],
+        [
+            {"text": "OVERLAP A", "start_sec": 1.0, "end_sec": 4.0},
+            {"text": "OVERLAP B", "start_sec": 3.5, "end_sec": 5.0},
+        ],
+        [{"text": "BEYOND END", "start_sec": 20.0, "end_sec": 22.0}],
+    ]:
+        res = qa.resolve_subtitle_metadata(subtitle_cards=bad_cards, video_duration_sec=16.0)
+        assert res["state"] == "INVALID"
+        assert res["status"] == qa.STATUS_FAIL
+
+
+def test_pixel_single_line_multiline_and_negative_subtitle_cases():
+    # Valid single-line centered at Y=1562 with 3px exterior stroke (6px CSS)
+    w, h, single_rows = _make_synthetic_frame(subtitle_lines=[(245, 1543, 835, 1581)], stroke_px=3)
+    res_single = qa.analyze_frame_pixels(single_rows, w, h, expected_subtitle_present=True)
+    assert res_single["passed"] is True
+    assert res_single["measurements"]["subtitle"]["line_count"] == 1
+    assert res_single["measurements"]["subtitle"]["exterior_stroke_mode_px"] == 3
+
+    # Valid 2-line multiline centered around Y=1562 with ~65px line pitch
+    w, h, multi_rows = _make_synthetic_frame(
+        subtitle_lines=[(120, 1510, 960, 1548), (420, 1575, 660, 1613)],
+        stroke_px=3,
+    )
+    res_multi = qa.analyze_frame_pixels(multi_rows, w, h, expected_subtitle_present=True)
+    assert res_multi["passed"] is True
+    assert res_multi["measurements"]["subtitle"]["line_count"] == 2
+    assert res_multi["measurements"]["subtitle"]["line_pitches_px"] == [65.0]
+
+    # Negative: expected present, no glyphs drawn -> FAIL
+    w, h, empty_rows = _make_synthetic_frame(subtitle_lines=[])
+    res_missing_glyphs = qa.analyze_frame_pixels(empty_rows, w, h, expected_subtitle_present=True)
+    assert res_missing_glyphs["passed"] is False
+    assert res_missing_glyphs["checks"]["subtitle_present_as_expected"] is False
+
+    # Negative: explicit empty frame has subtitle glyphs -> FAIL
+    res_unexpected_glyphs = qa.analyze_frame_pixels(single_rows, w, h, expected_subtitle_present=False)
+    assert res_unexpected_glyphs["passed"] is False
+    assert res_unexpected_glyphs["checks"]["subtitle_absent_as_expected"] is False
+
+    # Negative: subtitle without black outline -> FAIL exterior stroke
+    w, h, unstroked_rows = _make_synthetic_frame(subtitle_lines=[(245, 1543, 835, 1581)], stroke_px=0)
+    res_unstroked = qa.analyze_frame_pixels(unstroked_rows, w, h, expected_subtitle_present=True)
+    assert res_unstroked["passed"] is False
+    assert res_unstroked["checks"]["subtitle_exterior_stroke_valid"] is False
+
+    # Negative: watermark drop shadow -> FAIL
+    w, h, shadow_wm_rows = _make_synthetic_frame(subtitle_lines=[], wm_shadow=True)
+    res_shadow_wm = qa.analyze_frame_pixels(shadow_wm_rows, w, h, expected_subtitle_present=False)
+    assert res_shadow_wm["passed"] is False
+    assert res_shadow_wm["checks"]["watermark_no_shadow"] is False
+
+
+def test_unreadable_or_missing_frame_returns_error(tmp_path):
+    bad_png = tmp_path / "corrupt.png"
+    bad_png.write_bytes(b"not a valid png")
+    with pytest.raises(ValueError):
+        qa.parse_png(str(bad_png))
+
+    # Simulate FFmpeg frame extraction failure inside verify_rendered_pixel_compliance
+    with patch("scripts.qa_validate.extract_frame_png", return_value=(False, "ffmpeg read error")):
+        res = qa.verify_rendered_pixel_compliance(
+            "nonexistent.mp4",
+            subtitle_cards=[],
+            duration_sec=16.0,
+            temp_dir=tmp_path,
+        )
+    assert res["status"] == qa.STATUS_ERROR
+    assert res["passed"] is False
+    assert res["checks"]["frame_readable"] is False
+
+
+# =====================================================================
+# 2. AUDIO STREAM METADATA & DECODED MEASUREMENT TESTS
+# =====================================================================
+
+@pytest.mark.parametrize("bps", ["182400", "192000", "201600"])
+def test_audio_stream_valid_and_bitrate_boundaries_pass(bps):
+    c = qa.evaluate_container_and_streams(_make_probe(audio_bit_rate=bps))
+    decoded = qa.parse_ebur128_summary(_make_ebur128_stderr("-16.0", "-3.0"))
+    a = qa.evaluate_audio_compliance(c, decoded)
+    assert c["passed"] is True
+    assert a["status"] == qa.STATUS_PASS
+    assert a["passed"] is True
+
+
+@pytest.mark.parametrize("bad_kwargs", [
+    {"acodec": "mp3"},
+    {"sample_rate": "44100"},
+    {"channels": 1},
+    {"has_audio": False},
+    {"audio_bit_rate": "182399"},
+    {"audio_bit_rate": "201601"},
+    {"audio_bit_rate": None, "format_bit_rate": "192000"},  # Must never fall back to container bit_rate
+])
+def test_audio_stream_metadata_failures_rejected(bad_kwargs):
+    c = qa.evaluate_container_and_streams(_make_probe(**bad_kwargs))
+    decoded = qa.parse_ebur128_summary(_make_ebur128_stderr("-16.0", "-3.0"))
+    a = qa.evaluate_audio_compliance(c, decoded)
+    assert a["status"] == qa.STATUS_FAIL
+    assert a["passed"] is False
+
+
+@pytest.mark.parametrize("lufs,tp,expected_pass", [
+    ("-17.0", "-3.0", True),
+    ("-15.0", "-3.0", True),
+    ("-16.0", "-2.5", True),
+    ("-17.01", "-3.0", False),
+    ("-14.99", "-3.0", False),
+    ("-16.0", "-2.49", False),
+])
+def test_audio_loudness_and_true_peak_thresholds(lufs, tp, expected_pass):
+    c = qa.evaluate_container_and_streams(_make_probe())
+    decoded = qa.parse_ebur128_summary(_make_ebur128_stderr(lufs, tp))
+    a = qa.evaluate_audio_compliance(c, decoded)
+    assert a["passed"] is expected_pass
+    assert a["status"] == (qa.STATUS_PASS if expected_pass else qa.STATUS_FAIL)
+
+
+def test_audio_measurement_errors_and_non_finite_rejected():
+    c = qa.evaluate_container_and_streams(_make_probe())
+
+    for bad_stderr in [
+        "",
+        "no summary here",
+        _make_ebur128_stderr("-inf", "-3.0"),
+        _make_ebur128_stderr("-16.0", "nan"),
+        _make_ebur128_stderr("-16.0", "-inf"),
+    ]:
+        decoded = qa.parse_ebur128_summary(bad_stderr)
+        assert decoded["parsed"] is False
+        a = qa.evaluate_audio_compliance(c, decoded)
+        assert a["status"] == qa.STATUS_ERROR
+        assert a["passed"] is False
+
+    class _FailProc:
+        returncode = 1
+        stderr = "ffmpeg decoder error"
+
+    with patch("scripts.qa_validate.subprocess.run", return_value=_FailProc()):
+        res = qa.verify_audio_loudness("dummy.mp4", container_res=c)
+    assert res["status"] == qa.STATUS_ERROR
+    assert res["passed"] is False
+
+
+# =====================================================================
+# 3. GATE 7 DURATION & EXPLICIT SHORT-FIXTURE OVERRIDE TESTS
+# =====================================================================
+
+def test_duration_production_boundaries_and_override_default_off():
+    sig = inspect.signature(qa.validate_video)
+    assert sig.parameters["allow_short_fixture"].default is False
+    cli_args = qa._build_cli_parser().parse_args(["clip.mp4"])
+    assert cli_args.allow_short_fixture is False
+
+    assert qa.evaluate_duration(_make_probe(duration=14.99))["passed"] is False
+    assert qa.evaluate_duration(_make_probe(duration=15.00))["passed"] is True
+    assert qa.evaluate_duration(_make_probe(duration=90.00))["passed"] is True
+    assert qa.evaluate_duration(_make_probe(duration=90.01))["passed"] is False
+
+
+def test_short_fixture_override_rules_and_max_90s_enforcement():
+    # Filename heuristics must NEVER silently enable fixture mode
+    probe_5s = _make_probe(duration=5.0)
+    prod_fail = qa.evaluate_duration(probe_5s, allow_short_fixture=False)
+    assert prod_fail["status"] == qa.STATUS_FAIL
+    assert prod_fail["passed"] is False
+    assert prod_fail["mode"] == "production"
+
+    # Explicit override enables fixture mode for <15s cleanly
+    fix_pass = qa.evaluate_duration(probe_5s, allow_short_fixture=True)
+    assert fix_pass["status"] == qa.STATUS_PASS
+    assert fix_pass["passed"] is True
+    assert fix_pass["mode"] == "test_short_fixture"
+    assert fix_pass["short_fixture_override_used"] is True
+    assert fix_pass["production_compliant"] is False
+
+    # Long clips > 90s MUST fail even when override is enabled
+    long_fail = qa.evaluate_duration(_make_probe(duration=90.01), allow_short_fixture=True)
+    assert long_fail["status"] == qa.STATUS_FAIL
+    assert long_fail["passed"] is False
+
+
+# =====================================================================
+# 4. END-TO-END GATE INTEGRITY & OFF-INTERVAL MOCKED VIDEO TESTS
+# =====================================================================
+
+def test_validate_video_gate_integrity_missing_meta_and_mode_reporting(tmp_path):
+    w, h, single_rows = _make_synthetic_frame(subtitle_lines=[(245, 1543, 835, 1581)], stroke_px=3)
+    _, _, empty_rows = _make_synthetic_frame(subtitle_lines=[])
+    png_sub = tmp_path / "good_sub.png"
+    png_empty = tmp_path / "empty_sub.png"
+    _write_rgb_png(png_sub, w, h, single_rows)
+    _write_rgb_png(png_empty, w, h, empty_rows)
+
+    def _fake_extract(_video, ts, out_path):
+        src = png_sub if 1.0 <= ts <= 19.0 else png_empty
+        out_path.write_bytes(src.read_bytes())
+        return True, None
+
+    probe_5s = _make_probe(duration=5.0)
+    probe_20s = _make_probe(duration=20.0)
+    ok_ebur = {"parsed": True, "integrated_lufs": -16.0, "lra_lu": 3.0, "true_peak_dbtp": -3.0}
+
+    with patch("scripts.qa_validate.extract_frame_png", side_effect=_fake_extract), \
+         patch("scripts.qa_validate.measure_audio_ebur128", return_value=ok_ebur):
+
+        # Missing subtitle metadata MUST be INDETERMINATE and passed=False even if video/audio look good
+        with patch("scripts.qa_validate.probe_media", return_value=probe_20s):
+            rep_missing = qa.validate_video("test_fixture.mp4", subtitle_cards=None, temp_dir=tmp_path / "t1")
+        assert rep_missing["status"] == qa.STATUS_INDETERMINATE
+        assert rep_missing["passed"] is False
+        assert rep_missing["gates"]["subtitles"]["status"] == qa.STATUS_INDETERMINATE
+        assert rep_missing["seven_gates"]["gate_6_subtitles"]["status"] == qa.STATUS_INDETERMINATE
+        assert rep_missing["seven_gates"]["gate_5_watermark"]["status"] == qa.STATUS_PASS
+
+        # Audio measurement error cannot pass
+        with patch("scripts.qa_validate.probe_media", return_value=probe_20s), \
+             patch("scripts.qa_validate.measure_audio_ebur128", return_value={"parsed": False, "error": "boom"}):
+            rep_aud_err = qa.validate_video(
+                "video.mp4",
+                subtitle_cards=[{"start_sec": 1.0, "end_sec": 19.0, "text": "HI"}],
+                temp_dir=tmp_path / "t2",
+            )
+        assert rep_aud_err["status"] == qa.STATUS_ERROR
+        assert rep_aud_err["passed"] is False
+        assert rep_aud_err["seven_gates"]["gate_4_audio_compliance"]["status"] == qa.STATUS_ERROR
+
+        # Off-interval subtitle leak fails Gate 6 cleanly (metadata says [5..15], pixels present at [1..19])
+        with patch("scripts.qa_validate.probe_media", return_value=probe_20s):
+            rep_leak = qa.validate_video(
+                "video.mp4",
+                subtitle_cards=[{"start_sec": 5.0, "end_sec": 15.0, "text": "HI"}],
+                temp_dir=tmp_path / "t_leak",
+            )
+        assert rep_leak["status"] == qa.STATUS_FAIL
+        assert rep_leak["passed"] is False
+        assert rep_leak["gates"]["subtitles"]["checks"]["subtitle_absent_as_expected"] is False
+
+        # Short 5s clip with explicit override reports test_short_fixture (not production!)
+        with patch("scripts.qa_validate.probe_media", return_value=probe_5s):
+            rep_fix = qa.validate_video(
+                "short_fixture.mp4",
+                subtitle_cards=[{"start_sec": 1.0, "end_sec": 4.8, "text": "HI"}],
+                allow_short_fixture=True,
+                temp_dir=tmp_path / "t3",
+            )
+        assert rep_fix["status"] == qa.STATUS_PASS
+        assert rep_fix["passed"] is True
+        assert rep_fix["validation_mode"] == "test_short_fixture"
+        assert rep_fix["summary"]["production_duration_compliant"] is False
