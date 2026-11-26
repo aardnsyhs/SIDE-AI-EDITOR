@@ -16,6 +16,7 @@ const {
   validateReviewState,
   validateHandoffContract,
   resolveMediaFile,
+  createMediaProtocolHandler,
   resolveSafeRenderOutputPath,
   buildRenderCompletionSummary,
   enrichRenderOutputsWithResults,
@@ -1331,45 +1332,55 @@ function createWindow() {
   mainWindow.on('closed', () => { mainWindow = null; });
 }
 
-function registerMediaProtocol() {
-  if (!protocol || !protocol.registerFileProtocol) return;
-  protocol.registerFileProtocol('vod-media', (request, callback) => {
-    try {
-      const reg = loadRegistry();
-      const resolved = resolveMediaFile(request.url, reg, MEDIA_DIR);
-      if (resolved && fs.existsSync(resolved)) {
-        return callback({ path: resolved });
-      }
-      return callback({ error: -6 }); // net::ERR_FILE_NOT_FOUND
-    } catch {
-      return callback({ error: -2 }); // net::ERR_FAILED
-    }
-  });
+function registerMediaProtocol(deps = {}) {
+  const proto = deps.protocolApi !== undefined ? deps.protocolApi : protocol;
+  const loadReg = deps.loadReg || loadRegistry;
+  const resolveFile = deps.resolveFile || resolveMediaFile;
+  const existsSyncFn = deps.existsSyncFn || fs.existsSync;
+  const onError = deps.onError || ((err) => console.error('[media-protocol]', err));
+
+  if (!proto || typeof proto.handle !== 'function') {
+    return false;
+  }
+
+  proto.handle(
+    'vod-media',
+    createMediaProtocolHandler({
+      loadRegistry: loadReg,
+      mediaDir: MEDIA_DIR,
+      resolveFile,
+      existsSyncFn,
+      onError,
+    }),
+  );
+  return true;
 }
 
-app.whenReady().then(() => {
-  registerMediaProtocol();
-  registerIpc();
-  registerAnalysisIpc();
-  createWindow();
-});
+if (app && typeof app.whenReady === 'function') {
+  app.whenReady().then(() => {
+    registerMediaProtocol();
+    registerIpc();
+    registerAnalysisIpc();
+    createWindow();
+  });
 
-app.on('window-all-closed', () => {
-  terminateAllWorkers();
-  if (process.platform !== 'darwin') app.quit();
-});
+  app.on('window-all-closed', () => {
+    terminateAllWorkers();
+    if (process.platform !== 'darwin') app.quit();
+  });
 
-app.on('before-quit', () => {
-  terminateAllWorkers();
-});
+  app.on('before-quit', () => {
+    terminateAllWorkers();
+  });
 
-app.on('will-quit', () => {
-  terminateAllWorkers();
-});
+  app.on('will-quit', () => {
+    terminateAllWorkers();
+  });
 
-app.on('activate', () => {
-  if (mainWindow === null) createWindow();
-});
+  app.on('activate', () => {
+    if (mainWindow === null) createWindow();
+  });
+}
 
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
@@ -1381,6 +1392,7 @@ if (typeof module !== 'undefined' && module.exports) {
     validateReviewState,
     validateHandoffContract,
     resolveMediaFile,
+    registerMediaProtocol,
     MEDIA_DIR,
     DATA_DIR,
   };

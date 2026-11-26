@@ -3267,6 +3267,175 @@ test('Release blocker regression: buildRenderWorkerEnv injects PYTHONPATH withou
   assert.ok(mainSrc.includes('buildRenderWorkerEnv(process.env, REPO_ROOT)'));
 });
 
+test('Stage 4C.1 regression: createMediaProtocolHandler serves 200, 206 Partial Content, 416, 404, 500, and passes real Electron 45.4.1 protocol integration', async () => {
+  const { createMediaProtocolHandler } = require('../../electron/review_helpers');
+  const { spawnSync } = require('child_process');
+  const repoRoot = path.resolve(__dirname, '..', '..');
+  const fixtureMp4 = path.join(repoRoot, 'tests', 'fixtures', 'test_clip.mp4');
+  assert.ok(fs.existsSync(fixtureMp4), 'Expected tests/fixtures/test_clip.mp4 to exist');
+  const fixtureBytes = fs.readFileSync(fixtureMp4);
+  const totalSize = fixtureBytes.length;
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'side-proto-'));
+  const loggedErrors = [];
+  const handler = createMediaProtocolHandler({
+    loadRegistry: () => ({
+      version: 1,
+      vods: [{ id: 'vod_ok', storedPath: fixtureMp4 }],
+    }),
+    mediaDir: tmpDir,
+    onError: (err) => loggedErrors.push(err),
+  });
+
+  // 1. Unit checks against handler directly
+  const okRes = await handler({ url: 'vod-media://vod/vod_ok', headers: new Headers() });
+  assert.strictEqual(okRes.status, 200);
+  assert.strictEqual(okRes.headers.get('accept-ranges'), 'bytes');
+  assert.strictEqual(okRes.headers.get('content-length'), String(totalSize));
+  assert.strictEqual(okRes.headers.get('content-type'), 'video/mp4');
+  const okBody = Buffer.from(await okRes.arrayBuffer());
+  assert.strictEqual(okBody.length, totalSize);
+
+  const rangeRes = await handler({
+    url: 'vod-media://vod/vod_ok',
+    headers: new Headers({ Range: 'bytes=0-1023' }),
+  });
+  assert.strictEqual(rangeRes.status, 206);
+  assert.strictEqual(rangeRes.headers.get('content-range'), `bytes 0-1023/${totalSize}`);
+  assert.strictEqual(rangeRes.headers.get('content-length'), '1024');
+  const rangeBody = Buffer.from(await rangeRes.arrayBuffer());
+  assert.strictEqual(rangeBody.length, 1024);
+  assert.ok(rangeBody.equals(fixtureBytes.subarray(0, 1024)));
+
+  const oobRes = await handler({
+    url: 'vod-media://vod/vod_ok',
+    headers: new Headers({ Range: `bytes=${totalSize + 500}-${totalSize + 1500}` }),
+  });
+  assert.strictEqual(oobRes.status, 416);
+  assert.strictEqual(oobRes.headers.get('content-range'), `bytes */${totalSize}`);
+
+  const notFoundRes = await handler({ url: 'vod-media://vod/missing_vod', headers: new Headers() });
+  assert.strictEqual(notFoundRes.status, 404);
+
+  const traversalRes = await handler({ url: 'vod-media://media/../../package.json', headers: new Headers() });
+  assert.strictEqual(traversalRes.status, 404);
+
+  const failingHandler = createMediaProtocolHandler({
+    loadRegistry: () => {
+      throw new Error('corrupt registry');
+    },
+    mediaDir: tmpDir,
+    onError: (err) => loggedErrors.push(err),
+  });
+  const errRes = await failingHandler({ url: 'vod-media://vod/vod_ok', headers: new Headers() });
+  assert.strictEqual(errRes.status, 500);
+  assert.strictEqual(loggedErrors.length, 1);
+
+  // 2. Real Electron 45.4.1 protocol.handle + scheme privileges + video seek integration test
+  const electronExe = path.join(repoRoot, 'node_modules', 'electron', 'dist', 'electron.exe');
+  assert.ok(fs.existsSync(electronExe), 'Expected Electron 45.4.1 binary to exist');
+  const probeScript = path.join(tmpDir, 'electron_proto_probe.js');
+  fs.writeFileSync(
+    probeScript,
+    [
+      "const { app, BrowserWindow, protocol, net } = require('electron');",
+      'const { createMediaProtocolHandler } = require(process.env.SIDE_REVIEW_HELPERS);',
+      'protocol.registerSchemesAsPrivileged([{',
+      "  scheme: 'vod-media',",
+      '  privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true, bypassCSP: true },',
+      '}]);',
+      'app.whenReady().then(async () => {',
+      '  const reg = { version: 1, vods: [{ id: "vod_real", storedPath: process.env.SIDE_FIXTURE_MP4 }] };',
+      "  protocol.handle('vod-media', createMediaProtocolHandler({ loadRegistry: () => reg, mediaDir: process.env.SIDE_MEDIA_DIR }));",
+      '  const r200 = await net.fetch("vod-media://vod/vod_real");',
+      '  const b200 = Buffer.from(await r200.arrayBuffer());',
+      '  const r206 = await net.fetch("vod-media://vod/vod_real", { headers: { Range: "bytes=0-1023" } });',
+      '  const b206 = Buffer.from(await r206.arrayBuffer());',
+      '  const r416 = await net.fetch("vod-media://vod/vod_real", { headers: { Range: "bytes=9999999-10000999" } });',
+      '  const rMiss = await net.fetch("vod-media://vod/unknown_id");',
+      '  const rTrav1 = await net.fetch("vod-media://media/..%2F..%2Fpackage.json");',
+      '  const rTrav2 = await net.fetch("vod-media://otherhost/package.json");',
+      '  const win = new BrowserWindow({ show: false, webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true } });',
+      '  await win.loadURL("data:text/html," + encodeURIComponent("<!doctype html><html><body><video id=\\"v\\" preload=\\"metadata\\"></video></body></html>"));',
+      '  const videoSeek = await win.webContents.executeJavaScript(`new Promise((resolve, reject) => {',
+      '    const v = document.getElementById("v");',
+      '    const timer = setTimeout(() => reject(new Error("video timeout")), 10000);',
+      '    v.addEventListener("error", () => { clearTimeout(timer); reject(new Error("video error: " + (v.error && v.error.message))); });',
+      '    v.addEventListener("loadedmetadata", () => {',
+      '      v.currentTime = Math.min(1.0, Math.max(0.1, v.duration / 2));',
+      '    });',
+      '    v.addEventListener("seeked", () => {',
+      '      clearTimeout(timer);',
+      '      resolve({ duration: v.duration, currentTime: v.currentTime, seekableEnd: v.seekable.length ? v.seekable.end(0) : 0 });',
+      '    });',
+      '    v.src = "vod-media://vod/vod_real";',
+      '  })`);',
+      '  console.log(JSON.stringify({',
+      '    electronVersion: process.versions.electron,',
+      '    r200: { status: r200.status, acceptRanges: r200.headers.get("accept-ranges"), cl: r200.headers.get("content-length"), ct: r200.headers.get("content-type"), bodyLen: b200.length },',
+      '    r206: { status: r206.status, cr: r206.headers.get("content-range"), cl: r206.headers.get("content-length"), bodyLen: b206.length },',
+      '    r416: { status: r416.status, cr: r416.headers.get("content-range") },',
+      '    rMissStatus: rMiss.status,',
+      '    rTrav1Status: rTrav1.status,',
+      '    rTrav2Status: rTrav2.status,',
+      '    videoSeek,',
+      '  }));',
+      '  app.quit();',
+      '}).catch((err) => { console.error(err); process.exit(1); });',
+    ].join('\n'),
+    'utf8',
+  );
+
+  const probeEnv = {
+    ...process.env,
+    SIDE_REVIEW_HELPERS: path.join(repoRoot, 'electron', 'review_helpers.js'),
+    SIDE_FIXTURE_MP4: fixtureMp4,
+    SIDE_MEDIA_DIR: tmpDir,
+  };
+  delete probeEnv.ELECTRON_RUN_AS_NODE;
+
+  const eRes = spawnSync(electronExe, [probeScript], {
+    cwd: repoRoot,
+    env: probeEnv,
+    encoding: 'utf8',
+    timeout: 30000,
+  });
+  assert.strictEqual(eRes.status, 0, `Electron probe failed (${eRes.status}): ${eRes.stderr}`);
+  const lines = String(eRes.stdout || '').trim().split(/\r?\n/).filter(Boolean);
+  const summary = JSON.parse(lines[lines.length - 1]);
+  assert.strictEqual(summary.electronVersion, '45.4.1');
+  assert.strictEqual(summary.r200.status, 200);
+  assert.strictEqual(summary.r200.acceptRanges, 'bytes');
+  assert.strictEqual(summary.r200.cl, String(totalSize));
+  assert.strictEqual(summary.r200.bodyLen, totalSize);
+  assert.strictEqual(summary.r206.status, 206);
+  assert.strictEqual(summary.r206.cr, `bytes 0-1023/${totalSize}`);
+  assert.strictEqual(summary.r206.cl, '1024');
+  assert.strictEqual(summary.r206.bodyLen, 1024);
+  assert.strictEqual(summary.r416.status, 416);
+  assert.strictEqual(summary.r416.cr, `bytes */${totalSize}`);
+  assert.strictEqual(summary.rMissStatus, 404);
+  assert.strictEqual(summary.rTrav1Status, 404);
+  assert.strictEqual(summary.rTrav2Status, 404);
+  assert.ok(summary.videoSeek.duration > 0, 'Expected finite video duration');
+  assert.ok(summary.videoSeek.seekableEnd > 0, 'Expected seekable media range');
+  assert.ok(summary.videoSeek.currentTime > 0, 'Expected video seek to advance currentTime');
+
+  const mainSrc = fs.readFileSync(path.join(repoRoot, 'electron', 'main.js'), 'utf8');
+  assert.ok(mainSrc.includes("proto.handle("), 'Expected Electron 45+ protocol.handle usage in main.js');
+  assert.ok(!mainSrc.includes('registerFileProtocol'), 'Deprecated registerFileProtocol must not appear in main.js');
+
+  const pkg = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
+  assert.strictEqual(pkg.allowScripts['electron@31.7.7'], undefined);
+  assert.strictEqual(pkg.allowScripts['electron@45.4.1'], true);
+
+  const remotionCfg = fs.readFileSync(path.join(repoRoot, 'remotion.config.ts'), 'utf8');
+  assert.ok(remotionCfg.includes('REMOTION_BROWSER_EXECUTABLE'));
+  assert.ok(remotionCfg.includes('fs.existsSync'));
+
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
 // Summary runner
 (async () => {
   let passed = 0;

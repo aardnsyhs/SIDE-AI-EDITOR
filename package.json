@@ -14,7 +14,13 @@
     "app:dev": "set SIDE_DEV=1 && concurrently \"npm run app:dev-renderer\" \"wait-on http://localhost:3131 && node scripts/launch_electron.js .\"",
     "app:start": "npm run app:build && node scripts/launch_electron.js .",
     "app:acceptance": "npm run app:build && node scripts/launch_electron.js . --smoke-test",
-    "app:test": "node tests/electron/run_tests.js"
+    "app:test": "node tests/electron/run_tests.js",
+    "lint": "eslint .",
+    "typecheck": "tsc --noEmit",
+    "py:format:check": ".venv-intelligence\\Scripts\\python.exe -m ruff format --check tests/test_stage4c_toolchain.py scripts/find_out_refs.py forensics/__init__.py",
+    "py:lint": ".venv-intelligence\\Scripts\\python.exe -m ruff check tests/test_stage4c_toolchain.py scripts/find_out_refs.py forensics/__init__.py",
+    "py:typecheck": ".venv-intelligence\\Scripts\\python.exe -m mypy",
+    "check": "npm run lint && npm run typecheck && npm run py:format:check && npm run py:lint && npm run py:typecheck"
   },
   "dependencies": {
     "@remotion/captions": "^4.0.0",
@@ -28,21 +34,26 @@
     "@babel/core": "^7.29.13",
     "@babel/preset-env": "^7.29.14",
     "@babel/preset-react": "^7.29.7",
+    "@eslint/js": "10.0.1",
     "@types/react": "^18.2.0",
     "@types/react-dom": "^18.2.0",
     "babel-loader": "^9.2.1",
     "concurrently": "^8.2.2",
     "electron": "^45.4.1",
+    "eslint": "10.5.0",
+    "eslint-plugin-react-hooks": "7.1.1",
+    "globals": "17.14.0",
     "html-webpack-plugin": "^5.6.8",
     "lucide-react": "^0.395.0",
     "typescript": "^5.0.0",
+    "typescript-eslint": "8.72.1",
     "wait-on": "^7.2.0",
     "webpack": "^5.113.0",
     "webpack-cli": "^5.1.4",
     "webpack-dev-server": "^5.2.7"
   },
   "allowScripts": {
-    "electron@31.7.7": true,
+    "electron@45.4.1": true,
     "esbuild@0.28.1": true
   }
 }

@@ -25,7 +25,7 @@ Use before creating or editing any `.py` file or Python test in `D:\SIDE-AI-EDIT
 
 - Annotate all new or modified function signatures and class attributes using built-in generics (`list[str]`, `dict[str, float]`, `Sequence[Path]`) and PEP 604 unions (`str | None`).
 - Keep boundary schemas explicit across Plane 1 (`scripts/intelligence/`), Plane 2 ([render_orchestrator.py](../../../scripts/render_orchestrator.py), [audio_master.py](../../../scripts/audio_master.py), [qa_validate.py](../../../scripts/qa_validate.py)), and Electron JSON stdin/stdout contracts.
-- Note on static type checking: `mypy` and `ruff` are **not currently installed** in `.venv-intelligence`. Write code that stays Mypy-ready (strict annotations on boundaries, `None` guards before attribute access, explicit JSON deserialization checks) without installing unapproved dev packages.
+- Tooling enforcement ([pyproject.toml](../../../pyproject.toml)): run `npm run py:typecheck` (`mypy 2.4.0` on the configured core data models, audio pipeline, and Stage 4C tests), `npm run py:format:check`, and `npm run py:lint` (`ruff 0.17.3` on governed files). Legacy untouched modules under `scripts/` remain on staged adoption.
 
 ## 4. Exception Handling & Structured Diagnostics
 

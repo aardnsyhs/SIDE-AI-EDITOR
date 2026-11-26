@@ -26,6 +26,7 @@ export interface MontserratSpecimenParams {
   text: string;
   color: string;
   opacity: number;
+  backgroundColor?: string;
 }
 
 export interface BungeeSpecimenParams {

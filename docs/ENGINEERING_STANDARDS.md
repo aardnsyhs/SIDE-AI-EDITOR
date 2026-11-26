@@ -153,16 +153,16 @@ Preserve strict boundaries between planes:
 
 ## 10. Formatting, Linting & Type Checking Enforcement
 
-Distinguish active local checks from unconfigured tooling:
+Run and maintain the Stage 4C verification baseline cleanly:
 
-- **Active & verified today:**
-  - Python test suite (`pytest` in `.venv-intelligence` / `.venv`)
-  - Electron & React review helper tests (`node tests/electron/run_tests.js`)
-  - Production Webpack build (`npm run app:build`)
-  - TypeScript compiler binary installed in `node_modules` (`typescript 5.9.3`, `tsconfig.json` `strict: true` for `src/**/*.ts(x)`)
-  - 7-gate production QA validator (`scripts/qa_validate.py`)
-- **Not currently installed or configured:** `ruff`, `mypy`, `eslint`, and `prettier` are not declared in `requirements.txt` or `package.json`. Do not install developer tooling or reformat unrelated legacy code unless explicitly authorized in a dedicated stage.
-- **Immediate formatting discipline:** Match surrounding file indentation, quotes, line endings, and trailing conventions cleanly so diffs stay minimal and readable.
+- **Configured & Active Checks:**
+  - `npm run check`: runs `npm run lint && npm run typecheck && npm run py:format:check && npm run py:lint && npm run py:typecheck`.
+  - **ESLint (`eslint 10.5.0`, [eslint.config.mjs](../eslint.config.mjs)):** Covers JS, JSX, Electron, Node scripts, and TS/TSX (`@eslint/js`, `typescript-eslint 8.72.1`, `eslint-plugin-react-hooks 7.1.1`). Enforces React Hooks rules (`react-hooks/rules-of-hooks`), empty-catch/block detection (`no-empty`), and TypeScript unused/any checks. Pre-existing legacy warnings in untouched `src/app/**/*.jsx`, `electron/main.js`, `electron/smoke_runner.js`, `scripts/setup_renderer.js`, `tests/electron/run_tests.js`, `src/Root.tsx`, and `src/specimens/SpecimenGrid.tsx` carry narrow, rule-scoped transitional overrides (never whole-directory ignores) until Stage 4D/4E cleanup.
+  - **TypeScript (`tsc --noEmit`, `typescript 5.9.3`, [tsconfig.json](../tsconfig.json)):** Enforces `"strict": true` over `src/**/*` and [remotion.config.ts](../remotion.config.ts).
+  - **Python Ruff (`ruff 0.17.3`, [pyproject.toml](../pyproject.toml)):** Targets `py312` with `E4, E7, E9, F, I, B, UP, S110, S112` (including bare-except and `try-except-pass`/`continue` silent-swallow checks). `npm run py:format:check` and `npm run py:lint` currently gate clean Stage 4C-governed files (`tests/test_stage4c_toolchain.py`, `scripts/find_out_refs.py`, `forensics/__init__.py`), not the entire legacy `scripts/` tree.
+  - **Python Mypy (`mypy 2.4.0`, [pyproject.toml](../pyproject.toml)):** Targets `python_version = "3.12"` with `no_implicit_optional = true` on bounded high-value contracts and models (`scripts/audio_master.py`, `scripts/intelligence/analysis_job.py`, `scripts/intelligence/audio_models.py`, `scripts/intelligence/candidate_models.py`, `scripts/intelligence/data_models.py`, `tests/test_stage4c_toolchain.py`).
+  - **Test Suites & Production QA:** `.\.venv-intelligence\Scripts\python.exe -m pytest`, `npm run app:test` (`node tests/electron/run_tests.js`), `npm run app:build`, and `scripts/qa_validate.py`.
+- **Prettier & Formatter Scope:** Prettier is not installed; preserve local JS/JSX/TS indentation and quote style cleanly, and keep Python changes formatted with Ruff on touched/governed modules without unsolicited legacy reformatting.
 
 ---
 

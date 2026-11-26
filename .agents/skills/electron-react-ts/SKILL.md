@@ -45,7 +45,7 @@ Preserve the existing hardened Electron security posture in [electron/main.js](.
   - Electron & React review logic tests: `npm run app:test` (`node tests/electron/run_tests.js`)
   - Production renderer bundle check: `npm run app:build`
   - Add negative-path cases in `tests/electron/run_tests.js` for IPC validation failures, fail-closed QA gating, and invalid subtitle/timeline bounds.
-  - Note: ESLint and Prettier are not installed; preserve local formatting conventions without reformatting unrelated files.
+  - Run `npm run lint` (`eslint 10.5.0`, [eslint.config.mjs](../../../eslint.config.mjs)) and `npm run typecheck` (`tsc --noEmit`). Prettier is not installed; preserve local formatting conventions without reformatting unrelated files.
 
 ## 6. Version-Aware Documentation & Deprecation Verification
 

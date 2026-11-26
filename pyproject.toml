@@ -1,0 +1,54 @@
+[project]
+name = "side-ai-video-editor"
+version = "1.0.0"
+description = "Local-first Windows desktop AI editor for GTA V Roleplay vertical video"
+requires-python = ">=3.12,<3.13"
+
+[dependency-groups]
+dev = [
+  "mypy==2.4.0",
+  "pytest>=9.0.0",
+  "ruff==0.17.3",
+]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+extend-exclude = [
+  ".pytest_cache",
+  ".side-cache",
+  ".venv",
+  ".venv-forensics",
+  ".venv-forensics-repro",
+  ".venv-intelligence",
+  "data",
+  "dist",
+  "node_modules",
+  "out",
+]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+line-ending = "auto"
+
+[tool.ruff.lint]
+# Staged baseline: core pycodestyle, Pyflakes, isort, bugbear, pyupgrade (3.12), silent-swallow checks.
+select = ["E4", "E7", "E9", "F", "I", "B", "UP", "S110", "S112"]
+
+[tool.mypy]
+python_version = "3.12"
+explicit_package_bases = true
+follow_imports = "silent"
+warn_unused_configs = true
+warn_redundant_casts = true
+no_implicit_optional = true
+# Gradual adoption: high-value shared data models, contracts, audio pipeline, and Stage 4C tests.
+files = [
+  "scripts/audio_master.py",
+  "scripts/intelligence/analysis_job.py",
+  "scripts/intelligence/audio_models.py",
+  "scripts/intelligence/candidate_models.py",
+  "scripts/intelligence/data_models.py",
+  "tests/test_stage4c_toolchain.py",
+]

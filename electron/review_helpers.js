@@ -7,6 +7,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const { Readable } = require('stream');
 const { validateSubtitleCards } = require('../src/app/utils/subtitleUtils');
 
 // Visual brand invariants according to PRD.md and layout.json / typography.json
@@ -220,6 +221,120 @@ function resolveMediaFile(urlStr, reg, mediaDir) {
   }
 }
 
+const MEDIA_MIME_TYPES = {
+  '.mp4': 'video/mp4',
+  '.m4v': 'video/mp4',
+  '.mov': 'video/quicktime',
+  '.mkv': 'video/x-matroska',
+  '.webm': 'video/webm',
+  '.avi': 'video/x-msvideo',
+  '.wav': 'audio/wav',
+  '.mp3': 'audio/mpeg',
+};
+
+function getMediaMimeType(filePath) {
+  const ext = path.extname(String(filePath || '')).toLowerCase();
+  return MEDIA_MIME_TYPES[ext] || 'application/octet-stream';
+}
+
+function parseByteRange(rangeHeader, totalBytes) {
+  if (!Number.isInteger(totalBytes) || totalBytes <= 0) return { invalid: true };
+  const match = /^bytes=(\d*)-(\d*)$/i.exec(String(rangeHeader || '').trim());
+  if (!match || (!match[1] && !match[2])) return { invalid: true };
+
+  let start;
+  let end;
+  if (!match[1]) {
+    const suffix = Number.parseInt(match[2], 10);
+    if (!Number.isFinite(suffix) || suffix <= 0) return { invalid: true };
+    start = Math.max(0, totalBytes - suffix);
+    end = totalBytes - 1;
+  } else {
+    start = Number.parseInt(match[1], 10);
+    end = match[2] ? Number.parseInt(match[2], 10) : totalBytes - 1;
+  }
+
+  if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= totalBytes) {
+    return { invalid: true };
+  }
+  const clampedEnd = Math.min(end, totalBytes - 1);
+  if (clampedEnd < start) return { invalid: true };
+  return { invalid: false, start, end: clampedEnd };
+}
+
+/**
+ * Build the Electron 45+ protocol.handle callback for vod-media:// requests.
+ * Enforces registry/mediaDir containment via resolveMediaFile and serves
+ * explicit 200 / 206 Partial Content / 416 byte-range responses for HTML5 <video> seeking.
+ */
+function createMediaProtocolHandler({
+  loadRegistry,
+  mediaDir,
+  resolveFile = resolveMediaFile,
+  existsSyncFn = fs.existsSync,
+  statSyncFn = fs.statSync,
+  createReadStreamFn = fs.createReadStream,
+  onError = (err) => console.error('[media-protocol]', err),
+} = {}) {
+  return (request) => {
+    try {
+      const reg = typeof loadRegistry === 'function' ? loadRegistry() : { version: 1, vods: [] };
+      const resolved = resolveFile(request && request.url, reg, mediaDir);
+      if (!resolved || !existsSyncFn(resolved)) {
+        return new Response('Media file not found', { status: 404 });
+      }
+      const stat = statSyncFn(resolved);
+      if (!stat || (typeof stat.isFile === 'function' && !stat.isFile())) {
+        return new Response('Media file not found', { status: 404 });
+      }
+
+      const totalBytes = stat.size;
+      const mimeType = getMediaMimeType(resolved);
+      const rawRange =
+        request && request.headers && typeof request.headers.get === 'function'
+          ? request.headers.get('range')
+          : request && request.headers && (request.headers.range || request.headers.Range);
+
+      if (rawRange) {
+        const parsed = parseByteRange(rawRange, totalBytes);
+        if (parsed.invalid) {
+          return new Response(null, {
+            status: 416,
+            headers: {
+              'Accept-Ranges': 'bytes',
+              'Content-Range': `bytes */${totalBytes}`,
+            },
+          });
+        }
+        const contentLength = parsed.end - parsed.start + 1;
+        const stream = createReadStreamFn(resolved, { start: parsed.start, end: parsed.end });
+        return new Response(Readable.toWeb(stream), {
+          status: 206,
+          headers: {
+            'Accept-Ranges': 'bytes',
+            'Content-Range': `bytes ${parsed.start}-${parsed.end}/${totalBytes}`,
+            'Content-Length': String(contentLength),
+            'Content-Type': mimeType,
+          },
+        });
+      }
+
+      const stream = createReadStreamFn(resolved);
+      return new Response(Readable.toWeb(stream), {
+        status: 200,
+        headers: {
+          'Accept-Ranges': 'bytes',
+          'Content-Length': String(totalBytes),
+          'Content-Type': mimeType,
+        },
+      });
+    } catch (err) {
+      onError(err);
+      return new Response('Media protocol error', { status: 500 });
+    }
+  };
+}
+
 const DEFAULT_RENDER_ENGINE = 'ffmpeg';
 const VALID_RENDER_ENGINES = ['ffmpeg', 'remotion'];
 const VALID_RENDER_ENCODERS = ['auto', 'qsv', 'cpu'];
@@ -391,6 +506,7 @@ module.exports = {
   validateReviewState,
   validateHandoffContract,
   resolveMediaFile,
+  createMediaProtocolHandler,
   resolveSafeRenderOutputPath,
   extractFailedSevenGates,
   buildRenderCompletionSummary,
