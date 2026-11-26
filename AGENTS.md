@@ -80,7 +80,7 @@ The `@side.ox` visual identity has been calibrated against empirical ground trut
 
 Agents must never alter visual geometry, typography anchors, or outline stroke weights in `config/typography.json` or `config/layout.json` unless explicitly authorized for calibration.
 
-> **Reconciled Specification vs Remaining Implementation Gaps (Stage 1 Baseline):** `config/typography.json` (`stroke_width_px: 6.0`, directional shadow enabled with `offset_x_px: 3`, `offset_y_px: 3`, `blur_px: 4`, alpha `0.70`) is the authoritative Single Source of Truth for preview, Remotion, and FFmpeg ASS. Watermark `[ SIDE ] • oX` (`0.90` opacity) and target audio mastering (`48000 Hz` stereo AAC `192 kbps`, `-16.0 LUFS +/- 1.0 LU`, `-2.5 dBTP` ceiling) are reconciled in `PRD.md` and `AGENTS.md`. However, current implementation code and runtime audio config still have open Stage 2-3 gaps (`scripts/render_orchestrator.py` passes `subtitleStrokeWidth: 3.0` and `subtitleShadow: False` to Remotion, hardcodes ASS styles and `-ar 44100`; `config/audio.json` sets `44100 Hz` and `0.5` LU tolerance; `scripts/qa_validate.py` checks `3px` pixel stroke, `-1.0` dBFS peak, and fixed `t=2.0s` frames). Do NOT alter `config/typography.json` or `config/layout.json`, and do NOT treat implementation reconciliation as complete until Stages 2-4 are authorized and executed.
+> **Reconciled Specification vs Remaining Implementation Gaps (Stage 1 Baseline):** `config/typography.json` (`stroke_width_px: 6.0`, directional shadow enabled with `offset_x_px: 3`, `offset_y_px: 3`, `blur_px: 4`, alpha `0.70`) is the authoritative Single Source of Truth for preview, Remotion, and FFmpeg ASS. Watermark `[ SIDE ] • oX` (`0.90` opacity) and target audio mastering (`48000 Hz` stereo AAC `192 kbps`, `-16.0 LUFS +/- 1.0 LU`, `-2.5 dBTP` ceiling) are reconciled in `PRD.md` and `AGENTS.md`. However, current implementation code and runtime audio config still have open Stage 2-3 gaps (`scripts/render_orchestrator.py` passes `subtitleStrokeWidth: 3.0` and `subtitleShadow: False` to Remotion, hardcodes ASS styles and `-ar 44100`; `config/audio.json` sets `44100 Hz` and `0.5` LU tolerance; `scripts/qa_validate.py` checks `3px` pixel stroke, `-1.0` dBFS peak, and fixed `t=2.0s` frames). Do NOT alter `config/typography.json` or `config/layout.json`, and do NOT treat implementation reconciliation as complete until Stages 2-4 are authorized and executed. *(Closure Update: Stages 2, 2A, 2A.1, 3, 3.1, and Stage 4 rendering/QA performance reconciliation have subsequently been executed, verified, and formally accepted and closed; see Section 5.)*
 
 ---
 
@@ -96,6 +96,7 @@ Work in this repository proceeds in authorized phases. An agent must never begin
 - **Phase 4A (Unified Multi-Modal Candidate Scorer):** ACCEPTED and CLOSED.
 - **Phase 4B (Desktop Long-Form Analysis Worker):** ACCEPTED, CLOSED, and COMMITTED (`4726cbb93452eb19f4faec414c69310e79e998ff`).
 - **Phase 4C (In-App Subtitle Timing & Text Editing UI):** ACCEPTED WITH DOCUMENTED EXCEPTIONS; CLOSED AND COMMITTED (`0f8b343d101f31190bc0eaf9495dc445a0a44ac6`, `42cafcd832fee71208eaed84b71ce79f7a6adf50`, `1482a6ec1766365690ad45a0c6bf2b183c40c0c4`).
+- **Stage 1-4 Production Rendering & QA Reconciliation (Stages 1, 2, 2A, 2A.1, 3, 3.1, 4.0.1, 4.1, 4.2, 4.3):** ACCEPTED AND CLOSED (Working-tree Stage 4 changes verified on baseline `dbe6695e7dbaf761b4bb96db45d4dc104c71e4b8`).
 - **Phase 4D (Multi-Hour Empirical Highlight Acceptance):** PENDING AUTHORIZATION (Strictly not authorized).
 - **Phase 5 (End-to-End Pipeline Integration):** PENDING AUTHORIZATION.
 
@@ -155,6 +156,25 @@ Acceptance Boundary:
 - **Phase 4C milestone governance:** CLOSED WITH DOCUMENTED EXCEPTIONS.
 - **Full production/PRD conformance:** NOT CLAIMED.
 - **Outstanding production reconciliation:** OPEN; requires separate future authorization.
+
+### Stage 4 Milestone Closure: Production Rendering Performance
+**Milestone Status:** `ACCEPTED AND CLOSED`
+
+Completed Optimizations:
+- **Stage 4.1 (`scripts/render_orchestrator.py`, `tests/test_render_orchestrator.py`):** Fused single-pass FFmpeg 3-band layout + `libass` subtitle compositing + `h264_qsv` (`-preset veryfast -global_quality 21 -pix_fmt nv12`) + AAC stream copy (`render_fused_qsv_ass`), eliminating intermediate MP4 disk passes and CPU `libx264` re-encoding while preserving explicit `encoder_fallback` to `libx264`.
+- **Stage 4.3 (`scripts/qa_validate.py`, `tests/test_qa_validate.py`):** Uncompressed PPM (`P6`) pipe frame extraction, bit-equivalent single-pass blur luminance and integer-bitmask stroke analysis, SHA-256 output identity binding (`compute_file_sha256`), and bounded worker concurrency (`<= 4`: 1 audio `ebur128` + <=3 PPM workers).
+
+Final Confirmation Benchmark Evidence (60-second real GTA V RP clip `subslice_180s.mp4`, 1 warm-up + 3 sequential measured runs on Intel Core i3-1215U + Intel UHD Graphics):
+- **Median end-to-end wall-clock duration:** `50.739` seconds (range `50.695`s-`53.226`s).
+- **Median end-to-end throughput:** `1.1825x` real-time (range `1.1273x`-`1.1835x`).
+- **Primary target (`<= 55.0s` end-to-end):** PASS.
+- **Formal minimum target (`<= 60.0s` / `>= 1.0x` end-to-end):** PASS.
+- **Median QA duration:** `5.160` seconds (`7/7` production QA gates PASS on every measured run).
+- **Output determinism:** Output SHA-256 identical across all measured runs (`29,881,664` bytes, `0DDAB969E475F699BD2A421C2A2482C2E001A82CA46353DE104EFD91395D9026`).
+- **Resource compliance:** RAM (`355.66`-`407.68 MB` peak tree RSS vs `< 12 GB`), scratch (`29.95 MB` vs `< 25 GB`, `0` leftover temp bytes), and application worker concurrency (`<= 4`) constraints PASS.
+
+Scope Boundary:
+- Stage 4 closes the `1.0x` rendering performance milestone (PRD Section 6.3.2) for FFmpeg fused QSV + ASS. Remotion remains measured at `0.0686x` end-to-end median (`875.143s` in Stage 4.2) and does not meet `1.0x`. PRD Section 6.3.1 (`2.0x` multi-modal analysis throughput) remains unverified until authorized.
 
 Deferred Scope (Strictly Not Authorized):
 - Phase 4D (Multi-Hour Empirical Highlight Acceptance) and Phase 5 (End-to-End Pipeline Integration).

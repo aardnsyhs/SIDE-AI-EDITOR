@@ -175,19 +175,21 @@ The following core specifications are authoritative and verified:
 - **Hardware Isolation:** Execution bounded strictly to Intel Core i3-1215U and Intel UHD graphics without CUDA dependencies.
 
 ### 6.3 Proposed Quality and Performance Targets
-The following targets are proposed design benchmarks. They are not yet approved implementation mandates:
+The following targets are proposed design benchmarks. They are not yet approved implementation mandates, and documenting a target does not mean it has been achieved; acceptance requires measured evidence under the applicable benchmark criteria.
 
-1. **Analysis Throughput: 0.5x Real-Time**  
-   - **Classification:** `PROPOSED: REQUIRES BENCHMARK AND USER APPROVAL`  
-   - **Target:** A 2-hour VOD finishes multi-modal analysis in <= 60 minutes on Intel Core i3-1215U.  
-   - **Measurement Method:** Measure wall-clock time from ingest initiation to highlight candidate scoring on a representative 60-minute local GTA V RP VOD recording.  
-   - **Current Status:** Unverified. Requires empirical benchmarking once Phase 3 analysis pipelines are prototyped.
+Throughput throughout Section 6.3 is defined strictly as `media duration / wall-clock processing duration`. Multi-modal analysis throughput (Section 6.3.1) and rendering throughput (Section 6.3.2) are separate, independent requirements:
+
+1. **Analysis Throughput: 2.0x Real-Time**
+   - **Classification:** `PROPOSED: REQUIRES BENCHMARK AND USER APPROVAL`
+   - **Target:** A 2-hour (120-minute) VOD finishes multi-modal analysis in <= 60 minutes wall-clock time on Intel Core i3-1215U (`120 minutes / 60 minutes = 2.0x real-time`). This governs multi-modal analysis only and does not alter the separate 1.0x rendering target in Section 6.3.2.
+   - **Measurement Method:** Measure wall-clock time from ingest initiation to highlight candidate scoring on a representative 60-minute local GTA V RP VOD recording (`2.0x` corresponds to <= 30 minutes wall-clock time).
+   - **Current Status:** Unverified. End-to-end analysis throughput against the 2.0x real-time target requires empirical benchmarking.
 
 2. **Rendering Throughput: 1.0x Real-Time**
-   - **Classification:** `PROPOSED: REQUIRES BENCHMARK AND USER APPROVAL`
-   - **Target:** A 60-second clip renders through the complete production rendering pipeline in <= 60 seconds wall-clock time on Intel Core i3-1215U and Intel UHD integrated graphics.
+   - **Classification:** `ACCEPTED FOR FFMPEG FUSED QSV + ASS (STAGE 4 CLOSED); FAILED BENCHMARK FOR REMOTION`
+   - **Target:** A 60-second clip renders through the complete production rendering pipeline in <= 60 seconds wall-clock time on Intel Core i3-1215U and Intel UHD integrated graphics (`60 seconds / 60 seconds = 1.0x real-time`). This governs rendering only and remains independent of the 2.0x analysis target in Section 6.3.1.
    - **Measurement Method:** Measure and report the complete end-to-end production rendering pipeline (audio mastering, 3-band base video, typography/subtitle compositing, packaging, and QA validation) independently for each engine: (1) Remotion and (2) FFmpeg QSV + ASS (`render_orchestrator.py`), using a 60-second 1080x1920 60fps clip. Base-only `qsv_pipeline.py` runs do not represent full composition throughput.
-   - **Current Status:** Unverified for both Remotion and FFmpeg QSV + ASS. Neither engine may be claimed to meet `1.0x` real-time until Stage 4 produces valid empirical benchmark evidence.
+   - **Current Status:** **ACCEPTED AND CLOSED (Stage 4.1 + Stage 4.3)** for **FFmpeg fused QSV + ASS** (`1` warm-up + `3` sequential measured runs on 60-second real GTA V RP clip `subslice_180s.mp4`): median end-to-end duration `50.739s` (`1.1825x` real-time; range `50.695s` to `53.226s`), median render-only `45.195s` (`1.3276x`), median QA `5.160s`, meeting both the `<= 55.0s` primary target and `<= 60.0s` / `>= 1.0x` formal requirement with `7/7` production QA gates passing on every measured run, identical output SHA-256 across all measured runs, and full RAM (`<= 407.68 MB` peak tree RSS), scratch (`29.95 MB`, `0` leftover bytes), and application worker concurrency (`<= 4`) compliance. **Remotion** measured `0.0686x` end-to-end median (`875.143s` median wall clock in Stage 4.2) with `7/7` QA gates passing, failing the `1.0x` target.
 
 3. **Multi-Clip QA Gate Acceptance: 3 Distinct Test Clips**  
    - **Classification:** `PROPOSED: REQUIRES BENCHMARK AND USER APPROVAL`  
