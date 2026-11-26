@@ -27,6 +27,8 @@ from scripts.render_orchestrator import (
     build_audio_master_command,
     read_ttf_libass_scale_factor,
     resolve_font_file_path,
+    build_ttf_text_width_measurer,
+    wrap_subtitle_lines,
     verify_post_encode_audio_ceiling,
     create_ass_subtitle_file,
     render_candidate,
@@ -500,3 +502,78 @@ def test_master_candidate_audio_real_aac_stays_under_ceiling(tmp_path):
     post = verify_post_encode_audio_ceiling(str(out_aac), max_true_peak_dbtp=-2.5)
     assert post["true_peak_passed"] is True
     assert post["true_peak_dbtp"] <= -2.5
+
+
+def test_ass_multiline_natural_wrap_and_line_height(tmp_path, monkeypatch):
+    sub_font = resolve_font_file_path("Bungee Regular", "assets/fonts/Bungee-Regular.ttf")
+    measure_fn = build_ttf_text_width_measurer(sub_font, 54.0)
+
+    # Greedy CSS-compatible wrap fits RINGGU AMA SUI DANZO LAGI (~855px <= 920px) then NGEJAR
+    lines = wrap_subtitle_lines("RINGGU AMA SUI DANZO LAGI NGEJAR", measure_fn, 920.0)
+    assert lines == ["RINGGU AMA SUI DANZO LAGI", "NGEJAR"]
+
+    ass_file = tmp_path / "multiline_natural.ass"
+    create_ass_subtitle_file(
+        [{"id": "c2", "startFrame": 0, "endFrame": 120, "text": "RINGGU AMA SUI DANZO LAGI NGEJAR"}],
+        "[ SIDE ] • oX",
+        duration_sec=3.0,
+        ass_path=str(ass_file),
+    )
+    txt = ass_file.read_text(encoding="utf-8")
+    assert "WrapStyle: 1" in txt
+    # 54px * 1.2 line_height = 64.8px pitch -> centered around Y=1562 (+/- 32.4px)
+    assert "{\\pos(540,1529.6)}RINGGU AMA SUI DANZO LAGI" in txt
+    assert "{\\pos(540,1594.4)}NGEJAR" in txt
+
+    # Explicit line_height config change dynamically shifts vertical line pitch
+    import copy
+    custom = copy.deepcopy(get_typography_config())
+    custom["subtitles"]["line_height"] = 1.5
+    monkeypatch.setattr("scripts.render_orchestrator.get_typography_config", lambda: custom)
+
+    ass_tall = tmp_path / "multiline_tall.ass"
+    create_ass_subtitle_file(
+        [{"id": "c2t", "startFrame": 0, "endFrame": 120, "text": "RINGGU AMA SUI DANZO LAGI NGEJAR"}],
+        "[ SIDE ] • oX",
+        duration_sec=3.0,
+        ass_path=str(ass_tall),
+    )
+    tall_txt = ass_tall.read_text(encoding="utf-8")
+    # 54 * 1.5 = 81.0 -> 1562 +/- 40.5 = 1521.5 and 1602.5
+    assert "{\\pos(540,1521.5)}RINGGU AMA SUI DANZO LAGI" in tall_txt
+    assert "{\\pos(540,1602.5)}NGEJAR" in tall_txt
+
+
+def test_ass_explicit_newline_and_single_word_overflow(tmp_path):
+    sub_font = resolve_font_file_path("Bungee Regular", "assets/fonts/Bungee-Regular.ttf")
+    measure_fn = build_ttf_text_width_measurer(sub_font, 54.0)
+
+    # Intentional explicit newline breaks line even when combined width < 920px
+    ass_exp = tmp_path / "explicit_newline.ass"
+    create_ass_subtitle_file(
+        [{"id": "ce", "startFrame": 0, "endFrame": 90, "text": "SATU DUA\nTIGA EMPAT"}],
+        "[ SIDE ] • oX",
+        duration_sec=2.0,
+        ass_path=str(ass_exp),
+    )
+    exp_txt = ass_exp.read_text(encoding="utf-8")
+    assert "{\\pos(540,1529.6)}SATU DUA" in exp_txt
+    assert "{\\pos(540,1594.4)}TIGA EMPAT" in exp_txt
+
+    # Single oversized token without spaces breaks safely inside max_width_px
+    broken = wrap_subtitle_lines("A" * 40, measure_fn, 920.0)
+    assert len(broken) >= 2
+    assert all(measure_fn(line) <= 920.0 for line in broken)
+
+
+def test_resolve_typography_fails_without_line_height_or_max_width():
+    import copy
+    no_lh = copy.deepcopy(get_typography_config())
+    del no_lh["subtitles"]["line_height"]
+    with pytest.raises(ValueError, match="line_height"):
+        resolve_typography_settings(no_lh)
+
+    no_mw = copy.deepcopy(get_typography_config())
+    del no_mw["subtitles"]["max_width_px"]
+    with pytest.raises(ValueError, match="max_width_px"):
+        resolve_typography_settings(no_mw)

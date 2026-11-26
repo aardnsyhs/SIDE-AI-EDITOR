@@ -133,6 +133,8 @@ def resolve_typography_settings(typo_cfg: dict = None) -> dict:
             "stroke_color": sub_stroke_color,
             "stroke_width_px": _require_number(sub, "stroke_width_px", "typography.subtitles", min_val=0.0),
             "safe_margin_x_px": _require_number(sub, "safe_margin_x_px", "typography.subtitles", min_val=0.0),
+            "max_width_px": _require_number(sub, "max_width_px", "typography.subtitles", min_val=1.0),
+            "line_height": _require_number(sub, "line_height", "typography.subtitles", min_val=0.5),
             "shadow": {
                 "enabled": sub_shadow["enabled"],
                 "offset_x_px": offset_x,
@@ -187,12 +189,33 @@ def resolve_font_file_path(font_family: str, font_file_rel: str = None, font_wei
     raise FileNotFoundError(f"No font asset found for {font_family!r} in {fonts_dir}")
 
 
-def read_ttf_libass_scale_factor(font_path: Path) -> float:
-    """
-    Computes (winAscent + winDescent) / unitsPerEm from OpenType/TTF binary tables.
-    libass scales ASS Fontsize by OS/2 usWinAscent+usWinDescent (falling back to hhea)
-    rather than CSS EM square, so multiplying CSS px by this factor restores CSS sizing.
-    """
+def _parse_ttf_cmap_format4(cmap: bytes, sub_off: int) -> dict:
+    seg_count = struct.unpack(">H", cmap[sub_off + 6:sub_off + 8])[0] // 2
+    end_codes = struct.unpack(f">{seg_count}H", cmap[sub_off + 14:sub_off + 14 + 2 * seg_count])
+    start_off = sub_off + 16 + 2 * seg_count
+    start_codes = struct.unpack(f">{seg_count}H", cmap[start_off:start_off + 2 * seg_count])
+    delta_off = start_off + 2 * seg_count
+    id_deltas = struct.unpack(f">{seg_count}h", cmap[delta_off:delta_off + 2 * seg_count])
+    range_off = delta_off + 2 * seg_count
+    char_to_gid = {}
+    for i in range(seg_count):
+        sc, ec, dl = start_codes[i], end_codes[i], id_deltas[i]
+        ro = struct.unpack(">H", cmap[range_off + i * 2:range_off + i * 2 + 2])[0]
+        if sc == 0xFFFF:
+            break
+        for cp in range(sc, ec + 1):
+            if ro == 0:
+                gid = (cp + dl) & 0xFFFF
+            else:
+                idx_pos = range_off + i * 2 + ro + (cp - sc) * 2
+                val = struct.unpack(">H", cmap[idx_pos:idx_pos + 2])[0]
+                gid = ((val + dl) & 0xFFFF) if val != 0 else 0
+            char_to_gid[cp] = gid
+    return char_to_gid
+
+
+def _read_ttf_metrics(font_path: Path) -> dict:
+    """Reads binary OpenType/TTF metrics (EM span, ascent/descent scale, cmap, hmtx advances)."""
     data = Path(font_path).read_bytes()
     if len(data) < 12 or data[:4] not in (b"\x00\x01\x00\x00", b"OTTO", b"true", b"typ1"):
         raise ValueError(f"Invalid font file signature: {font_path}")
@@ -228,7 +251,113 @@ def read_ttf_libass_scale_factor(font_path: Path) -> float:
 
     if span is None or span <= 0:
         raise ValueError(f"Font missing valid vertical ascent/descent metrics: {font_path}")
-    return span / float(units_per_em)
+
+    advances = []
+    if "hhea" in tables and "hmtx" in tables and len(tables["hhea"]) >= 36:
+        num_hmetrics = struct.unpack(">H", tables["hhea"][34:36])[0]
+        hmtx = tables["hmtx"]
+        max_hmetrics = min(num_hmetrics, len(hmtx) // 4)
+        advances = [struct.unpack(">H", hmtx[g * 4:g * 4 + 2])[0] for g in range(max_hmetrics)]
+
+    char_to_gid = {}
+    if "cmap" in tables and len(tables["cmap"]) >= 4:
+        cmap = tables["cmap"]
+        num_sub = struct.unpack(">H", cmap[2:4])[0]
+        for s in range(num_sub):
+            if 12 + s * 8 > len(cmap):
+                break
+            pid, _eid, sub_off = struct.unpack(">HHI", cmap[4 + s * 8:12 + s * 8])
+            if sub_off + 2 > len(cmap):
+                continue
+            fmt = struct.unpack(">H", cmap[sub_off:sub_off + 2])[0]
+            if pid in (0, 3) and fmt == 4:
+                char_to_gid = _parse_ttf_cmap_format4(cmap, sub_off)
+                break
+
+    return {
+        "units_per_em": units_per_em,
+        "libass_scale_factor": span / float(units_per_em),
+        "advances": advances,
+        "char_to_gid": char_to_gid,
+    }
+
+
+def read_ttf_libass_scale_factor(font_path: Path) -> float:
+    """
+    Computes (winAscent + winDescent) / unitsPerEm from OpenType/TTF binary tables.
+    libass scales ASS Fontsize by OS/2 usWinAscent+usWinDescent (falling back to hhea)
+    rather than CSS EM square, so multiplying CSS px by this factor restores CSS sizing.
+    """
+    return _read_ttf_metrics(font_path)["libass_scale_factor"]
+
+
+def build_ttf_text_width_measurer(font_path: Path, font_size_px: float):
+    """Returns a callable computing horizontal text advance width in CSS px from TTF metrics."""
+    metrics = _read_ttf_metrics(font_path)
+    advances = metrics["advances"]
+    char_to_gid = metrics["char_to_gid"]
+    upem = metrics["units_per_em"]
+    if not advances:
+        raise ValueError(f"Font missing valid hmtx advance widths: {font_path}")
+    default_adv = advances[0]
+
+    def measure(text: str) -> float:
+        total_units = 0
+        for ch in text:
+            gid = char_to_gid.get(ord(ch), 0)
+            total_units += advances[gid] if gid < len(advances) else advances[-1] if advances else default_adv
+        return (total_units * float(font_size_px)) / float(upem)
+
+    return measure
+
+
+def wrap_subtitle_lines(text: str, measure_width_fn, max_width_px: float) -> list:
+    """
+    Replicates CSS `white-space: pre-wrap; word-break: break-word` greedy line wrapping:
+    preserves explicit `\\n` breaks and wraps overflowing words at `max_width_px`.
+    """
+    if not isinstance(text, str) or not text.strip():
+        return []
+
+    def split_long_word(token: str) -> list:
+        if measure_width_fn(token) <= max_width_px or len(token) <= 1:
+            return [token]
+        chunks, cur = [], ""
+        for ch in token:
+            if cur and measure_width_fn(cur + ch) > max_width_px:
+                chunks.append(cur)
+                cur = ch
+            else:
+                cur += ch
+        if cur:
+            chunks.append(cur)
+        return chunks
+
+    lines = []
+    for para in text.split("\n"):
+        stripped = para.strip()
+        if not stripped:
+            lines.append("")
+            continue
+        words = stripped.split()
+        current = ""
+        for raw_word in words:
+            for token in split_long_word(raw_word):
+                if not current:
+                    current = token
+                elif measure_width_fn(f"{current} {token}") <= max_width_px:
+                    current = f"{current} {token}"
+                else:
+                    lines.append(current)
+                    current = token
+        if current:
+            lines.append(current)
+
+    while lines and not lines[0]:
+        lines.pop(0)
+    while lines and not lines[-1]:
+        lines.pop()
+    return lines
 
 
 def resolve_audio_settings(audio_cfg: dict = None) -> dict:
@@ -821,6 +950,12 @@ def create_ass_subtitle_file(subtitles: list, watermark_text: str, duration_sec:
 
     sub_margin_x = int(round(sub_cfg["safe_margin_x_px"]))
     sub_center_y = int(round(sub_cfg["anchor_y"]))
+    sub_measure_width = build_ttf_text_width_measurer(sub_font_path, sub_cfg["font_size_px"])
+    sub_effective_max_width = min(
+        float(sub_cfg["max_width_px"]),
+        max(1.0, float(play_res_x) - 2.0 * float(sub_margin_x)),
+    )
+    sub_line_pitch_px = float(sub_cfg["font_size_px"]) * float(sub_cfg["line_height"])
 
     wm_bold = -1 if wm_cfg["font_weight"] >= 700 else 0
     wm_primary = css_color_to_ass(wm_cfg["text_color"], opacity_override=wm_cfg["opacity"])
@@ -834,7 +969,7 @@ def create_ass_subtitle_file(subtitles: list, watermark_text: str, duration_sec:
     header = f"""[Script Info]
 Title: SIDE TikTok Vertical Master
 ScriptType: v4.00+
-WrapStyle: 0
+WrapStyle: 1
 ScaledBorderAndShadow: yes
 PlayResX: {play_res_x}
 PlayResY: {play_res_y}
@@ -868,8 +1003,18 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         s_str = f"{s_h:01d}:{s_m:02d}:{s_s:05.2f}"
         e_str = f"{e_h:01d}:{e_m:02d}:{e_s:05.2f}"
 
-        clean_text = card["text"].replace("\n", "\\N")
-        lines.append(f"Dialogue: 1,{s_str},{e_str},Subtitle,,0,0,0,,{{\\pos({center_x},{sub_center_y})}}{clean_text}\n")
+        wrapped_lines = wrap_subtitle_lines(card["text"], sub_measure_width, sub_effective_max_width)
+        if not wrapped_lines:
+            continue
+        line_count = len(wrapped_lines)
+        for line_idx, line_text in enumerate(wrapped_lines):
+            if not line_text:
+                continue
+            # Preserve CSS line-height pitch around anchor_y instead of Bungee's 2.574x OS/2 span
+            line_y = round(sub_center_y + (line_idx - (line_count - 1) / 2.0) * sub_line_pitch_px, 1)
+            lines.append(
+                f"Dialogue: 1,{s_str},{e_str},Subtitle,,0,0,0,,{{\\pos({center_x},{line_y:g})}}{line_text}\n"
+            )
 
     with open(ass_path, "w", encoding="utf-8") as f:
         f.writelines(lines)
