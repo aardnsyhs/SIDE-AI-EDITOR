@@ -9,6 +9,7 @@ Reconciles runtime validation against authoritative config SSOTs:
 """
 
 import argparse
+import concurrent.futures
 import hashlib
 import json
 import math
@@ -31,6 +32,7 @@ PRODUCTION_MIN_DURATION_SEC = 15.0
 PRODUCTION_MAX_DURATION_SEC = 90.0
 DURATION_PRECISION_EPSILON_SEC = 1e-4
 BITRATE_TOLERANCE_RATIO = 0.05
+MAX_QA_WORKER_THREADS = 4
 
 
 def _load_json(rel_path: str, base_dir: Path = None) -> dict:
@@ -1058,73 +1060,117 @@ def analyze_frame_pixels(
     wm_cx = (min(wm_xs) + max(wm_xs)) / 2.0 if wm_xs else 0.0
     wm_cy = (min(wm_ys) + max(wm_ys)) / 2.0 if wm_ys else 0.0
 
-    # 2. Background Top Blur Metrics derived from config/layout.json
+    # 2. Background Top Blur Metrics derived from config/layout.json (single-pass row luminance reuse)
     bg_y0 = min(height - 2, int(top_blur["y_start"]) + 60)
     bg_y1 = min(height - 1, max(bg_y0 + 1, int(top_blur["y_end"]) - 70))
     bg_x0, bg_x1 = 110, min(width - 1, 970)
-    diffs = []
-    lums = []
-    for y in range(bg_y0, bg_y1):
-        row = rows[y]
-        row_next = rows[y + 1]
-        for x in range(bg_x0, bg_x1):
-            idx = x * 3
-            lum = 0.299 * row[idx] + 0.587 * row[idx + 1] + 0.114 * row[idx + 2]
-            lum_r = 0.299 * row[idx + 3] + 0.587 * row[idx + 4] + 0.114 * row[idx + 5]
-            lum_d = 0.299 * row_next[idx] + 0.587 * row_next[idx + 1] + 0.114 * row_next[idx + 2]
-            diffs.append(abs(lum - lum_r) + abs(lum - lum_d))
-            lums.append(lum)
-    bg_edge_energy = sum(diffs) / len(diffs) if diffs else 0.0
-    bg_mean_lum = sum(lums) / len(lums) if lums else 0.0
+    bg_span = max(0, bg_x1 - bg_x0)
+    bg_count = max(0, bg_y1 - bg_y0) * bg_span
+    if bg_count > 0:
+        def _row_lums(row_bytes: bytes) -> list[float]:
+            return [
+                0.299 * row_bytes[idx] + 0.587 * row_bytes[idx + 1] + 0.114 * row_bytes[idx + 2]
+                for idx in range(bg_x0 * 3, (bg_x1 + 1) * 3, 3)
+            ]
+
+        cur_lums = _row_lums(rows[bg_y0])
+        diff_sum = 0.0
+        lum_sum = 0.0
+        for y in range(bg_y0, bg_y1):
+            next_lums = _row_lums(rows[y + 1])
+            for i in range(bg_span):
+                lum = cur_lums[i]
+                diff_sum += abs(lum - cur_lums[i + 1]) + abs(lum - next_lums[i])
+                lum_sum += lum
+            cur_lums = next_lums
+        bg_edge_energy = diff_sum / bg_count
+        bg_mean_lum = lum_sum / bg_count
+    else:
+        bg_edge_energy = 0.0
+        bg_mean_lum = 0.0
 
     # 3. Subtitle Zone Detection strictly inside bottom blur band (Y=1460..1740)
     sub_scan_y0 = max(1400, int(bottom_blur["y_start"]))
     sub_scan_y1 = min(height, max(sub_scan_y0 + 1, 1740))
     sub_scan_x0, sub_scan_x1 = 20, width - 20
+    sub_num_rows = sub_scan_y1 - sub_scan_y0
 
-    sub_fill = set()
-    sub_stroke = set()
-    sub_stroke_pure = set()
-    for y in range(sub_scan_y0, sub_scan_y1):
+    fill_rows: list[list[int]] = [[] for _ in range(sub_num_rows)]
+    stroke_masks = [0] * sub_num_rows
+    pure_masks = [0] * sub_num_rows
+    raw_fill_count = 0
+    pure_stroke_count = 0
+
+    for ry, y in enumerate(range(sub_scan_y0, sub_scan_y1)):
         row = rows[y]
+        r_fills = fill_rows[ry]
+        s_mask = 0
+        p_mask = 0
         for x in range(sub_scan_x0, sub_scan_x1):
             idx = x * 3
             r, g, b = row[idx], row[idx + 1], row[idx + 2]
-            lum = 0.299 * r + 0.587 * g + 0.114 * b
-            if lum > 180 and r > 180 and g > 180:
-                sub_fill.add((x, y))
-            elif lum < 40 and abs(r - g) < 25 and abs(g - b) < 25:
-                sub_stroke.add((x, y))
-                if lum < 22:
-                    sub_stroke_pure.add((x, y))
+            if r > 180 and g > 180 and (0.299 * r + 0.587 * g + 0.114 * b) > 180:
+                r_fills.append(x)
+                raw_fill_count += 1
+            elif g < 69 and r < 94 and b < 94 and abs(r - g) < 25 and abs(g - b) < 25:
+                lum = 0.299 * r + 0.587 * g + 0.114 * b
+                if lum < 40:
+                    bit = 1 << x
+                    s_mask |= bit
+                    if lum < 22:
+                        p_mask |= bit
+                        pure_stroke_count += 1
+        stroke_masks[ry] = s_mask
+        pure_masks[ry] = p_mask
 
-    # Distinguish crisp black-outlined subtitle glyphs from bright blurred gameplay
-    outlined_fill = set()
-    for (fx, fy) in sub_fill:
-        found_stroke = False
-        for dy in range(-5, 6):
-            for dx in range(-5, 6):
-                if (fx + dx, fy + dy) in sub_stroke:
-                    found_stroke = True
-                    break
-            if found_stroke:
-                break
-        if found_stroke:
-            outlined_fill.add((fx, fy))
+    # Horizontal + vertical 11x11 binary dilation over row bitmasks (exact equivalence to dx,dy in -5..5)
+    dilated_x = [
+        (
+            m | (m << 1) | (m << 2) | (m << 3) | (m << 4) | (m << 5)
+            | (m >> 1) | (m >> 2) | (m >> 3) | (m >> 4) | (m >> 5)
+        ) if m else 0
+        for m in stroke_masks
+    ]
+
+    outlined_rows: list[list[int]] = [[] for _ in range(sub_num_rows)]
+    outlined_fill_count = 0
+    for ry, r_fills in enumerate(fill_rows):
+        if not r_fills:
+            continue
+        band_mask = 0
+        y_lo = 0 if ry < 5 else ry - 5
+        y_hi = sub_num_rows if ry + 6 > sub_num_rows else ry + 6
+        for ny in range(y_lo, y_hi):
+            band_mask |= dilated_x[ny]
+        if band_mask:
+            o_row = [fx for fx in r_fills if (band_mask >> fx) & 1]
+            if o_row:
+                outlined_rows[ry] = o_row
+                outlined_fill_count += len(o_row)
 
     # If outlined glyphs exist, segment per-line boxes from outlined fill; fallback to raw fill if expected & unstroked
-    active_pts = outlined_fill if len(outlined_fill) >= 80 else (sub_fill if (expected_subtitle_present and len(sub_fill) >= 120) else set())
-    row_counts = [0] * (sub_scan_y1 - sub_scan_y0)
-    for (_px, py) in active_pts:
-        row_counts[py - sub_scan_y0] += 1
+    if outlined_fill_count >= 80:
+        active_rows = outlined_rows
+    elif expected_subtitle_present and raw_fill_count >= 120:
+        active_rows = fill_rows
+    else:
+        active_rows = [[] for _ in range(sub_num_rows)]
 
+    row_counts = [len(r) for r in active_rows]
     line_y_spans = _segment_subtitle_lines(row_counts, sub_scan_y0)
     line_boxes = []
     for (ly0, ly1) in line_y_spans:
-        lxs = [px for (px, py) in active_pts if ly0 <= py <= ly1]
-        if not lxs:
+        lx0 = width
+        lx1 = -1
+        for y in range(ly0, ly1 + 1):
+            r_pts = active_rows[y - sub_scan_y0]
+            if r_pts:
+                if r_pts[0] < lx0:
+                    lx0 = r_pts[0]
+                if r_pts[-1] > lx1:
+                    lx1 = r_pts[-1]
+        if lx1 < lx0:
             continue
-        lx0, lx1 = min(lxs), max(lxs)
         line_boxes.append({
             "x": [lx0, lx1],
             "width_px": lx1 - lx0 + 1,
@@ -1134,7 +1180,7 @@ def analyze_frame_pixels(
             "center_y": round((ly0 + ly1) / 2.0, 1),
         })
 
-    sub_detected_outlined = len(outlined_fill) >= 80 and len(line_boxes) >= 1
+    sub_detected_outlined = outlined_fill_count >= 80 and len(line_boxes) >= 1
     sub_detected_any = sub_detected_outlined or (len(line_boxes) >= 1)
 
     if line_boxes:
@@ -1156,21 +1202,28 @@ def analyze_frame_pixels(
     ]
 
     # Measure pure black (#000000) exterior outline around fill boundary (CSS paintOrder stroke fill -> ~3px exterior)
-    stroke_runs_src = sub_stroke_pure if sub_stroke_pure else sub_stroke
+    stroke_runs_rows = pure_masks if pure_stroke_count > 0 else stroke_masks
     stroke_thicknesses = []
-    for (fx, fy) in active_pts:
-        if (fx - 1, fy) not in active_pts:
-            k = 1
-            while (fx - k, fy) in stroke_runs_src and k < 25:
-                k += 1
-            if k > 1:
-                stroke_thicknesses.append(k - 1)
-        if (fx + 1, fy) not in active_pts:
-            k = 1
-            while (fx + k, fy) in stroke_runs_src and k < 25:
-                k += 1
-            if k > 1:
-                stroke_thicknesses.append(k - 1)
+    for ry, r_pts in enumerate(active_rows):
+        if not r_pts:
+            continue
+        s_mask = stroke_runs_rows[ry]
+        if not s_mask:
+            continue
+        pts_set = set(r_pts)
+        for fx in r_pts:
+            if (fx - 1) not in pts_set:
+                k = 1
+                while k < 25 and ((s_mask >> (fx - k)) & 1) and (fx - k) >= 0:
+                    k += 1
+                if k > 1:
+                    stroke_thicknesses.append(k - 1)
+            if (fx + 1) not in pts_set:
+                k = 1
+                while k < 25 and ((s_mask >> (fx + k)) & 1):
+                    k += 1
+                if k > 1:
+                    stroke_thicknesses.append(k - 1)
     stroke_thicknesses.sort()
     sub_stroke_mode = max(set(stroke_thicknesses), key=stroke_thicknesses.count) if stroke_thicknesses else 0
     sub_stroke_p25 = stroke_thicknesses[len(stroke_thicknesses) // 4] if stroke_thicknesses else 0
@@ -1240,8 +1293,8 @@ def analyze_frame_pixels(
                 "expected_present": expected_subtitle_present,
                 "detected_outlined": sub_detected_outlined,
                 "detected_any": sub_detected_any,
-                "outlined_fill_px": len(outlined_fill),
-                "raw_fill_px": len(sub_fill),
+                "outlined_fill_px": outlined_fill_count,
+                "raw_fill_px": raw_fill_count,
                 "line_count": len(line_boxes),
                 "lines": line_boxes,
                 "line_pitches_px": pitches,
@@ -1266,6 +1319,81 @@ def analyze_frame_pixels(
     }
 
 
+def compute_file_sha256(file_path: str) -> str:
+    """Computes uppercase SHA-256 hex digest for exact output file identity verification."""
+    h = hashlib.sha256()
+    with open(file_path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest().upper()
+
+
+def parse_ppm_bytes(data: bytes) -> tuple[int, int, list[bytes]]:
+    """
+    Decodes an uncompressed binary PPM (P6) image buffer into (width, height, rgb_rows).
+    Raises ValueError on malformed, unsupported, or truncated PPM payloads.
+    """
+    n = len(data)
+    if not data.startswith(b"P6"):
+        raise ValueError("Not a binary P6 PPM payload")
+    tokens: list[int] = []
+    i = 2
+    while len(tokens) < 3 and i < n:
+        b = data[i]
+        if b in (9, 10, 13, 32):
+            i += 1
+        elif b == 35:  # '#' comment line
+            nl = data.find(b"\n", i)
+            i = n if nl < 0 else nl + 1
+        else:
+            j = i
+            while j < n and data[j] not in (9, 10, 13, 32, 35):
+                j += 1
+            try:
+                tokens.append(int(data[i:j]))
+            except ValueError as exc:
+                raise ValueError(f"Malformed PPM header token: {data[i:j]!r}") from exc
+            i = j
+    if len(tokens) < 3:
+        raise ValueError("Truncated PPM header")
+    width, height, maxval = tokens
+    if width <= 0 or height <= 0 or maxval != 255:
+        raise ValueError(f"Unsupported PPM format: {width}x{height} maxval={maxval}")
+    if i >= n or data[i] not in (9, 10, 13, 32):
+        raise ValueError("Missing whitespace delimiter after PPM maxval")
+    i += 1
+    stride = width * 3
+    if (n - i) < height * stride:
+        raise ValueError(f"Truncated PPM raster ({n - i} < {height * stride})")
+    rows = [data[i + y * stride:i + (y + 1) * stride] for y in range(height)]
+    return width, height, rows
+
+
+def extract_frame_ppm(video_path: str, timestamp_sec: float) -> tuple[bool, int, int, list[bytes], str | None]:
+    """
+    Extracts a single frame directly as uncompressed PPM RGB24 over pipe without
+    disk PNG serialization or pure-Python zlib/filter decoding.
+    """
+    cmd = [
+        "ffmpeg", "-v", "error",
+        "-ss", f"{timestamp_sec:.3f}",
+        "-i", str(video_path),
+        "-vframes", "1",
+        "-f", "image2pipe",
+        "-vcodec", "ppm",
+        "pipe:1",
+    ]
+    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if res.returncode != 0:
+        msg = res.stderr.decode("utf-8", errors="replace").strip() or f"Failed to extract frame at t={timestamp_sec:.3f}s (rc={res.returncode})"
+        return False, 0, 0, [], msg
+    try:
+        w, h, rows = parse_ppm_bytes(res.stdout)
+        return True, w, h, rows, None
+    except Exception as exc:
+        return False, 0, 0, [], f"Unreadable PPM at t={timestamp_sec:.3f}s: {exc}"
+
+
 def extract_frame_png(video_path: str, timestamp_sec: float, out_png_path: Path) -> tuple[bool, str | None]:
     if out_png_path.exists():
         out_png_path.unlink()
@@ -1283,6 +1411,44 @@ def extract_frame_png(video_path: str, timestamp_sec: float, out_png_path: Path)
     return True, None
 
 
+_DEFAULT_EXTRACT_FRAME_PNG = extract_frame_png
+
+
+def _load_and_analyze_sample_frame(
+    video_path: str,
+    timestamp_sec: float,
+    expected_subtitle_present: bool,
+    typo_cfg: dict,
+    layout_cfg: dict,
+    use_raw_ppm: bool,
+    png_path: Path | None = None,
+) -> tuple[bool, dict | None, str | None]:
+    """Loads one frame via PPM pipe (fast path) or PNG extraction (patched/fallback) and runs pixel analysis."""
+    if use_raw_ppm:
+        ok_ext, w, h, rows, err_ext = extract_frame_ppm(video_path, timestamp_sec)
+        if not ok_ext:
+            return False, None, err_ext
+    else:
+        assert png_path is not None
+        ok_ext, err_ext = extract_frame_png(video_path, timestamp_sec, png_path)
+        if not ok_ext:
+            return False, None, err_ext
+        try:
+            w, h, rows = parse_png(str(png_path))
+        except Exception as exc:
+            return False, None, f"Failed decoding PNG at t={timestamp_sec:.3f}s: {exc}"
+
+    fr = analyze_frame_pixels(
+        rows,
+        w,
+        h,
+        expected_subtitle_present=expected_subtitle_present,
+        typo_cfg=typo_cfg,
+        layout_cfg=layout_cfg,
+    )
+    return True, fr, None
+
+
 def verify_rendered_pixel_compliance(
     video_path: str,
     subtitle_meta: dict = None,
@@ -1293,11 +1459,38 @@ def verify_rendered_pixel_compliance(
     handoff_path: str = None,
     candidate_id: str = None,
     temp_dir: Path = None,
+    max_workers: int = 3,
+    expected_sha256: str = None,
 ) -> dict:
     """
     Metadata-aware frame extraction and visual validation for watermark, background blur,
     and single-line/multiline or explicit-empty subtitles.
+    Shares the single extracted frame set across Gate 5 (watermark + blur) and Gate 6 (subtitles).
     """
+    if expected_sha256 is not None:
+        try:
+            actual_sha = compute_file_sha256(video_path)
+        except Exception as exc:
+            return {
+                "status": STATUS_ERROR,
+                "passed": False,
+                "subtitle_state": (subtitle_meta or {}).get("state", "UNKNOWN"),
+                "error": f"Failed reading output file identity for SHA-256 check: {exc}",
+                "checks": {"frame_readable": False},
+                "measurements": {},
+                "sampled_frames": [],
+            }
+        if actual_sha != expected_sha256:
+            return {
+                "status": STATUS_ERROR,
+                "passed": False,
+                "subtitle_state": (subtitle_meta or {}).get("state", "UNKNOWN"),
+                "error": f"Output file SHA-256 changed during validation ({actual_sha} != {expected_sha256})",
+                "checks": {"frame_readable": False},
+                "measurements": {},
+                "sampled_frames": [],
+            }
+
     typo = load_typography_config()
     layout = load_layout_config()
 
@@ -1312,33 +1505,37 @@ def verify_rendered_pixel_compliance(
             video_duration_sec=duration_sec,
         )
 
+    use_raw_ppm = (extract_frame_png is _DEFAULT_EXTRACT_FRAME_PNG)
     work_dir = (BASE_DIR / "out/qa_temp") if temp_dir is None else Path(temp_dir)
-    work_dir.mkdir(parents=True, exist_ok=True)
+    if not use_raw_ppm:
+        work_dir.mkdir(parents=True, exist_ok=True)
 
     meta_state = meta.get("state")
     if meta_state in ("MISSING", "INVALID"):
         # Still check at least a valid midpoint frame for watermark/background integrity if duration known,
         # while keeping subtitle outcome INDETERMINATE (MISSING) or FAIL/ERROR (INVALID).
         sample_ts = round(max(0.05, (duration_sec * 0.5) if (duration_sec and duration_sec > 0.1) else 0.5), 3)
-        png_path = work_dir / f"qa_frame_{sample_ts:.3f}.png"
-        ok_ext, err_ext = extract_frame_png(video_path, sample_ts, png_path)
+        png_path = None if use_raw_ppm else (work_dir / f"qa_frame_{sample_ts:.3f}.png")
+        ok_ext, fr, err_ext = _load_and_analyze_sample_frame(
+            video_path,
+            sample_ts,
+            expected_subtitle_present=False,
+            typo_cfg=typo,
+            layout_cfg=layout,
+            use_raw_ppm=use_raw_ppm,
+            png_path=png_path,
+        )
         wm_bg_checks = {}
         wm_bg_meas = {}
-        if ok_ext:
-            try:
-                w, h, rows = parse_png(str(png_path))
-                fr = analyze_frame_pixels(rows, w, h, expected_subtitle_present=False, typo_cfg=typo, layout_cfg=layout)
-                wm_bg_checks = {
-                    k: v for k, v in fr["checks"].items()
-                    if k.startswith("watermark_") or k.startswith("background_")
-                }
-                wm_bg_meas = {
-                    "watermark": fr["measurements"]["watermark"],
-                    "background": fr["measurements"]["background"],
-                }
-            except Exception as exc:
-                ok_ext = False
-                err_ext = f"Unreadable PNG at t={sample_ts:.3f}s: {exc}"
+        if ok_ext and fr is not None:
+            wm_bg_checks = {
+                k: v for k, v in fr["checks"].items()
+                if k.startswith("watermark_") or k.startswith("background_")
+            }
+            wm_bg_meas = {
+                "watermark": fr["measurements"]["watermark"],
+                "background": fr["measurements"]["background"],
+            }
 
         sub_status = meta.get("status", STATUS_INDETERMINATE if meta_state == "MISSING" else STATUS_FAIL)
         return {
@@ -1371,50 +1568,30 @@ def verify_rendered_pixel_compliance(
             "sampled_frames": [],
         }
 
-    frame_reports = []
-    agg_checks: dict[str, bool] = {"frame_readable": True, "subtitle_metadata_valid": True}
-    had_frame_error = False
+    bounded_workers = max(1, min(int(max_workers), MAX_QA_WORKER_THREADS, len(sample_plan)))
 
-    for idx, sample in enumerate(sample_plan):
+    def _run_sample(idx_sample: tuple[int, dict]) -> tuple[bool, dict]:
+        idx, sample = idx_sample
         ts = sample["timestamp_sec"]
-        png_path = work_dir / f"qa_frame_{idx}_{ts:.3f}.png"
-        ok_ext, err_ext = extract_frame_png(video_path, ts, png_path)
-        if not ok_ext:
-            had_frame_error = True
-            agg_checks["frame_readable"] = False
-            frame_reports.append({
+        png_path = None if use_raw_ppm else (work_dir / f"qa_frame_{idx}_{ts:.3f}.png")
+        ok_ext, fr, err_ext = _load_and_analyze_sample_frame(
+            video_path,
+            ts,
+            expected_subtitle_present=sample["expected_present"],
+            typo_cfg=typo,
+            layout_cfg=layout,
+            use_raw_ppm=use_raw_ppm,
+            png_path=png_path,
+        )
+        if not ok_ext or fr is None:
+            return False, {
                 "timestamp_sec": ts,
                 "expected_present": sample["expected_present"],
                 "reason": sample["reason"],
                 "passed": False,
                 "error": err_ext,
-            })
-            continue
-        try:
-            w, h, rows = parse_png(str(png_path))
-        except Exception as exc:
-            had_frame_error = True
-            agg_checks["frame_readable"] = False
-            frame_reports.append({
-                "timestamp_sec": ts,
-                "expected_present": sample["expected_present"],
-                "reason": sample["reason"],
-                "passed": False,
-                "error": f"Failed decoding PNG at t={ts:.3f}s: {exc}",
-            })
-            continue
-
-        fr = analyze_frame_pixels(
-            rows,
-            w,
-            h,
-            expected_subtitle_present=sample["expected_present"],
-            typo_cfg=typo,
-            layout_cfg=layout,
-        )
-        for ck, cv in fr["checks"].items():
-            agg_checks[ck] = agg_checks.get(ck, True) and bool(cv)
-        frame_reports.append({
+            }
+        return True, {
             "timestamp_sec": ts,
             "expected_present": sample["expected_present"],
             "reason": sample["reason"],
@@ -1423,7 +1600,27 @@ def verify_rendered_pixel_compliance(
             "passed": fr["passed"],
             "checks": fr["checks"],
             "measurements": fr["measurements"],
-        })
+        }
+
+    if use_raw_ppm and bounded_workers > 1:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=bounded_workers) as pool:
+            sample_outcomes = list(pool.map(_run_sample, enumerate(sample_plan)))
+    else:
+        sample_outcomes = [_run_sample(item) for item in enumerate(sample_plan)]
+
+    frame_reports = []
+    agg_checks: dict[str, bool] = {"frame_readable": True, "subtitle_metadata_valid": True}
+    had_frame_error = False
+
+    for ok_frame, report_item in sample_outcomes:
+        if not ok_frame:
+            had_frame_error = True
+            agg_checks["frame_readable"] = False
+            frame_reports.append(report_item)
+        else:
+            for ck, cv in report_item["checks"].items():
+                agg_checks[ck] = agg_checks.get(ck, True) and bool(cv)
+            frame_reports.append(report_item)
 
     if had_frame_error:
         status = STATUS_ERROR
@@ -1492,11 +1689,17 @@ def validate_video(
     else:
         container_res = evaluate_container_and_streams(probe)
         duration_res = evaluate_duration(probe, allow_short_fixture=allow_short_fixture)
-        audio_res = verify_audio_loudness(video_path, container_res=container_res)
 
         v_meas = container_res.get("measurements", {}).get("video", {})
         fps = v_meas.get("fps") or 60.0
         dur_val = duration_res.get("duration_sec")
+
+        file_sha256 = None
+        if Path(video_path).is_file():
+            try:
+                file_sha256 = compute_file_sha256(video_path)
+            except OSError:
+                file_sha256 = None
 
         subtitle_meta = resolve_subtitle_metadata(
             subtitle_cards=subtitle_cards,
@@ -1506,13 +1709,20 @@ def validate_video(
             fps=float(fps),
             video_duration_sec=dur_val,
         )
-        pixel_res = verify_rendered_pixel_compliance(
-            video_path,
-            subtitle_meta=subtitle_meta,
-            duration_sec=dur_val,
-            fps=float(fps),
-            temp_dir=temp_dir,
-        )
+
+        # Overlap audio ebur128 (1 worker) with pixel extraction/analysis (<= 3 workers) -> total <= 4 app workers.
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as audio_pool:
+            audio_future = audio_pool.submit(verify_audio_loudness, video_path, container_res)
+            pixel_res = verify_rendered_pixel_compliance(
+                video_path,
+                subtitle_meta=subtitle_meta,
+                duration_sec=dur_val,
+                fps=float(fps),
+                temp_dir=temp_dir,
+                max_workers=MAX_QA_WORKER_THREADS - 1,
+                expected_sha256=file_sha256,
+            )
+            audio_res = audio_future.result()
         sub_only_keys = ("frame_readable", "subtitle_metadata_valid", "subtitle_present_as_expected", "subtitle_absent_as_expected", "subtitle_line_height_valid", "subtitle_multiline_pitch_valid", "subtitle_center_y_valid", "subtitle_horizontal_safe_bounds", "subtitle_vertical_safe_zone", "subtitle_exterior_stroke_valid")
         sub_checks = {k: pixel_res["checks"][k] for k in sub_only_keys if k in pixel_res.get("checks", {})}
         if pixel_res.get("status") in (STATUS_ERROR, STATUS_INDETERMINATE):

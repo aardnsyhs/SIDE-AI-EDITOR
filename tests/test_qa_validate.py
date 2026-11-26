@@ -440,3 +440,104 @@ def test_validate_video_gate_integrity_missing_meta_and_mode_reporting(tmp_path)
         assert rep_fix["passed"] is True
         assert rep_fix["validation_mode"] == "test_short_fixture"
         assert rep_fix["summary"]["production_duration_compliant"] is False
+
+
+# =====================================================================
+# 5. STAGE 4.3: PPM DECODING, SHA-256 IDENTITY, BOUNDED CONCURRENCY & CORRUPT FAILURES
+# =====================================================================
+
+def test_parse_ppm_bytes_valid_and_adversarial(tmp_path):
+    w, h, rows = _make_synthetic_frame(subtitle_lines=[(245, 1543, 835, 1581)], stroke_px=3)
+    header = f"P6\n# ffmpeg test\n{w} {h}\n255\n".encode("ascii")
+    raw_payload = b"".join(rows)
+    pw, ph, parsed_rows = qa.parse_ppm_bytes(header + raw_payload)
+    assert (pw, ph) == (w, h)
+    assert parsed_rows == [bytes(r) for r in rows]
+
+    for bad_ppm in [
+        b"P5\n2 2\n255\n0123",
+        b"P6\n2 2\n65535\n" + b"\x00" * 12,
+        b"P6\n0 2\n255\n",
+        b"P6\n10 10\n255\nshort",
+    ]:
+        with pytest.raises(ValueError):
+            qa.parse_ppm_bytes(bad_ppm)
+
+    corrupt_mp4 = tmp_path / "corrupt.mp4"
+    corrupt_mp4.write_bytes(b"not_an_mp4_stream")
+    ok_ppm, _, _, _, err_ppm = qa.extract_frame_ppm(str(corrupt_mp4), 0.5)
+    assert ok_ppm is False and err_ppm
+
+
+def test_sha256_identity_mismatch_and_swapped_file_fails_closed(tmp_path):
+    f1 = tmp_path / "clip_a.mp4"
+    f1.write_bytes(b"payload_version_1")
+    sha1 = qa.compute_file_sha256(str(f1))
+
+    # Overwrite file at exact same path with different bytes -> cached hash rejected
+    f1.write_bytes(b"payload_version_2_modified")
+    sha2 = qa.compute_file_sha256(str(f1))
+    assert sha1 != sha2
+
+    res = qa.verify_rendered_pixel_compliance(
+        str(f1),
+        subtitle_cards=[],
+        duration_sec=16.0,
+        expected_sha256=sha1,
+    )
+    assert res["status"] == qa.STATUS_ERROR
+    assert res["passed"] is False
+    assert res["checks"]["frame_readable"] is False
+    assert "SHA-256" in res["error"]
+
+    # Missing file on expected_sha256 check also fails closed
+    res_missing = qa.verify_rendered_pixel_compliance(
+        str(tmp_path / "missing.mp4"),
+        subtitle_cards=[],
+        duration_sec=16.0,
+        expected_sha256=sha1,
+    )
+    assert res_missing["status"] == qa.STATUS_ERROR
+    assert res_missing["passed"] is False
+
+
+def test_validate_video_worker_budget_and_corrupt_mp4_fail_closed(tmp_path):
+    assert qa.MAX_QA_WORKER_THREADS <= 4
+
+    observed_max_workers = []
+    probe_20s = _make_probe(duration=20.0)
+    ok_ebur = {"parsed": True, "integrated_lufs": -16.0, "lra_lu": 3.0, "true_peak_dbtp": -3.0}
+    w, h, single_rows = _make_synthetic_frame(subtitle_lines=[(245, 1543, 835, 1581)], stroke_px=3)
+    _, _, empty_rows = _make_synthetic_frame(subtitle_lines=[])
+    png_sub = tmp_path / "good.png"
+    png_empty = tmp_path / "empty.png"
+    _write_rgb_png(png_sub, w, h, single_rows)
+    _write_rgb_png(png_empty, w, h, empty_rows)
+
+    orig_verify_pix = qa.verify_rendered_pixel_compliance
+
+    def _spy_verify_pix(*args, **kwargs):
+        observed_max_workers.append(kwargs.get("max_workers"))
+        return orig_verify_pix(*args, **kwargs)
+
+    def _mock_ext(_v, ts, p):
+        src = png_sub if 1.0 <= ts <= 19.0 else png_empty
+        p.write_bytes(src.read_bytes())
+        return True, None
+
+    with patch("scripts.qa_validate.probe_media", return_value=probe_20s), \
+         patch("scripts.qa_validate.measure_audio_ebur128", return_value=ok_ebur), \
+         patch("scripts.qa_validate.extract_frame_png", side_effect=_mock_ext), \
+         patch("scripts.qa_validate.verify_rendered_pixel_compliance", side_effect=_spy_verify_pix):
+        rep = qa.validate_video("dummy.mp4", subtitle_cards=[{"start_sec": 1.0, "end_sec": 19.0, "text": "HI"}], temp_dir=tmp_path)
+
+    assert rep["passed"] is True
+    assert observed_max_workers and observed_max_workers[0] <= 3  # 1 audio thread + <=3 pixel threads <= 4 total
+
+    # Real corrupt MP4 with no mocks fails closed across all gates
+    bad_mp4 = tmp_path / "bad_real.mp4"
+    bad_mp4.write_bytes(b"\x00\x00\x00\x18ftypmp42truncated_garbage")
+    bad_rep = qa.validate_video(str(bad_mp4), subtitle_cards=[])
+    assert bad_rep["status"] == qa.STATUS_ERROR
+    assert bad_rep["passed"] is False
+    assert all(not g["passed"] for g in bad_rep["seven_gates"].values())
