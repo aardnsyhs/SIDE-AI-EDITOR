@@ -756,6 +756,118 @@ def master_candidate_audio(source_path: str, trim_start: float, duration: float,
 
     return False
 
+def build_ass_filter_arg(ass_path: str) -> str:
+    """Builds the FFmpeg libass filter argument using repo assets/fonts when present."""
+    escaped_ass = str(Path(ass_path).resolve()).replace("\\", "/").replace(":", "\\:")
+    fonts_dir = (BASE_DIR / "assets/fonts").resolve()
+    if fonts_dir.exists():
+        escaped_fonts = str(fonts_dir).replace("\\", "/").replace(":", "\\:")
+        return f"ass='{escaped_ass}':fontsdir='{escaped_fonts}'"
+    return f"ass='{escaped_ass}'"
+
+
+def build_base_filter_graph(
+    x_offset_pct: float,
+    ass_path: str = None,
+    out_label: str = "base_video",
+) -> str:
+    """
+    Builds the 1080x1920 3-band layout FFmpeg filter_complex graph from config/layout.json.
+    Optionally chains libass subtitle and watermark compositing in the same filter graph.
+    """
+    layout = get_layout_config()
+    canvas = layout.get("canvas", {})
+    bands = layout.get("bands", {})
+    top_blur = bands.get("top_blur", {})
+    center_sharp = bands.get("center_sharp", {})
+
+    blur_sigma = top_blur.get("blur_sigma", 12)
+    brightness_offset = top_blur.get("brightness_offset", -0.02)
+    bg_blur_filter = f"gblur=sigma={blur_sigma},eq=brightness={brightness_offset}"
+
+    center_h = center_sharp.get("height", 1000)
+    center_w = center_sharp.get("width", 1080)
+    overlay_y = center_sharp.get("y_start", 460)
+
+    clamp_offset = max(0.0, min(1.0, float(x_offset_pct)))
+    crop_x_expr = f"(in_w-{center_w})*{clamp_offset:.4f}"
+
+    overlay_tail = f",{build_ass_filter_arg(ass_path)}" if ass_path else ""
+
+    return (
+        f"[0:v]split=2[raw_main][raw_bg];"
+        f"[raw_bg]scale={canvas.get('width', 1080)}:{canvas.get('height', 1920)}:force_original_aspect_ratio=increase,"
+        f"crop={canvas.get('width', 1080)}:{canvas.get('height', 1920)},{bg_blur_filter}[bg_blur];"
+        f"[raw_main]scale=-1:{center_h},crop={center_w}:{center_h}:{crop_x_expr}:0[center_gameplay];"
+        f"[bg_blur][center_gameplay]overlay=0:{overlay_y}{overlay_tail}[{out_label}]"
+    )
+
+
+def build_video_encode_args(encoder: str, quality_mode: str = "icq") -> list:
+    """Returns FFmpeg video encoder arguments for h264_qsv or software libx264."""
+    if encoder == "h264_qsv":
+        if quality_mode == "vbr16m":
+            return [
+                "-c:v", "h264_qsv",
+                "-b:v", "16M",
+                "-maxrate", "20M",
+                "-bufsize", "30M",
+                "-pix_fmt", "nv12",
+            ]
+        return [
+            "-c:v", "h264_qsv",
+            "-preset", "veryfast",
+            "-global_quality", "21",
+            "-pix_fmt", "nv12",
+        ]
+    return [
+        "-c:v", "libx264",
+        "-preset", "veryfast",
+        "-crf", "18",
+        "-pix_fmt", "yuv420p",
+    ]
+
+
+def _run_ffmpeg_video_with_fallback(
+    build_cmd_fn,
+    out_path: str,
+    encoder: str = "h264_qsv",
+    fallback_allowed: bool = True,
+) -> tuple[bool, str]:
+    """
+    Runs an FFmpeg encode command and falls back explicitly from h264_qsv to libx264 on error.
+    Removes any partial output file produced by a failed encode attempt before retrying or failing.
+    """
+    cmd = build_cmd_fn(encoder)
+    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    out_file = Path(out_path)
+    if res.returncode == 0 and out_file.exists() and out_file.stat().st_size > 0:
+        return True, encoder
+
+    if out_file.exists():
+        try:
+            out_file.unlink()
+        except OSError:
+            pass
+
+    if encoder == "h264_qsv" and fallback_allowed:
+        err_msg = res.stderr.decode("utf-8", errors="ignore")[:300]
+        print(json.dumps({
+            "event": "encoder_fallback",
+            "from": "h264_qsv",
+            "to": "libx264",
+            "reason": err_msg,
+        }), flush=True)
+        return _run_ffmpeg_video_with_fallback(
+            build_cmd_fn,
+            out_path,
+            encoder="libx264",
+            fallback_allowed=False,
+        )
+
+    return False, encoder
+
+
 def render_qsv_base_video(
     source_path: str,
     trim_start: float,
@@ -772,80 +884,28 @@ def render_qsv_base_video(
     - Bottom blur band: 460px (gblur sigma 12, brightness -0.02)
     Returns (success, actual_encoder_used).
     """
-    layout = get_layout_config()
-    canvas = layout.get("canvas", {})
-    bands = layout.get("bands", {})
-    top_blur = bands.get("top_blur", {})
-    center_sharp = bands.get("center_sharp", {})
+    filter_graph = build_base_filter_graph(x_offset_pct, ass_path=None, out_label="base_video")
 
-    blur_sigma = top_blur.get("blur_sigma", 12)
-    brightness_offset = top_blur.get("brightness_offset", -0.02)
-    bg_blur_filter = f"gblur=sigma={blur_sigma},eq=brightness={brightness_offset}"
+    def build_cmd(active_encoder: str) -> list:
+        return [
+            "ffmpeg", "-y",
+            "-ss", str(trim_start),
+            "-t", str(duration),
+            "-i", source_path,
+            "-filter_complex", filter_graph,
+            "-map", "[base_video]",
+            "-r", "60",
+            "-an",
+            *build_video_encode_args(active_encoder, quality_mode="vbr16m"),
+            out_video_path,
+        ]
 
-    center_h = center_sharp.get("height", 1000)
-    center_w = center_sharp.get("width", 1080)
-    overlay_y = center_sharp.get("y_start", 460)
-
-    # Clamped horizontal crop expression
-    clamp_offset = max(0.0, min(1.0, float(x_offset_pct)))
-    crop_x_expr = f"(in_w-{center_w})*{clamp_offset:.4f}"
-
-    filter_graph = (
-        f"[0:v]split=2[raw_main][raw_bg];"
-        f"[raw_bg]scale={canvas.get('width', 1080)}:{canvas.get('height', 1920)}:force_original_aspect_ratio=increase,"
-        f"crop={canvas.get('width', 1080)}:{canvas.get('height', 1920)},{bg_blur_filter}[bg_blur];"
-        f"[raw_main]scale=-1:{center_h},crop={center_w}:{center_h}:{crop_x_expr}:0[center_gameplay];"
-        f"[bg_blur][center_gameplay]overlay=0:{overlay_y}[base_video]"
+    return _run_ffmpeg_video_with_fallback(
+        build_cmd,
+        out_video_path,
+        encoder=encoder,
+        fallback_allowed=fallback_allowed,
     )
-
-    cmd = [
-        "ffmpeg", "-y",
-        "-ss", str(trim_start),
-        "-t", str(duration),
-        "-i", source_path,
-        "-filter_complex", filter_graph,
-        "-map", "[base_video]",
-        "-r", "60",
-        "-an"
-    ]
-
-    if encoder == "h264_qsv":
-        cmd.extend([
-            "-c:v", "h264_qsv",
-            "-b:v", "16M",
-            "-maxrate", "20M",
-            "-bufsize", "30M",
-            "-pix_fmt", "nv12"
-        ])
-    else:
-        cmd.extend([
-            "-c:v", "libx264",
-            "-preset", "veryfast",
-            "-crf", "18",
-            "-pix_fmt", "yuv420p"
-        ])
-
-    cmd.append(out_video_path)
-
-    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    if res.returncode == 0:
-        return True, encoder
-
-    if encoder == "h264_qsv" and fallback_allowed:
-        # Automatic fallback to libx264 software encoder
-        err_msg = res.stderr.decode("utf-8", errors="ignore")[:300]
-        print(json.dumps({
-            "event": "encoder_fallback",
-            "from": "h264_qsv",
-            "to": "libx264",
-            "reason": err_msg
-        }), flush=True)
-        return render_qsv_base_video(
-            source_path, trim_start, duration, x_offset_pct, out_video_path,
-            encoder="libx264", fallback_allowed=False
-        )
-
-    return False, encoder
 
 def build_remotion_props(
     base_video_filename: str,
@@ -1021,6 +1081,37 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     with open(ass_path, "w", encoding="utf-8") as f:
         f.writelines(lines)
 
+def render_typography_ffmpeg_ass_ex(
+    base_video_path: str,
+    ass_path: str,
+    out_video_path: str,
+    encoder: str = "h264_qsv",
+    fallback_allowed: bool = True,
+) -> tuple[bool, str]:
+    """
+    Renders typography onto base video via FFmpeg libass using h264_qsv with explicit
+    software libx264 fallback. Returns (success, actual_encoder_used).
+    """
+    vf_arg = build_ass_filter_arg(ass_path)
+
+    def build_cmd(active_encoder: str) -> list:
+        return [
+            "ffmpeg", "-y",
+            "-i", base_video_path,
+            "-vf", vf_arg,
+            *build_video_encode_args(active_encoder, quality_mode="icq"),
+            "-an",
+            out_video_path,
+        ]
+
+    return _run_ffmpeg_video_with_fallback(
+        build_cmd,
+        out_video_path,
+        encoder=encoder,
+        fallback_allowed=fallback_allowed,
+    )
+
+
 def render_typography_ffmpeg_ass(
     base_video_path: str,
     ass_path: str,
@@ -1030,23 +1121,71 @@ def render_typography_ffmpeg_ass(
     Renders typography onto base video directly via FFmpeg libass filter.
     Uses repo assets/fonts so Bungee Regular and Montserrat Bold resolve deterministically.
     """
-    escaped_ass = str(Path(ass_path).resolve()).replace("\\", "/").replace(":", "\\:")
-    fonts_dir = (BASE_DIR / "assets/fonts").resolve()
-    escaped_fonts = str(fonts_dir).replace("\\", "/").replace(":", "\\:")
-    vf_arg = f"ass='{escaped_ass}':fontsdir='{escaped_fonts}'" if fonts_dir.exists() else f"ass='{escaped_ass}'"
-    cmd = [
-        "ffmpeg", "-y",
-        "-i", base_video_path,
-        "-vf", vf_arg,
-        "-c:v", "libx264",
-        "-preset", "veryfast",
-        "-crf", "18",
-        "-pix_fmt", "yuv420p",
-        "-an",
-        out_video_path
-    ]
-    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    return res.returncode == 0
+    ok, _ = render_typography_ffmpeg_ass_ex(
+        base_video_path,
+        ass_path,
+        out_video_path,
+        encoder="h264_qsv",
+        fallback_allowed=True,
+    )
+    return ok
+
+
+def render_fused_qsv_ass(
+    source_path: str,
+    trim_start: float,
+    duration: float,
+    x_offset_pct: float,
+    ass_path: str,
+    audio_path: str,
+    final_out_path: str,
+    encoder: str = "h264_qsv",
+    fallback_allowed: bool = True,
+) -> tuple[bool, str]:
+    """
+    Single-pass FFmpeg fused pipeline: 3-band layout + libass subtitles + hardware QSV
+    encoding (with explicit libx264 fallback) + AAC stream copy and faststart muxing.
+    Writes via an atomic temp MP4 in the destination directory and promotes only on success.
+    """
+    filter_graph = build_base_filter_graph(x_offset_pct, ass_path=ass_path, out_label="out_v")
+    final_path = Path(final_out_path)
+    tmp_out_path = str(final_path.with_name(f".{final_path.stem}.{uuid.uuid4().hex[:8]}.tmp.mp4"))
+
+    def build_cmd(active_encoder: str) -> list:
+        return [
+            "ffmpeg", "-y",
+            "-ss", str(trim_start),
+            "-t", str(duration),
+            "-i", source_path,
+            "-i", audio_path,
+            "-filter_complex", filter_graph,
+            "-map", "[out_v]",
+            "-map", "1:a:0",
+            "-r", "60",
+            *build_video_encode_args(active_encoder, quality_mode="icq"),
+            "-c:a", "copy",
+            "-movflags", "+faststart",
+            tmp_out_path,
+        ]
+
+    try:
+        ok, actual_encoder = _run_ffmpeg_video_with_fallback(
+            build_cmd,
+            tmp_out_path,
+            encoder=encoder,
+            fallback_allowed=fallback_allowed,
+        )
+        if not ok:
+            return False, actual_encoder
+        os.replace(tmp_out_path, final_out_path)
+        return True, actual_encoder
+    finally:
+        tmp_file = Path(tmp_out_path)
+        if tmp_file.exists():
+            try:
+                tmp_file.unlink()
+            except OSError:
+                pass
 
 def multiplex_audio_and_video(video_path: str, audio_path: str, final_out_path: str) -> bool:
     """
@@ -1262,53 +1401,102 @@ def render_candidate(
                 "percent": pct
             })
 
+    t_pipeline0 = time.perf_counter()
+    t_audio = 0.0
+    t_base = 0.0
+    t_ass_gen = 0.0
+    t_typo = 0.0
+    t_mux = 0.0
+    t_fused = 0.0
+    render_mode = "staged_remotion"
+
     try:
         # Step 1: Audio Mastering
         emit("AUDIO_MASTERING", 15)
+        t0 = time.perf_counter()
         ok_audio = master_candidate_audio(source_path, trim_start, duration, master_audio_path)
+        t_audio = time.perf_counter() - t0
         if not ok_audio:
             raise RuntimeError(f"Audio mastering failed for candidate {cid}")
 
-        # Step 2: 3-Band Base Video Rendering (QSV or Software fallback)
-        emit("BASE_VIDEO_RENDER", 35)
         encoder = probe_hardware_encoder(preference=encoder_pref)
-        ok_base, actual_encoder = render_qsv_base_video(
-            source_path, trim_start, duration, crop_offset_x, str(public_base_video_path), encoder=encoder
-        )
-        if not ok_base:
-            raise RuntimeError(f"Base video rendering failed for candidate {cid} using {encoder}")
-
-        # Step 3: Subtitle Cards Resolution (authoritative subtitle_cards or legacy fallback)
         subtitle_cards = resolve_subtitle_cards(candidate, trim_start, trim_end)
-
-        # Step 4: Typography Compositing
-        emit("TYPOGRAPHY_COMPOSITING", 65)
         composited = False
-        props_path = str(temp_dir / f"{cid}_props.json")
 
-        if engine == "remotion":
+        if engine != "remotion":
+            # Fused Single-Pass FFmpeg Path: eliminates intermediate base/visual MP4 passes & file I/O
+            render_mode = "fused_single_pass"
+            t0 = time.perf_counter()
+            create_ass_subtitle_file(subtitle_cards, watermark_text, duration, ass_path)
+            t_ass_gen = time.perf_counter() - t0
+
+            emit("BASE_VIDEO_RENDER", 35)
+            emit("TYPOGRAPHY_COMPOSITING", 65)
+            t0 = time.perf_counter()
+            ok_fused, actual_encoder = render_fused_qsv_ass(
+                source_path,
+                trim_start,
+                duration,
+                crop_offset_x,
+                ass_path,
+                master_audio_path,
+                str(final_output_path),
+                encoder=encoder,
+            )
+            t_fused = time.perf_counter() - t0
+            if not ok_fused:
+                raise RuntimeError(f"Fused FFmpeg rendering failed for candidate {cid} using {actual_encoder}")
+            emit("PACKAGING", 85)
+        else:
+            # Step 2: 3-Band Base Video Rendering (QSV or Software fallback)
+            emit("BASE_VIDEO_RENDER", 35)
+            t0 = time.perf_counter()
+            ok_base, actual_encoder = render_qsv_base_video(
+                source_path, trim_start, duration, crop_offset_x, str(public_base_video_path), encoder=encoder
+            )
+            t_base = time.perf_counter() - t0
+            if not ok_base:
+                raise RuntimeError(f"Base video rendering failed for candidate {cid} using {encoder}")
+
+            # Step 4: Typography Compositing
+            emit("TYPOGRAPHY_COMPOSITING", 65)
+            props_path = str(temp_dir / f"{cid}_props.json")
+            t0 = time.perf_counter()
             try:
                 composited = render_typography_remotion(
                     base_video_filename, duration, subtitle_cards, visual_render_path, props_path, watermark_text=watermark_text
                 )
-            except Exception as e:
+            except Exception:
                 composited = False
+            if composited:
+                t_typo = time.perf_counter() - t0
 
-        # Fallback to FFmpeg ASS rendering if Remotion fails or not requested
-        if not composited:
-            create_ass_subtitle_file(subtitle_cards, watermark_text, duration, ass_path)
-            ok_ass = render_typography_ffmpeg_ass(str(public_base_video_path), ass_path, visual_render_path)
-            if not ok_ass:
-                raise RuntimeError(f"Typography compositing failed for candidate {cid}")
+            # Fallback to QSV-accelerated FFmpeg ASS rendering if Remotion fails
+            if not composited:
+                render_mode = "staged_remotion_fallback_ass"
+                t_ass0 = time.perf_counter()
+                create_ass_subtitle_file(subtitle_cards, watermark_text, duration, ass_path)
+                t_ass_gen = time.perf_counter() - t_ass0
 
-        # Step 5: Packaging & Multiplexing
-        emit("PACKAGING", 85)
-        ok_mux = multiplex_audio_and_video(visual_render_path, master_audio_path, str(final_output_path))
-        if not ok_mux:
-            raise RuntimeError(f"Multiplexing failed for candidate {cid}")
+                t_typo0 = time.perf_counter()
+                ok_ass, actual_encoder = render_typography_ffmpeg_ass_ex(
+                    str(public_base_video_path), ass_path, visual_render_path, encoder=encoder
+                )
+                t_typo = time.perf_counter() - t_typo0
+                if not ok_ass:
+                    raise RuntimeError(f"Typography compositing failed for candidate {cid}")
+
+            # Step 5: Packaging & Multiplexing
+            emit("PACKAGING", 85)
+            t0 = time.perf_counter()
+            ok_mux = multiplex_audio_and_video(visual_render_path, master_audio_path, str(final_output_path))
+            t_mux = time.perf_counter() - t0
+            if not ok_mux:
+                raise RuntimeError(f"Multiplexing failed for candidate {cid}")
 
         # Step 6: QA Validation with authoritative candidate subtitle metadata
         emit("QA_VALIDATION", 95)
+        t0 = time.perf_counter()
         if qa_metadata_path is not None:
             qa_result = run_qa_check(
                 str(final_output_path),
@@ -1344,6 +1532,7 @@ def render_candidate(
                     candidate_id=cid,
                     allow_short_fixture=allow_short_fixture,
                 )
+        t_qa = time.perf_counter() - t0
         qa_passed = bool(qa_result.get("passed", False))
 
         emit("COMPLETED", 100)
@@ -1357,7 +1546,18 @@ def render_candidate(
             "engine": "remotion" if composited else "ffmpeg_ass",
             "subtitle_count": len(subtitle_cards),
             "qa_passed": qa_passed,
-            "qa_result": qa_result
+            "qa_result": qa_result,
+            "stage_timings_sec": {
+                "render_mode": render_mode,
+                "audio_mastering_sec": round(t_audio, 3),
+                "base_video_sec": round(t_base, 3),
+                "ass_generation_sec": round(t_ass_gen, 3),
+                "typography_compositing_sec": round(t_typo, 3),
+                "packaging_sec": round(t_mux, 3),
+                "fused_video_mux_sec": round(t_fused, 3),
+                "qa_validation_sec": round(t_qa, 3),
+                "total_pipeline_sec": round(time.perf_counter() - t_pipeline0, 3),
+            },
         }
 
     finally:

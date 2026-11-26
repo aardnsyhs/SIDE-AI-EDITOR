@@ -36,6 +36,11 @@ from scripts.render_orchestrator import (
     write_qa_metadata_file,
     run_qa_check,
     render_candidate,
+    build_base_filter_graph,
+    build_video_encode_args,
+    render_typography_ffmpeg_ass,
+    render_typography_ffmpeg_ass_ex,
+    render_fused_qsv_ass,
 )
 from scripts.qsv_pipeline import build_qsv_command
 
@@ -806,3 +811,175 @@ def test_stage3_1_candidate_isolation_invalid_metadata_and_safe_cleanup(tmp_path
         assert review_state_file.exists() and handoff_file.exists()
     finally:
         shutil.rmtree(sibling_dir, ignore_errors=True)
+
+
+def test_fused_filter_graph_and_video_encode_args(tmp_path):
+    ass_file = tmp_path / "subs.ass"
+    ass_file.write_text("[Script Info]\n", encoding="utf-8")
+
+    base_graph = build_base_filter_graph(0.25, ass_path=None, out_label="base_video")
+    assert "gblur=sigma=12,eq=brightness=-0.02" in base_graph
+    assert "(in_w-1080)*0.2500" in base_graph
+    assert "overlay=0:460[base_video]" in base_graph
+
+    fused_graph = build_base_filter_graph(0.5, ass_path=str(ass_file), out_label="out_v")
+    assert "overlay=0:460,ass=" in fused_graph
+    assert fused_graph.endswith("[out_v]")
+
+    assert build_video_encode_args("h264_qsv", "icq") == [
+        "-c:v", "h264_qsv",
+        "-preset", "veryfast",
+        "-global_quality", "21",
+        "-pix_fmt", "nv12",
+    ]
+    assert "-b:v" in build_video_encode_args("h264_qsv", "vbr16m")
+    assert build_video_encode_args("libx264") == [
+        "-c:v", "libx264",
+        "-preset", "veryfast",
+        "-crf", "18",
+        "-pix_fmt", "yuv420p",
+    ]
+
+
+def test_render_fused_qsv_ass_fallback_and_failure_cleanup(tmp_path, monkeypatch, capsys):
+    import scripts.render_orchestrator as ro
+
+    ass_file = tmp_path / "subs.ass"
+    audio_file = tmp_path / "mastered.aac"
+    final_out = tmp_path / "cand_fallback.mp4"
+    ass_file.write_text("[Script Info]\n", encoding="utf-8")
+    audio_file.write_bytes(b"aac")
+
+    calls = []
+
+    class FakeRes:
+        def __init__(self, returncode, stderr=b""):
+            self.returncode = returncode
+            self.stderr = stderr
+
+    def fake_run_fallback_succeeds(cmd, stdout=None, stderr=None):
+        calls.append(cmd)
+        out_target = Path(cmd[-1])
+        if "-c:v" in cmd and cmd[cmd.index("-c:v") + 1] == "h264_qsv":
+            out_target.write_bytes(b"corrupt_partial_qsv_bytes")
+            return FakeRes(1, b"QSV session creation failed")
+        out_target.write_bytes(b"valid_libx264_mp4_bytes")
+        return FakeRes(0)
+
+    monkeypatch.setattr(ro.subprocess, "run", fake_run_fallback_succeeds)
+    ok, actual_enc = render_fused_qsv_ass(
+        source_path=str(FIXTURE_CLIP),
+        trim_start=0.0,
+        duration=5.0,
+        x_offset_pct=0.5,
+        ass_path=str(ass_file),
+        audio_path=str(audio_file),
+        final_out_path=str(final_out),
+        encoder="h264_qsv",
+        fallback_allowed=True,
+    )
+    captured = capsys.readouterr().out
+    assert ok is True
+    assert actual_enc == "libx264"
+    assert final_out.exists() and final_out.read_bytes() == b"valid_libx264_mp4_bytes"
+    assert not list(tmp_path.glob(".*.tmp.mp4"))
+    fallback_events = [json.loads(line) for line in captured.splitlines() if "encoder_fallback" in line]
+    assert len(fallback_events) == 1
+    assert fallback_events[0]["from"] == "h264_qsv"
+    assert fallback_events[0]["to"] == "libx264"
+
+    # Both QSV and software fallback fail: fail closed with zero output and zero lingering tmp files
+    both_fail_out = tmp_path / "cand_both_fail.mp4"
+
+    def fake_run_all_fail(cmd, stdout=None, stderr=None):
+        Path(cmd[-1]).write_bytes(b"partial")
+        return FakeRes(1, b"encode failure")
+
+    monkeypatch.setattr(ro.subprocess, "run", fake_run_all_fail)
+    ok_fail, enc_fail = render_fused_qsv_ass(
+        source_path=str(FIXTURE_CLIP),
+        trim_start=0.0,
+        duration=5.0,
+        x_offset_pct=0.5,
+        ass_path=str(ass_file),
+        audio_path=str(audio_file),
+        final_out_path=str(both_fail_out),
+        encoder="h264_qsv",
+        fallback_allowed=True,
+    )
+    assert ok_fail is False
+    assert enc_fail == "libx264"
+    assert not both_fail_out.exists()
+    assert not list(tmp_path.glob(".*.tmp.mp4"))
+
+
+def test_render_typography_ffmpeg_ass_ex_qsv_and_bool_wrapper(tmp_path, monkeypatch):
+    import scripts.render_orchestrator as ro
+
+    base_mp4 = tmp_path / "base.mp4"
+    ass_file = tmp_path / "subs.ass"
+    out_mp4 = tmp_path / "visual.mp4"
+    base_mp4.write_bytes(b"base")
+    ass_file.write_text("[Script Info]\n", encoding="utf-8")
+
+    encoders_attempted = []
+
+    class FakeRes:
+        def __init__(self, returncode, stderr=b""):
+            self.returncode = returncode
+            self.stderr = stderr
+
+    def fake_run(cmd, stdout=None, stderr=None):
+        enc = cmd[cmd.index("-c:v") + 1]
+        encoders_attempted.append(enc)
+        out_p = Path(cmd[-1])
+        if enc == "h264_qsv":
+            out_p.write_bytes(b"partial")
+            return FakeRes(1, b"qsv err")
+        out_p.write_bytes(b"ok")
+        return FakeRes(0)
+
+    monkeypatch.setattr(ro.subprocess, "run", fake_run)
+    ok_ex, used_enc = render_typography_ffmpeg_ass_ex(str(base_mp4), str(ass_file), str(out_mp4))
+    assert ok_ex is True
+    assert used_enc == "libx264"
+    assert encoders_attempted == ["h264_qsv", "libx264"]
+
+    ok_bool = render_typography_ffmpeg_ass(str(base_mp4), str(ass_file), str(out_mp4))
+    assert ok_bool is True and isinstance(ok_bool, bool)
+
+
+def test_render_candidate_fused_ffmpeg_end_to_end_and_timings(tmp_path):
+    if not FIXTURE_CLIP.exists():
+        pytest.skip("Fixture clip not found")
+
+    cand = {
+        "candidate_id": "cand_fused_41",
+        "trim_start_sec": 0.0,
+        "trim_end_sec": 5.0,
+        "crop_9_16": {"x_offset_pct": 0.5},
+        "subtitle_cards": [
+            {"id": "c1", "startFrame": 12, "endFrame": 150, "text": "FUSED QSV TEST"},
+        ],
+    }
+    res = render_candidate(
+        candidate=cand,
+        source_path=str(FIXTURE_CLIP),
+        output_dir=tmp_path,
+        job_id="job_fused_41",
+        engine="ffmpeg",
+        encoder_pref="auto",
+        allow_short_fixture=True,
+    )
+    assert res["status"] == "SUCCESS"
+    assert res["engine"] == "ffmpeg_ass"
+    assert res["encoder"] in ("h264_qsv", "libx264")
+    assert Path(res["output_path"]).exists()
+    assert not list(tmp_path.glob(".*.tmp.mp4"))
+
+    timings = res["stage_timings_sec"]
+    assert timings["render_mode"] == "fused_single_pass"
+    assert timings["base_video_sec"] == 0.0
+    assert timings["packaging_sec"] == 0.0
+    assert timings["fused_video_mux_sec"] > 0.0
+    assert timings["total_pipeline_sec"] > 0.0
