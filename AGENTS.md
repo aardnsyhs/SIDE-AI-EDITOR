@@ -19,12 +19,15 @@ For product scope, acceptance criteria, and non-goals, consult the authoritative
 
 ---
 
-## 2. Link to Authoritative Product Requirements
+## 2. Link to Authoritative Product Requirements & Engineering Governance
 
 The single source of truth for product definition is:
 - **Product Requirements Document:** [PRD.md](PRD.md)
 
-Agents must never expand requirements, add phases, or alter the definition of completion without explicit written authorization from the user.
+The mandatory engineering and documentation retrieval baseline is:
+- **Engineering Standards & Context7 Policy:** [docs/ENGINEERING_STANDARDS.md](docs/ENGINEERING_STANDARDS.md)
+
+Every AI agent must read and follow [docs/ENGINEERING_STANDARDS.md](docs/ENGINEERING_STANDARDS.md) before modifying code, tests, or technical configurations. Agents must never expand requirements, add phases, or alter the definition of completion without explicit written authorization from the user.
 
 ---
 
@@ -217,6 +220,18 @@ External reference acquisition is a supporting research subsystem, not a blockin
 
 ## 6. Engineering, Environment & Testing Rules
 
+### Mandatory Pre-Implementation, Skills & Documentation Rules
+1. **Mandatory Engineering Standards:** Read and apply [docs/ENGINEERING_STANDARDS.md](docs/ENGINEERING_STANDARDS.md) before modifying code or tests.
+2. **Consult Relevant Skills:** Before editing files in a subsystem, read the matching Skills under `.agents/skills/`:
+   - Python (`scripts/`, `tests/`): [python-engineering](.agents/skills/python-engineering/SKILL.md)
+   - Electron / React / TypeScript (`electron/`, `src/`, `tests/electron/`): [electron-react-ts](.agents/skills/electron-react-ts/SKILL.md)
+   - Brand geometry & typography: [side-editor](.agents/skills/side-editor/SKILL.md)
+   - FFmpeg, QSV & audio mastering: [ffmpeg-pipeline](.agents/skills/ffmpeg-pipeline/SKILL.md)
+   - 7-gate automated QA: [video-qa](.agents/skills/video-qa/SKILL.md)
+3. **Version-Aware Documentation Lookup:** Verify installed runtime/framework/dependency versions before writing code. Use Context7 MCP (`resolve-library-id`, `query-docs`) for exact installed versions and follow the fallback hierarchy in [docs/ENGINEERING_STANDARDS.md](docs/ENGINEERING_STANDARDS.md) (including disclosing and verifying Electron `45.4.1` via `node_modules/electron/electron.d.ts` and official Electron 45 docs while Context7 lacks a `v45` tag).
+4. **Report Out-of-Scope Violations:** If you discover an existing standards violation or defect that cannot be fixed within your authorized scope, document it explicitly in your final report. Never silently rewrite unrelated modules or ignore the finding.
+5. **Pre-Report Self-Review:** Inspect the full `git diff` and `git status --short` against scope boundaries, verify all Markdown links and file paths, and re-run affected tests before reporting completion.
+
 ### Virtual Environments
 - Production & Editing Intelligence (Electron subprocesses): Dedicated `.venv-intelligence` (`Python 3.12.10`, dependencies declared in `requirements.txt`).
 - Root Test / Stdlib Helpers: Local `.venv` (currently `Python 3.15.2` hosting root `pytest`).
@@ -238,11 +253,11 @@ The authoritative development machine profile is:
 ### Dependency Rules
 - No global package installations (`pip install` without active virtual environment).
 - No speculative dependencies. Use standard library or existing dependencies.
-- Changes to dependencies require updating `requirements.txt` or `package.json`.
+- Changes to dependencies or runtime versions require compatibility analysis, explicit user authorization, and updates to `requirements.txt` or `package.json`.
 
 ### Testing Requirements
 - Every code change must be validated against existing unit and regression tests before completion.
-- Automated tests must cover edge cases, boundaries, and adversarial inputs.
+- Automated tests must cover edge cases, boundaries, negative paths, and adversarial inputs.
 - Test counts must be reported explicitly: passed, failed, skipped, total.
 
 ---
