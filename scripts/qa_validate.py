@@ -22,6 +22,19 @@ from pathlib import Path
 from typing import Any
 
 BASE_DIR = Path(__file__).resolve().parent.parent
+if str(BASE_DIR) not in sys.path:
+    sys.path.insert(0, str(BASE_DIR))
+
+from scripts.runtime_safety import (
+    AUDIO_MEASURE_TIMEOUT_SEC,
+    FFMPEG_FRAME_EXTRACT_TIMEOUT_SEC,
+    FFPROBE_TIMEOUT_SEC,
+    configure_logging,
+    decode_stderr_excerpt,
+    run_subprocess,
+)
+
+logger = configure_logging("side.qa_validate")
 
 STATUS_PASS = "PASS"
 STATUS_FAIL = "FAIL"
@@ -219,9 +232,20 @@ def probe_media(video_path: str) -> dict:
         "ffprobe", "-v", "quiet", "-print_format", "json",
         "-show_format", "-show_streams", str(video_path),
     ]
-    res = subprocess.run(cmd, capture_output=True, text=True)
+    try:
+        res = run_subprocess(
+            cmd,
+            timeout_sec=FFPROBE_TIMEOUT_SEC,
+            text=True,
+            runner=subprocess.run,
+            logger=logger,
+            context="qa_probe_media",
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        logger.error("ffprobe failed for %s: %s", video_path, exc)
+        raise RuntimeError(f"ffprobe failed: {exc}") from exc
     if res.returncode != 0:
-        err = res.stderr.strip() or f"ffprobe exited with code {res.returncode}"
+        err = decode_stderr_excerpt(res.stderr, 400) or f"ffprobe exited with code {res.returncode}"
         raise RuntimeError(err)
     try:
         probe = json.loads(res.stdout)
@@ -573,7 +597,21 @@ def measure_audio_ebur128(video_path: str) -> dict:
         "ffmpeg", "-v", "info", "-i", str(video_path),
         "-af", "ebur128=peak=true", "-f", "null", "-",
     ]
-    res = subprocess.run(cmd, capture_output=True, text=True)
+    try:
+        res = run_subprocess(
+            cmd,
+            timeout_sec=AUDIO_MEASURE_TIMEOUT_SEC,
+            text=True,
+            runner=subprocess.run,
+            logger=logger,
+            context="qa_ebur128",
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        logger.error("FFmpeg ebur128 measurement failed for %s: %s", video_path, exc)
+        return {
+            "parsed": False,
+            "error": f"FFmpeg ebur128 failed: {exc}",
+        }
     if res.returncode != 0:
         tail_err = "\n".join(res.stderr.splitlines()[-5:]).strip()
         return {
@@ -1405,14 +1443,27 @@ def extract_frame_ppm(video_path: str, timestamp_sec: float) -> tuple[bool, int,
         "-vcodec", "ppm",
         "pipe:1",
     ]
-    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        res = run_subprocess(
+            cmd,
+            timeout_sec=FFMPEG_FRAME_EXTRACT_TIMEOUT_SEC,
+            text=False,
+            runner=subprocess.run,
+            logger=logger,
+            context="qa_extract_ppm",
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        msg = f"FFmpeg PPM extraction failed at t={timestamp_sec:.3f}s: {exc}"
+        logger.error(msg)
+        return False, 0, 0, [], msg
     if res.returncode != 0:
-        msg = res.stderr.decode("utf-8", errors="replace").strip() or f"Failed to extract frame at t={timestamp_sec:.3f}s (rc={res.returncode})"
+        msg = decode_stderr_excerpt(res.stderr, 400) or f"Failed to extract frame at t={timestamp_sec:.3f}s (rc={res.returncode})"
         return False, 0, 0, [], msg
     try:
         w, h, rows = parse_ppm_bytes(res.stdout)
         return True, w, h, rows, None
     except Exception as exc:
+        logger.error("Unreadable PPM at t=%.3fs: %s", timestamp_sec, exc)
         return False, 0, 0, [], f"Unreadable PPM at t={timestamp_sec:.3f}s: {exc}"
 
 
@@ -1426,9 +1477,21 @@ def extract_frame_png(video_path: str, timestamp_sec: float, out_png_path: Path)
         "-vframes", "1",
         str(out_png_path),
     ]
-    res = subprocess.run(cmd, capture_output=True, text=True)
+    try:
+        res = run_subprocess(
+            cmd,
+            timeout_sec=FFMPEG_FRAME_EXTRACT_TIMEOUT_SEC,
+            text=True,
+            runner=subprocess.run,
+            logger=logger,
+            context="qa_extract_png",
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        msg = f"FFmpeg PNG extraction failed at t={timestamp_sec:.3f}s: {exc}"
+        logger.error(msg)
+        return False, msg
     if res.returncode != 0 or not out_png_path.exists():
-        msg = res.stderr.strip() or f"Failed to extract PNG at t={timestamp_sec:.3f}s (rc={res.returncode})"
+        msg = decode_stderr_excerpt(res.stderr, 400) or f"Failed to extract PNG at t={timestamp_sec:.3f}s (rc={res.returncode})"
         return False, msg
     return True, None
 

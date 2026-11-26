@@ -3,10 +3,10 @@
 const { app, BrowserWindow, ipcMain, dialog, Menu, protocol, shell } = require('electron');
 const path = require('path');
 const fs = require('fs');
-const os = require('os');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
 const {
+  createLogger,
   BRAND_INVARIANTS,
   DEFAULT_RENDER_ENGINE,
   VALID_RENDER_ENGINES,
@@ -23,6 +23,8 @@ const {
   canSaveApprovedRenderCopy,
   buildRenderWorkerEnv,
 } = require('./review_helpers');
+
+const log = createLogger('main');
 
 // Register custom media scheme as privileged for streaming video in renderer
 if (protocol && protocol.registerSchemesAsPrivileged) {
@@ -86,6 +88,7 @@ function saveRegistry(reg) {
 // ---- FFprobe --------------------------------------------------------------
 
 const FFPROBE_TIMEOUT_MS = 30_000;
+const MAX_FFPROBE_STDIO_BYTES = 2 * 1024 * 1024;
 
 function ffprobeExec(filePath) {
   return new Promise((resolve, reject) => {
@@ -96,29 +99,46 @@ function ffprobeExec(filePath) {
       '-show_streams',
       filePath,
     ];
-    const proc = spawn('ffprobe', args, { shell: false });
+    const proc = spawn('ffprobe', args, { shell: false, stdio: ['ignore', 'pipe', 'pipe'] });
 
     let stdout = '';
     let stderr = '';
+    let settled = false;
     const timer = setTimeout(() => {
-      proc.kill();
+      if (settled) return;
+      settled = true;
+      terminateProcessTree(proc);
+      log.error(`ffprobe timed out after ${FFPROBE_TIMEOUT_MS}ms`);
       reject(new Error('ffprobe timed out'));
     }, FFPROBE_TIMEOUT_MS);
 
-    proc.stdout.on('data', (d) => { stdout += d; });
-    proc.stderr.on('data', (d) => { stderr += d; });
+    proc.stdout.on('data', (d) => {
+      if (stdout.length < MAX_FFPROBE_STDIO_BYTES) {
+        stdout += d.toString('utf8').slice(0, MAX_FFPROBE_STDIO_BYTES - stdout.length);
+      }
+    });
+    proc.stderr.on('data', (d) => {
+      if (stderr.length < MAX_FFPROBE_STDIO_BYTES) {
+        stderr += d.toString('utf8').slice(0, MAX_FFPROBE_STDIO_BYTES - stderr.length);
+      }
+    });
     proc.on('close', (code) => {
       clearTimeout(timer);
+      if (settled) return;
+      settled = true;
       if (code !== 0) return reject(new Error(`ffprobe exited ${code}: ${stderr.trim()}`));
       try {
         resolve(JSON.parse(stdout));
-      } catch {
-        reject(new Error('ffprobe output is not valid JSON'));
+      } catch (err) {
+        reject(new Error('ffprobe output is not valid JSON', { cause: err }));
       }
     });
     proc.on('error', (err) => {
       clearTimeout(timer);
-      reject(new Error(`ffprobe spawn failed: ${err.message}`));
+      if (settled) return;
+      settled = true;
+      log.error('ffprobe spawn failed:', err.message);
+      reject(new Error(`ffprobe spawn failed: ${err.message}`, { cause: err }));
     });
   });
 }
@@ -168,14 +188,29 @@ function extractThumbnail(srcPath, vodId, duration = null) {
       '-y',
       thumbPath,
     ];
-    const proc = spawn('ffmpeg', args, { shell: false });
-    const timer = setTimeout(() => { proc.kill(); resolve(null); }, THUMB_TIMEOUT_MS);
+    const proc = spawn('ffmpeg', args, { shell: false, stdio: ['ignore', 'ignore', 'pipe'] });
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      terminateProcessTree(proc);
+      log.warn(`Thumbnail extraction timed out after ${THUMB_TIMEOUT_MS}ms for vodId=${vodId}`);
+      resolve(null);
+    }, THUMB_TIMEOUT_MS);
 
     proc.on('close', (code) => {
       clearTimeout(timer);
+      if (settled) return;
+      settled = true;
       resolve(code === 0 && fs.existsSync(thumbPath) ? thumbPath : null);
     });
-    proc.on('error', () => { clearTimeout(timer); resolve(null); });
+    proc.on('error', (err) => {
+      clearTimeout(timer);
+      if (settled) return;
+      settled = true;
+      log.warn(`Thumbnail ffmpeg spawn error for vodId=${vodId}:`, err.message);
+      resolve(null);
+    });
   });
 }
 
@@ -264,7 +299,7 @@ function registerIpc() {
       const raw = await ffprobeExec(filePath);
       meta = parseProbedMeta(raw);
     } catch (err) {
-      throw new Error(`Validation failed: ${err.message}`);
+      throw new Error(`Validation failed: ${err.message}`, { cause: err });
     }
 
     // Duplicate verification: preliminary filter by size/header, followed by full SHA-256 equality check.
@@ -335,9 +370,13 @@ function registerIpc() {
       });
     } catch (copyErr) {
       if (fs.existsSync(destPath)) {
-        try { fs.unlinkSync(destPath); } catch { }
+        try {
+          fs.unlinkSync(destPath);
+        } catch (unlinkErr) {
+          log.warn('Failed to clean up partial imported media copy:', unlinkErr.message);
+        }
       }
-      throw new Error(`File copy failed: ${copyErr.message}`);
+      throw new Error(`File copy failed: ${copyErr.message}`, { cause: copyErr });
     }
 
     try {
@@ -368,7 +407,11 @@ function registerIpc() {
     } catch (regErr) {
       // If registration fails, clean up the copied media file
       if (fs.existsSync(destPath)) {
-        try { fs.unlinkSync(destPath); } catch { }
+        try {
+          fs.unlinkSync(destPath);
+        } catch (unlinkErr) {
+          log.warn('Failed to clean up unregistered media copy:', unlinkErr.message);
+        }
       }
       throw regErr;
     }
@@ -396,7 +439,9 @@ function registerIpc() {
         try {
           assertSafeDataPath(p);
           if (fs.existsSync(p)) fs.unlinkSync(p);
-        } catch { }
+        } catch (unlinkErr) {
+          log.warn(`Could not delete stored VOD asset (${p}):`, unlinkErr.message);
+        }
       }
     }
     return { ok: true };
@@ -416,9 +461,26 @@ function registerIpc() {
     dataDir: DATA_DIR,
     mediaDir: MEDIA_DIR,
     ffprobeAvailable: !!(await new Promise((r) => {
-      const p = spawn('ffprobe', ['-version'], { shell: false });
-      p.on('close', (c) => r(c === 0));
-      p.on('error', () => r(false));
+      let done = false;
+      const p = spawn('ffprobe', ['-version'], { shell: false, stdio: 'ignore' });
+      const timer = setTimeout(() => {
+        if (done) return;
+        done = true;
+        terminateProcessTree(p);
+        r(false);
+      }, 5000);
+      p.on('close', (c) => {
+        clearTimeout(timer);
+        if (done) return;
+        done = true;
+        r(c === 0);
+      });
+      p.on('error', () => {
+        clearTimeout(timer);
+        if (done) return;
+        done = true;
+        r(false);
+      });
     })),
   }));
 }
@@ -437,13 +499,20 @@ function terminateProcessTree(worker) {
   if (process.platform === 'win32') {
     try {
       spawn('taskkill', ['/pid', String(worker.pid), '/T', '/F'], { shell: false, stdio: 'ignore' });
-    } catch {
-      try { worker.kill(); } catch {}
+    } catch (spawnErr) {
+      log.warn(`taskkill spawn failed for pid=${worker.pid}; falling back to kill():`, spawnErr.message);
+      try {
+        worker.kill();
+      } catch (killErr) {
+        log.debug(`Fallback worker.kill failed for pid=${worker.pid}:`, killErr.message);
+      }
     }
   } else {
     try {
       worker.kill('SIGTERM');
-    } catch {}
+    } catch (killErr) {
+      log.debug(`worker.kill(SIGTERM) failed for pid=${worker.pid}:`, killErr.message);
+    }
   }
 }
 
@@ -452,7 +521,7 @@ function terminateAllWorkers(workersMap = _activeWorkers) {
     try {
       terminateProcessTree(worker);
     } catch (err) {
-      console.error(`[main] error terminating worker ${jobId}:`, err);
+      log.error(`Error terminating worker ${jobId}:`, err);
     }
   }
   workersMap.clear();
@@ -464,7 +533,7 @@ function terminateAllWorkers(workersMap = _activeWorkers) {
     try {
       terminateProcessTree(renderer);
     } catch (err) {
-      console.error(`[main] error terminating renderer ${jobId}:`, err);
+      log.error(`Error terminating renderer ${jobId}:`, err);
     }
   }
   _activeRenderers.clear();
@@ -500,7 +569,7 @@ function registerAnalysisIpc() {
       try {
         cp = JSON.parse(fs.readFileSync(resumeChkPath, 'utf8'));
       } catch (err) {
-        throw new Error(`Cannot resume job ${resumeJobId}: corrupt checkpoint (${err.message})`);
+        throw new Error(`Cannot resume job ${resumeJobId}: corrupt checkpoint (${err.message})`, { cause: err });
       }
       if (cp.job_id && cp.job_id !== resumeJobId) {
         throw new Error(`Cannot resume job ${resumeJobId}: checkpoint job_id mismatch`);
@@ -587,7 +656,7 @@ function registerAnalysisIpc() {
     worker.stderr.on('data', (chunk) => {
       // Log worker errors for debugging; don't forward raw stderr to renderer.
       const text = chunk.toString('utf8').trim();
-      if (text) console.error(`[worker:${jobId}]`, text);
+      if (text) log.error(`[worker:${jobId}] ${text}`);
     });
 
     worker.on('close', (code) => {
@@ -628,11 +697,11 @@ function registerAnalysisIpc() {
     if (isLiveWorker) {
       try {
         worker.stdin.write(JSON.stringify({ command: 'cancel' }) + '\n');
-      } catch {
-        // stdin may already be closed if worker exited
+      } catch (writeErr) {
+        log.debug(`Cancel stdin write failed for job ${jobId}:`, writeErr.message);
       }
       // Give the worker 3 seconds to clean up gracefully, then force kill tree.
-      setTimeout(() => {
+      const killTimer = setTimeout(() => {
         if (_activeWorkers.has(jobId)) {
           terminateProcessTree(worker);
           _activeWorkers.delete(jobId);
@@ -641,6 +710,8 @@ function registerAnalysisIpc() {
           }
         }
       }, 3000);
+      if (typeof killTimer.unref === 'function') killTimer.unref();
+      worker.once('close', () => clearTimeout(killTimer));
       return { ok: true, jobId, status: 'cancel_requested' };
     }
 
@@ -762,7 +833,9 @@ function registerAnalysisIpc() {
     if (worker) {
       try {
         worker.stdin.write(JSON.stringify({ command: 'pause' }) + '\n');
-      } catch {}
+      } catch (writeErr) {
+        log.debug(`Pause stdin write failed for job ${jobId}:`, writeErr.message);
+      }
     }
     return { ok: true };
   });

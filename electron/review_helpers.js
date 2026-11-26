@@ -10,6 +10,25 @@ const path = require('path');
 const { Readable } = require('stream');
 const { validateSubtitleCards } = require('../src/app/utils/subtitleUtils');
 
+function createLogger(scope = 'electron', sink = console) {
+  const isDebug = () => process.env.SIDE_DEBUG === '1' || String(process.env.SIDE_LOG_LEVEL || '').toUpperCase() === 'DEBUG';
+  const format = (level, msg) => `${new Date().toISOString()} [${level}] [${scope}] ${msg}`;
+  return {
+    debug(msg, ...args) {
+      if (isDebug()) sink.debug(format('DEBUG', msg), ...args);
+    },
+    info(msg, ...args) {
+      sink.info(format('INFO', msg), ...args);
+    },
+    warn(msg, ...args) {
+      sink.warn(format('WARN', msg), ...args);
+    },
+    error(msg, ...args) {
+      sink.error(format('ERROR', msg), ...args);
+    },
+  };
+}
+
 // Visual brand invariants according to PRD.md and layout.json / typography.json
 const BRAND_INVARIANTS = {
   canvas: { width: 1080, height: 1920, fps: 60.0 },
@@ -497,6 +516,7 @@ function buildRenderWorkerEnv(baseEnv, repoRoot) {
 }
 
 module.exports = {
+  createLogger,
   BRAND_INVARIANTS,
   DEFAULT_RENDER_ENGINE,
   VALID_RENDER_ENGINES,

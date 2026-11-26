@@ -109,22 +109,20 @@ export default [
   {
     files: ['electron/main.js'],
     rules: {
-      'no-empty': 'warn',
-      'preserve-caught-error': 'warn',
-      'no-unused-vars': 'warn',
+      // Pre-existing filename sanitization regex only; error handling and catches are enforced.
       'no-useless-escape': 'warn',
-    },
-  },
-  {
-    files: ['electron/smoke_runner.js', 'tests/electron/run_tests.js'],
-    rules: {
-      'no-empty': 'warn',
-      'no-unused-vars': 'warn',
     },
   },
   {
     files: ['scripts/setup_renderer.js'],
     rules: {
+      'no-unused-vars': 'warn',
+    },
+  },
+  {
+    files: ['tests/electron/run_tests.js'],
+    rules: {
+      'no-empty': 'warn',
       'no-unused-vars': 'warn',
     },
   },

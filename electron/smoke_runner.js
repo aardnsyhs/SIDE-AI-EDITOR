@@ -4,7 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
-const { ipcMain, app } = require('electron');
+const { app } = require('electron');
 
 function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
@@ -109,10 +109,14 @@ async function runSmokeAndAcceptance(win) {
     let rejectedAsExpected = false;
     try {
       await win.webContents.executeJavaScript(`window.electronAPI.probeVideo(${JSON.stringify(dummyCorruptPath)})`);
-    } catch (err) {
+    } catch (_err) {
       rejectedAsExpected = true;
     }
-    try { fs.unlinkSync(dummyCorruptPath); } catch {}
+    try {
+      fs.unlinkSync(dummyCorruptPath);
+    } catch (unlinkErr) {
+      console.warn('[smoke_runner] Failed removing corrupt test file:', unlinkErr.message);
+    }
     logStep('Invalid / corrupt file safely rejected by probe', rejectedAsExpected);
 
     // 7. Test Valid Video Import & Integrity
@@ -183,7 +187,12 @@ async function runSmokeAndAcceptance(win) {
         `Original storedName: ${importedRecord.storedName}, Collided storedName: ${collisionImportRes.vod.storedName}`);
       logStep('Both files preserved without overwrite', fs.existsSync(importedRecord.storedPath) && fs.existsSync(collisionImportRes.vod.storedPath));
       // Cleanup collision temp file
-      try { fs.unlinkSync(collisionFilePath); fs.rmdirSync(tempCollisionDir); } catch {}
+      try {
+        fs.unlinkSync(collisionFilePath);
+        fs.rmdirSync(tempCollisionDir);
+      } catch (cleanupErr) {
+        console.warn('[smoke_runner] Failed cleaning up collision temp dir:', cleanupErr.message);
+      }
     } else {
       logStep('Filename collision handled safely', true, '(Skipped collision ffmpeg creation)');
     }

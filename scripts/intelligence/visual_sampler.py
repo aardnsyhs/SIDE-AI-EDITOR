@@ -13,6 +13,10 @@ from typing import Callable, Generator, Optional, Tuple
 
 import numpy as np
 
+from scripts.runtime_safety import configure_logging, terminate_process_tree
+
+logger = configure_logging("side.visual_sampler")
+
 # Cut detection threshold on 0-255 mean pixel difference scale
 CUT_DELTA_THRESHOLD = 38.0
 # Static frame threshold: frames with delta < 1.8 are near-identical
@@ -90,8 +94,8 @@ class VisualSampler:
                     if not chunk:
                         break
                     stderr_chunks.append(chunk)
-            except Exception:
-                pass
+            except OSError as exc:
+                logger.debug("FFmpeg sampler stderr drain ended: %s", exc)
 
         t_err = threading.Thread(target=_drain_stderr, daemon=True)
         t_err.start()
@@ -151,23 +155,21 @@ class VisualSampler:
 
         finally:
             try:
-                proc.stdout.close()
-            except Exception:
-                pass
+                if proc.stdout:
+                    proc.stdout.close()
+            except OSError as exc:
+                logger.debug("Error closing sampler stdout pipe: %s", exc)
             try:
                 ret = proc.wait(timeout=5)
-            except Exception:
-                proc.kill()
-                try:
-                    ret = proc.wait(timeout=2)
-                except Exception:
-                    ret = -1
+            except (OSError, subprocess.TimeoutExpired):
+                terminate_process_tree(proc, logger=logger)
+                ret = proc.returncode if proc.returncode is not None else -1
             t_err.join(timeout=1.0)
 
-            if cancel_check and cancel_check():
-                return
+        if cancel_check and cancel_check():
+            return
 
-            if ret is not None and ret != 0:
-                err_text = b"".join(stderr_chunks).decode("utf-8", errors="replace").strip()
-                if frame_idx == 0:
-                    raise RuntimeError(f"FFmpeg frame sampling failed (code {ret}): {err_text}")
+        if ret is not None and ret != 0:
+            err_text = b"".join(stderr_chunks).decode("utf-8", errors="replace").strip()
+            if frame_idx == 0:
+                raise RuntimeError(f"FFmpeg frame sampling failed (code {ret}): {err_text}")

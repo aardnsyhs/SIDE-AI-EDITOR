@@ -32,7 +32,10 @@ from scripts.intelligence.visual_models import (
     PROVENANCE_UNCERTAIN,
 )
 
+from scripts.runtime_safety import configure_logging, terminate_process_tree
+
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
+logger = configure_logging("side.hud_ocr")
 DEFAULT_HUD_OCR_CONFIG_PATH = BASE_DIR / "config" / "hud_ocr.json"
 
 VALID_HUD_CATEGORIES = {
@@ -367,7 +370,8 @@ class WinRTOcrSession:
             if not payload.get("ok"):
                 return []
             return [(str(t), None) for t in payload.get("lines", []) if str(t).strip()]
-        except Exception:
+        except Exception as exc:
+            logger.warning("WinRT HUD OCR subprocess query failed: %s", exc)
             return []
 
     def close(self) -> None:
@@ -377,21 +381,18 @@ class WinRTOcrSession:
                     self._proc.stdin.write("__EXIT__\n")
                     self._proc.stdin.flush()
                     self._proc.stdin.close()
-            except Exception:
-                pass
+            except OSError as exc:
+                logger.debug("HUD OCR helper stdin close warning: %s", exc)
             try:
                 self._proc.wait(timeout=3)
-            except Exception:
-                try:
-                    self._proc.kill()
-                except Exception:
-                    pass
+            except (OSError, subprocess.TimeoutExpired):
+                terminate_process_tree(self._proc, logger=logger)
             self._proc = None
         if self._tmpdir is not None:
             try:
                 self._tmpdir.cleanup()
-            except Exception:
-                pass
+            except OSError as exc:
+                logger.debug("HUD OCR temp cleanup warning: %s", exc)
             self._tmpdir = None
         self.available = False
 

@@ -10,9 +10,9 @@ import subprocess
 import json
 from pathlib import Path
 
-_SCRIPT_DIR = str(Path(__file__).resolve().parent)
-if _SCRIPT_DIR not in sys.path:
-    sys.path.insert(0, _SCRIPT_DIR)
+_BASE_DIR = str(Path(__file__).resolve().parent.parent)
+if _BASE_DIR not in sys.path:
+    sys.path.insert(0, _BASE_DIR)
 
 try:
     from scripts.render_orchestrator import (
@@ -26,6 +26,14 @@ except ImportError:
         build_audio_filter_chain,
         build_audio_output_args,
     )
+from scripts.runtime_safety import (
+    compute_media_timeout_sec,
+    configure_logging,
+    decode_stderr_excerpt,
+    run_subprocess,
+)
+
+logger = configure_logging("side.qsv_pipeline")
 
 
 def get_layout_config():
@@ -114,10 +122,19 @@ if __name__ == '__main__':
     print("Generated FFmpeg QSV command:\n" + " ".join(cmd))
     
     if args.execute:
-        print("\nExecuting QSV pipeline render...")
-        res = subprocess.run(cmd)
+        logger.info("Executing QSV pipeline render to %s", args.output)
+        res = run_subprocess(
+            cmd,
+            timeout_sec=compute_media_timeout_sec(60.0, multiplier=12.0, minimum=300.0),
+            text=False,
+            runner=subprocess.run,
+            logger=logger,
+            context="qsv_pipeline_execute",
+        )
         if res.returncode == 0:
             print(f"QSV render completed successfully: {args.output}")
         else:
+            logger.error("QSV render failed (rc=%s): %s", res.returncode, decode_stderr_excerpt(res.stderr, 300))
             print(f"QSV render failed with return code {res.returncode}")
+            sys.exit(res.returncode or 1)
             sys.exit(res.returncode)

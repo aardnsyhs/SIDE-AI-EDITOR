@@ -50,5 +50,7 @@ files = [
   "scripts/intelligence/audio_models.py",
   "scripts/intelligence/candidate_models.py",
   "scripts/intelligence/data_models.py",
+  "scripts/runtime_safety.py",
   "tests/test_stage4c_toolchain.py",
+  "tests/test_stage4d_reliability.py",
 ]

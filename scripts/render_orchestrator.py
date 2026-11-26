@@ -40,6 +40,17 @@ from scripts.audio_master import (
     measure_integrated_lufs,
     validate_bgm_asset,
 )
+from scripts.runtime_safety import (
+    AUDIO_MEASURE_TIMEOUT_SEC,
+    QA_CHECK_TIMEOUT_SEC,
+    QSV_PROBE_TIMEOUT_SEC,
+    compute_media_timeout_sec,
+    configure_logging,
+    decode_stderr_excerpt,
+    run_subprocess,
+)
+
+logger = configure_logging("side.render_orchestrator")
 
 AAC_TRUE_PEAK_HEADROOM_DB = 0.7
 AAC_RETRY_HEADROOM_DB = 1.2
@@ -459,15 +470,22 @@ def build_audio_filter_chain(
     return f"{pre_chain},{ln_filter},{limiter}"
 
 
-def measure_decoded_audio_ebur128(media_path: str, timeout_sec: int = 30) -> dict:
+def measure_decoded_audio_ebur128(media_path: str, timeout_sec: float = AUDIO_MEASURE_TIMEOUT_SEC) -> dict:
     """
     Measures decoded audio EBU R128 integrated loudness (LUFS) and 4x oversampled
     true peak (dBTP) directly on the encoded media file.
     """
     cmd = ["ffmpeg", "-i", str(media_path), "-af", "ebur128=peak=true", "-f", "null", "-"]
-    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=timeout_sec)
+    res = run_subprocess(
+        cmd,
+        timeout_sec=timeout_sec,
+        text=True,
+        runner=subprocess.run,
+        logger=logger,
+        context="ebur128_measure",
+    )
     if res.returncode != 0:
-        raise RuntimeError(f"Audio measurement failed for {media_path}: {res.stderr[-300:]}")
+        raise RuntimeError(f"Audio measurement failed for {media_path}: {decode_stderr_excerpt(res.stderr, 300)}")
 
     summary_idx = res.stderr.rfind("Summary:")
     tail = res.stderr[summary_idx:] if summary_idx >= 0 else res.stderr
@@ -567,11 +585,23 @@ def probe_hardware_encoder(preference: str = "auto") -> str:
         "-f", "null", "-"
     ]
     try:
-        res = subprocess.run(test_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=8)
+        res = run_subprocess(
+            test_cmd,
+            timeout_sec=QSV_PROBE_TIMEOUT_SEC,
+            text=False,
+            runner=subprocess.run,
+            logger=logger,
+            context="probe_h264_qsv",
+        )
         if res.returncode == 0:
             return "h264_qsv"
-    except Exception:
-        pass
+        logger.warning(
+            "h264_qsv probe exited rc=%s (%s); falling back to libx264",
+            res.returncode,
+            decode_stderr_excerpt(res.stderr, 200),
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        logger.warning("h264_qsv probe failed (%s); falling back to libx264", exc)
     return "libx264"
 
 def chunk_speech_to_subtitle_cards(speech_segments: list, trim_start: float, trim_end: float, fps: int = 60) -> list:
@@ -727,8 +757,21 @@ def _measure_source_loudnorm_stats(
         "ffmpeg", "-ss", str(trim_start), "-t", str(duration),
         "-i", source_path, "-af", pass1_filter, "-vn", "-f", "null", "-",
     ]
-    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    timeout_sec = compute_media_timeout_sec(duration, multiplier=3.0, minimum=AUDIO_MEASURE_TIMEOUT_SEC)
+    try:
+        res = run_subprocess(
+            cmd,
+            timeout_sec=timeout_sec,
+            text=True,
+            runner=subprocess.run,
+            logger=logger,
+            context="loudnorm_pass1_voice",
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        logger.warning("Voice loudnorm pass-1 failed (%s); using single-pass defaults", exc)
+        return None
     if res.returncode != 0:
+        logger.warning("Voice loudnorm pass-1 returned rc=%s: %s", res.returncode, decode_stderr_excerpt(res.stderr, 200))
         return None
     matches = re.findall(r"\{[^{}]*\"input_i\"[^{}]*\}", res.stderr)
     if not matches:
@@ -738,8 +781,8 @@ def _measure_source_loudnorm_stats(
         required = ("input_i", "input_tp", "input_lra", "input_thresh", "target_offset")
         if all(k in parsed and parsed[k] not in ("-inf", "inf", None) for k in required):
             return parsed
-    except Exception:
-        pass
+    except (json.JSONDecodeError, TypeError, ValueError) as exc:
+        logger.warning("Malformed loudnorm JSON from FFmpeg voice pass-1: %s", exc)
     return None
 
 
@@ -821,8 +864,21 @@ def _measure_bgm_mix_loudnorm_stats(
         *bgm_inputs,
         "-filter_complex", pass1_graph, "-vn", "-f", "null", "-",
     ]
-    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    timeout_sec = compute_media_timeout_sec(duration, multiplier=4.0, minimum=AUDIO_MEASURE_TIMEOUT_SEC)
+    try:
+        res = run_subprocess(
+            cmd,
+            timeout_sec=timeout_sec,
+            text=True,
+            runner=subprocess.run,
+            logger=logger,
+            context="loudnorm_pass1_bgm",
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        logger.warning("BGM loudnorm pass-1 failed (%s); using single-pass defaults", exc)
+        return None
     if res.returncode != 0:
+        logger.warning("BGM loudnorm pass-1 returned rc=%s: %s", res.returncode, decode_stderr_excerpt(res.stderr, 200))
         return None
     matches = re.findall(r"\{[^{}]*\"input_i\"[^{}]*\}", res.stderr)
     if not matches:
@@ -832,8 +888,8 @@ def _measure_bgm_mix_loudnorm_stats(
         required = ("input_i", "input_tp", "input_lra", "input_thresh", "target_offset")
         if all(k in parsed and parsed[k] not in ("-inf", "inf", None) for k in required):
             return parsed
-    except Exception:
-        pass
+    except (json.JSONDecodeError, TypeError, ValueError) as exc:
+        logger.warning("Malformed loudnorm JSON from FFmpeg BGM pass-1: %s", exc)
     return None
 
 
@@ -890,8 +946,26 @@ def master_candidate_audio(
                 measured_loudnorm=measured,
                 headroom_db=headroom_db,
             )
-            res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            audio_timeout = compute_media_timeout_sec(duration, multiplier=6.0, minimum=120.0)
+            try:
+                res = run_subprocess(
+                    cmd,
+                    timeout_sec=audio_timeout,
+                    text=False,
+                    runner=subprocess.run,
+                    logger=logger,
+                    context="audio_master_bgm",
+                )
+            except (subprocess.TimeoutExpired, OSError) as exc:
+                logger.error("BGM audio mastering failed/timed out: %s", exc)
+                if Path(out_audio_path).exists():
+                    try:
+                        Path(out_audio_path).unlink()
+                    except OSError as unlink_exc:
+                        logger.warning("Could not remove partial BGM audio %s: %s", out_audio_path, unlink_exc)
+                return False
             if res.returncode != 0:
+                logger.error("BGM audio mastering failed (rc=%s): %s", res.returncode, decode_stderr_excerpt(res.stderr, 300))
                 return False
             post = verify_post_encode_audio_ceiling(out_audio_path, max_true_peak_dbtp=official_tp)
             if post["true_peak_passed"]:
@@ -910,8 +984,26 @@ def master_candidate_audio(
             measured_loudnorm=measured,
             headroom_db=headroom_db,
         )
-        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        audio_timeout = compute_media_timeout_sec(duration, multiplier=6.0, minimum=120.0)
+        try:
+            res = run_subprocess(
+                cmd,
+                timeout_sec=audio_timeout,
+                text=False,
+                runner=subprocess.run,
+                logger=logger,
+                context="audio_master_voice",
+            )
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            logger.error("Voice audio mastering failed/timed out: %s", exc)
+            if Path(out_audio_path).exists():
+                try:
+                    Path(out_audio_path).unlink()
+                except OSError as unlink_exc:
+                    logger.warning("Could not remove partial voice audio %s: %s", out_audio_path, unlink_exc)
+            return False
         if res.returncode != 0:
+            logger.error("Voice audio mastering failed (rc=%s): %s", res.returncode, decode_stderr_excerpt(res.stderr, 300))
             return False
         post = verify_post_encode_audio_ceiling(out_audio_path, max_true_peak_dbtp=official_tp)
         if post["true_peak_passed"]:
@@ -996,25 +1088,39 @@ def _run_ffmpeg_video_with_fallback(
     out_path: str,
     encoder: str = "h264_qsv",
     fallback_allowed: bool = True,
+    timeout_sec: float = 300.0,
 ) -> tuple[bool, str]:
     """
     Runs an FFmpeg encode command and falls back explicitly from h264_qsv to libx264 on error.
     Removes any partial output file produced by a failed encode attempt before retrying or failing.
     """
     cmd = build_cmd_fn(encoder)
-    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     out_file = Path(out_path)
-    if res.returncode == 0 and out_file.exists() and out_file.stat().st_size > 0:
-        return True, encoder
+    err_msg = ""
+    try:
+        res = run_subprocess(
+            cmd,
+            timeout_sec=timeout_sec,
+            text=False,
+            runner=subprocess.run,
+            logger=logger,
+            context=f"ffmpeg_encode_{encoder}",
+        )
+        if res.returncode == 0 and out_file.exists() and out_file.stat().st_size > 0:
+            return True, encoder
+        err_msg = decode_stderr_excerpt(res.stderr, 300)
+        logger.warning("FFmpeg %s encode failed (rc=%s): %s", encoder, res.returncode, err_msg)
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        err_msg = str(exc)[:300]
+        logger.error("FFmpeg %s execution failed/timed out: %s", encoder, err_msg)
 
     if out_file.exists():
         try:
             out_file.unlink()
-        except OSError:
-            pass
+        except OSError as unlink_exc:
+            logger.warning("Could not remove partial encode artifact %s: %s", out_file, unlink_exc)
 
     if encoder == "h264_qsv" and fallback_allowed:
-        err_msg = res.stderr.decode("utf-8", errors="ignore")[:300]
         print(json.dumps({
             "event": "encoder_fallback",
             "from": "h264_qsv",
@@ -1026,6 +1132,7 @@ def _run_ffmpeg_video_with_fallback(
             out_path,
             encoder="libx264",
             fallback_allowed=False,
+            timeout_sec=timeout_sec,
         )
 
     return False, encoder
@@ -1068,6 +1175,7 @@ def render_qsv_base_video(
         out_video_path,
         encoder=encoder,
         fallback_allowed=fallback_allowed,
+        timeout_sec=compute_media_timeout_sec(duration, multiplier=10.0, minimum=240.0),
     )
 
 def build_remotion_props(
@@ -1125,7 +1233,8 @@ def render_typography_remotion(
     with open(props_json_path, "w", encoding="utf-8") as f:
         json.dump(props, f, indent=2)
 
-    npx_cmd = "npx.cmd" if sys.platform == "win32" else "npx"
+    npx_name = "npx.cmd" if sys.platform == "win32" else "npx"
+    npx_cmd = shutil.which(npx_name) or npx_name
     rel_props_path = os.path.relpath(props_json_path, str(BASE_DIR)).replace("\\", "/")
     cmd = [
         npx_cmd, "remotion", "render",
@@ -1136,8 +1245,24 @@ def render_typography_remotion(
         "--concurrency=4"
     ]
 
-    res = subprocess.run(cmd, cwd=str(BASE_DIR), stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=True)
-    return res.returncode == 0
+    remotion_timeout = compute_media_timeout_sec(duration_sec, multiplier=25.0, minimum=600.0, overhead=120.0)
+    try:
+        res = run_subprocess(
+            cmd,
+            cwd=str(BASE_DIR),
+            timeout_sec=remotion_timeout,
+            text=False,
+            runner=subprocess.run,
+            logger=logger,
+            context="remotion_render",
+        )
+        if res.returncode != 0:
+            logger.warning("Remotion render failed (rc=%s): %s", res.returncode, decode_stderr_excerpt(res.stderr, 300))
+            return False
+        return True
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        logger.error("Remotion execution failed/timed out: %s", exc)
+        return False
 
 def create_ass_subtitle_file(subtitles: list, watermark_text: str, duration_sec: float, ass_path: str):
     """
@@ -1250,6 +1375,7 @@ def render_typography_ffmpeg_ass_ex(
     out_video_path: str,
     encoder: str = "h264_qsv",
     fallback_allowed: bool = True,
+    duration_sec: float = 60.0,
 ) -> tuple[bool, str]:
     """
     Renders typography onto base video via FFmpeg libass using h264_qsv with explicit
@@ -1272,6 +1398,7 @@ def render_typography_ffmpeg_ass_ex(
         out_video_path,
         encoder=encoder,
         fallback_allowed=fallback_allowed,
+        timeout_sec=compute_media_timeout_sec(duration_sec, multiplier=10.0, minimum=240.0),
     )
 
 
@@ -1331,12 +1458,14 @@ def render_fused_qsv_ass(
             tmp_out_path,
         ]
 
+    render_timeout = compute_media_timeout_sec(duration, multiplier=12.0, minimum=300.0)
     try:
         ok, actual_encoder = _run_ffmpeg_video_with_fallback(
             build_cmd,
             tmp_out_path,
             encoder=encoder,
             fallback_allowed=fallback_allowed,
+            timeout_sec=render_timeout,
         )
         if not ok:
             return False, actual_encoder
@@ -1347,10 +1476,15 @@ def render_fused_qsv_ass(
         if tmp_file.exists():
             try:
                 tmp_file.unlink()
-            except OSError:
-                pass
+            except OSError as unlink_exc:
+                logger.warning("Could not remove temp fused artifact %s: %s", tmp_file, unlink_exc)
 
-def multiplex_audio_and_video(video_path: str, audio_path: str, final_out_path: str) -> bool:
+def multiplex_audio_and_video(
+    video_path: str,
+    audio_path: str,
+    final_out_path: str,
+    duration_sec: float = 60.0,
+) -> bool:
     """
     Multiplexes mastered video and audio into production container:
     - H.264 High Profile video
@@ -1368,8 +1502,29 @@ def multiplex_audio_and_video(video_path: str, audio_path: str, final_out_path: 
         "-movflags", "+faststart",
         final_out_path
     ]
-    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    return res.returncode == 0
+    mux_timeout = compute_media_timeout_sec(duration_sec, multiplier=4.0, minimum=120.0)
+    try:
+        res = run_subprocess(
+            cmd,
+            timeout_sec=mux_timeout,
+            text=False,
+            runner=subprocess.run,
+            logger=logger,
+            context="ffmpeg_mux",
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        logger.error("Multiplex failed/timed out for %s: %s", final_out_path, exc)
+        out_file = Path(final_out_path)
+        if out_file.exists():
+            try:
+                out_file.unlink()
+            except OSError as unlink_exc:
+                logger.warning("Could not remove partial mux output %s: %s", out_file, unlink_exc)
+        return False
+    if res.returncode != 0:
+        logger.error("Multiplex exited rc=%s for %s: %s", res.returncode, final_out_path, decode_stderr_excerpt(res.stderr, 300))
+        return False
+    return True
 
 def resolve_qa_subtitle_payload(
     candidate: dict,
@@ -1491,7 +1646,14 @@ def run_qa_check(
         if allow_short_fixture:
             cmd.append("--allow-short-fixture")
 
-        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=90)
+        res = run_subprocess(
+            cmd,
+            timeout_sec=QA_CHECK_TIMEOUT_SEC,
+            text=True,
+            runner=subprocess.run,
+            logger=logger,
+            context="qa_validate",
+        )
         stdout_txt = res.stdout
         try:
             json_start = stdout_txt.find("{")
@@ -1503,8 +1665,8 @@ def run_qa_check(
                 if res.returncode != 0:
                     report["passed"] = False
                 return report
-        except Exception:
-            pass
+        except (json.JSONDecodeError, ValueError, TypeError) as exc:
+            logger.warning("qa_validate.py emitted non-JSON stdout (rc=%s): %s", res.returncode, exc)
         return {
             "passed": False,
             "status": "ERROR",
@@ -1513,7 +1675,8 @@ def run_qa_check(
             "error": res.stderr.strip() or f"qa_validate.py exited with code {res.returncode} without JSON report",
             "output": stdout_txt,
         }
-    except Exception as e:
+    except (subprocess.TimeoutExpired, OSError, ValueError) as e:
+        logger.error("QA validation execution failed: %s", e)
         return {"passed": False, "status": "ERROR", "qa_metadata_source": meta_source, "error": str(e)}
     finally:
         if ephemeral_dir_obj is not None:
@@ -1640,7 +1803,8 @@ def render_candidate(
                 composited = render_typography_remotion(
                     base_video_filename, duration, subtitle_cards, visual_render_path, props_path, watermark_text=watermark_text
                 )
-            except Exception:
+            except Exception as exc:
+                logger.warning("Remotion compositing raised for candidate %s; falling back to FFmpeg ASS: %s", cid, exc)
                 composited = False
             if composited:
                 t_typo = time.perf_counter() - t0
@@ -1663,7 +1827,12 @@ def render_candidate(
             # Step 5: Packaging & Multiplexing
             emit("PACKAGING", 85)
             t0 = time.perf_counter()
-            ok_mux = multiplex_audio_and_video(visual_render_path, master_audio_path, str(final_output_path))
+            ok_mux = multiplex_audio_and_video(
+                visual_render_path,
+                master_audio_path,
+                str(final_output_path),
+                duration_sec=duration,
+            )
             t_mux = time.perf_counter() - t0
             if not ok_mux:
                 raise RuntimeError(f"Multiplexing failed for candidate {cid}")
@@ -1741,13 +1910,13 @@ def render_candidate(
         if public_base_video_path.exists():
             try:
                 public_base_video_path.unlink()
-            except Exception:
-                pass
+            except OSError as exc:
+                logger.warning("Cleanup could not remove temp base video %s: %s", public_base_video_path, exc)
         if temp_dir.exists():
             try:
-                shutil.rmtree(temp_dir, ignore_errors=True)
-            except Exception:
-                pass
+                shutil.rmtree(temp_dir, ignore_errors=False)
+            except OSError as exc:
+                logger.warning("Cleanup could not remove temp dir %s: %s", temp_dir, exc)
 
 def render_handoff(
     handoff_path: str,

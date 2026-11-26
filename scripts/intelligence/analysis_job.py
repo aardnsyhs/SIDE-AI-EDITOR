@@ -21,6 +21,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
 
+from scripts.runtime_safety import configure_logging
+
+logger = configure_logging("side.analysis_job")
+
 # ---------------------------------------------------------------------------
 # State constants
 # ---------------------------------------------------------------------------
@@ -187,7 +191,7 @@ def _safe_unlink(path: str) -> None:
     try:
         os.unlink(path)
     except OSError as exc:
-        print(f"[checkpoint] cleanup warning: {exc}", file=sys.stderr)
+        logger.warning("Checkpoint cleanup could not remove %s: %s", path, exc)
 
 
 # ---------------------------------------------------------------------------
@@ -363,8 +367,8 @@ class AnalysisJob:
                     percent=percent,
                     message=message,
                 ).to_dict())
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Progress callback failed for job=%s stage=%s: %s", self.job_id, stage, exc)
 
 
 # ---------------------------------------------------------------------------

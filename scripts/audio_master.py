@@ -9,8 +9,17 @@ import json
 import os
 import re
 import subprocess
+import sys
 from pathlib import Path
 from typing import Optional
+
+_BASE_DIR = str(Path(__file__).resolve().parent.parent)
+if _BASE_DIR not in sys.path:
+    sys.path.insert(0, _BASE_DIR)
+
+from scripts.runtime_safety import configure_logging, decode_stderr_excerpt, run_subprocess
+
+logger = configure_logging("side.audio_master")
 
 ALLOWED_BGM_EXTENSIONS = {".mp3", ".wav", ".flac", ".aac", ".m4a", ".ogg", ".opus"}
 
@@ -48,9 +57,21 @@ def validate_bgm_asset(bgm_path: str, timeout_sec: int = 15) -> dict:
         "-show_format", "-show_streams",
         str(resolved),
     ]
-    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=timeout_sec)
+    try:
+        res = run_subprocess(
+            cmd,
+            timeout_sec=float(timeout_sec),
+            text=True,
+            runner=subprocess.run,
+            logger=logger,
+            context="validate_bgm_ffprobe",
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        raise ValueError(f"FFprobe failed for BGM asset {bgm_path}: {exc}") from exc
     if res.returncode != 0:
-        raise ValueError(f"Invalid or unreadable BGM audio file ({bgm_path}): {res.stderr.strip()}")
+        raise ValueError(
+            f"Invalid or unreadable BGM audio file ({bgm_path}): {decode_stderr_excerpt(res.stderr, 300)}"
+        )
 
     try:
         meta = json.loads(res.stdout)
@@ -89,8 +110,25 @@ def measure_integrated_lufs(media_path: str, trim_start: float = 0.0, duration: 
     if duration is not None and duration > 0.0:
         cmd.extend(["-t", f"{duration:.3f}"])
     cmd.extend(["-i", str(media_path), "-af", "ebur128", "-vn", "-f", "null", "-"])
-    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=timeout_sec)
+    try:
+        res = run_subprocess(
+            cmd,
+            timeout_sec=float(timeout_sec),
+            text=True,
+            runner=subprocess.run,
+            logger=logger,
+            context="measure_integrated_lufs",
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        logger.warning("LUFS measurement failed for %s: %s", media_path, exc)
+        return None
     if res.returncode != 0:
+        logger.warning(
+            "LUFS measurement returned rc=%s for %s: %s",
+            res.returncode,
+            media_path,
+            decode_stderr_excerpt(res.stderr, 200),
+        )
         return None
     tail = res.stderr[res.stderr.rfind("Summary:"):] if "Summary:" in res.stderr else res.stderr
     m = re.search(r"\bI:\s*(-?\d+(?:\.\d+)?)\s*LUFS\b", tail)

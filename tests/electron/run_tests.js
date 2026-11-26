@@ -3436,6 +3436,51 @@ test('Stage 4C.1 regression: createMediaProtocolHandler serves 200, 206 Partial 
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
+test('Stage 4D regression: Electron structured logger and hardened timeout/error-handling guards', () => {
+  const { createLogger } = require('../../electron/review_helpers');
+  const repoRoot = path.resolve(__dirname, '..', '..');
+
+  const records = [];
+  const sink = {
+    debug: (m) => records.push(['debug', m]),
+    info: (m) => records.push(['info', m]),
+    warn: (m) => records.push(['warn', m]),
+    error: (m) => records.push(['error', m]),
+  };
+
+  const prevDebug = process.env.SIDE_DEBUG;
+  const prevLevel = process.env.SIDE_LOG_LEVEL;
+  try {
+    delete process.env.SIDE_DEBUG;
+    delete process.env.SIDE_LOG_LEVEL;
+    const log = createLogger('test-scope', sink);
+    log.debug('hidden_debug');
+    log.info('visible_info');
+    log.warn('visible_warn');
+    log.error('visible_error');
+    assert.strictEqual(records.length, 3);
+    assert.ok(records[0][1].includes('[INFO] [test-scope] visible_info'));
+    assert.ok(records[1][1].includes('[WARN] [test-scope] visible_warn'));
+    assert.ok(records[2][1].includes('[ERROR] [test-scope] visible_error'));
+
+    process.env.SIDE_DEBUG = '1';
+    log.debug('shown_debug');
+    assert.strictEqual(records.length, 4);
+    assert.ok(records[3][1].includes('[DEBUG] [test-scope] shown_debug'));
+  } finally {
+    if (prevDebug === undefined) delete process.env.SIDE_DEBUG;
+    else process.env.SIDE_DEBUG = prevDebug;
+    if (prevLevel === undefined) delete process.env.SIDE_LOG_LEVEL;
+    else process.env.SIDE_LOG_LEVEL = prevLevel;
+  }
+
+  const mainSrc = fs.readFileSync(path.join(repoRoot, 'electron', 'main.js'), 'utf8');
+  assert.ok(mainSrc.includes('createLogger('));
+  assert.ok(mainSrc.includes('MAX_FFPROBE_STDIO_BYTES'));
+  assert.ok(mainSrc.includes('{ cause: err }'));
+  assert.ok(mainSrc.includes('clearTimeout(killTimer)'));
+});
+
 // Summary runner
 (async () => {
   let passed = 0;
