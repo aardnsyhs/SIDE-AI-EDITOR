@@ -7,6 +7,7 @@ hardware encoder probing, and end-to-end rendering on fixture clip.
 import os
 import sys
 import json
+import shutil
 import pytest
 from pathlib import Path
 
@@ -31,6 +32,9 @@ from scripts.render_orchestrator import (
     wrap_subtitle_lines,
     verify_post_encode_audio_ceiling,
     create_ass_subtitle_file,
+    resolve_qa_subtitle_payload,
+    write_qa_metadata_file,
+    run_qa_check,
     render_candidate,
 )
 from scripts.qsv_pipeline import build_qsv_command
@@ -577,3 +581,228 @@ def test_resolve_typography_fails_without_line_height_or_max_width():
     del no_mw["subtitles"]["max_width_px"]
     with pytest.raises(ValueError, match="max_width_px"):
         resolve_typography_settings(no_mw)
+
+
+def test_stage3_1_qa_payload_provenance_and_empty_vs_missing(tmp_path):
+    pop = resolve_qa_subtitle_payload(
+        {"candidate_id": "c1", "subtitle_cards": [{"startFrame": 10, "endFrame": 70, "text": "HI"}]},
+        rendered_subtitle_cards=[{"id": "sub-1", "startFrame": 10, "endFrame": 70, "text": "HI"}],
+        job_id="j1",
+        output_path="out/c1.mp4",
+        trim_start=0.0,
+        trim_end=2.0,
+    )
+    assert pop["subtitle_source"] == "authoritative_subtitle_cards"
+    assert pop["candidate_id"] == "c1"
+    assert len(pop["subtitle_cards"]) == 1
+
+    emp = resolve_qa_subtitle_payload(
+        {"candidate_id": "c2", "subtitle_cards": [], "speech_segments": [{"start_sec": 0.1, "end_sec": 1.0, "text": "OLD"}]},
+        rendered_subtitle_cards=[],
+        job_id="j1",
+        output_path="out/c2.mp4",
+        trim_start=0.0,
+        trim_end=2.0,
+    )
+    assert emp["subtitle_source"] == "explicit_empty_subtitle_cards"
+    assert emp["subtitle_cards"] == []
+
+    legacy = resolve_qa_subtitle_payload(
+        {"candidate_id": "c3", "speech_segments": [{"start_sec": 0.1, "end_sec": 1.0, "text": "LEGACY"}]},
+        rendered_subtitle_cards=[{"id": "sub-1", "startFrame": 6, "endFrame": 60, "text": "LEGACY"}],
+        job_id="j1",
+        output_path="out/c3.mp4",
+        trim_start=0.0,
+        trim_end=2.0,
+    )
+    assert legacy["subtitle_source"] == "legacy_speech_segments"
+
+    # Missing subtitle metadata must stay None rather than fabricating an empty list
+    missing = resolve_qa_subtitle_payload(
+        {"candidate_id": "c4"},
+        rendered_subtitle_cards=[],
+        job_id="j1",
+        output_path="out/c4.mp4",
+        trim_start=0.0,
+        trim_end=2.0,
+    )
+    assert missing is None
+
+    # Provenance mismatch fails closed
+    with pytest.raises(ValueError, match="candidate_id mismatch"):
+        write_qa_metadata_file(pop, tmp_path, candidate_id="other", output_path="out/c1.mp4")
+    with pytest.raises(ValueError, match="output_path mismatch"):
+        write_qa_metadata_file(pop, tmp_path, candidate_id="c1", output_path="out/other.mp4")
+
+
+@pytest.mark.skipif(not FIXTURE_CLIP.exists(), reason="Fixture test_clip.mp4 not found")
+def test_stage3_1_orchestrator_real_handoff_populated_empty_edited_missing(tmp_path):
+    out_dir = tmp_path / "renders"
+
+    # Scenario C: Edited card overrides stale speech_segments and drives QA timestamp selection
+    cand_edited = {
+        "candidate_id": "s31_edited",
+        "trim_start_sec": 0.1,
+        "trim_end_sec": 1.6,
+        "crop_9_16": {"x_offset_pct": 0.50},
+        "watermark": {"text": "[ SIDE ] • oX"},
+        "speech_segments": [{"start_sec": 0.1, "end_sec": 0.5, "text": "STALE AI TEXT"}],
+        "subtitle_cards": [{"id": "sub-ed", "startFrame": 18, "endFrame": 72, "text": "EDITED LINE"}],
+    }
+    res_ed = render_candidate(
+        candidate=cand_edited,
+        source_path=str(FIXTURE_CLIP),
+        output_dir=out_dir,
+        job_id="job_s31_ed",
+        engine="ffmpeg",
+        encoder_pref="cpu",
+        allow_short_fixture=True,
+    )
+    qa_ed = res_ed["qa_result"]
+    assert qa_ed["gates"]["subtitles"]["state"] == "POPULATED"
+    assert qa_ed["gates"]["subtitles"]["card_count"] == 1
+    assert qa_ed["gates"]["subtitles"]["checks"]["subtitle_present_as_expected"] is True
+    assert qa_ed["gates"]["subtitles"]["checks"]["subtitle_center_y_valid"] is True
+    assert qa_ed["gates"]["subtitles"]["checks"]["subtitle_exterior_stroke_valid"] is True
+    assert "s31_edited_qa_metadata_" in qa_ed["qa_metadata_source"]
+    assert 0.75 in qa_ed["gates"]["subtitles"]["sampled_timestamps"]
+    assert qa_ed["gates"]["duration"]["status"] == "PASS"
+    assert qa_ed["validation_mode"] == "test_short_fixture"
+
+    # Scenario B: Explicit empty list resolves EXPLICIT_EMPTY (never INDETERMINATE)
+    cand_empty = {
+        "candidate_id": "s31_empty",
+        "trim_start_sec": 0.1,
+        "trim_end_sec": 1.6,
+        "crop_9_16": {"x_offset_pct": 0.50},
+        "watermark": {"text": "[ SIDE ] • oX"},
+        "speech_segments": [{"start_sec": 0.2, "end_sec": 1.2, "text": "STALE AI MUST NOT BURN"}],
+        "subtitle_cards": [],
+    }
+    res_emp = render_candidate(
+        candidate=cand_empty,
+        source_path=str(FIXTURE_CLIP),
+        output_dir=out_dir,
+        job_id="job_s31_emp",
+        engine="ffmpeg",
+        encoder_pref="cpu",
+        allow_short_fixture=True,
+    )
+    qa_emp = res_emp["qa_result"]
+    assert qa_emp["gates"]["subtitles"]["state"] == "EXPLICIT_EMPTY"
+    assert qa_emp["gates"]["subtitles"]["status"] == "PASS"
+    assert qa_emp["gates"]["subtitles"]["checks"]["subtitle_absent_as_expected"] is True
+
+    # Scenario E: Missing metadata propagates INDETERMINATE and passed=False
+    cand_missing = {
+        "candidate_id": "s31_missing",
+        "trim_start_sec": 0.1,
+        "trim_end_sec": 1.6,
+        "crop_9_16": {"x_offset_pct": 0.50},
+        "watermark": {"text": "[ SIDE ] • oX"},
+    }
+    res_miss = render_candidate(
+        candidate=cand_missing,
+        source_path=str(FIXTURE_CLIP),
+        output_dir=out_dir,
+        job_id="job_s31_miss",
+        engine="ffmpeg",
+        encoder_pref="cpu",
+        allow_short_fixture=True,
+    )
+    assert res_miss["qa_passed"] is False
+    assert res_miss["qa_result"]["status"] == "INDETERMINATE"
+    assert res_miss["qa_result"]["gates"]["subtitles"]["status"] == "INDETERMINATE"
+
+
+@pytest.mark.skipif(not FIXTURE_CLIP.exists(), reason="Fixture test_clip.mp4 not found")
+def test_stage3_1_candidate_isolation_invalid_metadata_and_safe_cleanup(tmp_path):
+    review_state_file = tmp_path / "review_state.json"
+    review_state_file.write_text(json.dumps({"edited": True}), encoding="utf-8")
+
+    handoff_data = {
+        "job_id": "job_s31_iso",
+        "source_path": str(FIXTURE_CLIP),
+        "approved_candidates": [
+            {
+                "candidate_id": "iso_pop",
+                "trim_start_sec": 0.1,
+                "trim_end_sec": 1.5,
+                "crop_9_16": {"x_offset_pct": 0.4},
+                "watermark": {"text": "[ SIDE ] • oX"},
+                "subtitle_cards": [{"id": "p1", "startFrame": 12, "endFrame": 66, "text": "ALPHA"}],
+            },
+            {
+                "candidate_id": "iso_empty",
+                "trim_start_sec": 0.1,
+                "trim_end_sec": 1.5,
+                "crop_9_16": {"x_offset_pct": 0.6},
+                "watermark": {"text": "[ SIDE ] • oX"},
+                "subtitle_cards": [],
+            },
+        ],
+    }
+    handoff_file = tmp_path / "render_handoff.json"
+    handoff_file.write_text(json.dumps(handoff_data), encoding="utf-8")
+
+    out_dir = tmp_path / "iso_out"
+    from scripts.render_orchestrator import render_handoff
+    summary = render_handoff(
+        str(handoff_file),
+        output_dir=str(out_dir),
+        engine="ffmpeg",
+        encoder="cpu",
+        allow_short_fixture=True,
+    )
+    r_pop, r_emp = summary["renders"]
+    assert r_pop["candidate_id"] == "iso_pop"
+    assert r_pop["qa_result"]["gates"]["subtitles"]["state"] == "POPULATED"
+    assert r_pop["qa_result"]["gates"]["subtitles"]["card_count"] == 1
+    assert r_emp["candidate_id"] == "iso_empty"
+    assert r_emp["qa_result"]["gates"]["subtitles"]["state"] == "EXPLICIT_EMPTY"
+    assert r_emp["qa_result"]["gates"]["subtitles"]["card_count"] == 0
+    assert review_state_file.exists() and handoff_file.exists()
+
+    # Scenario F: Unreadable or invalid metadata fails QA honestly via run_qa_check & render_candidate
+    bad_meta = tmp_path / "bad_meta.json"
+    bad_meta.write_text("{not valid json", encoding="utf-8")
+    qa_bad = run_qa_check(r_pop["output_path"], metadata_path=str(bad_meta), allow_short_fixture=True)
+    assert qa_bad["passed"] is False
+    assert qa_bad["status"] in ("ERROR", "FAIL")
+    assert qa_bad["qa_exit_code"] != 0
+
+    res_bad_override = render_candidate(
+        candidate=handoff_data["approved_candidates"][0],
+        source_path=str(FIXTURE_CLIP),
+        output_dir=out_dir,
+        job_id="job_s31_bad",
+        engine="ffmpeg",
+        encoder_pref="cpu",
+        qa_metadata_path=str(tmp_path / "nonexistent_meta.json"),
+        allow_short_fixture=True,
+    )
+    assert res_bad_override["qa_passed"] is False
+    assert res_bad_override["qa_result"]["status"] in ("ERROR", "FAIL")
+
+    # Scenario G: Concurrent / sibling temp metadata survival on render cancellation or error
+    sibling_dir = BASE_DIR / "out/render_temp" / "job_s31_cancel_c1_sibling"
+    sibling_dir.mkdir(parents=True, exist_ok=True)
+    sibling_meta = sibling_dir / "c1_qa_metadata.json"
+    sibling_meta.write_text('{"subtitle_cards": []}', encoding="utf-8")
+    try:
+        with pytest.raises(RuntimeError, match="Simulated cancellation"):
+            cand_cancel = dict(handoff_data["approved_candidates"][0], candidate_id="c1")
+            render_candidate(
+                candidate=cand_cancel,
+                source_path=str(FIXTURE_CLIP),
+                output_dir=out_dir,
+                job_id="job_s31_cancel",
+                engine="ffmpeg",
+                encoder_pref="cpu",
+                event_callback=lambda ev: (_ for _ in ()).throw(RuntimeError("Simulated cancellation"))
+                if ev.get("stage") == "PACKAGING" else None,
+            )
+        assert sibling_meta.exists(), "Concurrent sibling temp metadata must not be deleted"
+        assert review_state_file.exists() and handoff_file.exists()
+    finally:
+        shutil.rmtree(sibling_dir, ignore_errors=True)

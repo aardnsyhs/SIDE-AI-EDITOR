@@ -16,9 +16,11 @@ import re
 import sys
 import json
 import time
+import uuid
 import shutil
 import struct
 import argparse
+import tempfile
 import subprocess
 from pathlib import Path
 
@@ -1067,30 +1069,153 @@ def multiplex_audio_and_video(video_path: str, audio_path: str, final_out_path: 
     res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     return res.returncode == 0
 
-def run_qa_check(video_path: str) -> dict:
+def resolve_qa_subtitle_payload(
+    candidate: dict,
+    rendered_subtitle_cards: list,
+    job_id: str,
+    output_path: str,
+    trim_start: float,
+    trim_end: float,
+) -> dict | None:
     """
-    Runs automated QA validation suite against the rendered video.
+    Builds the authoritative QA subtitle metadata payload for the rendered clip.
+    Preserves the distinction between explicit-empty (`subtitle_cards: []`) and
+    missing subtitle metadata (`None`, never fabricated into `[]`).
+    """
+    cid = str(candidate.get("candidate_id", "cand_unknown"))
+    if "subtitle_cards" in candidate:
+        raw_cards = candidate["subtitle_cards"]
+        if not isinstance(raw_cards, list):
+            raise ValueError("subtitle_cards must be a list when provided")
+        if len(raw_cards) == 0:
+            source = "explicit_empty_subtitle_cards"
+        elif len(rendered_subtitle_cards) == 0:
+            source = "authoritative_subtitle_cards_clipped_empty"
+        else:
+            source = "authoritative_subtitle_cards"
+    elif "speech_segments" in candidate and rendered_subtitle_cards:
+        source = "legacy_speech_segments"
+    else:
+        return None
+
+    return {
+        "job_id": job_id,
+        "candidate_id": cid,
+        "output_path": str(output_path),
+        "trim_start_sec": trim_start,
+        "trim_end_sec": trim_end,
+        "subtitle_source": source,
+        "subtitle_cards": rendered_subtitle_cards,
+    }
+
+
+def write_qa_metadata_file(
+    payload: dict,
+    metadata_dir: Path,
+    candidate_id: str,
+    output_path: str,
+) -> Path:
+    """
+    Persists validated QA subtitle metadata to a collision-safe per-operation file
+    after enforcing candidate_id and output_path provenance.
+    """
+    if payload.get("candidate_id") != candidate_id:
+        raise ValueError(
+            f"QA metadata candidate_id mismatch: expected {candidate_id!r}, got {payload.get('candidate_id')!r}"
+        )
+    if str(payload.get("output_path")) != str(output_path):
+        raise ValueError(
+            f"QA metadata output_path mismatch: expected {output_path!r}, got {payload.get('output_path')!r}"
+        )
+    metadata_dir.mkdir(parents=True, exist_ok=True)
+    meta_path = metadata_dir / f"{candidate_id}_qa_metadata_{uuid.uuid4().hex[:8]}.json"
+    meta_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    return meta_path
+
+
+def run_qa_check(
+    video_path: str,
+    metadata_path: str = None,
+    handoff_path: str = None,
+    candidate_id: str = None,
+    subtitle_cards: list = None,
+    qa_metadata_payload: dict = None,
+    allow_short_fixture: bool = False,
+    temp_dir: Path = None,
+) -> dict:
+    """
+    Runs automated QA validation suite against the rendered video with authoritative
+    subtitle metadata when provided. Missing metadata omits metadata flags so Stage 3 QA
+    reports INDETERMINATE honestly instead of fabricating an empty subtitle list.
     """
     qa_script = BASE_DIR / "scripts/qa_validate.py"
     if not qa_script.exists():
-        return {"passed": True, "warning": "qa_validate.py not found"}
+        return {"passed": False, "status": "ERROR", "error": "qa_validate.py not found"}
 
-    cmd = [sys.executable, str(qa_script), video_path]
+    ephemeral_dir_obj = None
+    cmd = [sys.executable, str(qa_script), str(video_path)]
+    meta_source = "missing_metadata"
+
     try:
-        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30)
+        if metadata_path is not None:
+            cmd.extend(["--metadata", str(metadata_path)])
+            meta_source = f"metadata_file:{metadata_path}"
+        elif handoff_path is not None:
+            cmd.extend(["--handoff", str(handoff_path)])
+            if candidate_id is not None:
+                cmd.extend(["--candidate-id", str(candidate_id)])
+            meta_source = f"handoff:{handoff_path}"
+        elif qa_metadata_payload is not None or subtitle_cards is not None:
+            payload = (
+                qa_metadata_payload
+                if qa_metadata_payload is not None
+                else {
+                    "candidate_id": candidate_id,
+                    "output_path": str(video_path),
+                    "subtitle_cards": subtitle_cards,
+                }
+            )
+            if temp_dir is not None:
+                meta_dir = Path(temp_dir)
+                meta_dir.mkdir(parents=True, exist_ok=True)
+            else:
+                ephemeral_dir_obj = tempfile.TemporaryDirectory(prefix="side_qa_meta_")
+                meta_dir = Path(ephemeral_dir_obj.name)
+            ephemeral_meta = meta_dir / f"{candidate_id or 'cand'}_qa_metadata_{uuid.uuid4().hex[:8]}.json"
+            ephemeral_meta.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            cmd.extend(["--metadata", str(ephemeral_meta)])
+            meta_source = str(payload.get("subtitle_source", "direct_payload"))
+
+        if allow_short_fixture:
+            cmd.append("--allow-short-fixture")
+
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=90)
         stdout_txt = res.stdout
         try:
-            # Parse json report from output
             json_start = stdout_txt.find("{")
             json_end = stdout_txt.rfind("}")
             if json_start >= 0 and json_end > json_start:
                 report = json.loads(stdout_txt[json_start:json_end + 1])
+                report.setdefault("qa_exit_code", res.returncode)
+                report.setdefault("qa_metadata_source", meta_source)
+                if res.returncode != 0:
+                    report["passed"] = False
                 return report
         except Exception:
             pass
-        return {"passed": res.returncode == 0, "output": stdout_txt}
+        return {
+            "passed": False,
+            "status": "ERROR",
+            "qa_exit_code": res.returncode,
+            "qa_metadata_source": meta_source,
+            "error": res.stderr.strip() or f"qa_validate.py exited with code {res.returncode} without JSON report",
+            "output": stdout_txt,
+        }
     except Exception as e:
-        return {"passed": False, "error": str(e)}
+        return {"passed": False, "status": "ERROR", "qa_metadata_source": meta_source, "error": str(e)}
+    finally:
+        if ephemeral_dir_obj is not None:
+            ephemeral_dir_obj.cleanup()
 
 def render_candidate(
     candidate: dict,
@@ -1099,7 +1224,10 @@ def render_candidate(
     job_id: str,
     engine: str = "remotion",
     encoder_pref: str = "auto",
-    event_callback=None
+    event_callback=None,
+    handoff_path: str = None,
+    qa_metadata_path: str = None,
+    allow_short_fixture: bool = False,
 ) -> dict:
     """
     Executes full rendering pipeline for a single approved candidate.
@@ -1114,12 +1242,13 @@ def render_candidate(
     output_dir.mkdir(parents=True, exist_ok=True)
     final_output_path = output_dir / f"{cid}.mp4"
 
-    # Temporary scratch directory inside out/
-    temp_dir = BASE_DIR / "out/render_temp" / f"{job_id}_{cid}"
+    # Unique per-invocation scratch directory inside out/ (prevents cross-job/candidate cleanup races)
+    run_token = uuid.uuid4().hex[:8]
+    temp_dir = BASE_DIR / "out/render_temp" / f"{job_id}_{cid}_{run_token}"
     temp_dir.mkdir(parents=True, exist_ok=True)
 
     master_audio_path = str(temp_dir / f"{cid}_mastered.aac")
-    base_video_filename = f"temp_base_{job_id}_{cid}.mp4"
+    base_video_filename = f"temp_base_{job_id}_{cid}_{run_token}.mp4"
     public_base_video_path = BASE_DIR / "public" / base_video_filename
     visual_render_path = str(temp_dir / f"{cid}_visual.mp4")
     ass_path = str(temp_dir / f"{cid}_subtitles.ass")
@@ -1178,9 +1307,43 @@ def render_candidate(
         if not ok_mux:
             raise RuntimeError(f"Multiplexing failed for candidate {cid}")
 
-        # Step 6: QA Validation
+        # Step 6: QA Validation with authoritative candidate subtitle metadata
         emit("QA_VALIDATION", 95)
-        qa_result = run_qa_check(str(final_output_path))
+        if qa_metadata_path is not None:
+            qa_result = run_qa_check(
+                str(final_output_path),
+                metadata_path=qa_metadata_path,
+                candidate_id=cid,
+                allow_short_fixture=allow_short_fixture,
+            )
+        else:
+            qa_payload = resolve_qa_subtitle_payload(
+                candidate=candidate,
+                rendered_subtitle_cards=subtitle_cards,
+                job_id=job_id,
+                output_path=str(final_output_path),
+                trim_start=trim_start,
+                trim_end=trim_end,
+            )
+            if qa_payload is not None:
+                qa_meta_file = write_qa_metadata_file(
+                    payload=qa_payload,
+                    metadata_dir=temp_dir,
+                    candidate_id=cid,
+                    output_path=str(final_output_path),
+                )
+                qa_result = run_qa_check(
+                    str(final_output_path),
+                    metadata_path=str(qa_meta_file),
+                    candidate_id=cid,
+                    allow_short_fixture=allow_short_fixture,
+                )
+            else:
+                qa_result = run_qa_check(
+                    str(final_output_path),
+                    candidate_id=cid,
+                    allow_short_fixture=allow_short_fixture,
+                )
         qa_passed = bool(qa_result.get("passed", False))
 
         emit("COMPLETED", 100)
@@ -1215,7 +1378,8 @@ def render_handoff(
     output_dir: str = None,
     candidate_id: str = None,
     engine: str = "remotion",
-    encoder: str = "auto"
+    encoder: str = "auto",
+    allow_short_fixture: bool = False,
 ) -> dict:
     """
     Main orchestration entry point: processes handoff file and renders approved moments.
@@ -1258,7 +1422,9 @@ def render_handoff(
             job_id=job_id,
             engine=engine,
             encoder_pref=encoder,
-            event_callback=on_event
+            event_callback=on_event,
+            handoff_path=str(handoff_path),
+            allow_short_fixture=allow_short_fixture,
         )
         rendered_results.append(res)
         print(json.dumps({
