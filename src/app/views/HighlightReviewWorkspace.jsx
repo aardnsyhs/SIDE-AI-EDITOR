@@ -13,6 +13,11 @@ import {
   XCircle,
   Clock,
   Pause,
+  FolderOpen,
+  Music,
+  Save,
+  ShieldAlert,
+  ShieldCheck,
 } from 'lucide-react';
 import MasterPlayer from '../components/review/MasterPlayer';
 import TrimTimeline from '../components/review/TrimTimeline';
@@ -25,6 +30,43 @@ import {
   createReviewPersistenceController,
   mergeLoadedCandidatesWithLocalEdits,
 } from '../utils/reviewPersistence';
+
+export const DEFAULT_UI_RENDER_ENGINE = 'ffmpeg';
+
+export function summarizeRenderPayload(msg) {
+  if (msg && msg.summary && typeof msg.summary.allPassed === 'boolean') {
+    return msg.summary;
+  }
+  const renders = Array.isArray(msg && msg.renders) ? msg.renders : [];
+  const normalized = renders.map((r) => {
+    const qaPassed = Boolean(r && r.status === 'SUCCESS' && r.qa_passed === true);
+    const sevenGates = r && r.qa_result && r.qa_result.seven_gates;
+    const failedGates = qaPassed
+      ? []
+      : sevenGates && typeof sevenGates === 'object'
+        ? Object.entries(sevenGates)
+            .filter(([, g]) => !g || g.passed !== true)
+            .map(([name, g]) => `${name} (${g && g.status ? g.status : 'FAIL'})`)
+        : ['overall_qa_failed'];
+    return {
+      candidate_id: (r && r.candidate_id) || null,
+      status: (r && r.status) || 'FAILED',
+      qa_passed: qaPassed,
+      failed_gates: failedGates,
+    };
+  });
+  const passedCount = normalized.filter((r) => r.qa_passed).length;
+  const failedCount = normalized.length - passedCount;
+  const allPassed = normalized.length > 0 && failedCount === 0;
+  return {
+    renders: normalized,
+    totalCount: normalized.length,
+    passedCount,
+    failedCount,
+    allPassed,
+    status: normalized.length === 0 ? 'QA_FAILED' : (allPassed ? 'COMPLETED' : 'QA_FAILED'),
+  };
+}
 
 export function formatAnalysisStage(stage) {
   if (!stage) return 'Preparing';
@@ -165,6 +207,16 @@ export default function HighlightReviewWorkspace() {
       setActiveJobId(targetJobId);
       activeJobIdRef.current = targetJobId;
 
+      if (window.electronAPI.getRenderOutputs) {
+        window.electronAPI.getRenderOutputs(targetJobId)
+          .then((outputs) => {
+            if (loadSeqRef.current === seq) {
+              setRenderOutputs(Array.isArray(outputs) ? outputs : []);
+            }
+          })
+          .catch(() => {});
+      }
+
       const synth = synthesizeCandidates(ledger, detailed, visual, revState, highlights);
       const protectedIds = persistenceRef.current.getDirtyCandidateIds(targetJobId, revAtStart);
       const mergedCandidates = mergeLoadedCandidatesWithLocalEdits(synth, candidatesRef.current, protectedIds);
@@ -225,12 +277,17 @@ export default function HighlightReviewWorkspace() {
   const [analysisStatus, setAnalysisStatus] = useState('IDLE');
 
   // Render Execution Controls
+  const [renderEngine, setRenderEngine] = useState(DEFAULT_UI_RENDER_ENGINE);
+  const [selectedBgm, setSelectedBgm] = useState(null);
   const [isRendering, setIsRendering] = useState(false);
   const [renderPercent, setRenderPercent] = useState(0);
   const [renderStage, setRenderStage] = useState('');
   const [renderMessage, setRenderMessage] = useState('');
   const [renderStatus, setRenderStatus] = useState('IDLE');
+  const [renderSummary, setRenderSummary] = useState(null);
   const [renderOutputs, setRenderOutputs] = useState([]);
+  const [exportNotice, setExportNotice] = useState(null);
+  const renderSummaryRef = useRef(null);
 
   // Subscribe to analysis progress and lifecycle events from main process
   useEffect(() => {
@@ -295,14 +352,45 @@ export default function HighlightReviewWorkspace() {
       if (msg.event === 'progress') {
         setIsRendering(true);
         setRenderStatus('RUNNING');
+        setExportNotice(null);
         if (msg.percent != null) setRenderPercent(Math.round(msg.percent));
         if (msg.stage) setRenderStage(msg.stage);
         if (msg.candidate_id) setRenderMessage(`Rendering ${msg.candidate_id}: ${msg.stage}`);
-      } else if (msg.event === 'completed' || msg.event === 'render_finished') {
+      } else if (msg.event === 'completed') {
+        const summary = summarizeRenderPayload(msg);
+        renderSummaryRef.current = summary;
+        setRenderSummary(summary);
         setIsRendering(false);
-        setRenderStatus('COMPLETED');
         setRenderPercent(100);
-        setRenderMessage('All approved moments rendered successfully');
+        if (summary.allPassed) {
+          setRenderStatus('COMPLETED');
+          setRenderMessage(`All ${summary.passedCount} rendered MP4(s) passed 7-gate QA`);
+        } else {
+          setRenderStatus('QA_FAILED');
+          setRenderMessage(`${summary.failedCount} of ${summary.totalCount} clip(s) failed QA validation`);
+        }
+        if (activeJobId && window.electronAPI.getRenderOutputs) {
+          window.electronAPI.getRenderOutputs(activeJobId).then(setRenderOutputs).catch(() => {});
+        }
+      } else if (msg.event === 'render_finished') {
+        setIsRendering(false);
+        setRenderPercent(100);
+        const hasPayload = Array.isArray(msg.renders) && msg.renders.length > 0;
+        const summary = hasPayload ? summarizeRenderPayload(msg) : renderSummaryRef.current;
+        if (summary && summary.allPassed) {
+          renderSummaryRef.current = summary;
+          setRenderSummary(summary);
+          setRenderStatus('COMPLETED');
+          setRenderMessage(`All ${summary.passedCount} rendered MP4(s) passed 7-gate QA`);
+        } else if (summary) {
+          renderSummaryRef.current = summary;
+          setRenderSummary(summary);
+          setRenderStatus('QA_FAILED');
+          setRenderMessage(`${summary.failedCount} of ${summary.totalCount} clip(s) failed QA validation`);
+        } else {
+          setRenderStatus('QA_FAILED');
+          setRenderMessage('Render exited without QA verification results');
+        }
         if (activeJobId && window.electronAPI.getRenderOutputs) {
           window.electronAPI.getRenderOutputs(activeJobId).then(setRenderOutputs).catch(() => {});
         }
@@ -484,6 +572,7 @@ export default function HighlightReviewWorkspace() {
       vod_id: selectedVod.id,
       source_path: selectedVod.storedPath || '',
       source_duration_sec: selectedVod.meta?.duration || 0,
+      ...(selectedBgm ? { bgm_path: selectedBgm.filePath } : {}),
       approved_candidates: approvedList.map((c) => ({
         candidate_id: c.id,
         scenario: c.scenario,
@@ -610,18 +699,43 @@ export default function HighlightReviewWorkspace() {
     }
   };
 
+  const handleSelectBgm = async () => {
+    if (!window.electronAPI || !window.electronAPI.selectBgmFile) return;
+    try {
+      setError(null);
+      const res = await window.electronAPI.selectBgmFile();
+      if (res && !res.canceled && res.filePath) {
+        setSelectedBgm({
+          filePath: res.filePath,
+          filename: res.filename,
+          durationSec: res.durationSec,
+        });
+      }
+    } catch (err) {
+      setError(`Invalid BGM audio selection: ${err.message}`);
+    }
+  };
+
   // Start render for approved candidates
   const handleStartRender = async () => {
     if (!activeJobId || !window.electronAPI) return;
     try {
+      renderSummaryRef.current = null;
+      setRenderSummary(null);
+      setExportNotice(null);
       setIsRendering(true);
       setRenderStatus('RUNNING');
       setRenderPercent(0);
       setRenderStage('INITIALIZING');
-      setRenderMessage('Preparing render orchestrator...');
+      setRenderMessage(`Preparing render orchestrator (${renderEngine})...`);
       setError(null);
       await handleConfirmExport();
-      await window.electronAPI.startRender({ jobId: activeJobId, engine: 'remotion' });
+      await window.electronAPI.startRender({
+        jobId: activeJobId,
+        engine: renderEngine,
+        encoder: 'auto',
+        bgmPath: selectedBgm ? selectedBgm.filePath : null,
+      });
     } catch (err) {
       setIsRendering(false);
       setRenderStatus('FAILED');
@@ -639,6 +753,36 @@ export default function HighlightReviewWorkspace() {
       setRenderMessage('Render canceled by user');
     } catch (err) {
       console.error('Failed to cancel render:', err);
+    }
+  };
+
+  const handleRevealRenderOutput = async (filename = null) => {
+    if (!activeJobId || !window.electronAPI || !window.electronAPI.revealRenderOutput) return;
+    try {
+      setError(null);
+      await window.electronAPI.revealRenderOutput({ jobId: activeJobId, filename });
+    } catch (err) {
+      setError(`Failed to open output location: ${err.message}`);
+    }
+  };
+
+  const handleSaveApprovedCopy = async (outputItem) => {
+    if (!activeJobId || !window.electronAPI || !window.electronAPI.saveRenderCopy || !outputItem) return;
+    if (!outputItem.approved_export_eligible) {
+      setError(`Export blocked: ${outputItem.filename} did not pass 7-gate QA.`);
+      return;
+    }
+    try {
+      setError(null);
+      const res = await window.electronAPI.saveRenderCopy({
+        jobId: activeJobId,
+        filename: outputItem.filename,
+      });
+      if (res && res.ok && res.destinationPath) {
+        setExportNotice(`Saved QA-approved copy to ${res.destinationPath}`);
+      }
+    } catch (err) {
+      setError(`Failed to save approved copy: ${err.message}`);
     }
   };
 
@@ -755,6 +899,42 @@ export default function HighlightReviewWorkspace() {
             <span>Export Handoff ({approvedCount})</span>
           </button>
 
+          <select
+            value={renderEngine}
+            onChange={(e) => setRenderEngine(e.target.value)}
+            disabled={isRendering}
+            style={styles.engineSelect}
+            aria-label="Render Engine"
+            title="Select compositing engine (FFmpeg QSV is recommended)"
+          >
+            <option value="ffmpeg">FFmpeg QSV (Default)</option>
+            <option value="remotion">Remotion</option>
+          </select>
+
+          <button
+            type="button"
+            onClick={handleSelectBgm}
+            disabled={isRendering}
+            style={styles.bgmSelectBtn}
+            aria-label="Select Background Music Audio"
+            title={selectedBgm ? `Selected BGM: ${selectedBgm.filePath}` : 'Optional: choose local BGM track for sidechain-ducked mix'}
+          >
+            <Music size={13} aria-hidden="true" />
+            <span>{selectedBgm ? `BGM: ${selectedBgm.filename}` : 'Select BGM'}</span>
+          </button>
+          {selectedBgm && (
+            <button
+              type="button"
+              onClick={() => setSelectedBgm(null)}
+              disabled={isRendering}
+              style={styles.bgmClearBtn}
+              aria-label="Clear Background Music Selection"
+              title="Remove selected BGM track"
+            >
+              ×
+            </button>
+          )}
+
           <button
             style={{
               ...styles.renderBtn,
@@ -852,7 +1032,99 @@ export default function HighlightReviewWorkspace() {
       {renderStatus === 'COMPLETED' && (
         <div style={styles.renderSuccessBanner} role="status">
           <CheckCircle2 size={14} aria-hidden="true" style={{ color: '#22c55e' }} />
-          <span>Render completed: {renderOutputs.length > 0 ? `${renderOutputs.length} vertical MP4s saved to out/renders/${activeJobId}` : 'Branded vertical MP4 saved to out/renders/'}</span>
+          <span>
+            {renderSummary
+              ? `Render completed: ${renderSummary.passedCount}/${renderSummary.totalCount} MP4(s) passed 7-gate QA (out/renders/${activeJobId}).`
+              : `Render completed: ${renderOutputs.length} vertical MP4(s) in out/renders/${activeJobId}.`}
+          </span>
+        </div>
+      )}
+
+      {renderStatus === 'QA_FAILED' && (
+        <div style={styles.renderQaFailedBanner} role="alert">
+          <ShieldAlert size={14} aria-hidden="true" style={{ color: '#f59e0b' }} />
+          <span>
+            QA validation failed{renderSummary ? ` (${renderSummary.passedCount}/${renderSummary.totalCount} passed)` : ''}: review failed gates below. Production export is blocked for failed clips.
+          </span>
+        </div>
+      )}
+
+      {exportNotice && (
+        <div style={styles.renderSuccessBanner} role="status">
+          <CheckCircle2 size={14} aria-hidden="true" style={{ color: '#22c55e' }} />
+          <span>{exportNotice}</span>
+        </div>
+      )}
+
+      {renderOutputs.length > 0 && activeJobId && (
+        <div style={styles.renderOutputsBar} aria-label="Rendered outputs and QA status">
+          <div style={styles.renderOutputsHeader}>
+            <span style={styles.renderOutputsTitle}>
+              Rendered MP4 Outputs ({renderOutputs.length})
+            </span>
+            <button
+              style={styles.outputActionBtn}
+              onClick={() => handleRevealRenderOutput(null)}
+              title="Open job render folder"
+            >
+              <FolderOpen size={12} aria-hidden="true" />
+              <span>Open Output Folder</span>
+            </button>
+          </div>
+          <div style={styles.renderOutputsList}>
+            {renderOutputs.map((item) => {
+              const qaPassed = Boolean(item.qa_passed && item.approved_export_eligible);
+              const failedList = Array.isArray(item.failed_gates) ? item.failed_gates : [];
+              return (
+                <div key={item.filename} style={styles.renderOutputCard}>
+                  <div style={styles.renderOutputMeta}>
+                    {qaPassed ? (
+                      <ShieldCheck size={14} aria-hidden="true" style={{ color: '#22c55e', flexShrink: 0 }} />
+                    ) : (
+                      <ShieldAlert size={14} aria-hidden="true" style={{ color: '#ef4444', flexShrink: 0 }} />
+                    )}
+                    <span style={styles.renderOutputFilename}>{item.filename}</span>
+                    <span style={qaPassed ? styles.qaPassBadge : styles.qaFailBadge}>
+                      {qaPassed ? 'QA PASS (7/7)' : `QA ${item.qa_status || 'FAIL'}`}
+                    </span>
+                    {item.encoder && (
+                      <span style={styles.metaTag}>{item.engine || 'ffmpeg'} / {item.encoder}</span>
+                    )}
+                    {item.bgm_applied && (
+                      <span style={styles.metaTag}>BGM Ducked Mix</span>
+                    )}
+                    {!qaPassed && failedList.length > 0 && (
+                      <span style={styles.failedGatesText}>
+                        Failed: {failedList.join(', ')}
+                      </span>
+                    )}
+                  </div>
+                  <div style={styles.renderOutputActions}>
+                    <button
+                      style={styles.outputActionBtn}
+                      onClick={() => handleRevealRenderOutput(item.filename)}
+                      title="Show rendered MP4 in Explorer"
+                    >
+                      <FolderOpen size={12} aria-hidden="true" />
+                      <span>Reveal</span>
+                    </button>
+                    <button
+                      style={{
+                        ...styles.saveCopyBtn,
+                        ...(qaPassed ? {} : styles.saveCopyBtnDisabled),
+                      }}
+                      disabled={!qaPassed}
+                      onClick={() => handleSaveApprovedCopy(item)}
+                      title={qaPassed ? 'Save a copy of this QA-approved MP4' : 'Blocked: clip did not pass 7-gate QA'}
+                    >
+                      <Save size={12} aria-hidden="true" />
+                      <span>{qaPassed ? 'Save Approved Copy' : 'Export Blocked'}</span>
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
         </div>
       )}
 
@@ -1107,6 +1379,169 @@ const styles = {
     color: '#4ade80',
     padding: '6px 18px',
     fontSize: 11,
+  },
+  renderQaFailedBanner: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: 6,
+    background: 'rgba(245, 158, 11, 0.16)',
+    borderBottom: '1px solid #f59e0b',
+    color: '#fbbf24',
+    padding: '7px 18px',
+    fontSize: 11,
+    fontWeight: 600,
+  },
+  engineSelect: {
+    background: '#161b26',
+    border: '1px solid #2e384b',
+    color: '#e2e8f0',
+    borderRadius: 4,
+    padding: '5px 8px',
+    fontSize: 11,
+    fontWeight: 600,
+    cursor: 'pointer',
+  },
+  bgmSelectBtn: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 5,
+    background: '#161b26',
+    border: '1px solid #2e384b',
+    color: '#cbd5e1',
+    borderRadius: 4,
+    padding: '5px 9px',
+    fontSize: 11,
+    fontWeight: 600,
+    cursor: 'pointer',
+    maxWidth: 165,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
+  bgmClearBtn: {
+    background: '#1e293b',
+    border: '1px solid #334155',
+    color: '#cbd5e1',
+    borderRadius: 4,
+    padding: '4px 7px',
+    fontSize: 12,
+    fontWeight: 700,
+    cursor: 'pointer',
+  },
+  renderOutputsBar: {
+    background: '#101521',
+    borderBottom: '1px solid #232b3b',
+    padding: '8px 18px',
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 6,
+    flexShrink: 0,
+  },
+  renderOutputsHeader: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 12,
+  },
+  renderOutputsTitle: {
+    fontSize: 11,
+    fontWeight: 700,
+    color: '#cbd5e1',
+    textTransform: 'uppercase',
+    letterSpacing: '0.04em',
+  },
+  renderOutputsList: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 4,
+  },
+  renderOutputCard: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+    background: '#161d2d',
+    border: '1px solid #263147',
+    borderRadius: 4,
+    padding: '5px 10px',
+    flexWrap: 'wrap',
+  },
+  renderOutputMeta: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: 8,
+    flexWrap: 'wrap',
+    fontSize: 11,
+    color: '#e2e8f0',
+  },
+  renderOutputFilename: {
+    fontFamily: 'monospace',
+    fontWeight: 600,
+    color: '#f8fafc',
+  },
+  qaPassBadge: {
+    fontSize: 10,
+    fontWeight: 700,
+    color: '#4ade80',
+    background: 'rgba(34, 197, 94, 0.16)',
+    border: '1px solid rgba(34, 197, 94, 0.4)',
+    padding: '1px 6px',
+    borderRadius: 3,
+  },
+  qaFailBadge: {
+    fontSize: 10,
+    fontWeight: 700,
+    color: '#fca5a5',
+    background: 'rgba(239, 68, 68, 0.16)',
+    border: '1px solid rgba(239, 68, 68, 0.45)',
+    padding: '1px 6px',
+    borderRadius: 3,
+  },
+  metaTag: {
+    fontSize: 10,
+    color: '#94a3b8',
+    fontFamily: 'monospace',
+  },
+  failedGatesText: {
+    fontSize: 11,
+    color: '#fbbf24',
+  },
+  renderOutputActions: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: 6,
+  },
+  outputActionBtn: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 5,
+    background: '#1e293b',
+    border: '1px solid #334155',
+    color: '#e2e8f0',
+    padding: '4px 9px',
+    borderRadius: 4,
+    fontSize: 11,
+    fontWeight: 600,
+    cursor: 'pointer',
+  },
+  saveCopyBtn: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 5,
+    background: '#15803d',
+    border: '1px solid #22c55e',
+    color: '#ffffff',
+    padding: '4px 9px',
+    borderRadius: 4,
+    fontSize: 11,
+    fontWeight: 600,
+    cursor: 'pointer',
+  },
+  saveCopyBtnDisabled: {
+    background: '#1f2937',
+    borderColor: '#374151',
+    color: '#6b7280',
+    cursor: 'not-allowed',
   },
   errorAlert: {
     display: 'flex',

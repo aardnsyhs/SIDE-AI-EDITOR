@@ -66,7 +66,7 @@ export default function ExportHandoffModal({
               </p>
               <code style={styles.pathCode}>{exportResult.handoffPath}</code>
               <p style={styles.infoNote}>
-                Ready for Remotion compositor and Intel QSV rendering pipeline.
+                Ready for Intel QSV FFmpeg pipeline (default) or Remotion compositor.
               </p>
             </div>
           ) : (

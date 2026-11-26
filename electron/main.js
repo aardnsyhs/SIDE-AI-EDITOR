@@ -1,6 +1,6 @@
 'use strict';
 
-const { app, BrowserWindow, ipcMain, dialog, Menu, protocol } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, Menu, protocol, shell } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
@@ -8,9 +8,18 @@ const crypto = require('crypto');
 const { spawn } = require('child_process');
 const {
   BRAND_INVARIANTS,
+  DEFAULT_RENDER_ENGINE,
+  VALID_RENDER_ENGINES,
+  VALID_RENDER_ENCODERS,
+  ALLOWED_BGM_EXTENSIONS,
+  validateBgmPathFormat,
   validateReviewState,
   validateHandoffContract,
   resolveMediaFile,
+  resolveSafeRenderOutputPath,
+  buildRenderCompletionSummary,
+  enrichRenderOutputsWithResults,
+  canSaveApprovedRenderCopy,
 } = require('./review_helpers');
 
 // Register custom media scheme as privileged for streaming video in renderer
@@ -917,9 +926,102 @@ function registerAnalysisIpc() {
     }
   });
 
+  function readRenderResultsDoc(outDir) {
+    const resultsPath = path.join(outDir, 'render_results.json');
+    if (!fs.existsSync(resultsPath)) return null;
+    try {
+      return JSON.parse(fs.readFileSync(resultsPath, 'utf8'));
+    } catch {
+      return null;
+    }
+  }
+
+  function writeRenderResultsDoc(outDir, jobId, incomingSummary) {
+    const existing = readRenderResultsDoc(outDir);
+    const mergedByFile = new Map();
+    if (existing && Array.isArray(existing.renders)) {
+      for (const item of existing.renders) {
+        const key = item && (item.filename || (item.output_path ? path.basename(item.output_path) : null));
+        if (key) mergedByFile.set(key, item);
+      }
+    }
+    for (const item of (incomingSummary.renders || [])) {
+      const key = item && (item.filename || (item.output_path ? path.basename(item.output_path) : null));
+      if (key) mergedByFile.set(key, item);
+    }
+    const mergedRenders = Array.from(mergedByFile.values());
+    const doc = {
+      version: 1,
+      job_id: jobId,
+      updated_at: new Date().toISOString(),
+      last_run: {
+        totalCount: incomingSummary.totalCount,
+        passedCount: incomingSummary.passedCount,
+        failedCount: incomingSummary.failedCount,
+        allPassed: incomingSummary.allPassed,
+        status: incomingSummary.status,
+      },
+      renders: mergedRenders,
+    };
+    const resultsPath = path.join(outDir, 'render_results.json');
+    const tmpPath = `${resultsPath}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(doc, null, 2), 'utf8');
+    fs.renameSync(tmpPath, resultsPath);
+    return doc;
+  }
+
+  // Select and validate a local BGM audio asset before rendering
+  ipcMain.handle('vod:select-bgm-file', async () => {
+    const res = await dialog.showOpenDialog(mainWindow || undefined, {
+      title: 'Select Background Music (BGM) Audio File',
+      properties: ['openFile'],
+      filters: [
+        { name: 'Audio Files', extensions: ALLOWED_BGM_EXTENSIONS.map((e) => e.replace('.', '')) },
+      ],
+    });
+    if (res.canceled || !res.filePaths || res.filePaths.length === 0) {
+      return { canceled: true };
+    }
+    const chosen = validateBgmPathFormat(res.filePaths[0]);
+    if (!fs.existsSync(chosen) || !fs.statSync(chosen).isFile()) {
+      throw new Error(`BGM audio file not found: ${chosen}`);
+    }
+    const raw = await ffprobeExec(chosen);
+    const audioStream = (raw.streams || []).find((s) => s.codec_type === 'audio');
+    if (!audioStream) {
+      throw new Error('Selected BGM file contains no audio stream');
+    }
+    const durationSec = parseFloat(raw.format?.duration) || parseFloat(audioStream.duration) || 0;
+    if (!(durationSec > 0)) {
+      throw new Error('Selected BGM audio file has invalid duration');
+    }
+    return {
+      canceled: false,
+      filePath: chosen,
+      filename: path.basename(chosen),
+      durationSec: Math.round(durationSec * 100) / 100,
+      codec: audioStream.codec_name || null,
+      sampleRate: audioStream.sample_rate ? parseInt(audioStream.sample_rate, 10) : null,
+    };
+  });
+
   // Start rendering approved candidate(s) from render_handoff.json
-  ipcMain.handle('vod:start-render', async (_e, { jobId, candidateId = null, engine = 'remotion', encoder = 'auto' }) => {
+  ipcMain.handle('vod:start-render', async (_e, {
+    jobId,
+    candidateId = null,
+    engine = DEFAULT_RENDER_ENGINE,
+    encoder = 'auto',
+    bgmPath = null,
+  }) => {
     assertSafeJobId(jobId);
+    const selectedEngine = engine || DEFAULT_RENDER_ENGINE;
+    if (!VALID_RENDER_ENGINES.includes(selectedEngine)) {
+      throw new Error(`Unsupported render engine "${selectedEngine}". Valid options: ${VALID_RENDER_ENGINES.join(', ')}`);
+    }
+    const selectedEncoder = encoder || 'auto';
+    if (!VALID_RENDER_ENCODERS.includes(selectedEncoder)) {
+      throw new Error(`Unsupported video encoder "${selectedEncoder}". Valid options: ${VALID_RENDER_ENCODERS.join(', ')}`);
+    }
     if (_activeRenderers.has(jobId)) {
       throw new Error(`A render job is already running for job ID "${jobId}"`);
     }
@@ -927,6 +1029,28 @@ function registerAnalysisIpc() {
     const handoffPath = path.join(ANALYSIS_CACHE_DIR, jobId, 'render_handoff.json');
     if (!fs.existsSync(handoffPath)) {
       throw new Error(`No render_handoff.json found for job ID "${jobId}". Export handoff first.`);
+    }
+
+    let resolvedBgm = bgmPath ? validateBgmPathFormat(bgmPath) : null;
+    if (!resolvedBgm) {
+      try {
+        const handoffDoc = JSON.parse(fs.readFileSync(handoffPath, 'utf8'));
+        if (handoffDoc && handoffDoc.bgm_path) {
+          resolvedBgm = validateBgmPathFormat(handoffDoc.bgm_path);
+        }
+      } catch {
+        // Invalid JSON handled by orchestrator
+      }
+    }
+    if (resolvedBgm) {
+      if (!fs.existsSync(resolvedBgm) || !fs.statSync(resolvedBgm).isFile()) {
+        throw new Error(`Selected BGM file not found: ${resolvedBgm}`);
+      }
+      const bgmProbe = await ffprobeExec(resolvedBgm);
+      const hasAudioStream = (bgmProbe.streams || []).some((s) => s.codec_type === 'audio');
+      if (!hasAudioStream) {
+        throw new Error('Selected BGM file contains no audio stream');
+      }
     }
 
     const outDir = path.join(RENDERS_DIR, jobId);
@@ -944,11 +1068,14 @@ function registerAnalysisIpc() {
       RENDER_ORCHESTRATOR,
       '--handoff', handoffPath,
       '--output-dir', outDir,
-      '--engine', engine,
-      '--encoder', encoder,
+      '--engine', selectedEngine,
+      '--encoder', selectedEncoder,
     ];
     if (candidateId) {
       renderArgs.push('--candidate', candidateId);
+    }
+    if (resolvedBgm) {
+      renderArgs.push('--bgm', resolvedBgm);
     }
 
     const proc = spawn(VENV_INTEL_PYTHON, renderArgs, {
@@ -960,6 +1087,7 @@ function registerAnalysisIpc() {
     _activeRenderers.set(jobId, proc);
 
     let buffer = '';
+    let completedSummary = null;
     proc.stdout.on('data', (chunk) => {
       buffer += chunk.toString('utf8');
       const lines = buffer.split('\n');
@@ -969,7 +1097,17 @@ function registerAnalysisIpc() {
         if (!trimmed) continue;
         try {
           const msg = JSON.parse(trimmed);
-          if (mainWindow) {
+          if (msg && msg.event === 'completed') {
+            completedSummary = buildRenderCompletionSummary(msg);
+            writeRenderResultsDoc(outDir, jobId, completedSummary);
+            if (mainWindow) {
+              mainWindow.webContents.send('vod:render-event', {
+                ...msg,
+                summary: completedSummary,
+                allPassed: completedSummary.allPassed,
+              });
+            }
+          } else if (mainWindow) {
             mainWindow.webContents.send('vod:render-event', msg);
           }
         } catch {
@@ -987,10 +1125,14 @@ function registerAnalysisIpc() {
       _activeRenderers.delete(jobId);
       if (mainWindow) {
         if (code === 0) {
+          const summary = completedSummary || buildRenderCompletionSummary({ renders: [] });
           mainWindow.webContents.send('vod:render-event', {
             event: 'render_finished',
             job_id: jobId,
-            status: 'COMPLETED',
+            status: summary.status,
+            allPassed: summary.allPassed,
+            renders: summary.renders,
+            summary,
           });
         } else {
           mainWindow.webContents.send('vod:render-event', {
@@ -1013,7 +1155,7 @@ function registerAnalysisIpc() {
       }
     });
 
-    return { ok: true, jobId, outDir };
+    return { ok: true, jobId, outDir, engine: selectedEngine, encoder: selectedEncoder };
   });
 
   // Cancel a running render job
@@ -1033,13 +1175,13 @@ function registerAnalysisIpc() {
     return { ok: true };
   });
 
-  // Load outputs of rendered videos for a job
+  // Load outputs of rendered videos for a job (with persisted QA verification metadata)
   ipcMain.handle('vod:get-render-outputs', async (_e, { jobId }) => {
     assertSafeJobId(jobId);
     const outDir = path.join(RENDERS_DIR, jobId);
     if (!fs.existsSync(outDir)) return [];
-    const files = fs.readdirSync(outDir).filter((f) => f.endsWith('.mp4'));
-    return files.map((f) => {
+    const files = fs.readdirSync(outDir).filter((f) => f.toLowerCase().endsWith('.mp4'));
+    const rawEntries = files.map((f) => {
       const filePath = path.join(outDir, f);
       const stat = fs.statSync(filePath);
       return {
@@ -1049,6 +1191,66 @@ function registerAnalysisIpc() {
         createdAt: stat.birthtime.toISOString(),
       };
     });
+    const resultsDoc = readRenderResultsDoc(outDir);
+    return enrichRenderOutputsWithResults(rawEntries, resultsDoc);
+  });
+
+  // Reveal a rendered MP4 in Explorer or open the job render folder
+  ipcMain.handle('vod:reveal-render-output', async (_e, { jobId, filename = null }) => {
+    assertSafeJobId(jobId);
+    const outDir = path.resolve(RENDERS_DIR, jobId);
+    if (filename) {
+      const targetPath = resolveSafeRenderOutputPath(RENDERS_DIR, jobId, filename);
+      if (!fs.existsSync(targetPath)) {
+        throw new Error(`Rendered output file not found: ${filename}`);
+      }
+      shell.showItemInFolder(targetPath);
+      return { ok: true, targetPath };
+    }
+    if (!fs.existsSync(outDir)) {
+      throw new Error(`Render output folder does not exist yet for job "${jobId}"`);
+    }
+    const errMsg = await shell.openPath(outDir);
+    if (errMsg) {
+      throw new Error(`Failed to open output folder: ${errMsg}`);
+    }
+    return { ok: true, targetPath: outDir };
+  });
+
+  // Save a copy of a QA-approved rendered MP4 to a user-chosen destination
+  ipcMain.handle('vod:save-render-copy', async (_e, { jobId, filename, destinationPath = null }) => {
+    assertSafeJobId(jobId);
+    const sourcePath = resolveSafeRenderOutputPath(RENDERS_DIR, jobId, filename);
+    if (!fs.existsSync(sourcePath)) {
+      throw new Error(`Rendered output file not found: ${filename}`);
+    }
+
+    const outDir = path.resolve(RENDERS_DIR, jobId);
+    const resultsDoc = readRenderResultsDoc(outDir);
+    const enriched = enrichRenderOutputsWithResults([{ filename, filePath: sourcePath }], resultsDoc);
+    const record = enriched[0];
+    if (!canSaveApprovedRenderCopy(record)) {
+      const failedDesc = record && record.failed_gates && record.failed_gates.length > 0
+        ? record.failed_gates.join(', ')
+        : 'QA verification missing or failed';
+      throw new Error(`Export blocked: "${filename}" is not QA-approved (${failedDesc}).`);
+    }
+
+    let targetDest = destinationPath;
+    if (!targetDest) {
+      const saveRes = await dialog.showSaveDialog(mainWindow || undefined, {
+        title: 'Save Approved 9:16 MP4',
+        defaultPath: filename,
+        filters: [{ name: 'MP4 Video', extensions: ['mp4'] }],
+      });
+      if (saveRes.canceled || !saveRes.filePath) {
+        return { ok: false, canceled: true };
+      }
+      targetDest = saveRes.filePath;
+    }
+
+    fs.copyFileSync(sourcePath, targetDest);
+    return { ok: true, destinationPath: targetDest, filename, qa_passed: true };
   });
 }
 

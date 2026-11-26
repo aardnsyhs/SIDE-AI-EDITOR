@@ -36,6 +36,45 @@ from scripts.intelligence.yamnet_classifier import YAMNetClassifier
 SAMPLE_RATE = 16000
 EVIDENCE_FILENAME = "detailed_evidence.json"
 
+# Selective recovery thresholds for P2B_SILENT_ACTION where Silero VAD yields
+# false negatives under GTA V RP engine/music/game-audio noise.
+P2B_SPEECH_RECOVERY_MIN_MEAN_RMS = 0.025
+P2B_SPEECH_RECOVERY_MIN_PEAK_RMS = 0.10
+P2B_VOCAL_CUE_MIN_SCORE = 0.25
+VOCAL_EVENT_NAMES = {
+    "speech",
+    "conversation",
+    "narration, monologue",
+    "shout",
+    "yell",
+    "screaming",
+    "laughter",
+    "giggle",
+    "snicker",
+    "chuckle, chortle",
+    "whispering",
+}
+
+
+def should_transcribe_p2b_interval(interval, acoustic_events: list) -> bool:
+    """
+    Determine selectively whether a P2B_SILENT_ACTION interval shows acoustic
+    evidence of masked RP speech (elevated normalized RMS or vocal cues)
+    rather than blindly transcribing every silent action interval.
+    """
+    mean_rms = float(getattr(interval, "mean_rms", 0.0) or 0.0)
+    peak_rms = float(getattr(interval, "peak_rms", 0.0) or 0.0)
+    if mean_rms >= P2B_SPEECH_RECOVERY_MIN_MEAN_RMS and peak_rms >= P2B_SPEECH_RECOVERY_MIN_PEAK_RMS:
+        return True
+
+    for ev in acoustic_events or []:
+        name = str(getattr(ev, "display_name", "") or "").strip().lower()
+        score = float(getattr(ev, "peak_score", 0.0) or 0.0)
+        if name in VOCAL_EVENT_NAMES and score >= P2B_VOCAL_CUE_MIN_SCORE:
+            return True
+
+    return False
+
 
 class AnalysisCanceledError(Exception):
     """Raised when detailed analysis is interrupted by cancellation request."""
@@ -238,6 +277,20 @@ class DetailedAnalyzer:
                 acoustic_events = self.yamnet.classify_audio(
                     audio_slice, start_offset_sec=interval.start_sec
                 )
+
+            # Selective RP speech recovery for intervals where Silero VAD missed
+            # Indonesian dialogue under loud game/vehicle audio.
+            if self.whisper and len(audio_slice) > 0 and should_transcribe_p2b_interval(interval, acoustic_events):
+                speech_segments, canceled = self.whisper.transcribe(
+                    audio_slice,
+                    start_offset_sec=interval.start_sec,
+                    cancel_check=cancel_check,
+                )
+                if canceled:
+                    raise AnalysisCanceledError("Whisper transcription canceled mid-stream")
+                if speech_segments:
+                    promoted = True
+                    promoted_to = P1_MULTIMODAL
 
         elif priority == P3_AMBIENT:
             # Low motion/quiet: scan acoustic events to see if promotion is warranted

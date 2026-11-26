@@ -98,6 +98,9 @@ function validateHandoffContract(handoff, sourceMeta = null) {
   if (handoff.approved_candidates.length === 0) {
     throw new Error('Handoff must contain at least one approved candidate');
   }
+  if (handoff.bgm_path != null) {
+    validateBgmPathFormat(handoff.bgm_path);
+  }
 
   const durationMax = sourceMeta?.duration || handoff.source_duration_sec || Infinity;
 
@@ -217,9 +220,155 @@ function resolveMediaFile(urlStr, reg, mediaDir) {
   }
 }
 
+const DEFAULT_RENDER_ENGINE = 'ffmpeg';
+const VALID_RENDER_ENGINES = ['ffmpeg', 'remotion'];
+const VALID_RENDER_ENCODERS = ['auto', 'qsv', 'cpu'];
+const ALLOWED_BGM_EXTENSIONS = ['.mp3', '.wav', '.flac', '.aac', '.m4a', '.ogg', '.opus'];
+
+function validateBgmPathFormat(bgmPath) {
+  if (typeof bgmPath !== 'string' || !bgmPath.trim()) {
+    throw new Error('BGM file path must be a non-empty string');
+  }
+  const trimmed = bgmPath.trim();
+  const ext = path.extname(trimmed).toLowerCase();
+  if (!ALLOWED_BGM_EXTENSIONS.includes(ext)) {
+    throw new Error(`Unsupported BGM audio format "${ext}". Allowed: ${ALLOWED_BGM_EXTENSIONS.join(', ')}`);
+  }
+  return trimmed;
+}
+
+function isSafeSegment(value) {
+  return (
+    typeof value === 'string' &&
+    value.length > 0 &&
+    !value.includes('..') &&
+    !value.includes('/') &&
+    !value.includes('\\') &&
+    !path.isAbsolute(value)
+  );
+}
+
+/**
+ * Resolve a rendered MP4 path strictly within rendersRoot/<jobId>/.
+ * Rejects traversal, separators, empty names, or non-.mp4 files.
+ */
+function resolveSafeRenderOutputPath(rendersRoot, jobId, filename) {
+  if (!isSafeSegment(jobId)) {
+    throw new Error(`Invalid job ID "${jobId}"`);
+  }
+  if (!isSafeSegment(filename) || path.basename(filename) !== filename || !filename.toLowerCase().endsWith('.mp4')) {
+    throw new Error(`Invalid render output filename "${filename}"`);
+  }
+  const jobDir = path.resolve(rendersRoot, jobId);
+  const resolved = path.resolve(jobDir, filename);
+  if (!resolved.startsWith(jobDir + path.sep)) {
+    throw new Error('Path traversal rejected for render output');
+  }
+  return resolved;
+}
+
+function extractFailedSevenGates(qaResult) {
+  if (!qaResult || typeof qaResult !== 'object') return ['qa_result_missing'];
+  const sevenGates = qaResult.seven_gates;
+  if (sevenGates && typeof sevenGates === 'object') {
+    return Object.entries(sevenGates)
+      .filter(([, gate]) => !gate || gate.passed !== true)
+      .map(([gateName, gate]) => `${gateName} (${gate && gate.status ? gate.status : 'FAIL'})`);
+  }
+  return qaResult.passed === true ? [] : ['overall_qa_failed'];
+}
+
+/**
+ * Summarize orchestrator completed/render_finished payload without hiding QA failures.
+ */
+function buildRenderCompletionSummary(payload) {
+  const renders = Array.isArray(payload && payload.renders) ? payload.renders : [];
+  const normalized = renders.map((r) => {
+    const qaPassed = Boolean(r && r.status === 'SUCCESS' && r.qa_passed === true);
+    const failedGates = qaPassed ? [] : extractFailedSevenGates(r && r.qa_result);
+    return {
+      candidate_id: (r && r.candidate_id) || null,
+      status: (r && r.status) || 'FAILED',
+      output_path: (r && r.output_path) || null,
+      filename: r && r.output_path ? path.basename(r.output_path) : null,
+      encoder: (r && r.encoder) || null,
+      engine: (r && r.engine) || null,
+      bgm_applied: Boolean(r && r.bgm_applied),
+      duration_sec: r && typeof r.duration_sec === 'number' ? r.duration_sec : null,
+      qa_passed: qaPassed,
+      qa_status: (r && r.qa_result && r.qa_result.status) || (qaPassed ? 'PASS' : 'FAIL'),
+      failed_gates: failedGates,
+      seven_gates: (r && r.qa_result && r.qa_result.seven_gates) || null,
+    };
+  });
+
+  const passedCount = normalized.filter((r) => r.qa_passed).length;
+  const failedCount = normalized.length - passedCount;
+  const allPassed = normalized.length > 0 && failedCount === 0;
+
+  return {
+    renders: normalized,
+    totalCount: normalized.length,
+    passedCount,
+    failedCount,
+    allPassed,
+    status: normalized.length === 0 ? 'QA_FAILED' : (allPassed ? 'COMPLETED' : 'QA_FAILED'),
+  };
+}
+
+/**
+ * Combine on-disk MP4 files with persisted render_results.json (fail-closed if QA record is absent).
+ */
+function enrichRenderOutputsWithResults(mp4Entries, renderResultsDoc) {
+  const records = (renderResultsDoc && Array.isArray(renderResultsDoc.renders))
+    ? renderResultsDoc.renders
+    : [];
+  const byFilename = new Map();
+  for (const rec of records) {
+    const key = rec && (rec.filename || (rec.output_path ? path.basename(rec.output_path) : null));
+    if (key) byFilename.set(key, rec);
+  }
+
+  return (mp4Entries || []).map((entry) => {
+    const rec = byFilename.get(entry.filename) || null;
+    const qaPassed = Boolean(rec && rec.status === 'SUCCESS' && rec.qa_passed === true);
+    const failedGates = rec
+      ? (Array.isArray(rec.failed_gates) ? rec.failed_gates : (qaPassed ? [] : extractFailedSevenGates(rec.qa_result)))
+      : ['unverified_missing_qa_record'];
+
+    return {
+      ...entry,
+      candidate_id: (rec && rec.candidate_id) || null,
+      status: (rec && rec.status) || 'UNVERIFIED',
+      encoder: (rec && rec.encoder) || null,
+      engine: (rec && rec.engine) || null,
+      bgm_applied: Boolean(rec && rec.bgm_applied),
+      qa_passed: qaPassed,
+      qa_status: rec ? (rec.qa_status || (qaPassed ? 'PASS' : 'FAIL')) : 'UNVERIFIED',
+      failed_gates: failedGates,
+      seven_gates: (rec && rec.seven_gates) || (rec && rec.qa_result && rec.qa_result.seven_gates) || null,
+      approved_export_eligible: qaPassed,
+    };
+  });
+}
+
+function canSaveApprovedRenderCopy(outputRecord) {
+  return Boolean(outputRecord && outputRecord.status === 'SUCCESS' && outputRecord.qa_passed === true);
+}
+
 module.exports = {
   BRAND_INVARIANTS,
+  DEFAULT_RENDER_ENGINE,
+  VALID_RENDER_ENGINES,
+  VALID_RENDER_ENCODERS,
+  ALLOWED_BGM_EXTENSIONS,
+  validateBgmPathFormat,
   validateReviewState,
   validateHandoffContract,
   resolveMediaFile,
+  resolveSafeRenderOutputPath,
+  extractFailedSevenGates,
+  buildRenderCompletionSummary,
+  enrichRenderOutputsWithResults,
+  canSaveApprovedRenderCopy,
 };

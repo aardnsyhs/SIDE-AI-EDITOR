@@ -126,6 +126,10 @@ class CandidateScorer:
         # Extract modal evidence within this window
         win_speech = timeline.get_speech_in_range(w_start, w_end)
         win_acoustics = timeline.get_acoustics_in_range(w_start, w_end)
+        win_hud_ocr = [
+            h for h in timeline.get_hud_ocr_in_range(w_start, w_end)
+            if float(h.get("confidence", 0.0)) >= 0.55 and h.get("provenance") != "UNCERTAIN"
+        ]
         win_events = win.events
 
         # 1. Modality Signal Strengths (0.0 to 1.0 scale)
@@ -139,6 +143,21 @@ class CandidateScorer:
         has_motion = motion_score >= 0.20
 
         active_modality_count = sum([has_speech, has_audio, has_motion])
+
+        # HUD OCR acts strictly as supporting evidence (never independent or global boost)
+        hud_support_bonus = 0.0
+        if win_hud_ocr and active_modality_count >= 1:
+            hud_types = {str(h.get("event_type", "")).upper() for h in win_hud_ocr}
+            for ht in sorted(hud_types):
+                if ht:
+                    visual_tags.append(f"hud_ocr:{ht.lower()}")
+            high_signal_hud = hud_types.intersection({
+                "HUD_KILL_FEED",
+                "HUD_POLICE_DISPATCH",
+                "HUD_MONEY_TRANSFER",
+            })
+            if high_signal_hud:
+                hud_support_bonus = min(0.06, 0.03 * len(high_signal_hud))
 
         if active_modality_count == 3:
             concordance = CONCORDANCE_TRIPLE_CONCORDANT
@@ -191,7 +210,8 @@ class CandidateScorer:
             (self.w_speech * speech_score) +
             (self.w_audio * audio_score) +
             (self.w_motion * motion_score) +
-            concordance_bonus
+            concordance_bonus +
+            hud_support_bonus
         )
         final_ranking_score = max(0.0, min(1.0, raw_composite - total_penalties))
 

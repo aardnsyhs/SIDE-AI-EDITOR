@@ -24,6 +24,14 @@ import tempfile
 import subprocess
 from pathlib import Path
 
+from scripts.audio_master import (
+    build_bgm_input_args,
+    build_bgm_sidechain_mix_filter,
+    compute_bgm_gain_db,
+    measure_integrated_lufs,
+    validate_bgm_asset,
+)
+
 BASE_DIR = Path(__file__).resolve().parent.parent
 AAC_TRUE_PEAK_HEADROOM_DB = 0.7
 AAC_RETRY_HEADROOM_DB = 1.2
@@ -727,13 +735,160 @@ def _measure_source_loudnorm_stats(
     return None
 
 
-def master_candidate_audio(source_path: str, trim_start: float, duration: float, out_audio_path: str) -> bool:
+def build_audio_master_bgm_command(
+    source_path: str,
+    trim_start: float,
+    duration: float,
+    out_audio_path: str,
+    bgm_path: str,
+    bgm_duration_sec: float = None,
+    bgm_gain_db: float = -18.0,
+    audio_settings: dict = None,
+    bgm_cfg: dict = None,
+    measured_loudnorm: dict = None,
+    headroom_db: float = AAC_TRUE_PEAK_HEADROOM_DB,
+) -> list:
+    """Builds FFmpeg two-input command mixing gameplay audio + sidechain-ducked BGM."""
+    settings = resolve_audio_settings() if audio_settings is None else audio_settings
+    cfg_bgm = (get_audio_config().get("bgm_mixing") or {}) if bgm_cfg is None else bgm_cfg
+    pre_chain = _build_pre_loudnorm_filter(settings)
+    filter_complex = build_bgm_sidechain_mix_filter(
+        voice_pre_filter=pre_chain,
+        duration_sec=duration,
+        audio_settings=settings,
+        bgm_cfg=cfg_bgm,
+        bgm_gain_db=bgm_gain_db,
+        measured_loudnorm=measured_loudnorm,
+        headroom_db=headroom_db,
+        voice_input_idx=0,
+        bgm_input_idx=1,
+    )
+    bgm_inputs = build_bgm_input_args(bgm_path, duration, bgm_duration_sec=bgm_duration_sec)
+    return [
+        "ffmpeg", "-y",
+        "-ss", str(trim_start),
+        "-t", str(duration),
+        "-i", source_path,
+        *bgm_inputs,
+        "-filter_complex", filter_complex,
+        "-map", "[master_out]",
+        *build_audio_output_args(settings),
+        "-vn",
+        out_audio_path,
+    ]
+
+
+def _measure_bgm_mix_loudnorm_stats(
+    source_path: str,
+    trim_start: float,
+    duration: float,
+    bgm_path: str,
+    bgm_duration_sec: float,
+    bgm_gain_db: float,
+    audio_settings: dict,
+    bgm_cfg: dict,
+    internal_tp: float,
+) -> dict | None:
+    pre_chain = _build_pre_loudnorm_filter(audio_settings)
+    attack_ms = float(bgm_cfg.get("ducking_attack_ms", 50))
+    release_ms = float(bgm_cfg.get("ducking_release_ms", 450))
+    sr = int(audio_settings.get("sample_rate_hz", 48000))
+    dur = max(0.5, float(duration))
+    fin = min(0.5, dur * 0.2)
+    fout = min(0.8, dur * 0.25)
+    fout_start = max(0.0, dur - fout)
+
+    pass1_graph = (
+        f"[0:a]aresample={sr},aformat=sample_fmts=fltp:channel_layouts=stereo,{pre_chain},asplit=2[clean_voice][sc_voice];"
+        f"[1:a]aresample={sr},aformat=sample_fmts=fltp:channel_layouts=stereo,atrim=0:{dur:.3f},asetpts=PTS-STARTPTS,"
+        f"highpass=f=70,lowpass=f=14000,afade=t=in:st=0:d={fin:.3f},afade=t=out:st={fout_start:.3f}:d={fout:.3f},"
+        f"volume={bgm_gain_db:.2f}dB[base_bgm];"
+        f"[base_bgm][sc_voice]sidechaincompress=threshold=0.05:ratio=4:attack={attack_ms:g}:release={release_ms:g}:knee=2.828[ducked_bgm];"
+        f"[clean_voice][ducked_bgm]amix=inputs=2:duration=first:normalize=0,"
+        f"loudnorm=I={audio_settings['integrated_lufs']}:TP={internal_tp}:LRA={audio_settings['lra_max']}:print_format=json"
+    )
+    bgm_inputs = build_bgm_input_args(bgm_path, duration, bgm_duration_sec=bgm_duration_sec)
+    cmd = [
+        "ffmpeg", "-ss", str(trim_start), "-t", str(duration), "-i", source_path,
+        *bgm_inputs,
+        "-filter_complex", pass1_graph, "-vn", "-f", "null", "-",
+    ]
+    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if res.returncode != 0:
+        return None
+    matches = re.findall(r"\{[^{}]*\"input_i\"[^{}]*\}", res.stderr)
+    if not matches:
+        return None
+    try:
+        parsed = json.loads(matches[-1])
+        required = ("input_i", "input_tp", "input_lra", "input_thresh", "target_offset")
+        if all(k in parsed and parsed[k] not in ("-inf", "inf", None) for k in required):
+            return parsed
+    except Exception:
+        pass
+    return None
+
+
+def master_candidate_audio(
+    source_path: str,
+    trim_start: float,
+    duration: float,
+    out_audio_path: str,
+    bgm_path: str = None,
+) -> bool:
     """
     Applies two-pass audio mastering conforming to config/audio.json with internal
     AAC headroom and post-encode decoded true-peak verification (<= -2.5 dBTP).
+    When bgm_path is supplied, validates the BGM asset and mixes it with
+    speech-triggered sidechain ducking and clean fade-in/fade-out.
     """
     settings = resolve_audio_settings()
     official_tp = float(settings["true_peak_limit_dbfs"])
+
+    if bgm_path:
+        bgm_meta = validate_bgm_asset(bgm_path)
+        bgm_cfg = get_audio_config().get("bgm_mixing") or {}
+        voice_lufs = measure_integrated_lufs(source_path, trim_start=trim_start, duration=duration)
+        bgm_lufs = measure_integrated_lufs(
+            bgm_meta["file_path"],
+            trim_start=0.0,
+            duration=min(duration, float(bgm_meta["duration_sec"])),
+        )
+        bgm_gain_db = compute_bgm_gain_db(voice_lufs, bgm_lufs, baseline_relative_db=-14.0)
+
+        for headroom_db in (AAC_TRUE_PEAK_HEADROOM_DB, AAC_RETRY_HEADROOM_DB):
+            internal_tp = round(official_tp - headroom_db, 2)
+            measured = _measure_bgm_mix_loudnorm_stats(
+                source_path,
+                trim_start,
+                duration,
+                bgm_meta["file_path"],
+                float(bgm_meta["duration_sec"]),
+                bgm_gain_db,
+                settings,
+                bgm_cfg,
+                internal_tp,
+            )
+            cmd = build_audio_master_bgm_command(
+                source_path,
+                trim_start,
+                duration,
+                out_audio_path,
+                bgm_path=bgm_meta["file_path"],
+                bgm_duration_sec=float(bgm_meta["duration_sec"]),
+                bgm_gain_db=bgm_gain_db,
+                audio_settings=settings,
+                bgm_cfg=bgm_cfg,
+                measured_loudnorm=measured,
+                headroom_db=headroom_db,
+            )
+            res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            if res.returncode != 0:
+                return False
+            post = verify_post_encode_audio_ceiling(out_audio_path, max_true_peak_dbtp=official_tp)
+            if post["true_peak_passed"]:
+                return True
+        return False
 
     for headroom_db in (AAC_TRUE_PEAK_HEADROOM_DB, AAC_RETRY_HEADROOM_DB):
         internal_tp = round(official_tp - headroom_db, 2)
@@ -1367,6 +1522,7 @@ def render_candidate(
     handoff_path: str = None,
     qa_metadata_path: str = None,
     allow_short_fixture: bool = False,
+    bgm_path: str = None,
 ) -> dict:
     """
     Executes full rendering pipeline for a single approved candidate.
@@ -1410,11 +1566,21 @@ def render_candidate(
     t_fused = 0.0
     render_mode = "staged_remotion"
 
+    resolved_bgm = bgm_path if bgm_path else candidate.get("bgm_path")
+    if resolved_bgm:
+        validate_bgm_asset(resolved_bgm)
+
     try:
-        # Step 1: Audio Mastering
+        # Step 1: Audio Mastering (with optional local BGM sidechain ducking)
         emit("AUDIO_MASTERING", 15)
         t0 = time.perf_counter()
-        ok_audio = master_candidate_audio(source_path, trim_start, duration, master_audio_path)
+        ok_audio = master_candidate_audio(
+            source_path,
+            trim_start,
+            duration,
+            master_audio_path,
+            bgm_path=resolved_bgm,
+        )
         t_audio = time.perf_counter() - t0
         if not ok_audio:
             raise RuntimeError(f"Audio mastering failed for candidate {cid}")
@@ -1545,6 +1711,8 @@ def render_candidate(
             "encoder": actual_encoder,
             "engine": "remotion" if composited else "ffmpeg_ass",
             "subtitle_count": len(subtitle_cards),
+            "bgm_applied": bool(resolved_bgm),
+            "bgm_path": str(resolved_bgm) if resolved_bgm else None,
             "qa_passed": qa_passed,
             "qa_result": qa_result,
             "stage_timings_sec": {
@@ -1580,12 +1748,17 @@ def render_handoff(
     engine: str = "remotion",
     encoder: str = "auto",
     allow_short_fixture: bool = False,
+    bgm_path: str = None,
 ) -> dict:
     """
     Main orchestration entry point: processes handoff file and renders approved moments.
     """
     with open(handoff_path, "r", encoding="utf-8") as f:
         handoff = json.load(f)
+
+    effective_bgm = bgm_path if bgm_path else handoff.get("bgm_path")
+    if effective_bgm:
+        validate_bgm_asset(effective_bgm)
 
     job_id = handoff.get("job_id", "job_unknown")
     source_path = handoff.get("source_path")
@@ -1625,6 +1798,7 @@ def render_handoff(
             event_callback=on_event,
             handoff_path=str(handoff_path),
             allow_short_fixture=allow_short_fixture,
+            bgm_path=effective_bgm,
         )
         rendered_results.append(res)
         print(json.dumps({
@@ -1650,6 +1824,7 @@ if __name__ == "__main__":
     parser.add_argument("--output-dir", default=None, help="Custom output directory")
     parser.add_argument("--engine", default="remotion", choices=["remotion", "ffmpeg"], help="Compositing engine")
     parser.add_argument("--encoder", default="auto", choices=["auto", "qsv", "cpu"], help="Video encoder preference")
+    parser.add_argument("--bgm", default=None, help="Optional local BGM audio file path for sidechain-ducked mixing")
 
     args = parser.parse_args()
     try:
@@ -1658,7 +1833,8 @@ if __name__ == "__main__":
             output_dir=args.output_dir,
             candidate_id=args.candidate,
             engine=args.engine,
-            encoder=args.encoder
+            encoder=args.encoder,
+            bgm_path=args.bgm,
         )
     except Exception as e:
         print(json.dumps({"event": "error", "message": str(e)}), flush=True)

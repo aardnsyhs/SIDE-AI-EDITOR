@@ -36,6 +36,7 @@ class IntegratedTimeline:
     speech_segments: List[dict] = field(default_factory=list)
     acoustic_events: List[dict] = field(default_factory=list)
     visual_scene_intervals: List[dict] = field(default_factory=list)
+    hud_ocr_events: List[dict] = field(default_factory=list)
     coarse_intervals: List[dict] = field(default_factory=list)
     missing_modalities: List[str] = field(default_factory=list)
     validation_warnings: List[str] = field(default_factory=list)
@@ -60,6 +61,16 @@ class IntegratedTimeline:
             a for a in self.acoustic_events
             if max(start_sec, a.get("start_sec", 0.0)) < min(end_sec, a.get("end_sec", 0.0))
         ]
+
+    def get_hud_ocr_in_range(self, start_sec: float, end_sec: float) -> List[dict]:
+        """Returns HUD OCR events intersecting the [start_sec, end_sec] window."""
+        results = []
+        for h in self.hud_ocr_events:
+            hs = float(h.get("timestamp_sec", 0.0))
+            he = max(hs + 0.01, float(h.get("end_sec", hs + 0.5)))
+            if max(start_sec, hs) < min(end_sec, he):
+                results.append(h)
+        return results
 
 
 class TimelineIntegrator:
@@ -136,6 +147,19 @@ class TimelineIntegrator:
         else:
             missing_modalities.append("VISUAL_SCENES")
 
+        # 3B. Ingest HUD OCR Events (supporting visual evidence)
+        hud_ocr_events: List[dict] = []
+        if visual_evidence and isinstance(visual_evidence.get("hud_ocr_events"), list):
+            for h_ev in visual_evidence.get("hud_ocr_events", []):
+                h_ts = max(0.0, float(h_ev.get("timestamp_sec", 0.0)))
+                h_end = min(duration_sec, max(h_ts + 0.1, float(h_ev.get("end_sec", h_ts + 1.0))))
+                if h_ts < duration_sec and float(h_ev.get("confidence", 0.0)) >= 0.55:
+                    hud_ocr_events.append({
+                        **h_ev,
+                        "timestamp_sec": h_ts,
+                        "end_sec": h_end,
+                    })
+
         # 4. Ingest Coarse Intervals
         coarse_intervals: List[dict] = []
         c_raw = []
@@ -211,6 +235,18 @@ class TimelineIntegrator:
                     source_modality="COARSE_MOTION",
                 ))
 
+        # HUD OCR events to timeline (strictly supporting evidence; not a cluster trigger)
+        for h_ev in hud_ocr_events:
+            unified_events.append(UnifiedTimelineEvent(
+                event_type="HUD_OCR",
+                start_sec=h_ev["timestamp_sec"],
+                end_sec=h_ev["end_sec"],
+                confidence=float(h_ev.get("confidence", 0.60)),
+                label=f"{h_ev.get('event_type', 'HUD')}: {str(h_ev.get('text', ''))[:40]}",
+                details=h_ev,
+                source_modality="VISUAL_HUD_OCR",
+            ))
+
         # Sort all timeline events chronologically
         unified_events.sort(key=lambda e: (e.start_sec, e.end_sec))
 
@@ -221,6 +257,7 @@ class TimelineIntegrator:
             speech_segments=speech_segments,
             acoustic_events=acoustic_events,
             visual_scene_intervals=visual_intervals,
+            hud_ocr_events=hud_ocr_events,
             coarse_intervals=coarse_intervals,
             missing_modalities=missing_modalities,
             validation_warnings=warnings,

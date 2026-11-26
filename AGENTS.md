@@ -76,7 +76,7 @@ The `@side.ox` visual identity has been calibrated against empirical ground trut
   - Stream Format Target: `48000 Hz` (48 kHz) stereo AAC at `192 kbps`.
   - Integrated Loudness Target: `-16.0 LUFS` ($\pm 1.0$ LU; Stage 3 QA must apply an audio-measurement eligibility rule for silent, near-silent, or unsuitable short samples while keeping codec, sample rate, channel count, bitrate, and true peak strictly enforced).
   - True Peak Ceiling: `-2.5 dBTP` maximum.
-  - Background Music: Sidechain ducked under speech (-18 dB to -24 dB relative).
+  - Background Music: Sidechain ducked under speech (-18 dB to -24 dB relative). Application capability is mandatory (`config/audio.json` `bgm_mixing.mandatory: true`); local BGM file attachment per render is optional (mixes when supplied, preserves single-stream mastering when omitted).
 
 Agents must never alter visual geometry, typography anchors, or outline stroke weights in `config/typography.json` or `config/layout.json` unless explicitly authorized for calibration.
 
@@ -96,9 +96,11 @@ Work in this repository proceeds in authorized phases. An agent must never begin
 - **Phase 4A (Unified Multi-Modal Candidate Scorer):** ACCEPTED and CLOSED.
 - **Phase 4B (Desktop Long-Form Analysis Worker):** ACCEPTED, CLOSED, and COMMITTED (`4726cbb93452eb19f4faec414c69310e79e998ff`).
 - **Phase 4C (In-App Subtitle Timing & Text Editing UI):** ACCEPTED WITH DOCUMENTED EXCEPTIONS; CLOSED AND COMMITTED (`0f8b343d101f31190bc0eaf9495dc445a0a44ac6`, `42cafcd832fee71208eaed84b71ce79f7a6adf50`, `1482a6ec1766365690ad45a0c6bf2b183c40c0c4`).
-- **Stage 1-4 Production Rendering & QA Reconciliation (Stages 1, 2, 2A, 2A.1, 3, 3.1, 4.0.1, 4.1, 4.2, 4.3):** ACCEPTED AND CLOSED (Working-tree Stage 4 changes verified on baseline `dbe6695e7dbaf761b4bb96db45d4dc104c71e4b8`).
-- **Phase 4D (Multi-Hour Empirical Highlight Acceptance):** PENDING AUTHORIZATION (Strictly not authorized).
-- **Phase 5 (End-to-End Pipeline Integration):** PENDING AUTHORIZATION.
+- **Stage 1-4 Production Rendering & QA Reconciliation (Stages 1, 2, 2A, 2A.1, 3, 3.1, 4.0.1, 4.1, 4.2, 4.3):** ACCEPTED AND CLOSED (`a103d95`, `dbe6695`, `5ed36ba`, `1ec3038`, `9269d4d`).
+- **Block 1 (Desktop Production Workflow & GTA V RP HUD OCR):** ACCEPTED AND CLOSED IN WORKING TREE (pending local commit & post-closure user GUI spot-check).
+- **Block 2 (GTA V RP Speech Recovery & BGM Sidechain Mixing):** ACCEPTED AND CLOSED IN WORKING TREE (pending local commit & post-closure user licensed-music spot-check).
+- **Phase 4D (Multi-Hour Empirical Highlight Acceptance):** DEFERRED POST-MVP (`v1.1`; not authorized and not a mandatory MVP development blocker).
+- **Phase 5 (End-to-End Pipeline Integration Governance):** CLOSED (integration across ingest, offline multi-modal analysis with speech recovery and HUD OCR, interactive review/subtitle editing, default FFmpeg QSV + optional BGM rendering, 7-gate QA, and safe export delivery verified; pending only local commit and user post-closure desktop launch).
 
 ### Phase 4A Milestone Closure & Recorded Limitations
 Phase 4A (Unified Multi-Modal Candidate Scorer) is formally accepted and closed.
@@ -176,12 +178,40 @@ Final Confirmation Benchmark Evidence (60-second real GTA V RP clip `subslice_18
 Scope Boundary:
 - Stage 4 closes the `1.0x` rendering performance milestone (PRD Section 6.3.2) for FFmpeg fused QSV + ASS. Remotion remains measured at `0.0686x` end-to-end median (`875.143s` in Stage 4.2) and does not meet `1.0x`. PRD Section 6.3.1 (`2.0x` multi-modal analysis throughput) remains unverified until authorized.
 
-Deferred Scope (Strictly Not Authorized):
-- Phase 4D (Multi-Hour Empirical Highlight Acceptance) and Phase 5 (End-to-End Pipeline Integration).
+Deferred Scope (Post-MVP Deferrals, Not Required for Development Freeze):
+- Phase 4D multi-hour `2.0x` real-time analysis throughput benchmark (`PRD.md` Section 6.3.1).
+- Highlight Candidate Accuracy Top-5 double-blind editorial evaluation (`PRD.md` Section 6.3.4).
+- Optional bottom-band facecam inset (`PRD.md` Section 3.6; blurred background mirroring is the frozen MVP layout).
+- Remotion `1.0x` throughput remediation (`PRD.md` Section 6.3.2; Remotion remains available as a secondary option while FFmpeg fused QSV + ASS is the accepted production default).
 - Phase 2B (External Media Acquisition) and Phase 2C (Empirical Benchmarking).
-- Adaptive Editing Intelligence, creator-reference learning, TikTok analytics or publishing integration, and remote/cloud processing.
+- Explicit Non-Goals: cloud processing, auto-publishing, multi-game support, live RTMP monitoring, adaptive creator-reference learning.
 
 External reference acquisition is a supporting research subsystem, not a blocking prerequisite for the core editor MVP. Agents must focus on the primary product goal: local VOD editing.
+
+### Block 1, Block 2 & Phase 5 Pre-Freeze Formal Closure (Working Tree Pending Commit)
+**Status:** `ACCEPTED AND CLOSED (WORKING TREE PENDING LOCAL COMMIT & LIVE GUI LAUNCH)`
+
+1. **Desktop Production Workflow & GTA V RP Speech Recovery:**
+   - Default renderer is `ffmpeg` (`engine="ffmpeg"`, FFmpeg fused QSV + ASS) across [main.js](file:///D:/SIDE-AI-EDITOR/electron/main.js), [review_helpers.js](file:///D:/SIDE-AI-EDITOR/electron/review_helpers.js), and [HighlightReviewWorkspace.jsx](file:///D:/SIDE-AI-EDITOR/src/app/views/HighlightReviewWorkspace.jsx), preserving explicit `remotion` selection and CPU `libx264` fallback.
+   - Main process persists per-job 7-gate QA metadata (`render_results.json`), fails closed on QA failures or missing QA records, and exposes safe `vod:reveal-render-output` and QA-gated `vod:save-render-copy` IPC delivery (`preload.js`).
+   - Offline `Faster-Whisper` (`local_files_only=True`) and selective `P2B_SILENT_ACTION` speech recovery ([detailed_analyzer.py](file:///D:/SIDE-AI-EDITOR/scripts/intelligence/detailed_analyzer.py), [analysis_worker.py](file:///D:/SIDE-AI-EDITOR/scripts/intelligence/analysis_worker.py), [whisper_transcriber.py](file:///D:/SIDE-AI-EDITOR/scripts/intelligence/whisper_transcriber.py)) recovered `21` Indonesian RP speech segments (`299`-`300` words) and `4` scored candidates on `subslice_180s.mp4`.
+
+2. **GTA V RP HUD OCR Qualification (`PRD.md` Section 3.2):**
+   - **Configured/Implemented Categories:** `HUD_KILL_FEED`, `HUD_MONEY_TRANSFER`, `HUD_POLICE_DISPATCH`, and `HUD_CHAT_LOG` in [config/hud_ocr.json](file:///D:/SIDE-AI-EDITOR/config/hud_ocr.json) and [scripts/intelligence/hud_ocr.py](file:///D:/SIDE-AI-EDITOR/scripts/intelligence/hud_ocr.py), wired as supporting evidence only into [visual_prober.py](file:///D:/SIDE-AI-EDITOR/scripts/intelligence/visual_prober.py), [timeline_integrator.py](file:///D:/SIDE-AI-EDITOR/scripts/intelligence/timeline_integrator.py), and [candidate_scorer.py](file:///D:/SIDE-AI-EDITOR/scripts/intelligence/candidate_scorer.py).
+   - **Detected on Real Footage (`subslice_180s.mp4`):** `HUD_CHAT_LOG` (`352` deduplicated events) and `HUD_MONEY_TRANSFER` (`18` deduplicated events) verified live across 180s stream footage (`370` total events).
+   - **Tested via Synthetic Fixtures Only:** `HUD_KILL_FEED` and `HUD_POLICE_DISPATCH` verified via [tests/intelligence/test_hud_ocr.py](file:///D:/SIDE-AI-EDITOR/tests/intelligence/test_hud_ocr.py) (`subslice_180s.mp4` contained no active kill-feed or police-dispatch alerts, so real-footage detection of those two categories is not claimed).
+   - **Offline Runtime Dependency:** Depends on Windows 11 WinRT `Windows.Media.Ocr.OcrEngine` (`en-GB`/`en-US` installed locally; zero downloads or cloud calls) and fails closed cleanly to empty/`UNCERTAIN` if unavailable.
+
+3. **BGM Sidechain Mixing Qualification (`AGENTS.md` Section 4, `config/audio.json`):**
+   - **Semantic Preserved:** BGM mixing capability is mandatory in the application (`config/audio.json` `bgm_mixing.mandatory: true`); attaching a BGM file to an individual render remains optional.
+   - **Verified Implementation:** Local BGM validation (`validate_bgm_asset`), looping/trimming, fades, speech-triggered `sidechaincompress` (`-18 dB` to `-24 dB` relative while speech is active, recovery on pause), and two-pass mastering (`48000 Hz` stereo AAC `192 kbps`, `-16.0 LUFS +/- 1.0 LU`, `<= -2.5 dBTP`) integrated in [scripts/audio_master.py](file:///D:/SIDE-AI-EDITOR/scripts/audio_master.py), [scripts/render_orchestrator.py](file:///D:/SIDE-AI-EDITOR/scripts/render_orchestrator.py), and Electron UI/IPC (`vod:select-bgm-file`).
+   - **Media Qualification:** Sidechain attenuation, looping, and mastering were verified on synthetic speech/BGM fixtures (`tests/test_bgm_mixing.py`) and on real GTA V RP dialogue/gameplay audio from `subslice_180s.mp4` mixed with a locally synthesized 12s WAV BGM fixture (`cand_ocr_bgm_pass`: `35.0s`, `h264_qsv`, `-16.1 LUFS`, `-3.1 dBTP`, `7/7` QA gates `PASS`). Verification with a user-selected licensed music track awaits the user's live desktop launch.
+
+4. **Consolidated Verification Baseline Recorded at Closure:**
+   - Full Python suite (`.venv-intelligence\Scripts\python.exe -m pytest tests/ --tb=short`): `357 passed, 0 failed, 44 skipped (401 total)` (all `44` skips are pre-existing optional-fixture skips in `tests/forensics/test_ingestion.py`).
+   - Electron suite (`node tests/electron/run_tests.js`): `95 passed, 0 failed, 0 skipped (95 total)`.
+   - Production UI bundle (`npm run app:build`): Webpack build `PASS`.
+   - Note: `tests/test_render_orchestrator.py` and Electron tests validate default single-stream & BGM renders; interactive desktop GUI dialogs (`npm start`) remain unlaunched per freeze preparation constraints.
 
 ---
 

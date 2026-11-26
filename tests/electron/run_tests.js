@@ -3041,6 +3041,191 @@ test('phase 4c.3: MasterPlayer syncs active subtitle card at initial playback, s
   assert.ok(!withEmptyArray.includes('SAMPLE SUBTITLE'));
 });
 
+test('Block 1: default render engine is ffmpeg, QA gating fails closed, and safe output path checks hold', () => {
+  const {
+    DEFAULT_RENDER_ENGINE,
+    VALID_RENDER_ENGINES,
+    resolveSafeRenderOutputPath,
+    buildRenderCompletionSummary,
+    enrichRenderOutputsWithResults,
+    canSaveApprovedRenderCopy,
+  } = require('../../electron/review_helpers');
+
+  assert.strictEqual(DEFAULT_RENDER_ENGINE, 'ffmpeg');
+  assert.deepStrictEqual(VALID_RENDER_ENGINES, ['ffmpeg', 'remotion']);
+
+  // Path containment checks
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'side-render-paths-'));
+  const validPath = resolveSafeRenderOutputPath(tmpRoot, 'job_123', 'cand_1_vertical.mp4');
+  assert.strictEqual(validPath, path.resolve(tmpRoot, 'job_123', 'cand_1_vertical.mp4'));
+  assert.throws(() => resolveSafeRenderOutputPath(tmpRoot, '../evil', 'clip.mp4'), /Invalid job ID/);
+  assert.throws(() => resolveSafeRenderOutputPath(tmpRoot, 'job_123', '../evil.mp4'), /Invalid render output filename/);
+  assert.throws(() => resolveSafeRenderOutputPath(tmpRoot, 'job_123', 'sub/clip.mp4'), /Invalid render output filename/);
+  assert.throws(() => resolveSafeRenderOutputPath(tmpRoot, 'job_123', 'clip.txt'), /Invalid render output filename/);
+  fs.rmSync(tmpRoot, { recursive: true, force: true });
+
+  // QA completion summary fails closed when any gate fails or payload is empty
+  const emptySummary = buildRenderCompletionSummary({ renders: [] });
+  assert.strictEqual(emptySummary.allPassed, false);
+  assert.strictEqual(emptySummary.status, 'QA_FAILED');
+
+  const mixedSummary = buildRenderCompletionSummary({
+    renders: [
+      {
+        candidate_id: 'cand_ok',
+        status: 'SUCCESS',
+        output_path: 'D:/out/renders/job_1/cand_ok_vertical.mp4',
+        encoder: 'h264_qsv',
+        engine: 'ffmpeg_ass',
+        qa_passed: true,
+        qa_result: {
+          status: 'PASS',
+          passed: true,
+          seven_gates: { gate_1_container_and_codec: { status: 'PASS', passed: true } },
+        },
+      },
+      {
+        candidate_id: 'cand_bad',
+        status: 'SUCCESS',
+        output_path: 'D:/out/renders/job_1/cand_bad_vertical.mp4',
+        encoder: 'h264_qsv',
+        engine: 'ffmpeg_ass',
+        qa_passed: false,
+        qa_result: {
+          status: 'FAIL',
+          passed: false,
+          seven_gates: {
+            gate_1_container_and_codec: { status: 'PASS', passed: true },
+            gate_4_audio_compliance: { status: 'FAIL', passed: false },
+          },
+        },
+      },
+    ],
+  });
+  assert.strictEqual(mixedSummary.allPassed, false);
+  assert.strictEqual(mixedSummary.status, 'QA_FAILED');
+  assert.strictEqual(mixedSummary.passedCount, 1);
+  assert.strictEqual(mixedSummary.failedCount, 1);
+  assert.deepStrictEqual(mixedSummary.renders[1].failed_gates, ['gate_4_audio_compliance (FAIL)']);
+
+  // Enrich fail-closed when QA metadata is missing vs persisted
+  const outputsWithoutDoc = enrichRenderOutputsWithResults(
+    [{ filename: 'cand_ok_vertical.mp4', filePath: 'x', sizeBytes: 100 }],
+    null
+  );
+  assert.strictEqual(outputsWithoutDoc[0].qa_passed, false);
+  assert.strictEqual(outputsWithoutDoc[0].qa_status, 'UNVERIFIED');
+  assert.strictEqual(canSaveApprovedRenderCopy(outputsWithoutDoc[0]), false);
+
+  const outputsWithDoc = enrichRenderOutputsWithResults(
+    [
+      { filename: 'cand_ok_vertical.mp4', filePath: 'x', sizeBytes: 100 },
+      { filename: 'cand_bad_vertical.mp4', filePath: 'y', sizeBytes: 100 },
+    ],
+    mixedSummary
+  );
+  assert.strictEqual(outputsWithDoc[0].qa_passed, true);
+  assert.strictEqual(outputsWithDoc[0].approved_export_eligible, true);
+  assert.strictEqual(canSaveApprovedRenderCopy(outputsWithDoc[0]), true);
+  assert.strictEqual(outputsWithDoc[1].qa_passed, false);
+  assert.strictEqual(outputsWithDoc[1].approved_export_eligible, false);
+  assert.strictEqual(canSaveApprovedRenderCopy(outputsWithDoc[1]), false);
+});
+
+test('Block 1: UI workspace defaults to ffmpeg, blocks false completion on QA failure, and preload exposes delivery IPC', () => {
+  const repoRoot = path.resolve(__dirname, '..', '..');
+  const workspaceAbs = path.join(repoRoot, 'src', 'app', 'views', 'HighlightReviewWorkspace.jsx');
+  const babel = require('@babel/core');
+  const compiled = babel.transformFileSync(workspaceAbs, {
+    presets: [
+      ['@babel/preset-env', { targets: { node: 'current' }, modules: 'commonjs' }],
+      ['@babel/preset-react', { runtime: 'classic' }],
+    ],
+  });
+  const mod = { exports: {} };
+  const localRequire = (reqPath) => {
+    if (/\.(ttf|woff2?|otf)$/i.test(reqPath)) return `assets/fonts/${path.basename(reqPath)}`;
+    if (reqPath.startsWith('.')) {
+      const candidate = path.resolve(path.dirname(workspaceAbs), reqPath);
+      if (fs.existsSync(candidate + '.jsx')) {
+        return loadJsxComponentForTest(path.relative(__dirname, candidate + '.jsx'));
+      }
+      return require(candidate);
+    }
+    return require(reqPath);
+  };
+  const fn = new Function('exports', 'require', 'module', '__filename', '__dirname', compiled.code);
+  fn(mod.exports, localRequire, mod, workspaceAbs, path.dirname(workspaceAbs));
+
+  const {
+    DEFAULT_UI_RENDER_ENGINE,
+    summarizeRenderPayload,
+    default: HighlightReviewWorkspace,
+  } = mod.exports;
+
+  assert.strictEqual(DEFAULT_UI_RENDER_ENGINE, 'ffmpeg');
+  assert.strictEqual(summarizeRenderPayload({ renders: [] }).status, 'QA_FAILED');
+
+  // Mount workspace UI and verify rendered engine selector defaults to ffmpeg
+  const { MemoryRouter } = require('react-router-dom');
+  const html = renderToStaticMarkup(
+    React.createElement(MemoryRouter, null, React.createElement(HighlightReviewWorkspace))
+  );
+  assert.ok(html.includes('aria-label="Render Engine"'));
+  assert.ok(html.includes('<option value="ffmpeg" selected="">FFmpeg QSV (Default)</option>'));
+
+  const qaFail = summarizeRenderPayload({
+    renders: [
+      {
+        candidate_id: 'cand_1',
+        status: 'SUCCESS',
+        qa_passed: false,
+        qa_result: { status: 'FAIL', seven_gates: { gate_6_subtitles: { status: 'FAIL', passed: false } } },
+      },
+    ],
+  });
+  assert.strictEqual(qaFail.allPassed, false);
+  assert.strictEqual(qaFail.status, 'QA_FAILED');
+  assert.deepStrictEqual(qaFail.renders[0].failed_gates, ['gate_6_subtitles (FAIL)']);
+
+  const qaPass = summarizeRenderPayload({
+    renders: [
+      {
+        candidate_id: 'cand_1',
+        status: 'SUCCESS',
+        qa_passed: true,
+        qa_result: { status: 'PASS', seven_gates: { gate_6_subtitles: { status: 'PASS', passed: true } } },
+      },
+    ],
+  });
+  assert.strictEqual(qaPass.allPassed, true);
+  assert.strictEqual(qaPass.status, 'COMPLETED');
+
+  // Verify preload and main expose minimal export delivery, BGM picker, & ffmpeg default cleanly
+  const preloadSrc = fs.readFileSync(path.join(repoRoot, 'electron', 'preload.js'), 'utf8');
+  assert.ok(preloadSrc.includes('revealRenderOutput:'));
+  assert.ok(preloadSrc.includes('saveRenderCopy:'));
+  assert.ok(preloadSrc.includes('selectBgmFile:'));
+  const mainSrc = fs.readFileSync(path.join(repoRoot, 'electron', 'main.js'), 'utf8');
+  assert.ok(mainSrc.includes('engine = DEFAULT_RENDER_ENGINE'));
+  assert.ok(mainSrc.includes("ipcMain.handle('vod:reveal-render-output'"));
+  assert.ok(mainSrc.includes("ipcMain.handle('vod:save-render-copy'"));
+  assert.ok(mainSrc.includes("ipcMain.handle('vod:select-bgm-file'"));
+  assert.ok(mainSrc.includes("'--bgm'"));
+  assert.ok(html.includes('aria-label="Select Background Music Audio"'));
+
+  const rh = require('../../electron/review_helpers');
+  assert.strictEqual(rh.validateBgmPathFormat('C:\\music\\lofi_track.mp3'), 'C:\\music\\lofi_track.mp3');
+  assert.throws(() => rh.validateBgmPathFormat('C:\\music\\bad.exe'), /Unsupported BGM audio format/);
+  assert.throws(() => rh.validateHandoffContract({
+    job_id: 'j1',
+    vod_id: 'v1',
+    source_path: 'vod.mp4',
+    bgm_path: 'bad.txt',
+    approved_candidates: [{ candidate_id: 'c1', trim_start_sec: 0, trim_end_sec: 5 }],
+  }), /Unsupported BGM audio format/);
+});
+
 // Summary runner
 (async () => {
   let passed = 0;

@@ -17,9 +17,15 @@ from typing import Dict, List, Optional
 # ---------------------------------------------------------------------------
 
 PROVENANCE_OBSERVED = "DIRECTLY_OBSERVED"
+PROVENANCE_OCR_OBSERVED = "DIRECTLY_OBSERVED_OCR"
 PROVENANCE_MODEL_PREDICTED = "MODEL_PREDICTED"
 PROVENANCE_INFERRED = "INFERRED"
 PROVENANCE_UNCERTAIN = "UNCERTAIN"
+
+HUD_EVENT_KILL_FEED = "HUD_KILL_FEED"
+HUD_EVENT_MONEY_TRANSFER = "HUD_MONEY_TRANSFER"
+HUD_EVENT_POLICE_DISPATCH = "HUD_POLICE_DISPATCH"
+HUD_EVENT_CHAT_LOG = "HUD_CHAT_LOG"
 
 SCENE_COMBAT = "COMBAT"
 SCENE_VEHICLE_PURSUIT = "VEHICLE_PURSUIT"
@@ -229,6 +235,45 @@ class CorrelatedMoment:
         )
 
 
+@dataclass
+class HudOcrEvent:
+    """Structured GTA V RP HUD event extracted offline via OCR."""
+    event_type: str
+    text: str
+    timestamp_sec: float
+    end_sec: float
+    confidence: float
+    roi_name: str
+    provenance: str = PROVENANCE_OCR_OBSERVED
+    ocr_engine: str = "windows_winrt_ocr"
+
+    def to_dict(self) -> dict:
+        return {
+            "event_type": self.event_type,
+            "text": self.text,
+            "timestamp_sec": round(self.timestamp_sec, 3),
+            "end_sec": round(self.end_sec, 3),
+            "confidence": round(self.confidence, 4),
+            "roi_name": self.roi_name,
+            "provenance": self.provenance,
+            "ocr_engine": self.ocr_engine,
+        }
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "HudOcrEvent":
+        ts = float(d.get("timestamp_sec", 0.0))
+        return cls(
+            event_type=str(d.get("event_type", HUD_EVENT_CHAT_LOG)),
+            text=str(d.get("text", "")),
+            timestamp_sec=ts,
+            end_sec=float(d.get("end_sec", ts)),
+            confidence=float(d.get("confidence", 0.0)),
+            roi_name=str(d.get("roi_name", "unknown")),
+            provenance=str(d.get("provenance", PROVENANCE_UNCERTAIN)),
+            ocr_engine=str(d.get("ocr_engine", "unknown")),
+        )
+
+
 # ---------------------------------------------------------------------------
 # Complete Visual Scene & Multimodal Evidence Container
 # ---------------------------------------------------------------------------
@@ -243,6 +288,7 @@ class VisualSceneEvidence:
     observations_count: int = 0
     scene_intervals: List[VisualSceneInterval] = field(default_factory=list)
     correlated_moments: List[CorrelatedMoment] = field(default_factory=list)
+    hud_ocr_events: List[HudOcrEvent] = field(default_factory=list)
     summary: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict:
@@ -254,6 +300,7 @@ class VisualSceneEvidence:
             "observations_count": self.observations_count,
             "scene_intervals": [s.to_dict() for s in self.scene_intervals],
             "correlated_moments": [c.to_dict() for c in self.correlated_moments],
+            "hud_ocr_events": [h.to_dict() for h in self.hud_ocr_events],
             "summary": self.summary,
         }
 
@@ -267,6 +314,7 @@ class VisualSceneEvidence:
             observations_count=int(d.get("observations_count", 0)),
             scene_intervals=[VisualSceneInterval.from_dict(s) for s in d.get("scene_intervals", [])],
             correlated_moments=[CorrelatedMoment.from_dict(c) for c in d.get("correlated_moments", [])],
+            hud_ocr_events=[HudOcrEvent.from_dict(h) for h in d.get("hud_ocr_events", [])],
             summary=d.get("summary", {}),
         )
 

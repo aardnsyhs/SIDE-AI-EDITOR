@@ -744,3 +744,78 @@ class TestLiveInferenceAndPipelineIntegration:
         reloaded = load_checkpoint(tmp_dir)
         assert reloaded.detailed_evidence_path == "detailed_evidence.json"
 
+
+# ---------------------------------------------------------------------------
+# 10. TestBlock2SpeechRecoveryAndOfflineFailClosed
+# ---------------------------------------------------------------------------
+
+class TestBlock2SpeechRecoveryAndOfflineFailClosed:
+    def test_p2b_selective_speech_recovery_triggers_on_energy_and_promotes(self, tmp_dir, synthetic_wav_10s):
+        ledger = MultiModalTriageLedger(duration_sec=10.0)
+        # Active noisy P2B interval (Silero missed speech, but RMS energy is elevated)
+        rec_loud = IntervalRecord(0, 0.0, 5.0)
+        rec_loud.priority = P2B_SILENT_ACTION
+        rec_loud.mean_rms = 0.08
+        rec_loud.peak_rms = 0.35
+
+        # Truly quiet P2B interval (high motion only, zero vocal energy)
+        rec_quiet = IntervalRecord(1, 5.0, 10.0)
+        rec_quiet.priority = P2B_SILENT_ACTION
+        rec_quiet.mean_rms = 0.0
+        rec_quiet.peak_rms = 0.0
+        ledger.intervals = [rec_loud, rec_quiet]
+
+        mock_whisper = MagicMock()
+        mock_whisper.transcribe.return_value = (
+            [SpeechSegment(0.5, 2.2, "minggir dulu warga", -0.45, 0.12, 1.1, [])],
+            False,
+        )
+
+        analyzer = DetailedAnalyzer(
+            job_dir=tmp_dir,
+            vod_id="vod_p2b",
+            job_id="job_p2b",
+            whisper_transcriber=mock_whisper,
+            yamnet_classifier=None,
+        )
+        evidence = analyzer.run(ledger, synthetic_wav_10s)
+
+        assert mock_whisper.transcribe.call_count == 1
+        assert len(evidence.intervals[0].speech_segments) == 1
+        assert evidence.intervals[0].speech_segments[0].text == "minggir dulu warga"
+        assert evidence.intervals[0].promoted is True
+        assert evidence.intervals[0].promoted_to_priority == P1_MULTIMODAL
+        assert len(evidence.intervals[1].speech_segments) == 0
+        assert evidence.intervals[1].promoted is False
+
+    def test_whisper_filters_low_confidence_hallucinations(self):
+        class MockSeg:
+            def __init__(self, text, start, end, avg_lp, no_speech):
+                self.text = text
+                self.start = start
+                self.end = end
+                self.avg_logprob = avg_lp
+                self.no_speech_prob = no_speech
+                self.compression_ratio = 1.1
+                self.words = []
+
+        mock_model = MagicMock()
+        mock_model.transcribe.return_value = (
+            iter([
+                MockSeg("   ", 0.0, 0.5, -0.2, 0.01),
+                MockSeg("noise hallucination", 0.5, 1.5, -1.6, 0.90),
+                MockSeg("aman pak polisi", 2.0, 4.0, -0.55, 0.25),
+            ]),
+            None,
+        )
+        transcriber = WhisperTranscriber(model_instance=mock_model)
+        segs, canceled = transcriber.transcribe(np.zeros(16000 * 5, dtype=np.float32))
+        assert canceled is False
+        assert len(segs) == 1
+        assert segs[0].text == "aman pak polisi"
+
+    def test_whisper_missing_offline_model_raises_explicit_error(self, tmp_dir):
+        missing_model = os.path.join(tmp_dir, "missing-whisper-model")
+        with pytest.raises(RuntimeError, match="failed to load offline"):
+            WhisperTranscriber(model_size_or_path=missing_model, local_files_only=True)
+

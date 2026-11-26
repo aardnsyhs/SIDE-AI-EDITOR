@@ -29,10 +29,13 @@ contextBridge.exposeInMainWorld('electronAPI', {
   getRendererHandoff: (jobId) => ipcRenderer.invoke('vod:get-renderer-handoff', { jobId }),
   getVideoUrl: (vodId) => `vod-media://vod/${encodeURIComponent(vodId)}`,
 
-  // Rendering Pipeline Execution (Phase 3 Integration)
+  // Rendering Pipeline Execution (Phase 3 Integration & MVP Delivery)
+  selectBgmFile: () => ipcRenderer.invoke('vod:select-bgm-file'),
   startRender: (params) => ipcRenderer.invoke('vod:start-render', params),
   cancelRender: (jobId) => ipcRenderer.invoke('vod:cancel-render', { jobId }),
   getRenderOutputs: (jobId) => ipcRenderer.invoke('vod:get-render-outputs', { jobId }),
+  revealRenderOutput: (params) => ipcRenderer.invoke('vod:reveal-render-output', params),
+  saveRenderCopy: (params) => ipcRenderer.invoke('vod:save-render-copy', params),
   onRenderEvent: (cb) => {
     const handler = (_e, msg) => cb(msg);
     ipcRenderer.on('vod:render-event', handler);

@@ -272,16 +272,19 @@ def run(args: dict) -> None:
         whisper = None
         try:
             from scripts.intelligence.whisper_transcriber import WhisperTranscriber
-            whisper = WhisperTranscriber(model_size_or_path="base", cpu_threads=4)
-        except Exception:
-            pass
+            whisper = WhisperTranscriber(model_size_or_path="base", cpu_threads=4, local_files_only=True)
+        except Exception as exc:
+            err_msg = f"Detailed speech transcription model failed to load offline: {exc}"
+            job.mark_failed(err_msg)
+            emit("error", {"job_id": job_id, "vod_id": vod_id, "message": err_msg})
+            return
 
         yamnet = None
         try:
             from scripts.intelligence.yamnet_classifier import create_default_yamnet_classifier
             yamnet = create_default_yamnet_classifier()
-        except Exception:
-            pass
+        except Exception as exc:
+            emit("warning", {"job_id": job_id, "message": f"YAMNet classifier unavailable: {exc}"})
 
         def on_detailed_progress(evt: dict) -> None:
             raw_pct = evt.get("percent", 0.0)

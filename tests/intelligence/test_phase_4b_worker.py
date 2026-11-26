@@ -262,3 +262,58 @@ class TestPhase4BWorkerCommandHandling:
         assert lines[0]["event"] == "error"
         assert "Cannot resume job in terminal state: COMPLETED" in lines[0]["data"]["message"]
 
+    def test_run_fails_loudly_when_offline_whisper_unavailable(self, tmp_path, capsys, monkeypatch):
+        from scripts.intelligence.coarse_analyzer import MultiModalTriageLedger
+
+        job_id = "job_whisper_fail"
+        cache_root = str(tmp_path / "cache")
+        vod_path = tmp_path / "vod.mp4"
+        vod_path.write_bytes(b"fake")
+        job_dir = Path(cache_root) / job_id
+        job_dir.mkdir(parents=True, exist_ok=True)
+        wav_path = job_dir / "audio_16k.wav"
+        wav_path.write_bytes(b"RIFF")
+
+        real_exists = os.path.exists
+        monkeypatch.setattr(
+            "scripts.intelligence.analysis_worker.os.path.exists",
+            lambda p: True if str(p).endswith("audio_16k.wav") else real_exists(p),
+        )
+        monkeypatch.setattr(
+            "scripts.intelligence.analysis_worker.run_coarse_analysis",
+            lambda **kwargs: MultiModalTriageLedger(duration_sec=10.0),
+        )
+        monkeypatch.setattr(
+            "scripts.intelligence.analysis_worker._listen_for_commands",
+            lambda *a, **k: None,
+        )
+
+        class BrokenWhisper:
+            def __init__(self, *args, **kwargs):
+                raise RuntimeError("offline cache missing")
+
+        monkeypatch.setattr(
+            "scripts.intelligence.whisper_transcriber.WhisperTranscriber",
+            BrokenWhisper,
+        )
+
+        args = {
+            "job_id": job_id,
+            "vod_id": "vod_fail",
+            "vod_path": str(vod_path),
+            "duration_sec": 10.0,
+            "has_audio": True,
+            "has_video": False,
+            "cache_root": cache_root,
+            "model_dir": str(tmp_path / "models"),
+        }
+        run(args)
+
+        captured = capsys.readouterr()
+        lines = [json.loads(line) for line in captured.out.strip().split("\n") if line.strip()]
+        errors = [m for m in lines if m.get("event") == "error"]
+        assert len(errors) == 1
+        assert "offline cache missing" in errors[0]["data"]["message"]
+        chk = json.loads((job_dir / "checkpoint.json").read_text(encoding="utf-8"))
+        assert chk["status"] == "FAILED"
+

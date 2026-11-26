@@ -22,6 +22,7 @@ from scripts.intelligence.data_models import (
     STATUS_PARTIAL,
     DetailedCheckpoint,
 )
+from scripts.intelligence.hud_ocr import HudOcrAnalyzer
 from scripts.intelligence.multimodal_correlator import MultiModalCorrelator
 from scripts.intelligence.scene_aggregator import SceneAggregator
 from scripts.intelligence.visual_classifier import VisualClassifier
@@ -50,6 +51,8 @@ class VisualProber:
         target_width: int = 640,
         target_height: int = 360,
         progress_cb: Optional[Callable[[dict], None]] = None,
+        enable_hud_ocr: bool = True,
+        hud_ocr_analyzer: Optional[HudOcrAnalyzer] = None,
     ):
         self.job_dir = job_dir
         self.vod_id = vod_id
@@ -63,6 +66,8 @@ class VisualProber:
         self.classifier = VisualClassifier()
         self.aggregator = SceneAggregator()
         self.correlator = MultiModalCorrelator()
+        self.enable_hud_ocr = bool(enable_hud_ocr)
+        self.hud_ocr = hud_ocr_analyzer or (HudOcrAnalyzer() if self.enable_hud_ocr else None)
 
     def run(
         self,
@@ -150,6 +155,26 @@ class VisualProber:
         # 2. Temporal Scene Aggregation
         scene_intervals = self.aggregator.aggregate(observations)
 
+        # 2B. Selective Offline HUD OCR Extraction (PRD Section 3.2)
+        hud_ocr_events = []
+        if self.enable_hud_ocr and self.hud_ocr is not None and not (cancel_check and cancel_check()):
+            trigger_ts = [
+                obs.timestamp_sec for obs in observations
+                if obs.is_camera_cut or obs.motion_intensity >= 0.45
+            ]
+            hud_ocr_events = self.hud_ocr.scan_video(
+                vod_path=vod_path,
+                duration_sec=duration_sec,
+                trigger_timestamps=trigger_ts,
+                cancel_check=cancel_check,
+            )
+            if cancel_check and cancel_check():
+                checkpoint.mark_canceled()
+                checkpoint.save(self.job_dir)
+                evidence.status = STATUS_CANCELED
+                evidence.save(evidence_path)
+                raise VisualProbingCanceledError("Visual probing canceled during HUD OCR scan")
+
         # 3. Multimodal Correlation with Audio Evidence
         correlated_moments = self.correlator.correlate(
             scene_intervals=scene_intervals,
@@ -161,18 +186,23 @@ class VisualProber:
             "total_observations": len(observations),
             "total_scene_intervals": len(scene_intervals),
             "total_correlated_moments": len(correlated_moments),
+            "total_hud_ocr_events": len(hud_ocr_events),
             "scene_type_counts": {},
             "concordance_counts": {},
+            "hud_ocr_counts": {},
         }
         for iv in scene_intervals:
             summary["scene_type_counts"][iv.scene_type] = summary["scene_type_counts"].get(iv.scene_type, 0) + 1
         for m in correlated_moments:
             summary["concordance_counts"][m.concordance] = summary["concordance_counts"].get(m.concordance, 0) + 1
+        for h in hud_ocr_events:
+            summary["hud_ocr_counts"][h.event_type] = summary["hud_ocr_counts"].get(h.event_type, 0) + 1
 
         evidence.status = STATUS_COMPLETED
         evidence.observations_count = len(observations)
         evidence.scene_intervals = scene_intervals
         evidence.correlated_moments = correlated_moments
+        evidence.hud_ocr_events = hud_ocr_events
         evidence.summary = summary
         evidence.save(evidence_path)
 

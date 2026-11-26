@@ -8,6 +8,7 @@ Preserves segment metadata, word-level timestamps, and partial results on cancel
 import hashlib
 import json
 import os
+from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
 import numpy as np
@@ -66,14 +67,13 @@ class WhisperTranscriber:
         manifest_path: Optional[str] = None,
         model_instance: Optional[object] = None,
         initial_prompt: Optional[str] = None,
+        local_files_only: bool = True,
     ):
         self.model_size_or_path = model_size_or_path
-        self.cpu_threads = min(cpu_threads, 4)
+        self.cpu_threads = max(1, min(4, int(cpu_threads)))
+        self.manifest_path = manifest_path
         self.initial_prompt = initial_prompt or DEFAULT_RP_PROMPT
-
-        # Optional manifest verification for local model directories
-        if manifest_path and os.path.isdir(self.model_size_or_path):
-            verify_model_directory(self.model_size_or_path, manifest_path)
+        self.local_files_only = bool(local_files_only)
 
         # Allow injected model instance for testing/mocking
         if model_instance is not None:
@@ -81,16 +81,43 @@ class WhisperTranscriber:
         else:
             self._load_model()
 
+    @staticmethod
+    def resolve_local_model_target(model_size_or_path: str) -> str:
+        """
+        Prefer explicit directory or .side-cache/models/faster-whisper-<size>
+        before falling back to HuggingFace local cache identifier.
+        """
+        if os.path.isdir(model_size_or_path):
+            return model_size_or_path
+        repo_root = Path(__file__).resolve().parent.parent.parent
+        local_dir = repo_root / ".side-cache" / "models" / f"faster-whisper-{model_size_or_path}"
+        if local_dir.is_dir() and (local_dir / "model.bin").is_file():
+            return str(local_dir)
+        return model_size_or_path
+
     def _load_model(self) -> None:
-        """Initialize Faster-Whisper model on CPU with INT8 quantization."""
+        """Initialize Faster-Whisper model offline on CPU with INT8 quantization."""
+        target = self.resolve_local_model_target(self.model_size_or_path)
+        if self.manifest_path and os.path.isdir(target):
+            verify_model_directory(target, self.manifest_path)
+
         from faster_whisper import WhisperModel
 
-        self.model = WhisperModel(
-            self.model_size_or_path,
-            device="cpu",
-            compute_type="int8",
-            cpu_threads=self.cpu_threads,
-        )
+        try:
+            self.model = WhisperModel(
+                target,
+                device="cpu",
+                compute_type="int8",
+                cpu_threads=self.cpu_threads,
+                local_files_only=self.local_files_only,
+            )
+        except Exception as exc:
+            raise RuntimeError(
+                f"Faster-Whisper model '{self.model_size_or_path}' failed to load offline "
+                f"(local_files_only={self.local_files_only}). Populate a local CTranslate2 model "
+                f"under .side-cache/models/faster-whisper-{self.model_size_or_path} or the local "
+                f"HuggingFace hub cache before running analysis. Cause: {exc}"
+            ) from exc
 
     def transcribe(
         self,
@@ -133,6 +160,15 @@ class WhisperTranscriber:
                 was_canceled = True
                 break
 
+            text = str(getattr(seg, "text", "") or "").strip()
+            if not text:
+                continue
+
+            avg_lp = float(getattr(seg, "avg_logprob", 0.0))
+            no_speech = float(getattr(seg, "no_speech_prob", 0.0))
+            if avg_lp < -1.1 or (no_speech >= 0.85 and avg_lp < -0.5):
+                continue
+
             words: List[WordTiming] = []
             if getattr(seg, "words", None):
                 for w in seg.words:
@@ -154,9 +190,9 @@ class WhisperTranscriber:
                 SpeechSegment(
                     start_sec=round(start_offset_sec + float(seg.start), 3),
                     end_sec=round(start_offset_sec + float(seg.end), 3),
-                    text=str(seg.text).strip(),
-                    avg_logprob=round(float(seg.avg_logprob), 4),
-                    no_speech_prob=round(float(seg.no_speech_prob), 4),
+                    text=text,
+                    avg_logprob=round(avg_lp, 4),
+                    no_speech_prob=round(no_speech, 4),
                     compression_ratio=round(float(seg.compression_ratio), 4),
                     words=words,
                 )
