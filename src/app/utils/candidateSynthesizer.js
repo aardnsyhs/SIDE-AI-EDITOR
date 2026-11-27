@@ -192,53 +192,76 @@ function synthesizeCandidates(
     }
   }
   // Path 2: Coarse Triage Fallback (Slice 3B.1 / 3B.2)
-  else if (triageLedger?.triage_intervals && triageLedger.triage_intervals.length > 0) {
-    const candidateIntervals = triageLedger.triage_intervals.filter((iv) => iv.pacing_tier === 'P1_DENSE' || iv.pacing_tier === 'P2_PACED');
-    for (const iv of candidateIntervals) {
-      const id = `iv_${iv.interval_idx}_${iv.start_sec.toFixed(1)}`;
-      const userReview = existingReviews[id] || {};
+  // Canonical ledger key is `intervals` (real Python producer shape, coarse_analyzer.py).
+  // Legacy `triage_intervals` is supported for backward compatibility and is only
+  // consulted when `intervals` is absent, so both keys are never double-counted.
+  else {
+    const realIntervals = Array.isArray(triageLedger?.intervals) ? triageLedger.intervals : null;
+    const legacyIntervals = !realIntervals && Array.isArray(triageLedger?.triage_intervals) ? triageLedger.triage_intervals : null;
+    const sourceIntervals = realIntervals || legacyIntervals;
+    if (sourceIntervals && sourceIntervals.length > 0) {
+      const isRealLedger = realIntervals === sourceIntervals;
+      const INCLUDED_PRIORITIES = new Set(['P1_MULTIMODAL', 'P2A_DIALOGUE', 'P1_DENSE', 'P2_PACED']);
+      const usedIds = new Set();
+      let position = 0;
+      for (const iv of sourceIntervals) {
+        const startSec = Number(iv && iv.start_sec);
+        const endSec = Number(iv && iv.end_sec);
+        if (!Number.isFinite(startSec) || !Number.isFinite(endSec) || endSec <= startSec) continue;
 
-      const rawConf = iv.heuristic_score;
-      const confidence = typeof rawConf === 'number' && !Number.isNaN(rawConf) ? rawConf : null;
+        const priority = typeof (iv && iv.priority) === 'string' ? iv.priority : (iv ? iv.pacing_tier : undefined);
+        if (!INCLUDED_PRIORITIES.has(priority)) continue;
 
-      const scenario = iv.scenario
-        || (iv.pacing_tier === 'P1_DENSE' ? 'CONFRONTATION' : (iv.pacing_tier === 'P2_PACED' ? 'AMBIENT_TRANSITION' : 'UNKNOWN'));
+        const idxValue = Number.isInteger(iv.index) ? iv.index : (Number.isInteger(iv.interval_idx) ? iv.interval_idx : position);
+        let id = `iv_${idxValue}_${startSec.toFixed(1)}`;
+        while (usedIds.has(id)) id = `${id}_x`;
+        usedIds.add(id);
+        position += 1;
+        const userReview = existingReviews[id] || {};
 
-      const ranking_score = confidence ?? 0.0;
+        const rawConf = iv.heuristic_score;
+        const confidence = typeof rawConf === 'number' && !Number.isNaN(rawConf) ? rawConf : null;
 
-      const relatedSpeech = getSpeechInRange(iv.start_sec, iv.end_sec);
-      const relatedAcoustics = getAcousticsInRange(iv.start_sec, iv.end_sec);
-      const subtitleState = resolveCandidateSubtitles(relatedSpeech, userReview);
+        const explicitScenario = typeof iv.scenario === 'string' && iv.scenario.trim().length > 0 ? iv.scenario.trim() : null;
+        const scenario = explicitScenario
+          || (isRealLedger ? 'UNKNOWN' : (priority === 'P1_DENSE' ? 'CONFRONTATION' : (priority === 'P2_PACED' ? 'AMBIENT_TRANSITION' : 'UNKNOWN')));
 
-      candidates.push({
-        id,
-        candidate_id: id,
-        scenario,
-        scenario_type: scenario,
-        confidence,
-        overall_confidence: confidence,
-        ranking_score,
-        concordance: relatedSpeech.length > 0 ? 'CONCORDANT' : 'AUDIO_ONLY',
-        original_start_sec: iv.start_sec,
-        original_end_sec: iv.end_sec,
-        original_duration: iv.duration_sec || (iv.end_sec - iv.start_sec),
-        core_start_sec: iv.start_sec,
-        core_end_sec: iv.end_sec,
-        pre_context_sec: 0.0,
-        post_context_sec: 0.0,
-        actual_pre_margin_sec: 0.0,
-        actual_post_margin_sec: 0.0,
-        trim_start_sec: userReview.trim_start_sec ?? iv.start_sec,
-        trim_end_sec: userReview.trim_end_sec ?? iv.end_sec,
-        crop_offset_x: userReview.crop_offset_x ?? 0.50,
-        status: userReview.status || 'PENDING',
-        notes: userReview.notes || '',
-        speech_segments: relatedSpeech,
-        acoustic_events: relatedAcoustics,
-        subtitle_cards: subtitleState.subtitle_cards,
-        has_custom_subtitles: subtitleState.has_custom_subtitles,
-        provenance: iv.provenance || { source: 'COARSE_TRIAGE' },
-      });
+        const ranking_score = confidence ?? 0.0;
+
+        const relatedSpeech = getSpeechInRange(startSec, endSec);
+        const relatedAcoustics = getAcousticsInRange(startSec, endSec);
+        const subtitleState = resolveCandidateSubtitles(relatedSpeech, userReview);
+
+        candidates.push({
+          id,
+          candidate_id: id,
+          scenario,
+          scenario_type: scenario,
+          confidence,
+          overall_confidence: confidence,
+          ranking_score,
+          concordance: relatedSpeech.length > 0 ? 'CONCORDANT' : 'AUDIO_ONLY',
+          original_start_sec: startSec,
+          original_end_sec: endSec,
+          original_duration: iv.duration_sec || (endSec - startSec),
+          core_start_sec: startSec,
+          core_end_sec: endSec,
+          pre_context_sec: 0.0,
+          post_context_sec: 0.0,
+          actual_pre_margin_sec: 0.0,
+          actual_post_margin_sec: 0.0,
+          trim_start_sec: userReview.trim_start_sec ?? startSec,
+          trim_end_sec: userReview.trim_end_sec ?? endSec,
+          crop_offset_x: userReview.crop_offset_x ?? 0.50,
+          status: userReview.status || 'PENDING',
+          notes: userReview.notes || '',
+          speech_segments: relatedSpeech,
+          acoustic_events: relatedAcoustics,
+          subtitle_cards: subtitleState.subtitle_cards,
+          has_custom_subtitles: subtitleState.has_custom_subtitles,
+          provenance: iv.provenance || { source: 'COARSE_TRIAGE' },
+        });
+      }
     }
   }
 

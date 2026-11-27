@@ -4444,6 +4444,244 @@ test('Block 4E-6: migrated JSX views load cleanly via Babel without bridge and L
   assert.ok(appSrc.includes('return onMenuImportVod('), 'App.jsx must return unsubscribe cleanup directly');
 });
 
+// ---- Stage 4F Phase 2: Coarse-only candidate synthesis regressions ----------
+
+test('Stage 4F Phase 2: real Python producer ledger shape synthesizes candidates', () => {
+  const ledger = {
+    version: 1,
+    sub_interval_s: 10,
+    intervals: [
+      { index: 0, start_sec: 0.0, end_sec: 10.0, duration_sec: 10.0, speech_density: 0.6, priority: 'P1_MULTIMODAL' },
+      { index: 1, start_sec: 10.0, end_sec: 20.0, duration_sec: 10.0, speech_density: 0.5, priority: 'P2A_DIALOGUE' },
+      { index: 2, start_sec: 20.0, end_sec: 30.0, duration_sec: 10.0, speech_density: 0.1, priority: 'P2B_SILENT_ACTION' },
+      { index: 3, start_sec: 30.0, end_sec: 40.0, duration_sec: 10.0, speech_density: 0.05, priority: 'P3_AMBIENT' },
+    ],
+  };
+  const results = synthesizeCandidates(ledger, null, null, null);
+  assert.strictEqual(results.length, 2);
+  assert.strictEqual(results[0].id, 'iv_0_0.0');
+  assert.strictEqual(results[0].original_start_sec, 0.0);
+  assert.strictEqual(results[0].original_end_sec, 10.0);
+  assert.strictEqual(results[1].id, 'iv_1_10.0');
+  assert.strictEqual(results[0].provenance.source, 'COARSE_TRIAGE');
+  assert.strictEqual(results[0].status, 'PENDING');
+});
+
+test('Stage 4F Phase 2: legacy triage_intervals compatibility retained', () => {
+  const ledger = {
+    triage_intervals: [
+      { interval_idx: 5, start_sec: 50.0, end_sec: 65.0, pacing_tier: 'P1_DENSE', heuristic_score: 0.9 },
+    ],
+  };
+  const results = synthesizeCandidates(ledger, null, null, null);
+  assert.strictEqual(results.length, 1);
+  assert.strictEqual(results[0].id, 'iv_5_50.0');
+  assert.strictEqual(results[0].confidence, 0.9);
+  assert.strictEqual(results[0].ranking_score, 0.9);
+});
+
+test('Stage 4F Phase 2: canonical intervals key takes precedence, no double counting', () => {
+  const ledger = {
+    intervals: [
+      { index: 0, start_sec: 0.0, end_sec: 10.0, priority: 'P1_MULTIMODAL' },
+    ],
+    triage_intervals: [
+      { interval_idx: 9, start_sec: 50.0, end_sec: 60.0, pacing_tier: 'P1_DENSE', heuristic_score: 0.9 },
+    ],
+  };
+  const results = synthesizeCandidates(ledger, null, null, null);
+  assert.strictEqual(results.length, 1);
+  assert.strictEqual(results[0].id, 'iv_0_0.0');
+  assert.strictEqual(results[0].original_start_sec, 0.0);
+});
+
+test('Stage 4F Phase 2: P1/P2A included, P2B/P3 excluded from real ledger', () => {
+  const ledger = {
+    intervals: [
+      { index: 0, start_sec: 0.0, end_sec: 10.0, priority: 'P1_MULTIMODAL' },
+      { index: 1, start_sec: 10.0, end_sec: 20.0, priority: 'P2A_DIALOGUE' },
+      { index: 2, start_sec: 20.0, end_sec: 30.0, priority: 'P2B_SILENT_ACTION' },
+      { index: 3, start_sec: 30.0, end_sec: 40.0, priority: 'P3_AMBIENT' },
+    ],
+  };
+  const results = synthesizeCandidates(ledger, null, null, null);
+  const starts = results.map((r) => r.original_start_sec);
+  assert.deepStrictEqual(starts, [0.0, 10.0]);
+});
+
+test('Stage 4F Phase 2: explicit valid scenario preserved, default UNKNOWN for real coarse intervals', () => {
+  const ledger = {
+    intervals: [
+      { index: 0, start_sec: 0.0, end_sec: 10.0, priority: 'P1_MULTIMODAL', scenario: 'VEHICLE_PURSUIT' },
+      { index: 1, start_sec: 10.0, end_sec: 20.0, priority: 'P1_MULTIMODAL' },
+    ],
+  };
+  const results = synthesizeCandidates(ledger, null, null, null);
+  assert.strictEqual(results[0].scenario, 'VEHICLE_PURSUIT');
+  assert.strictEqual(results[1].scenario, 'UNKNOWN');
+  for (const r of results) {
+    assert.notStrictEqual(r.scenario, 'AMBIENT_TRANSITION');
+  }
+});
+
+test('Stage 4F Phase 2: confidence, overall_confidence and ranking_score fall back safely', () => {
+  const ledger = {
+    intervals: [
+      { index: 0, start_sec: 0.0, end_sec: 10.0, priority: 'P1_MULTIMODAL', speech_density: 0.9 },
+    ],
+  };
+  const results = synthesizeCandidates(ledger, null, null, null);
+  assert.strictEqual(results.length, 1);
+  assert.strictEqual(results[0].confidence, null);
+  assert.strictEqual(results[0].overall_confidence, null);
+  assert.strictEqual(results[0].ranking_score, 0.0);
+});
+
+test('Stage 4F Phase 2: stable unique IDs based on index', () => {
+  const ledger = {
+    intervals: [
+      { index: 7, start_sec: 0.0, end_sec: 10.0, priority: 'P1_MULTIMODAL' },
+      { index: 7, start_sec: 0.0, end_sec: 10.0, priority: 'P1_MULTIMODAL' }, // duplicate index
+      { index: 8, start_sec: 10.0, end_sec: 20.0, priority: 'P2A_DIALOGUE' },
+    ],
+  };
+  const results = synthesizeCandidates(ledger, null, null, null);
+  const ids = results.map((r) => r.id);
+  assert.strictEqual(new Set(ids).size, ids.length, `IDs must be unique: ${ids.join(', ')}`);
+  assert.strictEqual(ids[0], 'iv_7_0.0');
+  assert.strictEqual(ids[2], 'iv_8_10.0');
+  const again = synthesizeCandidates(ledger, null, null, null).map((r) => r.id);
+  assert.deepStrictEqual(again, ids);
+});
+
+test('Stage 4F Phase 2: legacy interval_idx compatibility for IDs', () => {
+  const ledger = {
+    intervals: [
+      { interval_idx: 3, start_sec: 30.0, end_sec: 40.0, priority: 'P1_MULTIMODAL' },
+    ],
+  };
+  const results = synthesizeCandidates(ledger, null, null, null);
+  assert.strictEqual(results[0].id, 'iv_3_30.0');
+});
+
+test('Stage 4F Phase 2: malformed entries and non-finite bounds skipped safely', () => {
+  const ledger = {
+    intervals: [
+      null,
+      { index: 0, start_sec: 'bad', end_sec: 10.0, priority: 'P1_MULTIMODAL' },
+      { index: 1, start_sec: 5.0, end_sec: 5.0, priority: 'P1_MULTIMODAL' },
+      { index: 2, start_sec: 10.0, end_sec: 5.0, priority: 'P1_MULTIMODAL' },
+      { index: 3, start_sec: Number.POSITIVE_INFINITY, end_sec: 20.0, priority: 'P1_MULTIMODAL' },
+      { index: 4, start_sec: 20.0, end_sec: 30.0, priority: 'P1_MULTIMODAL' },
+    ],
+  };
+  const results = synthesizeCandidates(ledger, null, null, null);
+  assert.strictEqual(results.length, 1);
+  assert.strictEqual(results[0].id, 'iv_4_20.0');
+});
+
+test('Stage 4F Phase 2: empty, missing and non-array ledger input yield zero candidates', () => {
+  assert.strictEqual(synthesizeCandidates({ intervals: [] }, null, null, null).length, 0);
+  assert.strictEqual(synthesizeCandidates({}, null, null, null).length, 0);
+  assert.strictEqual(synthesizeCandidates({ intervals: null }, null, null, null).length, 0);
+  assert.strictEqual(synthesizeCandidates({ intervals: 'not-an-array' }, null, null, null).length, 0);
+  assert.strictEqual(synthesizeCandidates(null, null, null, null).length, 0);
+  const legacyFallback = synthesizeCandidates(
+    { intervals: 'not-an-array', triage_intervals: [{ interval_idx: 1, start_sec: 1.0, end_sec: 5.0, pacing_tier: 'P1_DENSE' }] },
+    null, null, null,
+  );
+  assert.strictEqual(legacyFallback.length, 1);
+});
+
+test('Stage 4F Phase 2: user trim/status edits do not mutate AI original bounds', () => {
+  const ledger = {
+    intervals: [
+      { index: 0, start_sec: 2.0, end_sec: 32.0, priority: 'P1_MULTIMODAL' },
+    ],
+  };
+  const reviewState = {
+    candidates: {
+      'iv_0_2.0': {
+        status: 'APPROVED',
+        trim_start_sec: 5.0,
+        trim_end_sec: 28.0,
+        crop_offset_x: 0.65,
+        notes: 'User narrowed the window',
+      },
+    },
+  };
+  const results = synthesizeCandidates(ledger, null, null, reviewState);
+  assert.strictEqual(results.length, 1);
+  const c = results[0];
+  assert.strictEqual(c.original_start_sec, 2.0, 'AI original start must be unchanged');
+  assert.strictEqual(c.original_end_sec, 32.0, 'AI original end must be unchanged');
+  assert.strictEqual(c.trim_start_sec, 5.0);
+  assert.strictEqual(c.trim_end_sec, 28.0);
+  assert.strictEqual(c.status, 'APPROVED');
+});
+
+test('Stage 4F Phase 2: Path 0/Path 1 behavior unchanged (visual evidence and null triage)', () => {
+  const visualEvidence = {
+    correlated_moments: [
+      {
+        moment_id: 'moment_10_40',
+        start_sec: 10.0,
+        end_sec: 40.0,
+        duration_sec: 30.0,
+        scenario_type: 'COMBAT',
+        concordance: 'CONCORDANT',
+        overall_confidence: 0.88,
+      },
+    ],
+  };
+  const results = synthesizeCandidates(null, null, visualEvidence, null);
+  assert.strictEqual(results.length, 1);
+  assert.strictEqual(results[0].id, 'moment_10_40');
+  assert.strictEqual(results[0].confidence, 0.88);
+  assert.strictEqual(synthesizeCandidates(null, null, null, null).length, 0);
+});
+
+// ---- Stage 4F Phase 2: smoke runner source/contract regressions -------------
+
+const smokeRunnerSource = fs.readFileSync(path.join(__dirname, '../../electron/smoke_runner.js'), 'utf8');
+const mainSource = fs.readFileSync(path.join(__dirname, '../../electron/main.js'), 'utf8');
+
+test('Stage 4F Phase 2: smoke runner refuses to run against normal userData', () => {
+  assert.ok(smokeRunnerSource.includes("startsWith(SMOKED_USER_DATA_PREFIX)"), 'Runner must verify the isolated profile prefix');
+  assert.ok(smokeRunnerSource.includes("app.getPath('userData')"), 'Runner must compare active userData to the isolated profile');
+  assert.ok(/Refusing to run/.test(smokeRunnerSource), 'Runner must refuse on mismatch');
+});
+
+test('Stage 4F Phase 2: smoke runner never deletes or resets normal userData', () => {
+  assert.ok(!/unlinkSync\([^)]*userData/.test(smokeRunnerSource), 'No unlinkSync against real userData paths');
+  const setPathIdx = mainSource.indexOf("app.setPath('userData'");
+  const dataDirIdx = mainSource.indexOf('const DATA_DIR =');
+  assert.ok(setPathIdx !== -1 && dataDirIdx !== -1 && setPathIdx < dataDirIdx,
+    'app.setPath(userData) must execute before DATA_DIR is evaluated');
+  assert.ok(/mkdtempSync/.test(mainSource), 'Isolated profile must be a unique temp dir');
+  assert.ok(mainSource.includes("'side-editor-smoke-'"), 'Recognizable temp prefix required');
+});
+
+test('Stage 4F Phase 2: smoke runner asserts production seven-gate QA and real export IPC', () => {
+  assert.ok(smokeRunnerSource.includes('qa_passed === true'), 'Must assert positive qa_passed');
+  assert.ok(smokeRunnerSource.includes('gate_7_duration'), 'Must assert Gate 7');
+  assert.ok(smokeRunnerSource.includes("'production'"), 'Gate 7 must confirm production mode');
+  assert.ok(smokeRunnerSource.includes('production_duration_compliant'), 'Must assert production_compliant');
+  assert.ok(smokeRunnerSource.includes('allow_short_fixture'), 'Must assert absence of short-fixture override');
+  assert.ok(smokeRunnerSource.includes('saveRenderCopy'), 'Must exercise vod:save-render-copy');
+  assert.ok(smokeRunnerSource.includes('should_not_exist.mp4'), 'Negative export case must assert no destination file');
+  assert.ok(smokeRunnerSource.includes('duration=35'), 'Fixture must be 35 seconds (production-valid)');
+});
+
+test('Stage 4F Phase 2: smoke runner cleanup is guarded and fails the run on cleanup errors', () => {
+  assert.ok(/finally\s*\{/.test(smokeRunnerSource), 'Cleanup must run in a finally path');
+  assert.ok(smokeRunnerSource.includes('assertInside'), 'Cleanup must enforce path containment');
+  assert.ok(smokeRunnerSource.includes('CLEANUP FAILURE'), 'Cleanup failure must be reported');
+  assert.ok(smokeRunnerSource.includes('exitCode = 1'), 'Cleanup failure must produce non-zero exit');
+  assert.ok(smokeRunnerSource.includes('app.exit(exitCode)'), 'Exit code must reflect run result');
+  assert.ok(/snapshotRealProfile/.test(smokeRunnerSource) && /verifyRealProfile/.test(smokeRunnerSource), 'Real profile integrity must be snapshotted and verified');
+});
+
 // Summary runner
 (async () => {
   let passed = 0;
