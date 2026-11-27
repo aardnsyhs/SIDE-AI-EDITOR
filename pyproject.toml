@@ -46,11 +46,18 @@ no_implicit_optional = true
 # Gradual adoption: high-value shared data models, contracts, audio pipeline, and Stage 4C tests.
 files = [
   "scripts/audio_master.py",
+  "scripts/config_loader.py",
   "scripts/intelligence/analysis_job.py",
   "scripts/intelligence/audio_models.py",
   "scripts/intelligence/candidate_models.py",
   "scripts/intelligence/data_models.py",
+  "scripts/qa_media_probe.py",
+  "scripts/qa_pixel_analysis.py",
   "scripts/runtime_safety.py",
+  "scripts/typography_utils.py",
+  "tests/test_config_loader.py",
+  "tests/test_qa_modularization.py",
   "tests/test_stage4c_toolchain.py",
   "tests/test_stage4d_reliability.py",
+  "tests/test_typography_utils.py",
 ]

@@ -4,11 +4,11 @@ Executes hardware-accelerated 1080x1920 60fps encoding with verified parameters.
 Consumes config/layout.json as Single Source of Truth for background blur and geometry.
 """
 
-import os
-import sys
+import importlib
 import subprocess
-import json
+import sys
 from pathlib import Path
+from typing import Any
 
 _BASE_DIR = str(Path(__file__).resolve().parent.parent)
 if _BASE_DIR not in sys.path:
@@ -33,14 +33,13 @@ from scripts.runtime_safety import (
     run_subprocess,
 )
 
+_config_loader: Any = importlib.import_module("scripts.config_loader")
+
 logger = configure_logging("side.qsv_pipeline")
 
 
-def get_layout_config():
-    base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    with open(os.path.join(base_dir, 'config', 'layout.json'), 'r', encoding='utf-8') as f:
-        layout = json.load(f)
-    return layout
+def get_layout_config() -> dict[str, Any]:
+    return _config_loader.get_layout_config()
 
 
 def build_qsv_command(input_vod: str, output_path: str, start_time: str = None, duration: str = None) -> list:

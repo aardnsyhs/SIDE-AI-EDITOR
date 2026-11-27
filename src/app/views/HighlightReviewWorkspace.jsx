@@ -30,6 +30,30 @@ import {
   createReviewPersistenceController,
   mergeLoadedCandidatesWithLocalEdits,
 } from '../utils/reviewPersistence';
+import {
+  isBridgeAvailable,
+  listVods,
+  getActiveAnalysis,
+  getTriageLedger,
+  getDetailedEvidence,
+  getVisualEvidence,
+  getReviewState,
+  getCandidateHighlights,
+  getRenderOutputs,
+  saveReviewState,
+  exportRendererHandoff,
+  startAnalysis,
+  pauseAnalysis,
+  cancelAnalysis,
+  selectBgmFile,
+  startRender,
+  cancelRender,
+  revealRenderOutput,
+  saveRenderCopy,
+  onAnalysisEvent,
+  onRenderEvent,
+  getVideoUrl,
+} from '../utils/electronClient';
 
 export const DEFAULT_UI_RENDER_ENGINE = 'ffmpeg';
 
@@ -143,8 +167,8 @@ export default function HighlightReviewWorkspace() {
   if (!persistenceRef.current) {
     persistenceRef.current = createReviewPersistenceController({
       saveFn: async (jobId, payload) => {
-        if (!window.electronAPI) return { ok: false, skipped: true };
-        return await window.electronAPI.saveReviewState(jobId, payload);
+        if (!isBridgeAvailable()) return { ok: false, skipped: true };
+        return await saveReviewState(jobId, payload);
       },
       onStatusChange: ({ jobId, status, error: saveErr }) => {
         if (jobId === activeJobIdRef.current) {
@@ -160,13 +184,20 @@ export default function HighlightReviewWorkspace() {
 
   // Load VOD library on mount
   useEffect(() => {
-    if (!window.electronAPI) return;
-    window.electronAPI.listVods().then((list) => {
+    let active = true;
+    listVods().then((list) => {
+      if (!active) return;
       setVods(list);
       if (!selectedVodId && list.length > 0) {
         setSelectedVodId(list[0].id);
       }
-    }).catch((err) => setError(err.message));
+    }).catch((err) => {
+      if (active) {
+        setVods([]);
+        setError(err.message);
+      }
+    });
+    return () => { active = false; };
   }, [selectedVodId]);
 
   // Find currently selected VOD record
@@ -176,7 +207,7 @@ export default function HighlightReviewWorkspace() {
 
   // Load intelligence evidence and review state for the selected VOD
   const loadWorkspaceData = useCallback(async (overrideJobId) => {
-    if (!selectedVod || !window.electronAPI) return;
+    if (!selectedVod || !isBridgeAvailable()) return;
     const seq = ++loadSeqRef.current;
     setIsLoading(true);
     setError(null);
@@ -191,11 +222,11 @@ export default function HighlightReviewWorkspace() {
       const revAtStart = persistenceRef.current.getLatestRevision(targetJobId);
 
       const [ledger, detailed, visual, revState, highlights] = await Promise.all([
-        window.electronAPI.getTriageLedger(targetJobId).catch(() => null),
-        window.electronAPI.getDetailedEvidence(targetJobId).catch(() => null),
-        window.electronAPI.getVisualEvidence(targetJobId).catch(() => null),
-        window.electronAPI.getReviewState(targetJobId).catch(() => null),
-        (window.electronAPI.getCandidateHighlights ? window.electronAPI.getCandidateHighlights(targetJobId) : Promise.resolve(null)).catch(() => null),
+        getTriageLedger(targetJobId).catch(() => null),
+        getDetailedEvidence(targetJobId).catch(() => null),
+        getVisualEvidence(targetJobId).catch(() => null),
+        getReviewState(targetJobId).catch(() => null),
+        getCandidateHighlights(targetJobId).catch(() => null),
       ]);
 
       if (loadSeqRef.current !== seq) return;
@@ -207,15 +238,13 @@ export default function HighlightReviewWorkspace() {
       setActiveJobId(targetJobId);
       activeJobIdRef.current = targetJobId;
 
-      if (window.electronAPI.getRenderOutputs) {
-        window.electronAPI.getRenderOutputs(targetJobId)
-          .then((outputs) => {
-            if (loadSeqRef.current === seq) {
-              setRenderOutputs(Array.isArray(outputs) ? outputs : []);
-            }
-          })
-          .catch(() => {});
-      }
+      getRenderOutputs(targetJobId)
+        .then((outputs) => {
+          if (loadSeqRef.current === seq) {
+            setRenderOutputs(outputs);
+          }
+        })
+        .catch(() => {});
 
       const synth = synthesizeCandidates(ledger, detailed, visual, revState, highlights);
       const protectedIds = persistenceRef.current.getDirtyCandidateIds(targetJobId, revAtStart);
@@ -249,12 +278,12 @@ export default function HighlightReviewWorkspace() {
 
   // Query active worker when selected VOD changes to restore active worker state or clear it
   useEffect(() => {
-    if (!selectedVod || !window.electronAPI || !window.electronAPI.getActiveAnalysis) return;
+    if (!selectedVod) return;
     let isCurrent = true;
-    window.electronAPI.getActiveAnalysis({ vodId: selectedVod.id })
+    getActiveAnalysis({ vodId: selectedVod.id })
       .then((active) => {
         if (!isCurrent) return;
-        if (active && active.active) {
+        if (active.active) {
           setIsAnalyzing(true);
           setAnalysisStatus('RUNNING');
           setActiveJobId(active.jobId);
@@ -291,8 +320,7 @@ export default function HighlightReviewWorkspace() {
 
   // Subscribe to analysis progress and lifecycle events from main process
   useEffect(() => {
-    if (!window.electronAPI) return;
-    const cleanup = window.electronAPI.onAnalysisEvent((msg) => {
+    return onAnalysisEvent((msg) => {
       if (!msg) return;
       const eventJobId = msg.data?.job_id;
       // Stale event isolation: ignore events from jobs other than activeJobId if activeJobId is known
@@ -341,13 +369,11 @@ export default function HighlightReviewWorkspace() {
         setError(msg.data?.message || 'Worker error');
       }
     });
-    return cleanup;
   }, [loadWorkspaceData, activeJobId]);
 
   // Subscribe to render progress events from main process
   useEffect(() => {
-    if (!window.electronAPI || !window.electronAPI.onRenderEvent) return;
-    const cleanup = window.electronAPI.onRenderEvent((msg) => {
+    return onRenderEvent((msg) => {
       if (!msg) return;
       if (msg.event === 'progress') {
         setIsRendering(true);
@@ -369,8 +395,8 @@ export default function HighlightReviewWorkspace() {
           setRenderStatus('QA_FAILED');
           setRenderMessage(`${summary.failedCount} of ${summary.totalCount} clip(s) failed QA validation`);
         }
-        if (activeJobId && window.electronAPI.getRenderOutputs) {
-          window.electronAPI.getRenderOutputs(activeJobId).then(setRenderOutputs).catch(() => {});
+        if (activeJobId) {
+          getRenderOutputs(activeJobId).then(setRenderOutputs).catch(() => {});
         }
       } else if (msg.event === 'render_finished') {
         setIsRendering(false);
@@ -391,8 +417,8 @@ export default function HighlightReviewWorkspace() {
           setRenderStatus('QA_FAILED');
           setRenderMessage('Render exited without QA verification results');
         }
-        if (activeJobId && window.electronAPI.getRenderOutputs) {
-          window.electronAPI.getRenderOutputs(activeJobId).then(setRenderOutputs).catch(() => {});
+        if (activeJobId) {
+          getRenderOutputs(activeJobId).then(setRenderOutputs).catch(() => {});
         }
       } else if (msg.event === 'render_error' || msg.event === 'error') {
         setIsRendering(false);
@@ -404,7 +430,6 @@ export default function HighlightReviewWorkspace() {
         setRenderMessage('Rendering canceled by user');
       }
     });
-    return cleanup;
   }, [activeJobId]);
 
   // Currently active candidate moment
@@ -419,7 +444,7 @@ export default function HighlightReviewWorkspace() {
     candidatesRef.current = next;
     setCandidates(next);
     const targetJobId = activeJobIdRef.current;
-    if (targetJobId && window.electronAPI) {
+    if (targetJobId && isBridgeAvailable()) {
       persistenceRef.current.scheduleSave(targetJobId, next, editedCandidateId).catch((err) => {
         console.error('Failed to save review state:', err);
       });
@@ -439,7 +464,7 @@ export default function HighlightReviewWorkspace() {
       }
     }
     const targetJobId = activeJobIdRef.current;
-    if (targetJobId && window.electronAPI) {
+    if (targetJobId && isBridgeAvailable()) {
       await persistenceRef.current.flush(targetJobId);
     }
     return candidatesRef.current;
@@ -556,7 +581,7 @@ export default function HighlightReviewWorkspace() {
 
   // Confirm export handoff contract using freshly flushed candidate state
   const handleConfirmExport = async () => {
-    if (!selectedVod || !activeJobIdRef.current || !window.electronAPI) {
+    if (!selectedVod || !activeJobIdRef.current) {
       throw new Error('Missing active VOD or job ID for handoff export');
     }
 
@@ -608,12 +633,12 @@ export default function HighlightReviewWorkspace() {
       })),
     };
 
-    return await window.electronAPI.exportRendererHandoff(targetJobId, handoffPayload);
+    return await exportRendererHandoff(targetJobId, handoffPayload);
   };
 
   // Start analysis job for currently selected VOD
   const handleStartAnalysis = async () => {
-    if (!selectedVod || !window.electronAPI) return;
+    if (!selectedVod) return;
     setIsAnalyzing(true);
     setAnalysisStatus('RUNNING');
     setAnalysisPercent(0);
@@ -621,7 +646,7 @@ export default function HighlightReviewWorkspace() {
     setAnalysisMessage('Starting analysis worker...');
     setError(null);
     try {
-      const res = await window.electronAPI.startAnalysis({
+      const res = await startAnalysis({
         vodId: selectedVod.id,
         vodPath: selectedVod.storedPath,
         durationSec: selectedVod.meta?.duration || 0,
@@ -638,13 +663,13 @@ export default function HighlightReviewWorkspace() {
 
   // Pause currently running analysis job
   const handlePauseAnalysis = async () => {
-    if (!activeJobId || !window.electronAPI || !window.electronAPI.pauseAnalysis) return;
+    if (!activeJobId) return;
     const prevStage = analysisStage;
     const prevStatus = analysisStatus;
     setAnalysisStage('PAUSING');
     setAnalysisMessage('Pausing analysis...');
     try {
-      await window.electronAPI.pauseAnalysis(activeJobId);
+      await pauseAnalysis(activeJobId);
       // Authoritative transition to PAUSED confirmed by onAnalysisEvent
     } catch (err) {
       setError(`Failed to pause analysis: ${err.message}`);
@@ -655,13 +680,13 @@ export default function HighlightReviewWorkspace() {
 
   // Resume paused analysis job
   const handleResumeAnalysis = async () => {
-    if (!selectedVod || !activeJobId || !window.electronAPI) return;
+    if (!selectedVod || !activeJobId) return;
     setIsAnalyzing(true);
     setAnalysisStatus('RUNNING');
     setAnalysisMessage('Resuming analysis worker...');
     setError(null);
     try {
-      const res = await window.electronAPI.startAnalysis({
+      const res = await startAnalysis({
         vodId: selectedVod.id,
         vodPath: selectedVod.storedPath,
         durationSec: selectedVod.meta?.duration || 0,
@@ -679,14 +704,14 @@ export default function HighlightReviewWorkspace() {
 
   // Cancel currently running or paused analysis job
   const handleCancelAnalysis = async () => {
-    if (!activeJobId || !window.electronAPI) return;
+    if (!activeJobId) return;
     const prevStage = analysisStage;
     const prevStatus = analysisStatus;
     setAnalysisStage('CANCELING');
     setAnalysisMessage('Canceling analysis...');
     try {
-      const res = await window.electronAPI.cancelAnalysis(activeJobId);
-      if (res && res.ok === false) {
+      const res = await cancelAnalysis(activeJobId);
+      if (!res.ok) {
         setError(res.error || 'Failed to cancel analysis');
         setAnalysisStage(prevStage);
         setAnalysisStatus(prevStatus);
@@ -700,11 +725,10 @@ export default function HighlightReviewWorkspace() {
   };
 
   const handleSelectBgm = async () => {
-    if (!window.electronAPI || !window.electronAPI.selectBgmFile) return;
     try {
       setError(null);
-      const res = await window.electronAPI.selectBgmFile();
-      if (res && !res.canceled && res.filePath) {
+      const res = await selectBgmFile();
+      if (!res.canceled && res.filePath) {
         setSelectedBgm({
           filePath: res.filePath,
           filename: res.filename,
@@ -718,7 +742,7 @@ export default function HighlightReviewWorkspace() {
 
   // Start render for approved candidates
   const handleStartRender = async () => {
-    if (!activeJobId || !window.electronAPI) return;
+    if (!activeJobId) return;
     try {
       renderSummaryRef.current = null;
       setRenderSummary(null);
@@ -730,7 +754,7 @@ export default function HighlightReviewWorkspace() {
       setRenderMessage(`Preparing render orchestrator (${renderEngine})...`);
       setError(null);
       await handleConfirmExport();
-      await window.electronAPI.startRender({
+      await startRender({
         jobId: activeJobId,
         engine: renderEngine,
         encoder: 'auto',
@@ -745,40 +769,41 @@ export default function HighlightReviewWorkspace() {
 
   // Cancel running render
   const handleCancelRender = async () => {
-    if (!activeJobId || !window.electronAPI) return;
+    if (!activeJobId) return;
     try {
-      await window.electronAPI.cancelRender(activeJobId);
+      await cancelRender(activeJobId);
       setIsRendering(false);
       setRenderStatus('CANCELED');
       setRenderMessage('Render canceled by user');
     } catch (err) {
       console.error('Failed to cancel render:', err);
+      setError(`Failed to cancel render: ${err.message}`);
     }
   };
 
   const handleRevealRenderOutput = async (filename = null) => {
-    if (!activeJobId || !window.electronAPI || !window.electronAPI.revealRenderOutput) return;
+    if (!activeJobId) return;
     try {
       setError(null);
-      await window.electronAPI.revealRenderOutput({ jobId: activeJobId, filename });
+      await revealRenderOutput({ jobId: activeJobId, filename });
     } catch (err) {
       setError(`Failed to open output location: ${err.message}`);
     }
   };
 
   const handleSaveApprovedCopy = async (outputItem) => {
-    if (!activeJobId || !window.electronAPI || !window.electronAPI.saveRenderCopy || !outputItem) return;
+    if (!activeJobId || !outputItem) return;
     if (!outputItem.approved_export_eligible) {
       setError(`Export blocked: ${outputItem.filename} did not pass 7-gate QA.`);
       return;
     }
     try {
       setError(null);
-      const res = await window.electronAPI.saveRenderCopy({
+      const res = await saveRenderCopy({
         jobId: activeJobId,
         filename: outputItem.filename,
       });
-      if (res && res.ok && res.destinationPath) {
+      if (res.ok && res.destinationPath) {
         setExportNotice(`Saved QA-approved copy to ${res.destinationPath}`);
       }
     } catch (err) {
@@ -787,7 +812,7 @@ export default function HighlightReviewWorkspace() {
   };
 
   const approvedCount = candidates.filter((c) => c.status === 'APPROVED').length;
-  const videoSrc = selectedVod ? `vod-media://vod/${encodeURIComponent(selectedVod.id)}` : null;
+  const videoSrc = selectedVod ? getVideoUrl(selectedVod.id) : null;
 
   return (
     <div style={styles.workspace}>

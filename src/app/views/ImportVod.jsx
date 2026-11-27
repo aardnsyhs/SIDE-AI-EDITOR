@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { Upload, FileVideo, CheckCircle, XCircle, AlertTriangle } from 'lucide-react';
+import { openFileDialog, probeVideo, importVod } from '../utils/electronClient';
 
 function fmtSize(bytes) {
   if (bytes == null) return '--';
@@ -39,10 +40,9 @@ export default function ImportVod() {
   }
 
   async function handleSelectFile() {
-    if (!window.electronAPI) return;
     setPhase('selecting');
     try {
-      const file = await window.electronAPI.openFileDialog();
+      const file = await openFileDialog();
       if (!file) { setPhase('idle'); return; } // user cancelled
       setSelectedFile(file);
       await validateFile(file.filePath);
@@ -55,7 +55,7 @@ export default function ImportVod() {
   async function validateFile(filePath) {
     setPhase('validating');
     try {
-      const meta = await window.electronAPI.probeVideo(filePath);
+      const meta = await probeVideo(filePath);
       setProbedMeta(meta);
       setPhase('ready'); // internal name: ready to import
     } catch (e) {
@@ -68,7 +68,7 @@ export default function ImportVod() {
     if (!selectedFile) return;
     setPhase('importing');
     try {
-      const result = await window.electronAPI.importVod(selectedFile.filePath);
+      const result = await importVod(selectedFile.filePath);
       setImportedVod(result.vod);
       setPhase(result.duplicate ? 'duplicate' : 'done');
     } catch (e) {

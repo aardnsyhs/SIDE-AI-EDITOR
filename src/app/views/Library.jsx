@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import { RefreshCw, Trash2, AlertCircle, Film } from 'lucide-react';
 import MediaPlaceholder from '../components/MediaPlaceholder';
 import StatusBadge from '../components/StatusBadge';
+import { listVods, getThumbnailData, deleteVodRecord } from '../utils/electronClient';
 
 function fmt(seconds) {
   if (seconds == null) return '--:--';
@@ -32,17 +33,25 @@ function VodCard({ vod, onDelete }) {
   const navigate = useNavigate();
 
   useEffect(() => {
-    if (!vod.hasThumbnail || !window.electronAPI) return;
-    window.electronAPI.getThumbnailData(vod.id).then((data) => {
-      if (data) setThumb(data);
-    });
+    if (!vod.hasThumbnail) return;
+    let active = true;
+    getThumbnailData(vod.id)
+      .then((data) => {
+        if (active && data) setThumb(data);
+      })
+      .catch(() => {
+        if (active) setThumb(null);
+      });
+    return () => {
+      active = false;
+    };
   }, [vod.id, vod.hasThumbnail]);
 
   async function handleDelete() {
     if (!window.confirm(`Remove "${vod.originalName}" from the library? The stored copy will be deleted.`)) return;
     setDeleting(true);
     try {
-      await window.electronAPI.deleteVodRecord(vod.id);
+      await deleteVodRecord(vod.id);
       onDelete(vod.id);
     } catch (e) {
       alert(`Delete failed: ${e.message}`);
@@ -110,9 +119,8 @@ export default function Library() {
   const [error, setError] = useState(null);
 
   const load = useCallback(() => {
-    if (!window.electronAPI) { setVods([]); return; }
     setError(null);
-    window.electronAPI.listVods()
+    listVods()
       .then(setVods)
       .catch((e) => { setError(e.message); setVods([]); });
   }, []);

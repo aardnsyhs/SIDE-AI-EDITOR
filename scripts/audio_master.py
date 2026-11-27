@@ -5,13 +5,13 @@ adaptive speech-triggered sidechain BGM ducking (-18 to -24 dB relative
 during speech with smooth recovery), and EBU R128 normalization targets.
 """
 
+import importlib
 import json
-import os
 import re
 import subprocess
 import sys
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 _BASE_DIR = str(Path(__file__).resolve().parent.parent)
 if _BASE_DIR not in sys.path:
@@ -19,15 +19,15 @@ if _BASE_DIR not in sys.path:
 
 from scripts.runtime_safety import configure_logging, decode_stderr_excerpt, run_subprocess
 
+_config_loader: Any = importlib.import_module("scripts.config_loader")
+
 logger = configure_logging("side.audio_master")
 
 ALLOWED_BGM_EXTENSIONS = {".mp3", ".wav", ".flac", ".aac", ".m4a", ".ogg", ".opus"}
 
 
-def get_audio_config() -> dict:
-    base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    with open(os.path.join(base_dir, "config", "audio.json"), "r", encoding="utf-8") as f:
-        return json.load(f)
+def get_audio_config() -> dict[str, Any]:
+    return _config_loader.get_audio_config()
 
 
 def validate_bgm_asset(bgm_path: str, timeout_sec: int = 15) -> dict:

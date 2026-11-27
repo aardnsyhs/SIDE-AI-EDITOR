@@ -8,7 +8,7 @@
 const fs = require('fs');
 const path = require('path');
 const { Readable } = require('stream');
-const { validateSubtitleCards } = require('../src/app/utils/subtitleUtils');
+const { validateSubtitleCards } = require('../shared/subtitleUtils');
 
 function createLogger(scope = 'electron', sink = console) {
   const isDebug = () => process.env.SIDE_DEBUG === '1' || String(process.env.SIDE_LOG_LEVEL || '').toUpperCase() === 'DEBUG';

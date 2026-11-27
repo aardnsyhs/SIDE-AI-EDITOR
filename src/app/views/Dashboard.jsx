@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import MediaPlaceholder from '../components/MediaPlaceholder';
 import StatusBadge from '../components/StatusBadge';
+import { listVods } from '../utils/electronClient';
 
 function fmt(seconds) {
   if (seconds == null) return '--:--';
@@ -31,10 +32,20 @@ export default function Dashboard() {
   const navigate = useNavigate();
 
   useEffect(() => {
-    if (!window.electronAPI) { setVods([]); return; }
-    window.electronAPI.listVods()
-      .then(setVods)
-      .catch((e) => setError(e.message));
+    let active = true;
+    listVods()
+      .then((list) => {
+        if (active) setVods(list);
+      })
+      .catch((e) => {
+        if (active) {
+          setError(e.message);
+          setVods([]);
+        }
+      });
+    return () => {
+      active = false;
+    };
   }, []);
 
   const totalDuration = vods ? vods.reduce((a, v) => a + (v.meta?.duration || 0), 0) : 0;

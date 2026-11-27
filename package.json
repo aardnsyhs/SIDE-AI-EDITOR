@@ -17,8 +17,8 @@
     "app:test": "node tests/electron/run_tests.js",
     "lint": "eslint .",
     "typecheck": "tsc --noEmit",
-    "py:format:check": ".venv-intelligence\\Scripts\\python.exe -m ruff format --check scripts/runtime_safety.py tests/test_stage4c_toolchain.py tests/test_stage4d_reliability.py scripts/find_out_refs.py forensics/__init__.py",
-    "py:lint": ".venv-intelligence\\Scripts\\python.exe -m ruff check scripts/runtime_safety.py tests/test_stage4c_toolchain.py tests/test_stage4d_reliability.py scripts/find_out_refs.py forensics/__init__.py",
+    "py:format:check": ".venv-intelligence\\Scripts\\python.exe -m ruff format --check scripts/runtime_safety.py scripts/config_loader.py scripts/typography_utils.py scripts/qa_media_probe.py scripts/qa_pixel_analysis.py tests/test_config_loader.py tests/test_typography_utils.py tests/test_qa_modularization.py tests/test_stage4c_toolchain.py tests/test_stage4d_reliability.py scripts/find_out_refs.py forensics/__init__.py",
+    "py:lint": ".venv-intelligence\\Scripts\\python.exe -m ruff check scripts/runtime_safety.py scripts/config_loader.py scripts/typography_utils.py scripts/qa_media_probe.py scripts/qa_pixel_analysis.py tests/test_config_loader.py tests/test_typography_utils.py tests/test_qa_modularization.py tests/test_stage4c_toolchain.py tests/test_stage4d_reliability.py scripts/find_out_refs.py forensics/__init__.py",
     "py:typecheck": ".venv-intelligence\\Scripts\\python.exe -m mypy",
     "check": "npm run lint && npm run typecheck && npm run py:format:check && npm run py:lint && npm run py:typecheck"
   },

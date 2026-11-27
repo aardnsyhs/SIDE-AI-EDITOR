@@ -1,0 +1,383 @@
+export interface OpenFileDialogResult {
+  filePath: string;
+  fileName: string;
+  fileSize: number;
+}
+
+export interface ProbedMediaMeta {
+  duration: number | null;
+  width: number | null;
+  height: number | null;
+  fps: number | null;
+  videoCodec: string | null;
+  audioCodec: string | null;
+  audioChannels: number | null;
+  audioSampleRate: number | null;
+  fileSize: number | null;
+  formatName: string | null;
+}
+
+export interface VodRecord {
+  id: string;
+  originalName: string;
+  storedName?: string;
+  storedPath?: string;
+  thumbnailPath?: string | null;
+  sha256?: string | null;
+  fingerprint?: string | null;
+  headerFingerprint?: string | null;
+  importedAt?: string;
+  status?: string;
+  meta?: Partial<ProbedMediaMeta> | null;
+  [key: string]: unknown;
+}
+
+export interface ListedVodRecord extends VodRecord {
+  hasThumbnail: boolean;
+}
+
+export interface ImportVodResult {
+  duplicate: boolean;
+  vod: VodRecord;
+}
+
+export interface DeleteVodResult {
+  ok: true;
+}
+
+export interface AppInfo {
+  version: string;
+  dataDir: string;
+  mediaDir: string;
+  ffprobeAvailable: boolean;
+}
+
+export interface StartAnalysisParams {
+  vodId: string;
+  vodPath: string;
+  durationSec?: number;
+  hasAudio?: boolean;
+  hasVideo?: boolean;
+  resumeJobId?: string;
+}
+
+export interface StartAnalysisResult {
+  jobId: string;
+  jobDir: string;
+}
+
+export type CancelAnalysisResult =
+  | {
+      ok: true;
+      jobId: string;
+      status: 'cancel_requested' | 'CANCELED' | string;
+    }
+  | {
+      ok: false;
+      jobId: string;
+      status?: 'COMPLETED' | 'FAILED' | string;
+      error: string;
+    };
+
+export interface PauseAnalysisResult {
+  ok: true;
+}
+
+export interface GetActiveAnalysisParams {
+  vodId?: string;
+  jobId?: string;
+}
+
+export interface ActiveAnalysisState {
+  isAnalyzing: boolean;
+  active: boolean;
+  jobId: string | null;
+  vodId: string | null;
+}
+
+export interface AnalysisCheckpoint {
+  job_id: string;
+  vod_id: string;
+  vod_path?: string;
+  total_chunks?: number;
+  chunk_duration_sec?: number;
+  status: string;
+  completed_chunk_indices?: number[];
+  error_message?: string | null;
+  created_at?: string;
+  updated_at?: string;
+  wav_path?: string | null;
+  triage_ledger_path?: string | null;
+  detailed_evidence_path?: string | null;
+  visual_evidence_path?: string | null;
+  candidate_highlights_path?: string | null;
+  [key: string]: unknown;
+}
+
+export type ReviewStatus = 'PENDING' | 'APPROVED' | 'REJECTED';
+
+export interface PersistedReviewCandidate {
+  status?: ReviewStatus | null;
+  trim_start_sec?: number | null;
+  trim_end_sec?: number | null;
+  crop_offset_x?: number | null;
+  notes?: string | null;
+  subtitle_cards?: Record<string, unknown>[];
+  [key: string]: unknown;
+}
+
+export interface ReviewState {
+  version?: number;
+  job_id: string;
+  updated_at?: string | null;
+  candidates: Record<string, PersistedReviewCandidate>;
+  [key: string]: unknown;
+}
+
+export interface SaveReviewStateResult {
+  ok: true;
+  savedAt: string;
+}
+
+export interface HandoffCrop916 {
+  x_offset_pct?: number | null;
+  top_band_px?: 460 | number | null;
+  center_band_px?: 1000 | number | null;
+  bottom_band_px?: 460 | number | null;
+  [key: string]: unknown;
+}
+
+export interface HandoffSubtitleCard {
+  id: string;
+  text: string;
+  startFrame: number;
+  endFrame: number;
+  source?: 'ai' | 'manual' | null;
+  words?: unknown[] | null;
+  [key: string]: unknown;
+}
+
+export interface HandoffCandidate {
+  candidate_id: string;
+  trim_start_sec: number;
+  trim_end_sec: number;
+  crop_9_16?: HandoffCrop916 | null;
+  subtitle_cards?: HandoffSubtitleCard[];
+  [key: string]: unknown;
+}
+
+export interface RendererHandoffPayload {
+  job_id: string;
+  vod_id?: string;
+  source_path?: string;
+  source_duration_sec?: number;
+  bgm_path?: string | null;
+  approved_candidates: HandoffCandidate[];
+  [key: string]: unknown;
+}
+
+export interface ExportRendererHandoffResult {
+  ok: true;
+  handoffPath: string;
+  exportedAt: string;
+  candidateCount: number;
+}
+
+export type SelectBgmFileResult =
+  | { canceled: true }
+  | {
+      canceled: false;
+      filePath: string;
+      filename: string;
+      durationSec: number;
+      codec: string | null;
+      sampleRate: number | null;
+    };
+
+export type RenderEngine = 'ffmpeg' | 'remotion';
+export type RenderEncoder = 'auto' | 'qsv' | 'cpu';
+
+export interface StartRenderParams {
+  jobId: string;
+  candidateId?: string | null;
+  engine?: RenderEngine;
+  encoder?: RenderEncoder;
+  bgmPath?: string | null;
+}
+
+export interface StartRenderResult {
+  ok: true;
+  jobId: string;
+  outDir: string;
+  engine: RenderEngine | string;
+  encoder: RenderEncoder | string;
+}
+
+export interface CancelRenderResult {
+  ok: true;
+}
+
+export interface QaGateOutcome {
+  status?: string;
+  passed?: boolean;
+  [key: string]: unknown;
+}
+
+export interface RenderOutputItem {
+  filename: string;
+  filePath: string;
+  sizeBytes: number;
+  createdAt: string;
+  candidate_id: string | null;
+  status: string;
+  encoder: string | null;
+  engine: string | null;
+  bgm_applied: boolean;
+  qa_passed: boolean;
+  qa_status: string;
+  failed_gates: string[];
+  seven_gates: Record<string, QaGateOutcome> | null;
+  approved_export_eligible: boolean;
+  [key: string]: unknown;
+}
+
+export interface RevealRenderOutputParams {
+  jobId: string;
+  filename?: string | null;
+}
+
+export interface RevealRenderOutputResult {
+  ok: true;
+  targetPath: string;
+}
+
+export interface SaveRenderCopyParams {
+  jobId: string;
+  filename: string;
+  destinationPath?: string | null;
+}
+
+export type SaveRenderCopyResult =
+  | { ok: false; canceled: true }
+  | {
+      ok: true;
+      destinationPath: string;
+      filename: string;
+      qa_passed: true;
+    };
+
+export interface RenderCompletionSummary {
+  renders: unknown[];
+  totalCount: number;
+  passedCount: number;
+  failedCount: number;
+  allPassed: boolean;
+  status: string;
+}
+
+export type RenderEventPayload =
+  | { event: 'started'; job_id: string; total_candidates: number; output_directory: string }
+  | { event: 'progress'; candidate_id: string; stage: string; percent: number }
+  | { event: 'encoder_fallback'; from: string; to: string; reason: string }
+  | { event: 'candidate_finished'; index: number; total: number; result: Record<string, unknown> }
+  | {
+      event: 'completed';
+      job_id: string;
+      total_rendered: number;
+      renders: unknown[];
+      summary?: RenderCompletionSummary;
+      allPassed?: boolean;
+    }
+  | {
+      event: 'render_finished';
+      job_id: string;
+      status: string;
+      allPassed: boolean;
+      renders: unknown[];
+      summary: RenderCompletionSummary;
+    }
+  | { event: 'render_error'; job_id: string; message: string }
+  | { event: 'render_canceled'; job_id: string }
+  | { event: 'error'; message: string; [key: string]: unknown };
+
+export type AnalysisEventPayload =
+  | {
+      event: 'progress';
+      data: {
+        job_id: string;
+        stage: string;
+        percent: number;
+        message: string;
+        eta_seconds: number | null;
+      };
+    }
+  | { event: 'paused'; data: { job_id: string; vod_id: string | null; message: string } }
+  | { event: 'canceled'; data: { job_id: string; vod_id: string | null; message: string } }
+  | {
+      event: 'complete';
+      data: {
+        job_id: string;
+        vod_id: string;
+        ledger_path: string;
+        detailed_evidence_path: string | null;
+        visual_evidence_path: string | null;
+        candidate_highlights_path: string | null;
+        summary: Record<string, unknown>;
+      };
+    }
+  | { event: 'error'; data: { job_id: string; vod_id: string | null; message: string } }
+  | { event: 'warning'; data: { job_id?: string; message: string } };
+
+export interface MenuImportVodEvent {
+  readonly sender?: unknown;
+  readonly senderId?: number;
+  [key: string]: unknown;
+}
+
+export type ElectronUnsubscribe = () => void;
+
+export interface ElectronAPI {
+  openFileDialog(): Promise<OpenFileDialogResult | null>;
+  probeVideo(filePath: string): Promise<ProbedMediaMeta>;
+  importVod(filePath: string): Promise<ImportVodResult>;
+  listVods(): Promise<ListedVodRecord[]>;
+  deleteVodRecord(id: string): Promise<DeleteVodResult>;
+  getThumbnailData(vodId: string): Promise<string | null>;
+  getAppInfo(): Promise<AppInfo>;
+
+  startAnalysis(params: StartAnalysisParams): Promise<StartAnalysisResult>;
+  cancelAnalysis(jobId: string): Promise<CancelAnalysisResult>;
+  pauseAnalysis(jobId: string): Promise<PauseAnalysisResult>;
+  getActiveAnalysis(params?: GetActiveAnalysisParams): Promise<ActiveAnalysisState>;
+  getTriageLedger(jobId: string): Promise<Record<string, unknown> | null>;
+  getDetailedEvidence(jobId: string): Promise<Record<string, unknown> | null>;
+  getVisualEvidence(jobId: string): Promise<Record<string, unknown> | null>;
+  getCandidateHighlights(jobId: string): Promise<Record<string, unknown> | null>;
+  getAnalysisStatus(jobId: string): Promise<AnalysisCheckpoint | null>;
+
+  getReviewState(jobId: string): Promise<ReviewState>;
+  saveReviewState(jobId: string, reviewState: ReviewState): Promise<SaveReviewStateResult>;
+  exportRendererHandoff(
+    jobId: string,
+    handoffData: RendererHandoffPayload
+  ): Promise<ExportRendererHandoffResult>;
+  getRendererHandoff(jobId: string): Promise<RendererHandoffPayload | null>;
+  getVideoUrl(vodId: string): string;
+
+  selectBgmFile(): Promise<SelectBgmFileResult>;
+  startRender(params: StartRenderParams): Promise<StartRenderResult>;
+  cancelRender(jobId: string): Promise<CancelRenderResult>;
+  getRenderOutputs(jobId: string): Promise<RenderOutputItem[]>;
+  revealRenderOutput(params: RevealRenderOutputParams): Promise<RevealRenderOutputResult>;
+  saveRenderCopy(params: SaveRenderCopyParams): Promise<SaveRenderCopyResult>;
+
+  onRenderEvent(cb: (msg: RenderEventPayload) => void): ElectronUnsubscribe;
+  onAnalysisEvent(cb: (msg: AnalysisEventPayload) => void): ElectronUnsubscribe;
+  onMenuImportVod(cb: (event: MenuImportVodEvent) => void): ElectronUnsubscribe;
+}
+
+declare global {
+  interface Window {
+    electronAPI?: ElectronAPI;
+  }
+}

@@ -6,15 +6,14 @@ import Library from './views/Library';
 import ImportVod from './views/ImportVod';
 import Settings from './views/Settings';
 import HighlightReviewWorkspace from './views/HighlightReviewWorkspace';
+import { onMenuImportVod } from './utils/electronClient';
 
 function AppShell() {
   const navigate = useNavigate();
 
   useEffect(() => {
     // Wire File > Import VOD menu item to navigate to the import view.
-    if (!window.electronAPI) return;
-    const cleanup = window.electronAPI.onMenuImportVod(() => navigate('/import'));
-    return cleanup;
+    return onMenuImportVod(() => navigate('/import'));
   }, [navigate]);
 
   return (

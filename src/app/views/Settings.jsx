@@ -1,15 +1,26 @@
 import React, { useState, useEffect } from 'react';
 import { FolderOpen } from 'lucide-react';
+import { getAppInfo } from '../utils/electronClient';
 
 export default function Settings() {
   const [info, setInfo] = useState(null);
   const [error, setError] = useState(null);
 
   useEffect(() => {
-    if (!window.electronAPI) { setInfo({ version: 'dev', dataDir: '--', mediaDir: '--', ffprobeAvailable: false }); return; }
-    window.electronAPI.getAppInfo()
-      .then(setInfo)
-      .catch((e) => setError(e.message));
+    let active = true;
+    getAppInfo()
+      .then((res) => {
+        if (active) setInfo(res);
+      })
+      .catch((e) => {
+        if (active) {
+          setError(e.message);
+          setInfo({ version: '--', dataDir: '--', mediaDir: '--', ffprobeAvailable: false });
+        }
+      });
+    return () => {
+      active = false;
+    };
   }, []);
 
   return (
