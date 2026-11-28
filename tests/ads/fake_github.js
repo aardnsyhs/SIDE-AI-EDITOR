@@ -113,6 +113,13 @@ function createFakeGitHub({
     const rest = path.slice(prefix.length);
 
     let match;
+    if (method === 'GET' && (match = /^\/git\/matching-refs\/heads\/(.+)$/.exec(rest))) {
+      const prefixRef = `refs/heads/${match[1]}`;
+      const matches = [...branchRefs.entries()]
+        .filter(([branch]) => prefixRef.startsWith(`refs/heads/${branch}`) || `refs/heads/${branch}`.startsWith(prefixRef))
+        .map(([branch, sha]) => ({ ref: `refs/heads/${branch}`, object: { sha } }));
+      return json(200, matches);
+    }
     if (method === 'GET' && (match = /^\/git\/ref\/heads\/(.+)$/.exec(rest))) {
       const sha = branchRefs.get(match[1]);
       return sha ? json(200, { ref: `refs/heads/${match[1]}`, object: { sha } }) : json(404, { message: 'Not Found' });

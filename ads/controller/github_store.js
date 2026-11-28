@@ -81,13 +81,17 @@ function createGitHubStore({
     repository,
     callLog,
 
+    /**
+     * Resolve a branch to a commit SHA.
+     *
+     * Uses the matching-refs endpoint, which answers 200 with an empty list when
+     * nothing matches, so absence is a normal result rather than an error case.
+     */
     async getRef(branch) {
-      const { status, payload } = await request('GET', `${prefix}/git/ref/heads/${branch}`);
-      if (status === 404) return null;
-      if (status < 200 || status >= 300) {
-        throw new GitHubApiError(`getRef(${branch}) failed with HTTP ${status}`, { status, body: payload });
-      }
-      return payload.object ? payload.object.sha : null;
+      const matches = await expectOk('GET', `${prefix}/git/matching-refs/heads/${branch}`);
+      const wanted = `refs/heads/${branch}`;
+      const exact = Array.isArray(matches) ? matches.find((entry) => entry.ref === wanted) : null;
+      return exact && exact.object ? exact.object.sha : null;
     },
 
     async createRef(ref, sha) {
