@@ -138,13 +138,26 @@ async function runController({ config, event, github, invoke = invokeRoutine, no
     return { ok: false, code: 'UNSUPPORTED_EVENT', exit_code: EXIT_CODES.HANDLED, steps, run_id: runId };
   }
 
-  const lock = await acquireLock({
-    store: github,
-    runId,
-    holder,
-    ttlSeconds: config.lock_ttl_seconds,
-    now,
-  });
+  let lock;
+  try {
+    lock = await acquireLock({
+      store: github,
+      runId,
+      holder,
+      ttlSeconds: config.lock_ttl_seconds,
+      now,
+    });
+  } catch (err) {
+    mark('acquire_lock', 'failed', err.message);
+    return {
+      ok: false,
+      code: 'GITHUB_ERROR',
+      exit_code: EXIT_CODES.CONTENTION,
+      steps,
+      run_id: runId,
+      detail: 'could not acquire the execution lock; re-dispatch the event',
+    };
+  }
   if (!lock.acquired) {
     mark(
       'acquire_lock',

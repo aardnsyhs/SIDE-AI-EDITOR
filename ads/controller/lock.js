@@ -38,7 +38,10 @@ async function readLock(store) {
 }
 
 async function createLockCommit(store, info) {
-  const tree = await store.createTree([]);
+  // GitHub refuses `POST /git/trees` with an empty tree (HTTP 422), so the lock
+  // commit carries a real file as well as the metadata in its message.
+  const blob = await store.createBlob(`${JSON.stringify(info, null, 2)}\n`);
+  const tree = await store.createTree([{ path: 'ads/lock.json', mode: '100644', type: 'blob', sha: blob }]);
   const message = `${JSON.stringify(info)}\n\nADS execution lock. Created by the ADS controller; safe to delete when no run is active.`;
   return store.createCommit({ message, tree, parents: [] });
 }

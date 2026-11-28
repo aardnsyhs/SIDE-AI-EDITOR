@@ -163,6 +163,10 @@ function createFakeGitHub({
     }
     if (method === 'POST' && rest === '/git/trees') {
       const { tree = [], base_tree: baseTree } = init.body ? JSON.parse(init.body) : {};
+      if (tree.length === 0 && !baseTree) {
+        // Mirrors the real API, which refuses to create an empty tree.
+        return json(422, { message: 'Invalid tree: empty trees are not supported' });
+      }
       const merged = baseTree ? [...resolveTreeEntries(baseTree)] : [];
       for (const entry of tree) {
         const index = merged.findIndex((existing) => existing.path === entry.path);

@@ -72,6 +72,17 @@ test('lock: release is owner-only and idempotent', async () => {
   assert.equal(again.already, true);
 });
 
+test('lock: the lock commit carries readable metadata, not just a message', async () => {
+  const { fake, store } = setup();
+  const lock = await acquireLock({ store, runId: 'run-a', holder: 'machine-a' });
+  const commit = fake.objects.get(lock.ref_sha);
+  const entry = fake.objects.get(commit.tree).entries.find((item) => item.path === 'ads/lock.json');
+  assert.ok(entry, 'lock tree must contain ads/lock.json');
+  const content = JSON.parse(fake.objects.get(entry.sha).content);
+  assert.equal(content.run_id, 'run-a');
+  assert.equal(content.ads_lock, 1);
+});
+
 test('lock: losing the ref-creation race reports contention instead of stealing', async () => {
   const { fake, store } = setup();
   fake.injectFault('POST', '/git/refs', 422);

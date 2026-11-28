@@ -164,11 +164,34 @@ endpoint; the controller runs as a separate process through the real CLI.
 
 ## 10. Known external blockers
 
+- **Publishing the workflows needs a token with the `workflow` scope.** A token
+  without it is refused with "refusing to allow a Personal Access Token to create
+  or update workflow". The controller code and docs push fine; the two files under
+  `.github/workflows/` must be pushed by a token that has `workflow`, or by the
+  owner's own `git push`.
 - No `mlai_sk_` API key and no routine id in this environment, so a live
   code.ml.ai dispatch cannot be demonstrated here. The client is tested against
-  the documented contract and against real endpoint behaviour (see the pilot
-  evidence in the delivery report).
+  the documented contract and against real endpoint behaviour, where the run
+  endpoint answers `401` and never reports success.
 - Actions secrets, variables and branch protection are not readable with the
   token used to build this branch; the owner must create the table in section 6.
 - No documented run-status, cancel, resume or retry endpoint, so `UNKNOWN` is a
   terminal status here by design.
+- `pull_request_review` triggers only from the default branch, so the review path
+  goes live when these workflows are merged to `main`. Before that, use
+  `workflow_dispatch`.
+
+## 11. Live verification record
+
+The controller was run against this repository's real API:
+
+- Registration created `ads-control` at
+  `5dd9dcefeeadd16ae148bf60668d65c672cc269e` with block `stage-4f-phase-2`,
+  PR #2, head `fee466211d46`, `remediation {max: 2, used: 0}`.
+- Re-running the identical registration returned `DUPLICATE_EVENT` and added no
+  commit.
+- An `invoke` with a superseded `reviewed_sha` was refused as
+  `STALE_REVIEW_SHA_REJECTED` before any dispatch.
+- A held `ads-lock` made the next run exit `2` with `LOCK_HELD`; releasing it
+  removed the ref (`ads-lock` then answers `404`).
+
