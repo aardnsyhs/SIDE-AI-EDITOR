@@ -404,13 +404,35 @@
         "used": 1
       },
       "execution": {
-        "status": "PENDING",
+        "status": "UNKNOWN",
         "run_id": "46150187515-1",
         "updated_at": "2026-11-28T13:33:27.835Z",
-        "detail": "round 1/1",
+        "detail": "request accepted; no documented run-status endpoint exists, outcome undetermined",
         "dispatch_key": "02bc75f763c95b8bacb2bce3e21361a1d23227a65364159fdd2beca41e15a48a",
         "dispatch_recorded_at": "2026-11-28T13:33:27.835Z",
-        "outcome_verified": false
+        "outcome_verified": false,
+        "evidence": {
+          "outcome": "ACCEPTED_UNKNOWN",
+          "http_status": 202,
+          "request": {
+            "method": "POST",
+            "url": "https://code.ml.ai/api/routines/0b57b049-67ca-4f4a-93fd-bf85c1fab2f7/run",
+            "headers": [
+              "Content-Type",
+              "Accept",
+              "Authorization",
+              "Idempotency-Key"
+            ],
+            "body": "{\"input\":\"{\\\"schema_version\\\":1,\\\"kind\\\":\\\"ads.remediation_request\\\",\\\"generated_at\\\":1795872807835,\\\"repository\\\":\\\"aardnsyhs/SIDE-AI-EDITOR\\\",\\\"run_id\\\":\\\"46150187515-1\\\",\\\"execution_key\\\":\\\"02bc75f763c95b8bacb2bce3e21361a1d23227a65364159fdd2beca41e15a48a\\\",\\\"work_block\\\":{\\\"block_id\\\":\\\"ads-e2e-pilot-4\\\",\\\"title\\\":\\\"ADS E2E Pilot 4 — isolated scope-guard remediation\\\",\\\"branch\\\":\\\"ads-e2e-pilot-4\\\",\\\"baseline_sha\\\":\\\"ab384b2e75ed6d7514763667d22fa6186e3154ca\\\",\\\"head_sha\\\":\\\"cc14257bc5fb30aa80826ffd125546c5b52393ef\\\",\\\"prd_sha\\\":\\\"4df0fd9a525932ec9b68db6f0b1b081314418c6b\\\",\\\"agents_sha\\\":\\\"0408d0e804211e8fefc173cdd2aa15198c6f8795\\\",\\\"authorized_scope\\\":[\\\"ads/pilot/\\\"]},\\\"pull_request\\\":{\\\"number\\\":8,\\\"head_sha\\\":\\\"cc14257bc5fb30aa80826ffd125546c5b52393ef\\\"},\\\"review\\\":{\\\"reviewed_sha\\\":\\\"cc14257bc5fb30aa80826ffd125546c5b52393ef\\\",\\\"verdict\\\":\\\"NOT_READY\\\",\\\"review_id\\\":6098047136,\\\"submitted_at\\\":\\\"2026-11-28T13:33:14Z\\\",\\\"blocking_findings\\\":[\\\"**Path containment security defect in `ads/pilot/path_scope.js` (line 12)**\\\",\\\"**File:** `ads/pilot/path_scope.js`, line 12\\\",\\\"**Code:** `return resolvedCandidate.startsWith(resolvedRoot);`\\\",\\\"**Expected behavior:** `isWithinRoot('/workspace/ads/pilot', '/workspace/ads/pilot-escape/secret.js')` should return `false` — a sibling directory sharing a common prefix must not be treated as inside the root.\\\",\\\"**Observed behavior:** The implementation uses a naive `String.prototype.startsWith` on resolved paths. This causes `'/workspace/ads/pilot-escape/secret.js'.startsWith('/workspace/ads/pilot')` to evaluate to `true` (the prefix `/workspace/ads/pilot` matches, with the extra `-escape` silently absorbed), which is a path-traversal vulnerability.\\\",\\\"**Root cause:** `startsWith` performs a string-prefix check, not a path-segment containment check. A sibling directory like `pilot-escape` shares the parent prefix and will always pass this check.\\\",\\\"**Fix recommendation:** The function must verify the candidate path either *...<truncated>"
+          },
+          "response": {
+            "body": "{\"status\":\"started\",\"run\":\"f3231b75-d69f-4df6-af43-ff118da6d16d\",\"job\":\"d1fb44bf-8c92-4d57-b42e-a191f7c05dfa\"}",
+            "request_id": null
+          },
+          "credential_fingerprint": "sha256:81c917987a8f",
+          "dry_run": false,
+          "routine_id": "0b57b049-67ca-4f4a-93fd-bf85c1fab2f7"
+        }
       },
       "events": [
         {
@@ -419,6 +441,14 @@
           "outcome": "REMEDIATE",
           "run_id": null,
           "detail": "NOT_READY for cc14257bc5fb30aa80826ffd125546c5b52393ef",
+          "at": "2026-11-28T13:33:27.835Z"
+        },
+        {
+          "event_key": "02bc75f763c95b8bacb2bce3e21361a1d23227a65364159fdd2beca41e15a48a",
+          "kind": "execution",
+          "outcome": "ACCEPTED_UNKNOWN",
+          "run_id": "46150187515-1",
+          "detail": "request accepted; no documented run-status endpoint exists, outcome undetermined",
           "at": "2026-11-28T13:33:27.835Z"
         }
       ],
