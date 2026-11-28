@@ -64,13 +64,35 @@
         "used": 1
       },
       "execution": {
-        "status": "PENDING",
+        "status": "UNKNOWN",
         "run_id": "46137575790-1",
         "updated_at": "2026-11-28T10:57:39.677Z",
-        "detail": "round 1/1",
+        "detail": "request accepted; no documented run-status endpoint exists, outcome undetermined",
         "dispatch_key": "d2fc9a12f3486b35c0352d3827683114f8a82d463b0c025b42a8873b45cd45a7",
         "dispatch_recorded_at": "2026-11-28T10:57:39.677Z",
-        "outcome_verified": false
+        "outcome_verified": false,
+        "evidence": {
+          "outcome": "ACCEPTED_UNKNOWN",
+          "http_status": 202,
+          "request": {
+            "method": "POST",
+            "url": "https://code.ml.ai/api/routines/0b57b049-67ca-4f4a-93fd-bf85c1fab2f7/run",
+            "headers": [
+              "Content-Type",
+              "Accept",
+              "Authorization",
+              "Idempotency-Key"
+            ],
+            "body": "{\"input\":\"{\\\"schema_version\\\":1,\\\"kind\\\":\\\"ads.remediation_request\\\",\\\"generated_at\\\":1795863459677,\\\"repository\\\":\\\"aardnsyhs/SIDE-AI-EDITOR\\\",\\\"run_id\\\":\\\"46137575790-1\\\",\\\"execution_key\\\":\\\"d2fc9a12f3486b35c0352d3827683114f8a82d463b0c025b42a8873b45cd45a7\\\",\\\"work_block\\\":{\\\"block_id\\\":\\\"ads-pilot\\\",\\\"title\\\":\\\"SIDE ADS live pilot\\\",\\\"branch\\\":\\\"ads-pilot\\\",\\\"baseline_sha\\\":\\\"ab384b2e75ed6d7514763667d22fa6186e3154ca\\\",\\\"head_sha\\\":\\\"6b16a0397304dc1a05addaf4723d65636821ea9b\\\",\\\"prd_sha\\\":\\\"4df0fd9a525932ec9b68db6f0b1b081314418c6b\\\",\\\"agents_sha\\\":\\\"0408d0e804211e8fefc173cdd2aa15198c6f8795\\\",\\\"authorized_scope\\\":[\\\"ads/pilot/\\\"]},\\\"pull_request\\\":{\\\"number\\\":5,\\\"head_sha\\\":\\\"6b16a0397304dc1a05addaf4723d65636821ea9b\\\"},\\\"review\\\":{\\\"reviewed_sha\\\":\\\"6b16a0397304dc1a05addaf4723d65636821ea9b\\\",\\\"verdict\\\":\\\"NOT_READY\\\",\\\"review_id\\\":null,\\\"submitted_at\\\":null,\\\"blocking_findings\\\":[],\\\"non_blocking_findings\\\":[],\\\"evidence\\\":[],\\\"summary\\\":[],\\\"content_trust\\\":\\\"reviewer_reported_data\\\",\\\"truncated\\\":{\\\"blocking_findings\\\":false,\\\"non_blocking_findings\\\":false,\\\"evidence\\\":false,\\\"summary\\\":false}},\\\"remediation\\\":{\\\"round\\\":1,\\\"max_rounds\\\":1,\\\"rounds_remaining\\\":0},\\\"instructions\\\":{\\\"authority\\\":\\\"owner_authorized_ledger_scope\\\",\\\"scope_source\\\":\\\"ads-control ledger registration for this block\\\"}}\"}"
+          },
+          "response": {
+            "body": "{\"status\":\"started\",\"run\":\"bbca5ffb-1fa6-42a9-aaef-e278919d22de\",\"job\":\"5f52d02d-ca07-4360-bd67-e774613b98ac\"}",
+            "request_id": null
+          },
+          "credential_fingerprint": "sha256:81c917987a8f",
+          "dry_run": false,
+          "routine_id": "0b57b049-67ca-4f4a-93fd-bf85c1fab2f7"
+        }
       },
       "events": [
         {
@@ -79,6 +101,14 @@
           "outcome": "REMEDIATE",
           "run_id": null,
           "detail": "NOT_READY for 6b16a0397304dc1a05addaf4723d65636821ea9b",
+          "at": "2026-11-28T10:57:39.677Z"
+        },
+        {
+          "event_key": "d2fc9a12f3486b35c0352d3827683114f8a82d463b0c025b42a8873b45cd45a7",
+          "kind": "execution",
+          "outcome": "ACCEPTED_UNKNOWN",
+          "run_id": "46137575790-1",
+          "detail": "request accepted; no documented run-status endpoint exists, outcome undetermined",
           "at": "2026-11-28T10:57:39.677Z"
         }
       ],
