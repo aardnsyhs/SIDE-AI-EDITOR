@@ -1,0 +1,145 @@
+name: ADS Controller
+
+# The ADS control plane. One event in, at most one bounded remediation dispatch out.
+#
+# Design notes:
+# - Which workflow file GitHub runs differs by event, and the difference matters:
+#   * `pull_request_review` runs THIS file from the pull request's merge ref, not
+#     from the default branch. That is how Actions run 46118280560 started from a
+#     pull request while the default branch still had no workflow at all. The job
+#     therefore checks out the default branch explicitly for the controller code,
+#     and fails closed with an explicit error when that checkout has no
+#     ads/controller (see ads/controller/check_syntax.js).
+#   * `workflow_dispatch` only triggers when this file exists on the default
+#     branch; a copy that lives only on a topic branch cannot be dispatched. A
+#     dispatch job runs the ref the operator selected.
+# - The controller always runs code from the checked-out trusted ref (the default
+#   branch for reviews), never from a pull request head, so a hostile PR cannot
+#   execute inside a job that holds a write token.
+# - State lives on the ads-control branch (ledger) and the ads-lock branch
+#   (execution lock). Nothing important lives in workflow artifacts.
+
+on:
+  pull_request_review:
+    types: [submitted]
+  workflow_dispatch:
+    inputs:
+      action:
+        description: Controller action
+        type: choice
+        options: [status, register, invoke]
+        default: status
+      dry_run:
+        description: Validate and record only, never call code.ml.ai
+        type: boolean
+        default: true
+      block_id:
+        description: Work block id (register, invoke)
+        type: string
+        required: false
+      title:
+        description: Human readable work block title (register)
+        type: string
+        required: false
+      pr_number:
+        description: Pull request number (register, invoke)
+        type: string
+        required: false
+      branch:
+        description: Working branch (register)
+        type: string
+        required: false
+      baseline_sha:
+        description: Authorized baseline commit SHA (register)
+        type: string
+        required: false
+      authorized_scope:
+        description: Comma separated authorized paths or directory prefixes (register)
+        type: string
+        required: false
+      remediation_max:
+        description: Maximum remediation rounds for the block (register, default 2)
+        type: string
+        required: false
+      head_sha:
+        description: Expected PR head SHA (register, optional guard)
+        type: string
+        required: false
+      reviewed_sha:
+        description: Reviewed implementation SHA (invoke)
+        type: string
+        required: false
+      verdict:
+        description: Review verdict (invoke)
+        type: choice
+        options: [READY, NOT READY, BLOCKED, NEEDS OWNER DECISION, PROJECT COMPLETE]
+        required: false
+
+permissions:
+  contents: write
+  pull-requests: read
+
+# Serialise controller runs per repository. This is scheduling only; the real
+# mutual exclusion is the atomic ads-lock ref acquired by the controller.
+concurrency:
+  group: ads-controller-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  control:
+    if: github.event_name != 'pull_request_review' || contains(github.event.review.body, '[SIDE-AGENT-REVIEW]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out controller code from the trusted ref
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'pull_request_review' && github.event.repository.default_branch || github.ref }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      # Guards the failure mode of run 46118280560: the default branch had no
+      # workflow or controller files, actions/checkout still "succeeded", and the
+      # old glob loop then failed on a literal, unexpanded path. This step names
+      # the real problem and never depends on glob expansion.
+      - name: Verify the trusted checkout contains the controller
+        run: |
+          if [ ! -f ads/controller/check_syntax.js ]; then
+            echo "::error::ADS controller code is missing from the checked-out ref (${{ github.event_name == 'pull_request_review' && github.event.repository.default_branch || github.ref }}). Review events run the controller from the default branch, so .github/workflows/ads-*.yml and ads/ must be merged to the default branch before the pilot can run."
+            exit 1
+          fi
+
+      - name: Verify controller module syntax
+        run: node ads/controller/check_syntax.js
+
+      - name: Run the ADS controller test suite
+        run: node tests/ads/run_tests.js
+
+      - name: Run the controller
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ADS_REPOSITORY: ${{ github.repository }}
+          ADS_RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+          ADS_DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || 'false' }}
+          ADS_ROUTINE_ID: ${{ vars.ADS_ROUTINE_ID }}
+          ADS_ROUTINE_API_KEY: ${{ secrets.ADS_ROUTINE_API_KEY }}
+          ADS_ALLOWED_REVIEWERS: ${{ vars.ADS_ALLOWED_REVIEWERS }}
+          ADS_ALLOW_BOOTSTRAP: ${{ vars.ADS_ALLOW_BOOTSTRAP }}
+          ADS_LOCK_TTL_SECONDS: ${{ vars.ADS_LOCK_TTL_SECONDS }}
+          ADS_INPUT_ACTION: ${{ inputs.action }}
+          ADS_INPUT_BLOCK_ID: ${{ inputs.block_id }}
+          ADS_INPUT_TITLE: ${{ inputs.title }}
+          ADS_INPUT_PR_NUMBER: ${{ inputs.pr_number }}
+          ADS_INPUT_BRANCH: ${{ inputs.branch }}
+          ADS_INPUT_BASELINE_SHA: ${{ inputs.baseline_sha }}
+          ADS_INPUT_AUTHORIZED_SCOPE: ${{ inputs.authorized_scope }}
+          ADS_INPUT_REMEDIATION_MAX: ${{ inputs.remediation_max }}
+          ADS_INPUT_HEAD_SHA: ${{ inputs.head_sha }}
+          ADS_INPUT_REVIEWED_SHA: ${{ inputs.reviewed_sha }}
+          ADS_INPUT_VERDICT: ${{ inputs.verdict }}
+        run: node ads/controller/cli.js
