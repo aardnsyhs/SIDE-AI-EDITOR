@@ -1,0 +1,70 @@
+name: ADS Self-Test
+
+# Fast, secret-free checks for the ADS control plane. Runs on any change to the
+# controller, its tests or its workflows.
+
+on:
+  push:
+    paths:
+      - 'ads/**'
+      - 'tests/ads/**'
+      - '.github/workflows/ads-*.yml'
+  pull_request:
+    paths:
+      - 'ads/**'
+      - 'tests/ads/**'
+      - '.github/workflows/ads-*.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ads-selftest-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  selftest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Syntax check every controller and test file
+        run: |
+          for file in ads/controller/*.js tests/ads/*.js; do
+            node --check "$file"
+          done
+
+      - name: Run the ADS test suite
+        run: node tests/ads/run_tests.js
+
+      - name: Run the process-level end-to-end demonstration
+        run: node tests/ads/e2e_local.js
+
+      - name: Validate workflow YAML
+        run: |
+          python3 - <<'PY'
+          import glob, sys, yaml
+          paths = sorted(glob.glob('.github/workflows/ads-*.yml'))
+          if not paths:
+              sys.exit('no ADS workflows found')
+          for path in paths:
+              with open(path, encoding='utf-8') as handle:
+                  yaml.safe_load(handle)
+              print(f'ok {path}')
+          PY
+
+      - name: Guard against secret leakage in the controller
+        run: |
+          set -euo pipefail
+          if grep -rnE 'mlai_sk_[A-Za-z0-9]{8,}' ads/ tests/ads/; then
+            echo 'A routine API key literal is committed under ads/. Secrets must live in GitHub Secrets.'
+            exit 1
+          fi
+          echo 'no credential literals found'

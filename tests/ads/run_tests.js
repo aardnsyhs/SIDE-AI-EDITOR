@@ -14,6 +14,7 @@ require('./ledger.test');
 require('./review.test');
 require('./routine_client.test');
 require('./lock.test');
+require('./github_store.test');
 require('./controller.test');
 require('./cli.test');
 

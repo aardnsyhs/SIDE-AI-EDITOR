@@ -21,6 +21,11 @@ class GitHubApiError extends Error {
   }
 }
 
+/** Any 2xx is success; the API is free to choose between 200, 201 and 204. */
+function isSuccess(status) {
+  return status >= 200 && status < 300;
+}
+
 function createGitHubStore({
   token,
   repository,
@@ -96,7 +101,7 @@ function createGitHubStore({
 
     async createRef(ref, sha) {
       const { status, payload } = await request('POST', `${prefix}/git/refs`, { body: { ref, sha } });
-      if (status === 201) return { ok: true, sha };
+      if (isSuccess(status)) return { ok: true, sha };
       if (status === 422) return { ok: false, code: 'REF_EXISTS', status, body: payload };
       throw new GitHubApiError(`createRef(${ref}) failed with HTTP ${status}`, { status, body: payload });
     },
@@ -105,14 +110,14 @@ function createGitHubStore({
       const { status, payload } = await request('PATCH', `${prefix}/git/refs/heads/${branch}`, {
         body: { sha, force },
       });
-      if (status === 200) return { ok: true, sha };
+      if (isSuccess(status)) return { ok: true, sha };
       if (status === 422 || status === 409) return { ok: false, code: 'CAS_CONFLICT', status, body: payload };
       throw new GitHubApiError(`updateRef(${branch}) failed with HTTP ${status}`, { status, body: payload });
     },
 
     async deleteRef(ref) {
       const { status, payload } = await request('DELETE', `${prefix}/git/refs/${ref.replace(/^refs\//, '')}`);
-      if (status === 204 || status === 200) return { ok: true };
+      if (isSuccess(status)) return { ok: true };
       if (status === 404 || status === 422) return { ok: false, code: 'REF_MISSING', status, body: payload };
       throw new GitHubApiError(`deleteRef(${ref}) failed with HTTP ${status}`, { status, body: payload });
     },
@@ -138,19 +143,36 @@ function createGitHubStore({
       return payload.sha;
     },
 
-    /** Read a file blob at a ref; returns null when the path does not exist. */
+    /**
+     * Read a file blob at a ref; returns null when the path does not exist.
+     *
+     * Reads through the commit tree and the blob endpoint rather than the
+     * contents endpoint, which returns empty content with `encoding: "none"`
+     * above 1 MB. The listing is requested with `recursive=1`, so entry paths
+     * are repository-absolute (`ads/state.json`, not `state.json`).
+     */
     async getContent(path, ref) {
-      const { status, payload } = await request(
-        'GET',
-        `${prefix}/contents/${path}?ref=${encodeURIComponent(ref)}`,
-      );
-      if (status === 404) return null;
-      if (status < 200 || status >= 300) {
-        throw new GitHubApiError(`getContent(${path}) failed with HTTP ${status}`, { status, body: payload });
+      const commitSha = /^[0-9a-f]{40}$/i.test(String(ref)) ? String(ref) : await this.getRef(ref);
+      if (!commitSha) return null;
+      const commit = await this.getCommit(commitSha);
+      if (!commit || !commit.tree || !commit.tree.sha) {
+        throw new GitHubApiError(`getContent(${path}) commit ${commitSha} has no tree`, { url: path, method: 'GET' });
       }
-      if (Array.isArray(payload)) return null;
-      const content = Buffer.from(payload.content || '', payload.encoding === 'base64' ? 'base64' : 'utf8').toString('utf8');
-      return { sha: payload.sha, path: payload.path, content };
+      const listing = await expectOk('GET', `${prefix}/git/trees/${commit.tree.sha}?recursive=1`);
+      if (!listing || !Array.isArray(listing.tree)) {
+        throw new GitHubApiError(`getContent(${path}) received no tree listing`, { url: path, method: 'GET' });
+      }
+      if (listing.truncated) {
+        throw new GitHubApiError(`getContent(${path}) tree ${commit.tree.sha} exceeds one page`, {
+          url: path,
+          method: 'GET',
+        });
+      }
+      const entry = listing.tree.find((candidate) => candidate.type === 'blob' && candidate.path === path);
+      if (!entry) return null;
+      const blob = await expectOk('GET', `${prefix}/git/blobs/${entry.sha}`);
+      const content = Buffer.from(blob.content || '', blob.encoding === 'base64' ? 'base64' : 'utf8').toString('utf8');
+      return { sha: entry.sha, path: entry.path, content };
     },
 
     async getPullRequest(number) {

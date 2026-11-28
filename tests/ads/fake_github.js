@@ -163,6 +163,37 @@ function createFakeGitHub({
         parents: commit.parents.map((parent) => ({ sha: parent })),
       });
     }
+    if (method === 'GET' && (match = /^\/git\/trees\/([0-9a-f]{40})$/.exec(rest))) {
+      const tree = objects.get(match[1]);
+      if (!tree || tree.type !== 'tree') return json(404, { message: 'Not Found' });
+      const recursive = url.searchParams.get('recursive') === '1';
+      const listing = new Map();
+      for (const entry of tree.entries) {
+        // Without recursive=1 the real API returns direct children only; entries
+        // are stored flat here, so that means paths with no directory separator.
+        if (!recursive && entry.path.includes('/')) continue;
+        listing.set(entry.path, { ...entry });
+        if (!recursive) continue;
+        const parts = entry.path.split('/');
+        for (let depth = 1; depth < parts.length; depth += 1) {
+          const dir = parts.slice(0, depth).join('/');
+          if (!listing.has(dir)) {
+            listing.set(dir, { path: dir, mode: '040000', type: 'tree', sha: sha1(`dir:${dir}`) });
+          }
+        }
+      }
+      return json(200, { sha: tree.sha, tree: [...listing.values()], truncated: false });
+    }
+    if (method === 'GET' && (match = /^\/git\/blobs\/([0-9a-f]{40})$/.exec(rest))) {
+      const blob = objects.get(match[1]);
+      if (!blob || blob.type !== 'blob') return json(404, { message: 'Not Found' });
+      return json(200, {
+        sha: blob.sha,
+        encoding: 'base64',
+        content: Buffer.from(blob.content, 'utf8').toString('base64'),
+        size: Buffer.byteLength(blob.content, 'utf8'),
+      });
+    }
     if (method === 'POST' && rest === '/git/blobs') {
       const { content } = init.body ? JSON.parse(init.body) : {};
       const sha = addBlob(content);
