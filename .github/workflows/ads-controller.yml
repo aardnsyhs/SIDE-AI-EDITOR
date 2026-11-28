@@ -1,0 +1,127 @@
+name: ADS Controller
+
+# The ADS control plane. One event in, at most one bounded remediation dispatch out.
+#
+# Design notes:
+# - For pull_request_review GitHub only runs workflow files that exist on the
+#   default branch, so review-triggered runs start working once this file is
+#   merged to main. Until then use the workflow_dispatch trigger below.
+# - The controller always runs code from the default branch, never from the PR
+#   head, so a hostile PR cannot execute inside a job that holds a write token.
+# - State lives on the ads-control branch (ledger) and the ads-lock branch
+#   (execution lock). Nothing important lives in workflow artifacts.
+
+on:
+  pull_request_review:
+    types: [submitted]
+  workflow_dispatch:
+    inputs:
+      action:
+        description: Controller action
+        type: choice
+        options: [status, register, invoke]
+        default: status
+      dry_run:
+        description: Validate and record only, never call code.ml.ai
+        type: boolean
+        default: true
+      block_id:
+        description: Work block id (register, invoke)
+        type: string
+        required: false
+      title:
+        description: Human readable work block title (register)
+        type: string
+        required: false
+      pr_number:
+        description: Pull request number (register, invoke)
+        type: string
+        required: false
+      branch:
+        description: Working branch (register)
+        type: string
+        required: false
+      baseline_sha:
+        description: Authorized baseline commit SHA (register)
+        type: string
+        required: false
+      authorized_scope:
+        description: Comma separated authorized paths or directory prefixes (register)
+        type: string
+        required: false
+      remediation_max:
+        description: Maximum remediation rounds for the block (register, default 2)
+        type: string
+        required: false
+      head_sha:
+        description: Expected PR head SHA (register, optional guard)
+        type: string
+        required: false
+      reviewed_sha:
+        description: Reviewed implementation SHA (invoke)
+        type: string
+        required: false
+      verdict:
+        description: Review verdict (invoke)
+        type: choice
+        options: [READY, NOT READY, BLOCKED, NEEDS OWNER DECISION, PROJECT COMPLETE]
+        required: false
+
+permissions:
+  contents: write
+  pull-requests: read
+
+# Serialise controller runs per repository. This is scheduling only; the real
+# mutual exclusion is the atomic ads-lock ref acquired by the controller.
+concurrency:
+  group: ads-controller-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  control:
+    if: github.event_name != 'pull_request_review' || contains(github.event.review.body, '[SIDE-AGENT-REVIEW]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out controller code from the trusted ref
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'pull_request_review' && github.event.repository.default_branch || github.ref }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Verify controller module syntax
+        run: |
+          for file in ads/controller/*.js tests/ads/*.js; do node --check "$file"; done
+
+      - name: Run the ADS controller test suite
+        run: node tests/ads/run_tests.js
+
+      - name: Run the controller
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ADS_REPOSITORY: ${{ github.repository }}
+          ADS_RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+          ADS_DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || 'false' }}
+          ADS_ROUTINE_ID: ${{ vars.ADS_ROUTINE_ID }}
+          ADS_ROUTINE_API_KEY: ${{ secrets.ADS_ROUTINE_API_KEY }}
+          ADS_ALLOWED_REVIEWERS: ${{ vars.ADS_ALLOWED_REVIEWERS }}
+          ADS_ALLOW_BOOTSTRAP: ${{ vars.ADS_ALLOW_BOOTSTRAP }}
+          ADS_LOCK_TTL_SECONDS: ${{ vars.ADS_LOCK_TTL_SECONDS }}
+          ADS_INPUT_ACTION: ${{ inputs.action }}
+          ADS_INPUT_BLOCK_ID: ${{ inputs.block_id }}
+          ADS_INPUT_TITLE: ${{ inputs.title }}
+          ADS_INPUT_PR_NUMBER: ${{ inputs.pr_number }}
+          ADS_INPUT_BRANCH: ${{ inputs.branch }}
+          ADS_INPUT_BASELINE_SHA: ${{ inputs.baseline_sha }}
+          ADS_INPUT_AUTHORIZED_SCOPE: ${{ inputs.authorized_scope }}
+          ADS_INPUT_REMEDIATION_MAX: ${{ inputs.remediation_max }}
+          ADS_INPUT_HEAD_SHA: ${{ inputs.head_sha }}
+          ADS_INPUT_REVIEWED_SHA: ${{ inputs.reviewed_sha }}
+          ADS_INPUT_VERDICT: ${{ inputs.verdict }}
+        run: node ads/controller/cli.js

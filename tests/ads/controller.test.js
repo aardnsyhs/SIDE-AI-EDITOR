@@ -1,0 +1,403 @@
+'use strict';
+
+const assert = require('assert/strict');
+const { test } = require('./harness');
+const { createFakeGitHub } = require('./fake_github');
+const { createGitHubStore } = require('../../ads/controller/github_store');
+const { runController, isInScope, EXIT_CODES } = require('../../ads/controller/controller');
+const { invokeRoutine } = require('../../ads/controller/routine_client');
+const { acquireLock, releaseLock } = require('../../ads/controller/lock');
+const { readState, writeState } = require('../../ads/controller/state_store');
+const { advanceHead, applyReview, getBlock } = require('../../ads/controller/ledger');
+const { REPO, advancePrHead, baseConfig, makeRoutine, reviewEvent, reviewBody, registerBlock } = require('./helpers');
+
+function makeFake({ files = { 'PRD.md': '# PRD', 'AGENTS.md': '# AGENTS' } } = {}) {
+  const fake = createFakeGitHub({ repository: REPO, files });
+  fake.setPullRequest(1, { head: { ref: 'feature', sha: fake.seed.commit, repo: { full_name: REPO } } });
+  fake.setFiles(1, ['electron/main.js']);
+  return fake;
+}
+
+async function setupRegistered({ config = {}, fake = makeFake(), registerOverrides = {} } = {}) {
+  const store = createGitHubStore({ token: fake.token, repository: REPO, fetchImpl: fake.fetch });
+  const reg = await registerBlock({ fake, store, config, overrides: registerOverrides });
+  assert.equal(reg.ok, true, `registration failed: ${reg.code} ${JSON.stringify(reg.steps)}`);
+  return { fake, store, reg, headSha: fake.prs.get(1).head.sha };
+}
+
+async function ledger(fake) {
+  const store = createGitHubStore({ token: fake.token, repository: REPO, fetchImpl: fake.fetch });
+  return readState(store);
+}
+
+function routine(overrides) {
+  const fakeRoutine = makeRoutine(overrides);
+  return { ...fakeRoutine, invoke: (args) => invokeRoutine({ ...args, fetchImpl: fakeRoutine.fetchImpl }) };
+}
+
+test('controller: repository mismatch is refused before any write', async () => {
+  const fake = makeFake();
+  const store = createGitHubStore({ token: fake.token, repository: REPO, fetchImpl: fake.fetch });
+  const result = await runController({
+    config: baseConfig(),
+    event: { ...reviewEvent({ sha: fake.seed.commit }), repository: 'other/repo' },
+    github: store,
+  });
+  assert.equal(result.code, 'REPOSITORY_MISMATCH');
+  assert.equal(result.exit_code, EXIT_CODES.HANDLED);
+  assert.equal(fake.getRefSha('ads-control'), undefined, 'unauthorized events must not write the ledger');
+  assert.equal(fake.getRefSha('ads-lock'), undefined);
+});
+
+test('controller: a review without the marker is refused and writes nothing', async () => {
+  const { fake, store, headSha } = await setupRegistered();
+  const before = fake.getRefSha('ads-control');
+  const result = await runController({
+    config: baseConfig(),
+    event: reviewEvent({ sha: headSha, body: `Looks good to me.\n\n${reviewBody({ sha: headSha })}` }),
+    github: store,
+  });
+  assert.equal(result.code, 'MARKER_MISSING_REJECTED');
+  assert.equal(fake.getRefSha('ads-control'), before);
+  assert.equal(fake.getRefSha('ads-lock'), undefined, 'lock must be released on rejection');
+  assert.equal(routine().calls.length, 0);
+});
+
+test('controller: an unregistered PR is refused without touching the ledger', async () => {
+  const { fake, store } = await setupRegistered();
+  const before = fake.getRefSha('ads-control');
+  const result = await runController({
+    config: baseConfig(),
+    event: reviewEvent({ sha: fake.prs.get(1).head.sha, pr: 999 }),
+    github: store,
+  });
+  assert.equal(result.code, 'BLOCK_UNKNOWN_REJECTED');
+  assert.equal(fake.getRefSha('ads-control'), before);
+  assert.equal(fake.getRefSha('ads-lock'), undefined);
+});
+
+test('controller: NOT READY review invokes the routine once and records UNKNOWN', async () => {
+  const { fake, store, headSha } = await setupRegistered();
+  const r = routine();
+  const result = await runController({
+    config: baseConfig(),
+    event: reviewEvent({ sha: headSha }),
+    github: store,
+    invoke: r.invoke,
+  });
+
+  assert.equal(result.exit_code, EXIT_CODES.HANDLED, JSON.stringify(result.steps));
+  assert.equal(result.code, 'ACCEPTED');
+  assert.equal(r.calls.length, 1);
+  assert.equal(r.calls[0].url, 'https://code.ml.ai/api/routines/routine-abc/run');
+  assert.equal(r.calls[0].headers.Authorization, `Bearer ${baseConfig().api_key}`);
+  assert.equal(fake.getRefSha('ads-lock'), undefined, 'lock must be released');
+
+  const read = await ledger(fake);
+  const block = getBlock(read.state, { block_id: 'stage-x' });
+  assert.equal(block.remediation.used, 1);
+  assert.equal(block.verdict, 'NOT_READY');
+  assert.equal(block.execution.status, 'UNKNOWN', 'an accepted dispatch is UNKNOWN, not SUCCESS');
+  assert.equal(block.execution.evidence.http_status, 200);
+  assert.equal(JSON.stringify(read.state).includes(baseConfig().api_key), false, 'ledger must not contain the key');
+
+  const commits = fake.calls.filter((call) => call.method === 'POST' && call.path.endsWith('/git/commits'));
+  assert.equal(commits.length >= 2, true, 'ledger history is committed, not stored in an artifact');
+});
+
+test('controller: redelivering the same review is a duplicate and does not invoke twice', async () => {
+  const { fake, store, headSha } = await setupRegistered();
+  const r = routine();
+  const event = reviewEvent({ sha: headSha });
+  const first = await runController({ config: baseConfig(), event, github: store, invoke: r.invoke });
+  assert.equal(first.code, 'ACCEPTED');
+  const refAfterFirst = fake.getRefSha('ads-control');
+
+  const second = await runController({ config: baseConfig(), event, github: store, invoke: r.invoke });
+  assert.equal(second.code, 'DUPLICATE_EVENT');
+  assert.equal(second.exit_code, EXIT_CODES.HANDLED);
+  assert.equal(r.calls.length, 1, 'the routine must be invoked exactly once');
+  assert.equal(fake.getRefSha('ads-control'), refAfterFirst, 'duplicates must not add commits');
+
+  const read = await ledger(fake);
+  assert.equal(getBlock(read.state, { block_id: 'stage-x' }).remediation.used, 1);
+});
+
+test('controller: stale review SHA is refused and the ledger is unchanged', async () => {
+  const { fake, store } = await setupRegistered();
+  const oldHead = fake.prs.get(1).head.sha;
+  const newHead = advancePrHead(fake);
+  const before = fake.getRefSha('ads-control');
+  const r = routine();
+
+  const result = await runController({
+    config: baseConfig(),
+    event: reviewEvent({ sha: oldHead }),
+    github: store,
+    invoke: r.invoke,
+  });
+  assert.equal(result.code, 'STALE_REVIEW_SHA_REJECTED');
+  assert.match(result.detail, new RegExp(newHead));
+  assert.equal(r.calls.length, 0);
+  assert.equal(fake.getRefSha('ads-control'), before);
+
+  const accepted = await runController({
+    config: baseConfig(),
+    event: reviewEvent({ sha: newHead, reviewId: 6002 }),
+    github: store,
+    invoke: r.invoke,
+  });
+  assert.equal(accepted.code, 'ACCEPTED');
+  const read = await ledger(fake);
+  assert.equal(getBlock(read.state, { block_id: 'stage-x' }).head_sha, newHead, 'reviewing the new head advances it');
+});
+
+test('controller: remediation stops at two rounds and refuses a third', async () => {
+  const { fake, store, headSha } = await setupRegistered();
+  const r = routine();
+
+  const round1 = await runController({ config: baseConfig(), event: reviewEvent({ sha: headSha, reviewId: 1 }), github: store, invoke: r.invoke });
+  assert.equal(round1.code, 'ACCEPTED');
+
+  const head2 = advancePrHead(fake);
+  const round2 = await runController({ config: baseConfig(), event: reviewEvent({ sha: head2, reviewId: 2 }), github: store, invoke: r.invoke });
+  assert.equal(round2.code, 'ACCEPTED');
+
+  const head3 = advancePrHead(fake);
+  const before = fake.getRefSha('ads-control');
+  const round3 = await runController({ config: baseConfig(), event: reviewEvent({ sha: head3, reviewId: 3 }), github: store, invoke: r.invoke });
+  assert.equal(round3.code, 'ROUNDS_EXHAUSTED_REJECTED');
+  assert.equal(r.calls.length, 2, 'a third remediation must never be dispatched');
+  assert.equal(fake.getRefSha('ads-control'), before);
+
+  const read = await ledger(fake);
+  assert.equal(getBlock(read.state, { block_id: 'stage-x' }).remediation.used, 2);
+});
+
+test('controller: BLOCKED records the verdict, consumes no round, dispatches nothing', async () => {
+  const { fake, store, headSha } = await setupRegistered();
+  const r = routine();
+  const result = await runController({
+    config: baseConfig(),
+    event: reviewEvent({ sha: headSha, verdict: 'BLOCKED' }),
+    github: store,
+    invoke: r.invoke,
+  });
+  assert.equal(result.code, 'ACCEPTED');
+  assert.equal(result.action, 'ESCALATE_TO_OWNER');
+  assert.equal(r.calls.length, 0);
+  const read = await ledger(fake);
+  const block = getBlock(read.state, { block_id: 'stage-x' });
+  assert.equal(block.verdict, 'BLOCKED');
+  assert.equal(block.remediation.used, 0);
+});
+
+test('controller: out-of-scope PR changes are refused before the routine runs', async () => {
+  const { fake, store, headSha } = await setupRegistered();
+  fake.setFiles(1, ['electron/main.js', 'scripts/render_orchestrator.py']);
+  const r = routine();
+  const result = await runController({ config: baseConfig(), event: reviewEvent({ sha: headSha }), github: store, invoke: r.invoke });
+  assert.equal(result.code, 'SCOPE_VIOLATION_REJECTED');
+  assert.match(result.detail, /render_orchestrator/);
+  assert.equal(r.calls.length, 0);
+});
+
+test('controller: an active lock blocks a concurrent run and never writes', async () => {
+  const { fake, store, headSha } = await setupRegistered();
+  const held = await acquireLock({ store, runId: 'someone-else', holder: 'machine-b' });
+  assert.equal(held.acquired, true);
+  const before = fake.getRefSha('ads-control');
+  const r = routine();
+
+  const result = await runController({
+    config: baseConfig({ run_id: 'run-9' }),
+    event: reviewEvent({ sha: headSha }),
+    github: store,
+    invoke: r.invoke,
+  });
+  assert.equal(result.code, 'LOCK_HELD');
+  assert.equal(result.exit_code, EXIT_CODES.CONTENTION);
+  assert.equal(r.calls.length, 0);
+  assert.equal(fake.getRefSha('ads-control'), before);
+
+  await releaseLock({ store, runId: 'someone-else' });
+});
+
+test('controller: an interrupted run is recovered from the ledger instead of double counting', async () => {
+  const { fake, store, headSha } = await setupRegistered();
+
+  // Simulate a crash after the review was recorded but before the routine ran.
+  const read = await ledger(fake);
+  let state = read.state;
+  const advanced = advanceHead(state, { block_id: 'stage-x', head_sha: headSha });
+  state = advanced.state;
+  const applied = applyReview(state, {
+    block_id: 'stage-x',
+    reviewed_sha: headSha,
+    verdict: 'NOT_READY',
+    review_id: 5001,
+    submitted_at: '2026-11-28T00:00:00Z',
+  });
+  assert.equal(applied.ok, true);
+  const written = await writeState(store, { state: applied.state, message: 'ads: simulated crash', expectedRefSha: read.ref_sha });
+  assert.equal(written.ok, true);
+
+  const r = routine();
+  const result = await runController({
+    config: baseConfig(),
+    event: reviewEvent({ sha: headSha, reviewId: 5001 }),
+    github: store,
+    invoke: r.invoke,
+  });
+  assert.equal(result.code, 'ACCEPTED', JSON.stringify(result.steps));
+  assert.equal(r.calls.length, 1, 'recovery runs the routine exactly once');
+
+  const after = await ledger(fake);
+  const block = getBlock(after.state, { block_id: 'stage-x' });
+  assert.equal(block.remediation.used, 1, 'recovery must not consume a second round');
+  assert.equal(block.execution.status, 'UNKNOWN');
+});
+
+test('controller: a lost compare-and-swap is reported, not forced', async () => {
+  const { fake, store, headSha } = await setupRegistered();
+  fake.injectFault('PATCH', '/git/refs/heads/ads-control', 422);
+  const r = routine();
+  const before = fake.getRefSha('ads-control');
+
+  const result = await runController({ config: baseConfig(), event: reviewEvent({ sha: headSha }), github: store, invoke: r.invoke });
+  assert.equal(result.code, 'CAS_CONFLICT');
+  assert.equal(result.exit_code, EXIT_CODES.CONTENTION);
+  assert.equal(r.calls.length, 1);
+  assert.equal(fake.getRefSha('ads-control'), before, 'the losing write must not modify the ledger');
+  assert.equal(fake.getRefSha('ads-lock'), undefined, 'lock released even on contention');
+});
+
+test('controller: dry run records the decision without calling the API', async () => {
+  const { fake, store, headSha } = await setupRegistered();
+  let networkCalls = 0;
+  const invoke = async (args) => {
+    if (args.dryRun !== true) networkCalls += 1;
+    return invokeRoutine({
+      ...args,
+      fetchImpl: async () => {
+        networkCalls += 1;
+        return { status: 200, headers: { get: () => null }, text: async () => '{}' };
+      },
+    });
+  };
+  const result = await runController({ config: baseConfig({ dry_run: true }), event: reviewEvent({ sha: headSha }), github: store, invoke });
+  assert.equal(result.code, 'ACCEPTED');
+  assert.equal(networkCalls, 0, 'a dry run must not reach code.ml.ai');
+  const read = await ledger(fake);
+  const block = getBlock(read.state, { block_id: 'stage-x' });
+  assert.equal(block.execution.status, 'UNKNOWN');
+  assert.equal(block.execution.evidence.dry_run, true);
+});
+
+test('controller: a missing credential fails closed without a network call', async () => {
+  const { fake, store, headSha } = await setupRegistered();
+  let networkCalls = 0;
+  const invoke = async (args) =>
+    invokeRoutine({
+      ...args,
+      fetchImpl: async () => {
+        networkCalls += 1;
+        return { status: 200, headers: { get: () => null }, text: async () => '{}' };
+      },
+    });
+  const result = await runController({
+    config: baseConfig({ api_key: '' }),
+    event: reviewEvent({ sha: headSha }),
+    github: store,
+    invoke,
+  });
+  assert.equal(result.code, 'EXECUTION_FAILED');
+  assert.equal(result.exit_code, EXIT_CODES.EXECUTION_FAILED);
+  assert.equal(networkCalls, 0);
+  const read = await ledger(fake);
+  assert.equal(getBlock(read.state, { block_id: 'stage-x' }).execution.status, 'FAILED');
+});
+
+test('controller: a corrupt ledger stops the run and releases the lock', async () => {
+  const { fake, store, headSha } = await setupRegistered();
+  const blob = fake.addBlob('{broken');
+  const tree = fake.addTree([{ path: 'ads/state.json', mode: '100644', type: 'blob', sha: blob }]);
+  const commit = fake.addCommit({ message: 'corrupt ledger', tree, parents: [fake.getRefSha('ads-control')] });
+  fake.setRef('ads-control', commit);
+
+  const r = routine();
+  const result = await runController({ config: baseConfig(), event: reviewEvent({ sha: headSha }), github: store, invoke: r.invoke });
+  assert.equal(result.code, 'CORRUPT_STATE');
+  assert.equal(result.exit_code, EXIT_CODES.ERROR);
+  assert.equal(fake.getRefSha('ads-lock'), undefined);
+  assert.equal(r.calls.length, 0);
+});
+
+test('controller: block registration is idempotent and refuses a stale head', async () => {
+  const { fake, store } = await setupRegistered();
+  const again = await registerBlock({ fake, store, overrides: {} });
+  assert.equal(again.code, 'DUPLICATE_EVENT');
+
+  const stale = await registerBlock({ fake, store, overrides: { block_id: 'other', head_sha: 'f'.repeat(40) } });
+  assert.equal(stale.code, 'STALE_HEAD_REJECTED');
+});
+
+test('controller: registration is refused without a bootstrap opt-in', async () => {
+  const fake = makeFake();
+  const store = createGitHubStore({ token: fake.token, repository: REPO, fetchImpl: fake.fetch });
+  const result = await registerBlock({ fake, store, config: { allow_bootstrap: false } });
+  assert.equal(result.code, 'LEDGER_MISSING_REJECTED');
+  assert.equal(fake.getRefSha('ads-control'), undefined);
+});
+
+test('controller: a PR on another base repository is refused', async () => {
+  const { fake, store, headSha } = await setupRegistered();
+  fake.setPullRequest(1, { base: { ref: 'main', sha: fake.seed.commit, repo: { full_name: 'fork/repo' } } });
+  const result = await runController({ config: baseConfig(), event: reviewEvent({ sha: headSha }), github: store });
+  assert.equal(result.code, 'BASE_REPOSITORY_REJECTED');
+});
+
+test('controller: scope matching supports exact paths and directory prefixes', () => {
+  assert.equal(isInScope('electron/main.js', ['electron/main.js']), true);
+  assert.equal(isInScope('electron/main.js', ['electron/']), true);
+  assert.equal(isInScope('electron/other.js', ['electron/main.js']), false);
+  assert.equal(isInScope('electron/main.js', []), false);
+});
+
+test('controller: reviews from outside the reviewer allowlist are refused', async () => {
+  const { fake, store, headSha } = await setupRegistered();
+  const before = fake.getRefSha('ads-control');
+  const r = routine();
+
+  const anonymous = await runController({
+    config: baseConfig({ allowed_reviewers: [] }),
+    event: reviewEvent({ sha: headSha }),
+    github: store,
+    invoke: r.invoke,
+  });
+  assert.equal(anonymous.code, 'REVIEWER_ALLOWLIST_MISSING_REJECTED');
+
+  const stranger = await runController({
+    config: baseConfig(),
+    event: { ...reviewEvent({ sha: headSha }), review_author: 'random-user' },
+    github: store,
+    invoke: r.invoke,
+  });
+  assert.equal(stranger.code, 'REVIEWER_NOT_AUTHORIZED_REJECTED');
+  assert.equal(fake.getRefSha('ads-control'), before);
+  assert.equal(r.calls.length, 0);
+});
+
+test('controller: reviewer allowlist matching is case-insensitive', async () => {
+  const { fake, store, headSha } = await setupRegistered();
+  const r = routine();
+  const result = await runController({
+    config: baseConfig({ allowed_reviewers: ['Muse-Reviewer'] }),
+    event: reviewEvent({ sha: headSha }),
+    github: store,
+    invoke: r.invoke,
+  });
+  assert.equal(result.code, 'ACCEPTED', JSON.stringify(result.steps));
+  assert.equal(r.calls.length, 1);
+  assert.equal(fake.getRefSha('ads-lock'), undefined);
+});
