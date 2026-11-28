@@ -5,7 +5,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { test } = require('./harness');
-const { buildConfig, flag, parseRequestBody, readEvent } = require('../../ads/controller/cli');
+const { buildConfig, flag, readEvent } = require('../../ads/controller/cli');
 
 function withEventFile(payload, fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ads-cli-test-'));
@@ -35,10 +35,14 @@ test('cli: booleans and integers parse predictably', () => {
   assert.equal(buildConfig({ GITHUB_REPOSITORY: 'o/r', ADS_LOCK_TTL_SECONDS: 'nope' }).lock_ttl_seconds, 900);
 });
 
-test('cli: the request body override must be valid JSON', () => {
-  assert.equal(parseRequestBody(''), undefined);
-  assert.deepEqual(parseRequestBody('{"inputs":{"a":1}}'), { inputs: { a: 1 } });
-  assert.throws(() => parseRequestBody('{oops'), /valid JSON/);
+test('cli: there is no free-form routine request body to configure', () => {
+  const config = buildConfig({
+    GITHUB_REPOSITORY: 'owner/repo',
+    ADS_ROUTINE_ID: 'routine-1',
+    ADS_ROUTINE_REQUEST_BODY: '{"anything":{"operator":"supplied"}}',
+  });
+  assert.equal(Object.prototype.hasOwnProperty.call(config, 'routine_request_body'), false);
+  assert.equal(config.routine_id, 'routine-1');
 });
 
 test('cli: dispatch inputs are read from environment variables', () => {

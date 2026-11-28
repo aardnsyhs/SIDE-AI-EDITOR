@@ -33,7 +33,9 @@ const {
 const { parseReview } = require('./review');
 const { acquireLock, releaseLock } = require('./lock');
 const { readState, writeState } = require('./state_store');
-const { invokeRoutine, statusForOutcome } = require('./routine_client');
+const { OUTCOMES, invokeRoutine, statusForOutcome, validateRoutineConfig } = require('./routine_client');
+const { buildRoutinePayload } = require('./routine_payload');
+const { findPilotExclusion } = require('./pilot_policy');
 
 const EXIT_CODES = Object.freeze({ HANDLED: 0, ERROR: 1, CONTENTION: 2, EXECUTION_FAILED: 3 });
 
@@ -48,6 +50,12 @@ function isInScope(filePath, authorizedScope) {
 
 function executionKeyFor({ blockId, round, reviewedSha }) {
   return eventKey('execution', { block_id: blockId, round, reviewed_sha: reviewedSha });
+}
+
+function describeExclusion(entry) {
+  const block = entry.block_id ? `block ${entry.block_id}` : 'block';
+  const pr = entry.pr_number ? `pr #${entry.pr_number}` : 'its PR';
+  return `${block} (${pr}) is excluded from the pilot by ads/controller/pilot_policy.js: ${entry.reason}`;
 }
 
 function summarize(result) {
@@ -256,6 +264,11 @@ async function registerBlock({ config, event, state, read, github, now, runId, s
     mark('register_block', 'rejected', 'block_id, branch and baseline_sha are required');
     return bail('DISPATCH_INPUT_REJECTED');
   }
+  const excluded = findPilotExclusion({ block_id: event.block_id, pr_number: event.pr_number });
+  if (excluded) {
+    mark('pilot_policy', 'rejected', describeExclusion(excluded));
+    return bail('PILOT_EXCLUDED_REJECTED', { detail: describeExclusion(excluded) });
+  }
   // Validate SHA-shaped inputs before any repository content is resolved: an
   // invalid baseline must be a controlled rejection, not a failed content call.
   const shaInputs = [
@@ -398,6 +411,13 @@ async function remediate({ config, event, plan, state, read, github, invoke, now
     });
   }
   mark('resolve_block', 'ok', describeBlock(block));
+
+  // Pilot isolation: an excluded PR never proceeds, whatever the review says.
+  const excluded = findPilotExclusion({ block_id: block.block_id, pr_number: block.pr_number });
+  if (excluded) {
+    mark('pilot_policy', 'rejected', describeExclusion(excluded));
+    return bail('PILOT_EXCLUDED_REJECTED', { block, detail: describeExclusion(excluded) });
+  }
 
   const reviewedSha = isReview ? plan.review.reviewed_sha : event.reviewed_sha;
   const verdict = isReview ? plan.review.verdict : normalizeVerdict(event.verdict);
@@ -598,6 +618,55 @@ async function remediate({ config, event, plan, state, read, github, invoke, now
     };
   }
 
+  // Configuration and request payload are established BEFORE the pending-dispatch
+  // marker is persisted. A missing or malformed routine configuration, or a
+  // payload that cannot be built from validated state, fails closed here: no
+  // marker is written, the remediation round is not consumed, and the same review
+  // can be replayed once the configuration is fixed.
+  const routineConfig = validateRoutineConfig(config);
+  if (!routineConfig.ok) {
+    mark('validate_routine_config', 'rejected', `${routineConfig.code}: ${routineConfig.detail}`);
+    return bail('ROUTINE_CONFIG_REJECTED', {
+      block,
+      detail: `${routineConfig.code}: ${routineConfig.detail} (no dispatch, no round consumed)`,
+    });
+  }
+
+  const payloadSource = isReview
+    ? plan.review
+    : {
+        reviewed_sha: reviewedSha,
+        verdict,
+        review_id: event.review_id,
+        submitted_at: null,
+        blocking: [],
+        non_blocking: [],
+        evidence: [],
+        summary: [],
+      };
+  const payloadResult = buildRoutinePayload({
+    repository: config.repository,
+    run_id: runId,
+    execution_key: executionKey,
+    block: getBlock(decision.state, { block_id: block.block_id }) || block,
+    pull_request: { number: pr.number, head_sha: pr.head.sha },
+    review: payloadSource,
+    now: typeof now === 'function' ? now() : now,
+  });
+  if (!payloadResult.ok) {
+    mark('build_payload', 'rejected', `${payloadResult.code}: ${payloadResult.detail}`);
+    return bail('ROUTINE_PAYLOAD_REJECTED', {
+      block,
+      detail: `${payloadResult.code}: ${payloadResult.detail} (no dispatch, no round consumed)`,
+    });
+  }
+  const routinePayload = payloadResult.payload;
+  mark(
+    'build_payload',
+    'ok',
+    `${routinePayload.kind} v${routinePayload.schema_version} round ${routinePayload.remediation.round}/${routinePayload.remediation.max_rounds}, body {"input":"<payload>"} ${payloadResult.bytes} bytes`,
+  );
+
   // Crash consistency: the pending-dispatch marker is persisted BEFORE the
   // routine is invoked. If the dispatch succeeds but the result write fails (or
   // the runner dies), the ledger still shows a PENDING record carrying this
@@ -657,14 +726,18 @@ async function remediate({ config, event, plan, state, read, github, invoke, now
     apiKey: config.api_key,
     baseUrl: config.routine_base_url,
     eventKey: executionKey,
-    body: config.routine_request_body,
+    body: payloadResult.body,
     timeoutMs: config.routine_timeout_ms,
     dryRun: config.dry_run,
   });
   const status = statusForOutcome(invocation.outcome);
+  // HTTP 200 is the documented duplicate answer: an earlier run already exists for
+  // this key, so this call started nothing. It is reported as its own outcome, not
+  // as a fresh acceptance, and its status stays UNKNOWN (see the return below).
+  const duplicatePriorRun = invocation.outcome === OUTCOMES.DUPLICATE_PRIOR_RUN;
   mark(
     'invoke_routine',
-    status === 'COMPLETED' ? 'ok' : status === 'FAILED' ? 'failed' : 'unknown',
+    duplicatePriorRun ? 'duplicate' : status === 'COMPLETED' ? 'ok' : status === 'FAILED' ? 'failed' : 'unknown',
     `${invocation.outcome}${invocation.http_status ? ` (HTTP ${invocation.http_status})` : ''}: ${invocation.detail}`,
   );
 
@@ -719,11 +792,13 @@ async function remediate({ config, event, plan, state, read, github, invoke, now
   mark('write_ledger', 'ok', `${LEDGER_BRANCH}@${written.commit_sha}`);
 
   // UNKNOWN is reported as UNKNOWN (never SUCCESS) but is not a controller fault:
-  // the dispatch was accepted and the API exposes no way to observe the run.
+  // the dispatch was accepted and the API exposes no way to observe the run. A
+  // duplicate (HTTP 200) is also not a fault, but it is not a new dispatch either:
+  // it says an earlier run holds this key, and the API may not identify it.
   const failure = status === 'FAILED';
   return {
     ok: !failure,
-    code: failure ? 'EXECUTION_FAILED' : 'ACCEPTED',
+    code: failure ? 'EXECUTION_FAILED' : duplicatePriorRun ? 'DUPLICATE_PRIOR_RUN' : 'ACCEPTED',
     exit_code: failure ? EXIT_CODES.EXECUTION_FAILED : EXIT_CODES.HANDLED,
     steps,
     run_id: runId,
@@ -731,7 +806,7 @@ async function remediate({ config, event, plan, state, read, github, invoke, now
     block: getBlock(finished.state, { block_id: block.block_id }),
     evidence,
     ledger_commit: written.commit_sha,
-    detail: failure ? invocation.detail : null,
+    detail: failure || duplicatePriorRun ? invocation.detail : null,
   };
 }
 

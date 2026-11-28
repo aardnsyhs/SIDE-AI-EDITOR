@@ -28,15 +28,6 @@ function integer(value, fallback) {
   return Number.isFinite(parsed) ? parsed : fallback;
 }
 
-function parseRequestBody(raw) {
-  if (!raw || String(raw).trim() === '') return undefined;
-  try {
-    return JSON.parse(raw);
-  } catch (err) {
-    throw new Error(`ADS_ROUTINE_REQUEST_BODY is not valid JSON: ${err.message}`, { cause: err });
-  }
-}
-
 function buildConfig(env) {
   return {
     repository: env.ADS_REPOSITORY || env.GITHUB_REPOSITORY,
@@ -53,7 +44,6 @@ function buildConfig(env) {
       .filter(Boolean),
     run_id: env.ADS_RUN_ID || `${env.GITHUB_RUN_ID || 'local'}-${env.GITHUB_RUN_ATTEMPT || '1'}`,
     holder: `github-actions:${env.GITHUB_REPOSITORY || 'local'}`,
-    routine_request_body: parseRequestBody(env.ADS_ROUTINE_REQUEST_BODY),
   };
 }
 
@@ -167,4 +157,4 @@ if (require.main === module) {
     });
 }
 
-module.exports = { buildConfig, flag, integer, main, parseRequestBody, readEvent };
+module.exports = { buildConfig, flag, integer, main, readEvent };

@@ -165,7 +165,7 @@ test('controller: NOT READY review invokes the routine once and records UNKNOWN'
   assert.equal(block.remediation.used, 1);
   assert.equal(block.verdict, 'NOT_READY');
   assert.equal(block.execution.status, 'UNKNOWN', 'an accepted dispatch is UNKNOWN, not SUCCESS');
-  assert.equal(block.execution.evidence.http_status, 200);
+  assert.equal(block.execution.evidence.http_status, 202, 'the fake routine reports the documented started status');
   assert.equal(JSON.stringify(read.state).includes(baseConfig().api_key), false, 'ledger must not contain the key');
 
   const commits = fake.calls.filter((call) => call.method === 'POST' && call.path.endsWith('/git/commits'));
@@ -507,4 +507,132 @@ test('controller: reviewer allowlist matching is case-insensitive', async () => 
   assert.equal(result.code, 'ACCEPTED', JSON.stringify(result.steps));
   assert.equal(r.calls.length, 1);
   assert.equal(fake.getRefSha('ads-lock'), undefined);
+});
+
+test('controller: the dispatch body is the documented {"input":"<payload>"} envelope', async () => {
+  // Regression for the pilot blocker: the controller used to forward an unset
+  // ADS_ROUTINE_REQUEST_BODY, so every dispatch POSTed "{}" and the routine
+  // received no block, PR, SHA, scope, verdict or round. The body must now be the
+  // documented {"input":"<JSON string>"} with the complete v1 payload inside it.
+  const { fake, store, headSha } = await setupRegistered();
+  const r = routine();
+  const result = await runController({
+    config: baseConfig(),
+    event: reviewEvent({ sha: headSha, body: reviewBody({ sha: headSha, blocking: ['B1: guard missing'] }) }),
+    github: store,
+    invoke: r.invoke,
+  });
+
+  assert.equal(result.code, 'ACCEPTED', JSON.stringify(result.steps));
+  assert.equal(r.calls.length, 1);
+  const sent = r.calls[0].body;
+  assert.notDeepEqual(sent, {}, 'an empty payload must never be dispatched');
+  assert.deepEqual(Object.keys(sent), ['input'], 'the outer body is exactly the documented field');
+  assert.equal(typeof sent.input, 'string');
+
+  const body = JSON.parse(sent.input);
+  assert.equal(body.schema_version, 1);
+  assert.equal(body.kind, 'ads.remediation_request');
+  assert.equal(body.repository, REPO);
+  assert.equal(body.work_block.block_id, 'stage-x');
+  assert.equal(body.work_block.branch, 'feature');
+  assert.deepEqual(body.work_block.authorized_scope, ['electron/main.js', 'src/']);
+  assert.equal(body.pull_request.number, 1);
+  assert.equal(body.pull_request.head_sha, headSha);
+  assert.equal(body.review.reviewed_sha, headSha);
+  assert.equal(body.review.verdict, 'NOT_READY');
+  assert.deepEqual(body.review.blocking_findings, ['B1: guard missing']);
+  assert.equal(body.review.content_trust, 'reviewer_reported_data');
+  assert.equal(body.remediation.round, 1);
+  assert.equal(body.remediation.max_rounds, 2);
+  assert.equal(r.calls[0].headers['Idempotency-Key'], body.execution_key);
+  assert.match(body.execution_key, /^[A-Za-z0-9._:-]{1,100}$/, 'the key fits the documented grammar');
+  assert.equal(fake.getRefSha('ads-lock'), undefined);
+});
+
+test('controller: an HTTP 200 duplicate is recorded as a prior run, not a new dispatch', async () => {
+  const { fake, store, headSha } = await setupRegistered();
+  const r = routine({ status: 200, payload: { run_id: 'run-77' } });
+  const result = await runController({
+    config: baseConfig(),
+    event: reviewEvent({ sha: headSha }),
+    github: store,
+    invoke: r.invoke,
+  });
+
+  assert.equal(result.code, 'DUPLICATE_PRIOR_RUN', JSON.stringify(result.steps));
+  assert.equal(result.exit_code, EXIT_CODES.HANDLED, 'a duplicate is not a controller fault');
+  assert.match(result.detail, /earlier run/);
+  assert.equal(r.calls.length, 1);
+
+  const read = await ledger(fake);
+  const block = getBlock(read.state, { block_id: 'stage-x' });
+  assert.equal(block.execution.status, 'UNKNOWN', 'the earlier run is not claimed as this run');
+  assert.equal(block.execution.evidence.outcome, 'DUPLICATE_PRIOR_RUN');
+  assert.equal(block.execution.evidence.response.request_id, 'run-77', 'the earlier run id is kept as evidence');
+
+  const replay = await runController({
+    config: baseConfig(),
+    event: reviewEvent({ sha: headSha }),
+    github: store,
+    invoke: r.invoke,
+  });
+  assert.equal(replay.code, 'DUPLICATE_EVENT');
+  assert.equal(r.calls.length, 1, 'a duplicate response never becomes a second dispatch');
+});
+
+test('controller: an oversized payload is refused before the marker and the round', async () => {
+  // Scope entries are bounded per item but not in count, so a large-but-valid
+  // registration plus a long review can exceed the documented 256 KB body limit.
+  const filler = 'x'.repeat(1000);
+  const { fake, store, headSha } = await setupRegistered({
+    registerOverrides: { authorized_scope: ['electron/main.js', ...Array.from({ length: 200 }, (_, i) => `${filler}${i}`)] },
+  });
+  const before = fake.getRefSha('ads-control');
+  const r = routine();
+  const blocking = Array.from({ length: 50 }, (_, i) => `${filler}${i}`);
+  const result = await runController({
+    config: baseConfig(),
+    event: reviewEvent({ sha: headSha, body: reviewBody({ sha: headSha, blocking, nonBlocking: blocking, evidence: blocking }) }),
+    github: store,
+    invoke: r.invoke,
+  });
+
+  assert.equal(result.code, 'ROUTINE_PAYLOAD_REJECTED', JSON.stringify(result.steps));
+  assert.equal(result.exit_code, EXIT_CODES.HANDLED, 'a controlled payload rejection');
+  assert.equal(r.calls.length, 0, 'the oversized body never reaches the API');
+  assert.equal(fake.getRefSha('ads-control'), before, 'no pending marker is written');
+  assert.equal(fake.getRefSha('ads-lock'), undefined, 'the lock is released');
+
+  const read = await ledger(fake);
+  const block = getBlock(read.state, { block_id: 'stage-x' });
+  assert.equal(block.remediation.used, 0, 'no remediation round is consumed');
+  assert.equal(block.execution.status, 'IDLE', 'no PENDING record is left behind');
+});
+
+test('controller: a missing or invalid routine id is refused before the marker and the round', async () => {
+  for (const routineId of ['', 'bad id']) {
+    const { fake, store, headSha } = await setupRegistered();
+    const before = fake.getRefSha('ads-control');
+    const r = routine();
+    const result = await runController({
+      config: baseConfig({ routine_id: routineId }),
+      event: reviewEvent({ sha: headSha }),
+      github: store,
+      invoke: r.invoke,
+    });
+
+    assert.equal(result.code, 'ROUTINE_CONFIG_REJECTED', JSON.stringify(result.steps));
+    assert.equal(result.exit_code, EXIT_CODES.HANDLED, 'a controlled configuration error');
+    assert.equal(r.calls.length, 0, 'no dispatch without a usable routine id');
+    assert.equal(fake.getRefSha('ads-control'), before, 'no pending marker is written');
+    assert.equal(fake.getRefSha('ads-lock'), undefined, 'the lock is released');
+
+    const read = await readState(store);
+    assert.equal(read.ok, true, JSON.stringify(read.errors || []));
+    const block = getBlock(read.state, { block_id: 'stage-x' });
+    assert.equal(block.remediation.used, 0, 'no remediation round is consumed');
+    assert.equal(block.execution.status, 'IDLE', 'no PENDING record is left behind');
+    assert.equal(block.verdict, null, 'the review is not recorded, so it can be replayed');
+  }
 });

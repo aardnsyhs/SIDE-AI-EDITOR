@@ -3,11 +3,19 @@ name: ADS Controller
 # The ADS control plane. One event in, at most one bounded remediation dispatch out.
 #
 # Design notes:
-# - For pull_request_review GitHub only runs workflow files that exist on the
-#   default branch, so review-triggered runs start working once this file is
-#   merged to main. Until then use the workflow_dispatch trigger below.
-# - The controller always runs code from the default branch, never from the PR
-#   head, so a hostile PR cannot execute inside a job that holds a write token.
+# - Which workflow file GitHub runs differs by event, and the difference matters:
+#   * `pull_request_review` runs THIS file from the pull request's merge ref, not
+#     from the default branch. That is how Actions run 46118280560 started from a
+#     pull request while the default branch still had no workflow at all. The job
+#     therefore checks out the default branch explicitly for the controller code,
+#     and fails closed with an explicit error when that checkout has no
+#     ads/controller (see ads/controller/check_syntax.js).
+#   * `workflow_dispatch` only triggers when this file exists on the default
+#     branch; a copy that lives only on a topic branch cannot be dispatched. A
+#     dispatch job runs the ref the operator selected.
+# - The controller always runs code from the checked-out trusted ref (the default
+#   branch for reviews), never from a pull request head, so a hostile PR cannot
+#   execute inside a job that holds a write token.
 # - State lives on the ads-control branch (ledger) and the ads-lock branch
 #   (execution lock). Nothing important lives in workflow artifacts.
 
@@ -95,9 +103,19 @@ jobs:
         with:
           node-version: '20'
 
-      - name: Verify controller module syntax
+      # Guards the failure mode of run 46118280560: the default branch had no
+      # workflow or controller files, actions/checkout still "succeeded", and the
+      # old glob loop then failed on a literal, unexpanded path. This step names
+      # the real problem and never depends on glob expansion.
+      - name: Verify the trusted checkout contains the controller
         run: |
-          for file in ads/controller/*.js tests/ads/*.js; do node --check "$file"; done
+          if [ ! -f ads/controller/check_syntax.js ]; then
+            echo "::error::ADS controller code is missing from the checked-out ref (${{ github.event_name == 'pull_request_review' && github.event.repository.default_branch || github.ref }}). Review events run the controller from the default branch, so .github/workflows/ads-*.yml and ads/ must be merged to the default branch before the pilot can run."
+            exit 1
+          fi
+
+      - name: Verify controller module syntax
+        run: node ads/controller/check_syntax.js
 
       - name: Run the ADS controller test suite
         run: node tests/ads/run_tests.js

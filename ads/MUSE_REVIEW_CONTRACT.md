@@ -78,7 +78,11 @@ Consequences:
    matches the registered block branch, and the reviewed SHA equals the live head.
 3. Checks every changed file is inside the block's `authorized_scope`.
 4. Checks the review is not a duplicate and that remediation rounds remain.
-5. Dispatches the routine with an `Idempotency-Key` fingerprint of the event.
+5. Dispatches the routine with the documented body `{"input":"<JSON string>"}`
+   (the `ads.remediation_request` v1 object, up to 256 KB) and an
+   `Idempotency-Key` that is the sha256 of the logical execution key (block id,
+   round, reviewed SHA), so a replayed dispatch returns the earlier run instead of
+   starting a second one.
 6. Records verdict, findings labels, round count and routine evidence in the
    ledger on `ads-control`, then releases the lock.
 

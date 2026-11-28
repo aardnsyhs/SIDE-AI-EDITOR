@@ -35,7 +35,10 @@ function makeStore(fake) {
   return createGitHubStore({ token: fake.token, repository: REPO, fetchImpl: fake.fetch });
 }
 
-function makeRoutine({ status = 200, payload = { accepted: true }, error = null } = {}) {
+// Documented statuses: 202 means a run started, 200 means the request duplicated
+// an earlier run (nothing new started). The fake defaults to 202 so that tests
+// exercise the accepted-path outcome; duplicate tests ask for 200 explicitly.
+function makeRoutine({ status = 202, payload = { accepted: true }, error = null } = {}) {
   const calls = [];
   async function fetchImpl(url, init) {
     calls.push({

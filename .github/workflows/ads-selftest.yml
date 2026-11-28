@@ -36,10 +36,7 @@ jobs:
           node-version: '20'
 
       - name: Syntax check every controller and test file
-        run: |
-          for file in ads/controller/*.js tests/ads/*.js; do
-            node --check "$file"
-          done
+        run: node ads/controller/check_syntax.js
 
       - name: Run the ADS test suite
         run: node tests/ads/run_tests.js
