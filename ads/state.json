@@ -2,7 +2,7 @@
   "schema_version": 1,
   "repository": "aardnsyhs/SIDE-AI-EDITOR",
   "created_at": "2026-11-28T05:21:05.108Z",
-  "updated_at": "2026-11-28T10:57:39.677Z",
+  "updated_at": "2026-11-28T12:57:29.666Z",
   "blocks": [
     {
       "block_id": "stage-4f-phase-2",
@@ -124,6 +124,37 @@
       "timestamps": {
         "created_at": "2026-11-28T10:54:52.435Z",
         "updated_at": "2026-11-28T10:57:39.677Z"
+      }
+    },
+    {
+      "block_id": "ads-e2e-pilot-2",
+      "title": "ADS E2E Pilot 2 — isolated scope-guard remediation",
+      "pr_number": 6,
+      "branch": "ads-e2e-pilot-2",
+      "authorized_scope": [
+        "ads/pilot/"
+      ],
+      "baseline_sha": "ab384b2e75ed6d7514763667d22fa6186e3154ca",
+      "prd_sha": "4df0fd9a525932ec9b68db6f0b1b081314418c6b",
+      "agents_sha": "0408d0e804211e8fefc173cdd2aa15198c6f8795",
+      "head_sha": "a6ff80ee28f9698017cae76600da8519e7006f76",
+      "review": null,
+      "verdict": null,
+      "remediation": {
+        "max": 1,
+        "used": 0
+      },
+      "execution": {
+        "status": "IDLE",
+        "run_id": null,
+        "updated_at": "2026-11-28T12:57:29.666Z",
+        "detail": null
+      },
+      "events": [],
+      "applied_reviews": [],
+      "timestamps": {
+        "created_at": "2026-11-28T12:57:29.666Z",
+        "updated_at": "2026-11-28T12:57:29.666Z"
       }
     }
   ]
