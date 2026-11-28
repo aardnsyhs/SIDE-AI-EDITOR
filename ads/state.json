@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "repository": "aardnsyhs/SIDE-AI-EDITOR",
+  "created_at": "2026-11-28T05:21:05.108Z",
+  "updated_at": "2026-11-28T05:21:05.108Z",
+  "blocks": [
+    {
+      "block_id": "stage-4f-phase-2",
+      "title": "Stage 4F Phase 2 targeted remediation",
+      "pr_number": 2,
+      "branch": "stage-4f-phase-2",
+      "authorized_scope": [
+        "electron/main.js",
+        "electron/smoke_runner.js",
+        "src/app/utils/candidateSynthesizer.js",
+        "tests/electron/run_tests.js"
+      ],
+      "baseline_sha": "a8b953e2fc9efd65e52e07c5b6a8b2fad1f9581b",
+      "prd_sha": "4df0fd9a525932ec9b68db6f0b1b081314418c6b",
+      "agents_sha": "0408d0e804211e8fefc173cdd2aa15198c6f8795",
+      "head_sha": "fee466211d46127ce516872d5dad3c8566a8b975",
+      "review": null,
+      "verdict": null,
+      "remediation": {
+        "max": 2,
+        "used": 0
+      },
+      "execution": {
+        "status": "IDLE",
+        "run_id": null,
+        "updated_at": "2026-11-28T05:21:05.108Z",
+        "detail": null
+      },
+      "events": [],
+      "timestamps": {
+        "created_at": "2026-11-28T05:21:05.108Z",
+        "updated_at": "2026-11-28T05:21:05.108Z"
+      }
+    }
+  ]
+}
