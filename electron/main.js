@@ -2,6 +2,7 @@
 
 const { app, BrowserWindow, ipcMain, dialog, Menu, protocol, shell } = require('electron');
 const path = require('path');
+const os = require('os');
 const fs = require('fs');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
@@ -45,6 +46,18 @@ if (protocol && protocol.registerSchemesAsPrivileged) {
       },
     },
   ]);
+}
+
+// ---- Smoke-Test Isolated userData -----------------------------------------
+// Must run BEFORE DATA_DIR / MEDIA_DIR / THUMB_DIR / REGISTRY_FILE below are
+// evaluated: those constants freeze app.getPath('userData') at module load.
+const SIDE_SMOKE_MODE = process.argv.includes('--smoke-test') || process.env.SIDE_SMOKE_TEST === '1';
+const REAL_USER_DATA_PATH = app.getPath('userData');
+const SMOKED_USER_DATA_PREFIX = 'side-editor-smoke-';
+let SMOKE_USER_DATA_PATH = null;
+if (SIDE_SMOKE_MODE) {
+  SMOKE_USER_DATA_PATH = fs.mkdtempSync(path.join(os.tmpdir(), SMOKED_USER_DATA_PREFIX));
+  app.setPath('userData', SMOKE_USER_DATA_PATH);
 }
 
 // ---- Paths & Artifact Constants ------------------------------------------
@@ -438,7 +451,16 @@ function createWindow() {
     mainWindow.show();
     if (process.argv.includes('--smoke-test') || process.env.SIDE_SMOKE_TEST === '1') {
       const { runSmokeAndAcceptance } = require('./smoke_runner');
-      runSmokeAndAcceptance(mainWindow);
+      runSmokeAndAcceptance(mainWindow, {
+        smokeUserDataPath: SMOKE_USER_DATA_PATH,
+        realUserDataPath: REAL_USER_DATA_PATH,
+        mediaDir: MEDIA_DIR,
+        thumbDir: THUMB_DIR,
+        dataDir: DATA_DIR,
+        registryFile: REGISTRY_FILE,
+        analysisCacheDir: ANALYSIS_CACHE_DIR,
+        rendersDir: RENDERS_DIR,
+      });
     }
   });
   mainWindow.on('closed', () => { mainWindow = null; });
@@ -513,5 +535,8 @@ if (typeof module !== 'undefined' && module.exports) {
     registerMediaProtocol,
     MEDIA_DIR,
     DATA_DIR,
+    SIDE_SMOKE_MODE,
+    REAL_USER_DATA_PATH,
+    SMOKE_USER_DATA_PATH,
   };
 }
