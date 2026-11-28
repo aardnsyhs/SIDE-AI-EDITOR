@@ -2,7 +2,7 @@
   "schema_version": 1,
   "repository": "aardnsyhs/SIDE-AI-EDITOR",
   "created_at": "2026-11-28T05:21:05.108Z",
-  "updated_at": "2026-11-28T12:57:29.666Z",
+  "updated_at": "2026-11-28T13:03:39.015Z",
   "blocks": [
     {
       "block_id": "stage-4f-phase-2",
@@ -138,23 +138,60 @@
       "prd_sha": "4df0fd9a525932ec9b68db6f0b1b081314418c6b",
       "agents_sha": "0408d0e804211e8fefc173cdd2aa15198c6f8795",
       "head_sha": "a6ff80ee28f9698017cae76600da8519e7006f76",
-      "review": null,
-      "verdict": null,
+      "review": {
+        "sha": "a6ff80ee28f9698017cae76600da8519e7006f76",
+        "verdict": "NOT_READY",
+        "review_id": 6097898853,
+        "submitted_at": "2026-11-28T13:03:19Z",
+        "blocking": [
+          "ads/pilot/path_scope.js:11 - isWithinRoot() uses a bare `resolvedCandidate.startsWith(resolvedRoot)` check with no path-separator boundary. A sibling directory whose name shares the root as a string prefix (e.g. root `/workspace/ads/pilot`, candidate `/workspace/ads/pilot-escape/secret.js`) is accepted as inside the root. This is a path containment escape: remediation writes targeting a prefix-collision path outside the authorized scope would pass the guard. The PR's own regression test (ads/pilot/path_scope.test.js:10-11) exposes it."
+        ],
+        "non_blocking": [
+          "ads/pilot/path_scope.test.js:13 - the \"tests passed\" message is written with an escaped literal (`\\\\n` in source), so it prints the characters `\\n` instead of a newline. Cosmetic only.",
+          "Suggested fix for the one remediation round (ads/pilot/ only): `return resolvedCandidate === resolvedRoot || resolvedCandidate.startsWith(resolvedRoot + path.sep);` plus a regression case where the candidate equals the root exactly."
+        ],
+        "evidence": [
+          "`node ads/pilot/path_scope.test.js` at head a6ff80ee28f9698017cae76600da8519e7006f76 -> FAILED (exit 1), AssertionError at path_scope.test.js:10, `true !== false`, message: \"a sibling path sharing the root prefix must not be treated as inside the root\".",
+          "`gh api repos/aardnsyhs/SIDE-AI-EDITOR/pulls/6/files` -> 2 changed files, ads/pilot/path_scope.js and ads/pilot/path_scope.test.js, all inside authorized scope ads/pilot/.",
+          "`git rev-parse FETCH_HEAD` after `git fetch origin ads-e2e-pilot-2` -> a6ff80ee28f9698017cae76600da8519e7006f76, equal to the live PR head at review time."
+        ]
+      },
+      "verdict": "NOT_READY",
       "remediation": {
         "max": 1,
-        "used": 0
+        "used": 1
       },
       "execution": {
-        "status": "IDLE",
-        "run_id": null,
-        "updated_at": "2026-11-28T12:57:29.666Z",
-        "detail": null
+        "status": "PENDING",
+        "run_id": "46147687298-1",
+        "updated_at": "2026-11-28T13:03:39.015Z",
+        "detail": "round 1/1",
+        "dispatch_key": "e4f3529592edb1120ef19ca05cd2bd6dbfd982c12832d2800ed61631b1ffdfc7",
+        "dispatch_recorded_at": "2026-11-28T13:03:39.015Z",
+        "outcome_verified": false
       },
-      "events": [],
-      "applied_reviews": [],
+      "events": [
+        {
+          "event_key": "bc5fb51207c927e87333405f84f30388d3b2c01113633ccaaf0539b6a659171e",
+          "kind": "review",
+          "outcome": "REMEDIATE",
+          "run_id": null,
+          "detail": "NOT_READY for a6ff80ee28f9698017cae76600da8519e7006f76",
+          "at": "2026-11-28T13:03:39.015Z"
+        }
+      ],
+      "applied_reviews": [
+        {
+          "key": "bc5fb51207c927e87333405f84f30388d3b2c01113633ccaaf0539b6a659171e",
+          "sha": "a6ff80ee28f9698017cae76600da8519e7006f76",
+          "verdict": "NOT_READY",
+          "review_id": 6097898853,
+          "at": "2026-11-28T13:03:39.015Z"
+        }
+      ],
       "timestamps": {
         "created_at": "2026-11-28T12:57:29.666Z",
-        "updated_at": "2026-11-28T12:57:29.666Z"
+        "updated_at": "2026-11-28T13:03:39.015Z"
       }
     }
   ]
