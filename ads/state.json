@@ -272,13 +272,35 @@
         "used": 1
       },
       "execution": {
-        "status": "PENDING",
+        "status": "FAILED",
         "run_id": "46149437879-1",
         "updated_at": "2026-11-28T13:24:23.877Z",
-        "detail": "round 1/1",
+        "detail": "request rejected (HTTP 429)",
         "dispatch_key": "9e5b23c95d6622d96d4f93489b0561e532a52d7a389143d13317b032c9318ea3",
         "dispatch_recorded_at": "2026-11-28T13:24:23.877Z",
-        "outcome_verified": false
+        "outcome_verified": false,
+        "evidence": {
+          "outcome": "REJECTED",
+          "http_status": 429,
+          "request": {
+            "method": "POST",
+            "url": "https://code.ml.ai/api/routines/0b57b049-67ca-4f4a-93fd-bf85c1fab2f7/run",
+            "headers": [
+              "Content-Type",
+              "Accept",
+              "Authorization",
+              "Idempotency-Key"
+            ],
+            "body": "{\"input\":\"{\\\"schema_version\\\":1,\\\"kind\\\":\\\"ads.remediation_request\\\",\\\"generated_at\\\":1795872263877,\\\"repository\\\":\\\"aardnsyhs/SIDE-AI-EDITOR\\\",\\\"run_id\\\":\\\"46149437879-1\\\",\\\"execution_key\\\":\\\"9e5b23c95d6622d96d4f93489b0561e532a52d7a389143d13317b032c9318ea3\\\",\\\"work_block\\\":{\\\"block_id\\\":\\\"ads-e2e-pilot-3\\\",\\\"title\\\":\\\"ADS E2E Pilot 3 — isolated scope-guard remediation\\\",\\\"branch\\\":\\\"ads-e2e-pilot-3\\\",\\\"baseline_sha\\\":\\\"ab384b2e75ed6d7514763667d22fa6186e3154ca\\\",\\\"head_sha\\\":\\\"85e2d4018a38a9ba26772a2ab196f844ec2dc0d8\\\",\\\"prd_sha\\\":\\\"4df0fd9a525932ec9b68db6f0b1b081314418c6b\\\",\\\"agents_sha\\\":\\\"0408d0e804211e8fefc173cdd2aa15198c6f8795\\\",\\\"authorized_scope\\\":[\\\"ads/pilot/\\\"]},\\\"pull_request\\\":{\\\"number\\\":7,\\\"head_sha\\\":\\\"85e2d4018a38a9ba26772a2ab196f844ec2dc0d8\\\"},\\\"review\\\":{\\\"reviewed_sha\\\":\\\"85e2d4018a38a9ba26772a2ab196f844ec2dc0d8\\\",\\\"verdict\\\":\\\"NOT_READY\\\",\\\"review_id\\\":6098011525,\\\"submitted_at\\\":\\\"2026-11-28T13:24:07Z\\\",\\\"blocking_findings\\\":[\\\"B1 — Prefix-collision path containment bug in ads/pilot/path_scope.js (line 12)\\\",\\\"File: ads/pilot/path_scope.js, line 12\\\",\\\"Observed behavior (from PR diff):\\\",\\\"return resolvedCandidate.startsWith(resolvedRoot);\\\",\\\"Expected behavior: isWithinRoot(root, candidate) must return true only when candidate is a child (or the root itself) of root. A sibling directory sharing the same prefix (e.g. /workspace/ads/pilot-escape/ vs. /workspace/ads/pilot/) must return false.\\\"],\\\"non_blocking_findings\\\":[\\\"N1 — No tests verifying the prefix-collision boundary case exist before the PR; the PR adds tests but the implementation itself is still incorrect.\\\",\\\"N2 — The function lacks defensive documentation about the boundary contract.\\\",\\\"N3 — No integration tests covering cross-directory scenarios are included in this PR.\\\"],\\\"evidence\\\":[\\\"Source inspection: ads/pilot/path_scope.js line 12\\\",\\\"const resolvedCandidate = path.resolve('/workspace/ads/pilot-escape/secret.js');\\\",\\\"const resolvedRoot = path.resolve('/workspace/ads/pilot...<truncated>"
+          },
+          "response": {
+            "body": "{\"status\":\"limited\",\"reason\":\"This automation already started 2 runs in the last day.\"}",
+            "request_id": null
+          },
+          "credential_fingerprint": "sha256:81c917987a8f",
+          "dry_run": false,
+          "routine_id": "0b57b049-67ca-4f4a-93fd-bf85c1fab2f7"
+        }
       },
       "events": [
         {
@@ -287,6 +309,14 @@
           "outcome": "REMEDIATE",
           "run_id": null,
           "detail": "NOT_READY for 85e2d4018a38a9ba26772a2ab196f844ec2dc0d8",
+          "at": "2026-11-28T13:24:23.877Z"
+        },
+        {
+          "event_key": "9e5b23c95d6622d96d4f93489b0561e532a52d7a389143d13317b032c9318ea3",
+          "kind": "execution",
+          "outcome": "REJECTED",
+          "run_id": "46149437879-1",
+          "detail": "request rejected (HTTP 429)",
           "at": "2026-11-28T13:24:23.877Z"
         }
       ],
