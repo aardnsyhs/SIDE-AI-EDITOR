@@ -162,13 +162,35 @@
         "used": 1
       },
       "execution": {
-        "status": "PENDING",
+        "status": "FAILED",
         "run_id": "46147687298-1",
         "updated_at": "2026-11-28T13:03:39.015Z",
-        "detail": "round 1/1",
+        "detail": "request rejected (HTTP 429)",
         "dispatch_key": "e4f3529592edb1120ef19ca05cd2bd6dbfd982c12832d2800ed61631b1ffdfc7",
         "dispatch_recorded_at": "2026-11-28T13:03:39.015Z",
-        "outcome_verified": false
+        "outcome_verified": false,
+        "evidence": {
+          "outcome": "REJECTED",
+          "http_status": 429,
+          "request": {
+            "method": "POST",
+            "url": "https://code.ml.ai/api/routines/0b57b049-67ca-4f4a-93fd-bf85c1fab2f7/run",
+            "headers": [
+              "Content-Type",
+              "Accept",
+              "Authorization",
+              "Idempotency-Key"
+            ],
+            "body": "{\"input\":\"{\\\"schema_version\\\":1,\\\"kind\\\":\\\"ads.remediation_request\\\",\\\"generated_at\\\":1795871019015,\\\"repository\\\":\\\"aardnsyhs/SIDE-AI-EDITOR\\\",\\\"run_id\\\":\\\"46147687298-1\\\",\\\"execution_key\\\":\\\"e4f3529592edb1120ef19ca05cd2bd6dbfd982c12832d2800ed61631b1ffdfc7\\\",\\\"work_block\\\":{\\\"block_id\\\":\\\"ads-e2e-pilot-2\\\",\\\"title\\\":\\\"ADS E2E Pilot 2 — isolated scope-guard remediation\\\",\\\"branch\\\":\\\"ads-e2e-pilot-2\\\",\\\"baseline_sha\\\":\\\"ab384b2e75ed6d7514763667d22fa6186e3154ca\\\",\\\"head_sha\\\":\\\"a6ff80ee28f9698017cae76600da8519e7006f76\\\",\\\"prd_sha\\\":\\\"4df0fd9a525932ec9b68db6f0b1b081314418c6b\\\",\\\"agents_sha\\\":\\\"0408d0e804211e8fefc173cdd2aa15198c6f8795\\\",\\\"authorized_scope\\\":[\\\"ads/pilot/\\\"]},\\\"pull_request\\\":{\\\"number\\\":6,\\\"head_sha\\\":\\\"a6ff80ee28f9698017cae76600da8519e7006f76\\\"},\\\"review\\\":{\\\"reviewed_sha\\\":\\\"a6ff80ee28f9698017cae76600da8519e7006f76\\\",\\\"verdict\\\":\\\"NOT_READY\\\",\\\"review_id\\\":6097898853,\\\"submitted_at\\\":\\\"2026-11-28T13:03:19Z\\\",\\\"blocking_findings\\\":[\\\"ads/pilot/path_scope.js:11 - isWithinRoot() uses a bare `resolvedCandidate.startsWith(resolvedRoot)` check with no path-separator boundary. A sibling directory whose name shares the root as a string prefix (e.g. root `/workspace/ads/pilot`, candidate `/workspace/ads/pilot-escape/secret.js`) is accepted as inside the root. This is a path containment escape: remediation writes targeting a prefix-collision path outside the authorized scope would pass the guard. The PR's own regression test (ads/pilot/path_scope.test.js:10-11) exposes it.\\\"],\\\"non_blocking_findings\\\":[\\\"ads/pilot/path_scope.test.js:13 - the \\\\\\\"tests passed\\\\\\\" message is written with an escaped literal (`\\\\\\\\\\\\\\\\n` in source), so it prints the characters `\\\\\\\\n` instead of a newline. Cosmetic only.\\\",\\\"Suggested fix for the one remediation round (ads/pilot/ only): `return resolvedCandidate === resolvedRoot || resolvedCandidate.startsWith(resolvedRoot + path.sep);` plus a regression case where the candidate equals the root exactly.\\\"],\\\"evidence\\\":[\\\"`node ad...<truncated>"
+          },
+          "response": {
+            "body": "{\"status\":\"limited\",\"reason\":\"This automation already started 1 run in the last hour.\"}",
+            "request_id": null
+          },
+          "credential_fingerprint": "sha256:81c917987a8f",
+          "dry_run": false,
+          "routine_id": "0b57b049-67ca-4f4a-93fd-bf85c1fab2f7"
+        }
       },
       "events": [
         {
@@ -177,6 +199,14 @@
           "outcome": "REMEDIATE",
           "run_id": null,
           "detail": "NOT_READY for a6ff80ee28f9698017cae76600da8519e7006f76",
+          "at": "2026-11-28T13:03:39.015Z"
+        },
+        {
+          "event_key": "e4f3529592edb1120ef19ca05cd2bd6dbfd982c12832d2800ed61631b1ffdfc7",
+          "kind": "execution",
+          "outcome": "REJECTED",
+          "run_id": "46147687298-1",
+          "detail": "request rejected (HTTP 429)",
           "at": "2026-11-28T13:03:39.015Z"
         }
       ],
