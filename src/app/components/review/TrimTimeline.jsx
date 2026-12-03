@@ -1,12 +1,17 @@
-import React, { useRef, useCallback } from 'react';
-import { RotateCcw, ArrowLeftToLine, ArrowRightToLine } from 'lucide-react';
+import React, { useRef, useCallback } from "react";
+import { RotateCcw, ArrowLeftToLine, ArrowRightToLine } from "lucide-react";
+import {
+  clampTrimRange,
+  MAX_CLIP_SEC,
+  MIN_CLIP_SEC,
+} from "../../utils/trimUtils";
 
 function fmtTime(sec) {
-  if (sec == null || isNaN(sec)) return '00:00.00';
+  if (sec == null || isNaN(sec)) return "00:00.00";
   const m = Math.floor(sec / 60);
   const s = Math.floor(sec % 60);
   const ms = Math.floor((sec % 1) * 100);
-  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}.${String(ms).padStart(2, '0')}`;
+  return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}.${String(ms).padStart(2, "0")}`;
 }
 
 export default function TrimTimeline({
@@ -21,26 +26,39 @@ export default function TrimTimeline({
   onResetTrim,
 }) {
   const trackRef = useRef(null);
+  const dragRef = useRef(null);
   const duration = Math.max(0, trimEndSec - trimStartSec);
+  const minDuration = Math.min(MIN_CLIP_SEC, Math.max(0, totalDurationSec));
+  const maxDuration = Math.min(MAX_CLIP_SEC, Math.max(0, totalDurationSec));
 
   // Platform duration classification badge
-  let badgeColor = '#ef4444'; // Red
-  let badgeText = 'Out of Bounds (<10s or >90s)';
+  let badgeColor = "#ef4444"; // Red
+  let badgeText =
+    totalDurationSec < MIN_CLIP_SEC
+      ? `Source shorter than ${MIN_CLIP_SEC}s minimum`
+      : `Out of Bounds (<${MIN_CLIP_SEC}s or >${MAX_CLIP_SEC}s)`;
   if (duration >= 20.0 && duration <= 60.0) {
-    badgeColor = '#22c55e'; // Green
-    badgeText = 'Optimal TikTok / Shorts (20s - 60s)';
+    badgeColor = "#22c55e"; // Green
+    badgeText = "Optimal TikTok / Shorts (20s - 60s)";
   } else if (duration > 60.0 && duration <= 90.0) {
-    badgeColor = '#f59e0b'; // Amber
-    badgeText = 'Acceptable Long-Form (60s - 90s)';
-  } else if (duration >= 10.0 && duration < 20.0) {
-    badgeColor = '#f59e0b';
-    badgeText = 'Short Clip (10s - 20s)';
+    badgeColor = "#f59e0b"; // Amber
+    badgeText = "Acceptable Long-Form (60s - 90s)";
+  } else if (
+    totalDurationSec >= MIN_CLIP_SEC &&
+    duration >= MIN_CLIP_SEC &&
+    duration < 20.0
+  ) {
+    badgeColor = "#f59e0b";
+    badgeText = "Short Clip (10s - 20s)";
   }
 
   // Calculate percentages relative to the local context window around the moment:
   // Show a zoomed window around the candidate: 10s before originalStart and 10s after originalEnd
   const viewStart = Math.max(0, originalStartSec - 10);
-  const viewEnd = Math.min(totalDurationSec, Math.max(originalEndSec + 10, viewStart + 30));
+  const viewEnd = Math.min(
+    totalDurationSec,
+    Math.max(originalEndSec + 10, viewStart + 30),
+  );
   const viewSpan = Math.max(1, viewEnd - viewStart);
 
   const getPct = (sec) => {
@@ -54,25 +72,147 @@ export default function TrimTimeline({
   const trimEndPct = getPct(trimEndSec);
   const playheadPct = getPct(currentSec);
 
-  const handleTrackClick = useCallback((e) => {
-    if (!trackRef.current || !onSeek) return;
+  const handleTrackClick = useCallback(
+    (e) => {
+      if (!trackRef.current || !onSeek) return;
+      const rect = trackRef.current.getBoundingClientRect();
+      const clickX = e.clientX - rect.left;
+      const ratio = Math.max(0, Math.min(1, clickX / rect.width));
+      const targetSec = viewStart + ratio * viewSpan;
+      onSeek(targetSec);
+    },
+    [viewStart, viewSpan, onSeek],
+  );
+
+  const handlePointerDown = (edge) => (e) => {
+    if (!onTrimChange) return;
+    e.preventDefault();
+    e.stopPropagation();
+    dragRef.current = { edge, pointerId: e.pointerId };
+    e.currentTarget.setPointerCapture?.(e.pointerId);
+  };
+
+  const handlePointerMove = (e) => {
+    const drag = dragRef.current;
+    if (
+      !drag ||
+      drag.pointerId !== e.pointerId ||
+      !trackRef.current ||
+      !onTrimChange
+    )
+      return;
     const rect = trackRef.current.getBoundingClientRect();
-    const clickX = e.clientX - rect.left;
-    const ratio = Math.max(0, Math.min(1, clickX / rect.width));
-    const targetSec = viewStart + ratio * viewSpan;
-    onSeek(targetSec);
-  }, [viewStart, viewSpan, onSeek]);
+    if (rect.width <= 0) return;
+    const ratio = Math.max(
+      0,
+      Math.min(1, (e.clientX - rect.left) / rect.width),
+    );
+    const pointerSec = viewStart + ratio * viewSpan;
+    onTrimChange(
+      clampTrimRange({
+        trimStartSec,
+        trimEndSec,
+        totalDurationSec,
+        edge: drag.edge,
+        pointerSec,
+      }),
+    );
+  };
+
+  const endPointerDrag = (e) => {
+    if (dragRef.current?.pointerId !== e.pointerId) return;
+    dragRef.current = null;
+    if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+  };
+
+  const handleKeyDown = (edge) => (e) => {
+    if (!onTrimChange) return;
+    const step = e.shiftKey ? 5 : 1;
+    let pointerSec;
+    if (e.key === "ArrowLeft")
+      pointerSec = (edge === "start" ? trimStartSec : trimEndSec) - step;
+    else if (e.key === "ArrowRight")
+      pointerSec = (edge === "start" ? trimStartSec : trimEndSec) + step;
+    else if (e.key === "Home") pointerSec = 0;
+    else if (e.key === "End") pointerSec = totalDurationSec;
+    else return;
+    e.preventDefault();
+    e.stopPropagation();
+    onTrimChange(
+      clampTrimRange({
+        trimStartSec,
+        trimEndSec,
+        totalDurationSec,
+        edge,
+        pointerSec,
+      }),
+    );
+  };
+
+  const handleProps = (edge, value) => ({
+    role: "slider",
+    tabIndex: onTrimChange ? 0 : -1,
+    "aria-label": edge === "start" ? "Trim start" : "Trim end",
+    "aria-valuemin":
+      edge === "start"
+        ? Math.max(0, trimEndSec - maxDuration)
+        : trimStartSec + minDuration,
+    "aria-valuemax":
+      edge === "start"
+        ? trimEndSec - minDuration
+        : Math.min(totalDurationSec, trimStartSec + maxDuration),
+    "aria-valuenow": value,
+    "aria-valuetext": fmtTime(value),
+    "aria-disabled": !onTrimChange,
+    onPointerDown: handlePointerDown(edge),
+    onPointerMove: handlePointerMove,
+    onPointerUp: endPointerDrag,
+    onPointerCancel: endPointerDrag,
+    onLostPointerCapture: endPointerDrag,
+    onKeyDown: handleKeyDown(edge),
+    onClick: (e) => e.stopPropagation(),
+  });
 
   const handleSetInToPlayhead = () => {
     if (!onTrimChange) return;
-    const newStart = Math.min(currentSec, trimEndSec - 1.0);
-    onTrimChange({ trimStartSec: Math.max(0, newStart), trimEndSec });
+    onTrimChange(
+      clampTrimRange({
+        trimStartSec,
+        trimEndSec,
+        totalDurationSec,
+        edge: "start",
+        pointerSec: currentSec,
+      }),
+    );
   };
 
   const handleSetOutToPlayhead = () => {
     if (!onTrimChange) return;
-    const newEnd = Math.max(currentSec, trimStartSec + 1.0);
-    onTrimChange({ trimStartSec, trimEndSec: Math.min(totalDurationSec, newEnd) });
+    onTrimChange(
+      clampTrimRange({
+        trimStartSec,
+        trimEndSec,
+        totalDurationSec,
+        edge: "end",
+        pointerSec: currentSec,
+      }),
+    );
+  };
+
+  const handleReset = () => {
+    if (!onTrimChange) {
+      onResetTrim?.();
+      return;
+    }
+    onTrimChange(
+      clampTrimRange({
+        trimStartSec: originalStartSec,
+        trimEndSec: originalEndSec,
+        totalDurationSec,
+      }),
+    );
   };
 
   return (
@@ -88,7 +228,13 @@ export default function TrimTimeline({
         </div>
 
         <div style={styles.durationBadgeGroup}>
-          <span style={{ ...styles.badge, borderColor: badgeColor, color: badgeColor }}>
+          <span
+            style={{
+              ...styles.badge,
+              borderColor: badgeColor,
+              color: badgeColor,
+            }}
+          >
             {duration.toFixed(1)}s &bull; {badgeText}
           </span>
         </div>
@@ -114,7 +260,7 @@ export default function TrimTimeline({
           </button>
           <button
             style={styles.actionBtn}
-            onClick={onResetTrim}
+            onClick={handleReset}
             title="Reset trim bounds to original AI detection interval"
             aria-label="Reset trim to AI bounds"
           >
@@ -129,11 +275,19 @@ export default function TrimTimeline({
         ref={trackRef}
         style={styles.timelineTrack}
         onClick={handleTrackClick}
-        role="slider"
+        onKeyDown={(e) => {
+          if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+          e.preventDefault();
+          onSeek?.(
+            Math.max(
+              viewStart,
+              Math.min(viewEnd, currentSec + (e.key === "ArrowRight" ? 1 : -1)),
+            ),
+          );
+        }}
+        role="group"
+        tabIndex={0}
         aria-label="Video scrubber and trim timeline"
-        aria-valuemin={viewStart}
-        aria-valuemax={viewEnd}
-        aria-valuenow={currentSec}
       >
         {/* Original AI Interval Marker (Subtle blue-gray background) */}
         <div
@@ -156,7 +310,12 @@ export default function TrimTimeline({
 
         {/* Trim In Handle */}
         <div
-          style={{ ...styles.handle, ...styles.handleIn, left: `${trimStartPct}%` }}
+          {...handleProps("start", trimStartSec)}
+          style={{
+            ...styles.handle,
+            ...styles.handleIn,
+            left: `${trimStartPct}%`,
+          }}
           title={`Trim In: ${fmtTime(trimStartSec)}`}
         >
           <span style={styles.handleLabel}>[</span>
@@ -164,7 +323,12 @@ export default function TrimTimeline({
 
         {/* Trim Out Handle */}
         <div
-          style={{ ...styles.handle, ...styles.handleOut, left: `${trimEndPct}%` }}
+          {...handleProps("end", trimEndSec)}
+          style={{
+            ...styles.handle,
+            ...styles.handleOut,
+            left: `${trimEndPct}%`,
+          }}
           title={`Trim Out: ${fmtTime(trimEndSec)}`}
         >
           <span style={styles.handleLabel}>]</span>
@@ -190,152 +354,154 @@ export default function TrimTimeline({
 
 const styles = {
   container: {
-    background: '#161618',
-    border: '1px solid #27272a',
+    background: "#161618",
+    border: "1px solid #27272a",
     borderRadius: 8,
-    padding: '12px 16px',
-    display: 'flex',
-    flexDirection: 'column',
+    padding: "12px 16px",
+    display: "flex",
+    flexDirection: "column",
     gap: 10,
   },
   headerRow: {
-    display: 'flex',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    flexWrap: 'wrap',
+    display: "flex",
+    justifyContent: "space-between",
+    alignItems: "center",
+    flexWrap: "wrap",
     gap: 8,
   },
   timecodeGroup: {
-    display: 'flex',
-    alignItems: 'center',
+    display: "flex",
+    alignItems: "center",
     gap: 8,
   },
   label: {
     fontSize: 11,
-    color: '#a1a1aa',
-    fontFamily: 'sans-serif',
+    color: "#a1a1aa",
+    fontFamily: "sans-serif",
   },
   timecode: {
     fontSize: 12,
-    fontFamily: 'monospace',
-    color: '#e4e4e7',
-    background: '#27272a',
-    padding: '2px 6px',
+    fontFamily: "monospace",
+    color: "#e4e4e7",
+    background: "#27272a",
+    padding: "2px 6px",
     borderRadius: 4,
   },
   playheadTimecode: {
     fontSize: 12,
-    fontFamily: 'monospace',
-    color: '#38bdf8',
-    background: '#0c4a6e',
-    padding: '2px 6px',
+    fontFamily: "monospace",
+    color: "#38bdf8",
+    background: "#0c4a6e",
+    padding: "2px 6px",
     borderRadius: 4,
     fontWeight: 600,
   },
   durationBadgeGroup: {
-    display: 'flex',
-    alignItems: 'center',
+    display: "flex",
+    alignItems: "center",
   },
   badge: {
     fontSize: 11,
     fontWeight: 600,
-    padding: '3px 8px',
+    padding: "3px 8px",
     borderRadius: 4,
-    border: '1px solid',
-    background: '#18181b',
+    border: "1px solid",
+    background: "#18181b",
   },
   buttonGroup: {
-    display: 'flex',
-    alignItems: 'center',
+    display: "flex",
+    alignItems: "center",
     gap: 6,
   },
   actionBtn: {
-    display: 'flex',
-    alignItems: 'center',
+    display: "flex",
+    alignItems: "center",
     gap: 4,
-    background: '#27272a',
-    border: '1px solid #3f3f46',
-    color: '#f4f4f5',
-    padding: '4px 8px',
+    background: "#27272a",
+    border: "1px solid #3f3f46",
+    color: "#f4f4f5",
+    padding: "4px 8px",
     borderRadius: 4,
     fontSize: 11,
-    cursor: 'pointer',
-    transition: 'background 0.15s',
+    cursor: "pointer",
+    transition: "background 0.15s",
   },
   timelineTrack: {
-    position: 'relative',
+    position: "relative",
     height: 38,
-    background: '#09090b',
-    border: '1px solid #3f3f46',
+    background: "#09090b",
+    border: "1px solid #3f3f46",
     borderRadius: 6,
-    cursor: 'pointer',
-    overflow: 'hidden',
+    cursor: "pointer",
+    overflow: "hidden",
   },
   originalAiZone: {
-    position: 'absolute',
+    position: "absolute",
     top: 6,
     bottom: 6,
-    background: 'rgba(59, 130, 246, 0.25)',
-    borderLeft: '1px dashed #60a5fa',
-    borderRight: '1px dashed #60a5fa',
+    background: "rgba(59, 130, 246, 0.25)",
+    borderLeft: "1px dashed #60a5fa",
+    borderRight: "1px dashed #60a5fa",
     borderRadius: 2,
-    pointerEvents: 'none',
+    pointerEvents: "none",
   },
   activeTrimZone: {
-    position: 'absolute',
+    position: "absolute",
     top: 4,
     bottom: 4,
-    background: 'rgba(14, 165, 233, 0.55)',
-    border: '1px solid #38bdf8',
+    background: "rgba(14, 165, 233, 0.55)",
+    border: "1px solid #38bdf8",
     borderRadius: 3,
-    pointerEvents: 'none',
+    pointerEvents: "none",
   },
   handle: {
-    position: 'absolute',
+    position: "absolute",
     top: 0,
     bottom: 0,
     width: 14,
-    background: '#38bdf8',
-    color: '#000000',
-    display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'center',
+    background: "#38bdf8",
+    color: "#000000",
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "center",
     fontWeight: 800,
     fontSize: 12,
-    cursor: 'ew-resize',
+    cursor: "ew-resize",
+    touchAction: "none",
+    userSelect: "none",
     zIndex: 4,
-    boxShadow: '0 0 6px rgba(0,0,0,0.6)',
+    boxShadow: "0 0 6px rgba(0,0,0,0.6)",
   },
   handleIn: {
     borderTopLeftRadius: 4,
     borderBottomLeftRadius: 4,
-    transform: 'translateX(-100%)',
+    transform: "translateX(-100%)",
   },
   handleOut: {
     borderTopRightRadius: 4,
     borderBottomRightRadius: 4,
   },
   handleLabel: {
-    userSelect: 'none',
+    userSelect: "none",
   },
   playhead: {
-    position: 'absolute',
+    position: "absolute",
     top: 0,
     bottom: 0,
     width: 2,
-    background: '#f43f5e',
-    boxShadow: '0 0 4px #f43f5e',
-    pointerEvents: 'none',
+    background: "#f43f5e",
+    boxShadow: "0 0 4px #f43f5e",
+    pointerEvents: "none",
     zIndex: 5,
   },
   footerRow: {
-    display: 'flex',
-    justifyContent: 'space-between',
-    padding: '0 2px',
+    display: "flex",
+    justifyContent: "space-between",
+    padding: "0 2px",
   },
   muted: {
     fontSize: 10,
-    color: '#71717a',
-    fontFamily: 'monospace',
+    color: "#71717a",
+    fontFamily: "monospace",
   },
 };

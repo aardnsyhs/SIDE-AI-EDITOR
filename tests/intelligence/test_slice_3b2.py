@@ -724,7 +724,7 @@ class TestLiveInferenceAndPipelineIntegration:
         from scripts.intelligence.analysis_job import (
             AnalysisJob,
             STATE_DETAILED_ANALYSIS,
-            STATE_COMPLETED,
+            STATE_COMPLETED_EMPTY,
             load_checkpoint,
         )
         job = AnalysisJob(
@@ -737,8 +737,8 @@ class TestLiveInferenceAndPipelineIntegration:
         job.transition(STATE_DETAILED_ANALYSIS, "detailed analysis")
         assert job.checkpoint.status == STATE_DETAILED_ANALYSIS
 
-        job.mark_completed("triage.json", detailed_evidence_path="detailed_evidence.json")
-        assert job.checkpoint.status == STATE_COMPLETED
+        job.mark_completed("triage.json", candidate_count=0, detailed_evidence_path="detailed_evidence.json")
+        assert job.checkpoint.status == STATE_COMPLETED_EMPTY
         assert job.checkpoint.detailed_evidence_path == "detailed_evidence.json"
 
         reloaded = load_checkpoint(tmp_dir)

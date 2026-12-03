@@ -185,7 +185,7 @@ def test_sidechain_ducking_relative_attenuation_and_recovery(tmp_path):
 
 
 @pytest.mark.skipif(not FIXTURE_CLIP.exists(), reason="Fixture clip missing")
-def test_render_candidate_ffmpeg_with_bgm_passes_all_gates(tmp_path):
+def test_render_candidate_ffmpeg_with_bgm_is_blocked_only_by_watermark_confidence(tmp_path):
     sr = 48000
     t_bgm = np.linspace(0, 4.0, sr * 4, endpoint=False)
     bgm_mono = 0.18 * np.sin(2 * np.pi * 165.0 * t_bgm)
@@ -210,6 +210,8 @@ def test_render_candidate_ffmpeg_with_bgm_passes_all_gates(tmp_path):
     )
     assert res["status"] == "SUCCESS"
     assert res["bgm_applied"] is True
-    assert res["qa_passed"] is True
+    assert res["qa_passed"] is False
     seven = res["qa_result"]["seven_gates"]
-    assert all(g["passed"] is True for g in seven.values())
+    assert seven["gate_5_watermark"]["status"] == "INDETERMINATE"
+    assert seven["gate_5_watermark"]["passed"] is False
+    assert all(g["passed"] is True for gate, g in seven.items() if gate != "gate_5_watermark")

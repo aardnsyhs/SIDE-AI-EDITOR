@@ -38,11 +38,13 @@ STATE_DETAILED_ANALYSIS = "DETAILED_ANALYSIS"
 STATE_VISUAL_PROBING = "VISUAL_SCENE_PROBING"
 STATE_HIGHLIGHT_SCORING = "HIGHLIGHT_SCORING"
 STATE_COMPLETED = "COMPLETED"
+STATE_COMPLETED_EMPTY = "COMPLETED_EMPTY"
+STATE_PARTIAL = "PARTIAL"
 STATE_PAUSED = "PAUSED"
 STATE_FAILED = "FAILED"
 STATE_CANCELED = "CANCELED"
 
-TERMINAL_STATES = {STATE_COMPLETED, STATE_FAILED, STATE_CANCELED}
+TERMINAL_STATES = {STATE_COMPLETED, STATE_COMPLETED_EMPTY, STATE_PARTIAL, STATE_FAILED, STATE_CANCELED}
 
 
 # ---------------------------------------------------------------------------
@@ -59,6 +61,7 @@ class AnalysisCheckpoint:
     status: str = STATE_QUEUED
     completed_chunk_indices: list = field(default_factory=list)
     error_message: Optional[str] = None
+    candidate_count: int | None = None
     created_at: str = ""
     updated_at: str = ""
 
@@ -79,6 +82,7 @@ class AnalysisCheckpoint:
             "status": self.status,
             "completed_chunk_indices": list(self.completed_chunk_indices),
             "error_message": self.error_message,
+            "candidate_count": self.candidate_count,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
             "wav_path": self.wav_path,
@@ -99,6 +103,7 @@ class AnalysisCheckpoint:
             status=d.get("status", STATE_QUEUED),
             completed_chunk_indices=d.get("completed_chunk_indices", []),
             error_message=d.get("error_message"),
+            candidate_count=d.get("candidate_count"),
             created_at=d.get("created_at", ""),
             updated_at=d.get("updated_at", ""),
             wav_path=d.get("wav_path"),
@@ -166,6 +171,10 @@ def cleanup_job_scratch(job_dir: str, *, keep_checkpoint: bool = True) -> None:
             "detailed_checkpoint.json",
             "visual_evidence.json",
             "visual_checkpoint.json",
+            "candidate_highlights.json",
+            "worker_args.json",
+            "review_state.json",
+            "render_handoff.json",
         })
 
     for name in os.listdir(job_dir):
@@ -323,12 +332,17 @@ class AnalysisJob:
     def mark_completed(
         self,
         triage_ledger_path: str,
-        detailed_evidence_path: Optional[str] = None,
-        visual_evidence_path: Optional[str] = None,
-        candidate_highlights_path: Optional[str] = None,
+        candidate_count: int,
+        detailed_evidence_path: str | None = None,
+        visual_evidence_path: str | None = None,
+        candidate_highlights_path: str | None = None,
     ) -> None:
+        if type(candidate_count) is not int or candidate_count < 0:
+            raise ValueError("candidate_count must be a non-negative integer")
         with self._lock:
-            self.checkpoint.status = STATE_COMPLETED
+            self.checkpoint.status = STATE_COMPLETED_EMPTY if candidate_count == 0 else STATE_COMPLETED
+            self.checkpoint.candidate_count = candidate_count
+            self.checkpoint.error_message = None
             self.checkpoint.triage_ledger_path = triage_ledger_path
             if detailed_evidence_path:
                 self.checkpoint.detailed_evidence_path = detailed_evidence_path
@@ -337,8 +351,34 @@ class AnalysisJob:
             if candidate_highlights_path:
                 self.checkpoint.candidate_highlights_path = candidate_highlights_path
             save_checkpoint(self.checkpoint, self.job_dir)
-        self._emit(STATE_COMPLETED, 100.0, "Analysis complete")
+        message = "Analysis complete; no candidates found" if candidate_count == 0 else "Analysis complete"
+        self._emit(self.checkpoint.status, 100.0, message)
         # Remove the large WAV scratch file; keep the small ledger and evidence JSON.
+        cleanup_job_scratch(self.job_dir, keep_checkpoint=True)
+
+    def mark_partial(
+        self,
+        reason: str,
+        triage_ledger_path: str | None = None,
+        detailed_evidence_path: str | None = None,
+        visual_evidence_path: str | None = None,
+        candidate_highlights_path: str | None = None,
+    ) -> None:
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError("partial result reason is required")
+        with self._lock:
+            self.checkpoint.status = STATE_PARTIAL
+            self.checkpoint.error_message = reason
+            if triage_ledger_path:
+                self.checkpoint.triage_ledger_path = triage_ledger_path
+            if detailed_evidence_path:
+                self.checkpoint.detailed_evidence_path = detailed_evidence_path
+            if visual_evidence_path:
+                self.checkpoint.visual_evidence_path = visual_evidence_path
+            if candidate_highlights_path:
+                self.checkpoint.candidate_highlights_path = candidate_highlights_path
+            save_checkpoint(self.checkpoint, self.job_dir)
+        self._emit(STATE_PARTIAL, 99.0, reason)
         cleanup_job_scratch(self.job_dir, keep_checkpoint=True)
 
     # ---- Cancellation -----------------------------------------------------

@@ -25,15 +25,20 @@ if str(_REPO_ROOT) not in sys.path:
 from scripts.intelligence.analysis_job import (
     AnalysisCheckpoint,
     AnalysisJob,
+    cleanup_job_scratch,
+    load_checkpoint,
     STATE_HIGHLIGHT_SCORING,
     STATE_PAUSED,
     STATE_COMPLETED,
+    STATE_COMPLETED_EMPTY,
+    STATE_PARTIAL,
     STATE_CANCELED,
 )
 from scripts.intelligence.analysis_worker import (
     _listen_for_commands,
     handle_flow_control,
     run,
+    validate_candidate_ledger,
 )
 
 
@@ -104,6 +109,7 @@ class TestPhase4BJobLifecycle:
         cand_path = str(tmp_path / "candidate_highlights.json")
         job.mark_completed(
             triage_ledger_path="/tmp/triage.json",
+            candidate_count=1,
             candidate_highlights_path=cand_path,
         )
         assert job.checkpoint.status == STATE_COMPLETED
@@ -113,6 +119,98 @@ class TestPhase4BJobLifecycle:
         chk_data = json.loads(chk_file.read_text(encoding="utf-8"))
         assert chk_data["status"] == STATE_COMPLETED
         assert chk_data["candidate_highlights_path"] == cand_path
+
+    def test_mark_completed_records_permitted_empty_results(self, tmp_path):
+        job = AnalysisJob("job_empty", "vod_empty", "/tmp/fake.mp4", str(tmp_path), 1)
+        job.mark_completed(triage_ledger_path="triage.json", candidate_count=0, candidate_highlights_path="candidates.json")
+        assert job.checkpoint.status == STATE_COMPLETED_EMPTY
+        assert job.checkpoint.candidate_count == 0
+
+    def test_mark_partial_persists_reason_and_is_terminal(self, tmp_path):
+        job_dir = str(tmp_path / "job_partial")
+        os.makedirs(job_dir, exist_ok=True)
+        job = AnalysisJob("job_partial", "vod_partial", "/tmp/fake.mp4", job_dir, 1)
+        job.mark_partial("scoring failed", triage_ledger_path="triage.json")
+        assert job.checkpoint.status == STATE_PARTIAL
+        assert job.checkpoint.error_message == "scoring failed"
+        assert load_checkpoint(job_dir).status == STATE_PARTIAL
+        assert AnalysisJob.resume(job_dir) is None
+
+
+def test_validate_candidate_ledger_accepts_valid_and_explicit_empty_results(tmp_path):
+    path = tmp_path / "candidate_highlights.json"
+    ledger = {
+        "job_id": "job_valid",
+        "vod_id": "vod_valid",
+        "total_duration_sec": 60.0,
+        "candidates": [{
+            "candidate_id": "cand_1",
+            "window_start_sec": 4.0,
+            "window_end_sec": 18.0,
+            "ranking_score": 0.7,
+            "confidence": 0.8,
+        }],
+        "summary": {"total_candidates": 1},
+    }
+    path.write_text(json.dumps(ledger), encoding="utf-8")
+    assert validate_candidate_ledger(str(path), job_id="job_valid", vod_id="vod_valid", duration_sec=60.0) == 1
+
+    ledger["candidates"] = []
+    ledger["summary"]["total_candidates"] = 0
+    path.write_text(json.dumps(ledger), encoding="utf-8")
+    assert validate_candidate_ledger(str(path), job_id="job_valid", vod_id="vod_valid", duration_sec=60.0) == 0
+
+
+@pytest.mark.parametrize("mutation", [
+    lambda data: data.update(job_id="job_other"),
+    lambda data: data.update(vod_id="vod_other"),
+    lambda data: data["summary"].update(total_candidates=2),
+    lambda data: data["candidates"].append(dict(data["candidates"][0])),
+    lambda data: data["candidates"][0].update(window_end_sec=61.0),
+    lambda data: data["candidates"][0].update(confidence=float("nan")),
+    lambda data: data["candidates"][0].update(ranking_score=1.1),
+])
+def test_validate_candidate_ledger_rejects_malformed_results(tmp_path, mutation):
+    path = tmp_path / "candidate_highlights.json"
+    ledger = {
+        "job_id": "job_valid",
+        "vod_id": "vod_valid",
+        "total_duration_sec": 60.0,
+        "candidates": [{
+            "candidate_id": "cand_1",
+            "window_start_sec": 4.0,
+            "window_end_sec": 18.0,
+            "ranking_score": 0.7,
+            "confidence": 0.8,
+        }],
+        "summary": {"total_candidates": 1},
+    }
+    mutation(ledger)
+    path.write_text(json.dumps(ledger), encoding="utf-8")
+    with pytest.raises(ValueError):
+        validate_candidate_ledger(str(path), job_id="job_valid", vod_id="vod_valid", duration_sec=60.0)
+    with pytest.raises(ValueError, match="duration must be finite"):
+        validate_candidate_ledger(str(path), job_id="job_valid", vod_id="vod_valid", duration_sec=float("nan"))
+
+    def test_completed_job_cleanup_preserves_results_and_user_state(self, tmp_path):
+        job_dir = tmp_path / "job_complete_preserve"
+        job_dir.mkdir()
+        preserved = (
+            "checkpoint.json",
+            "triage_ledger.json",
+            "candidate_highlights.json",
+            "worker_args.json",
+            "review_state.json",
+            "render_handoff.json",
+        )
+        for name in (*preserved, "audio_16k.wav", "partial.tmp"):
+            (job_dir / name).write_text("data", encoding="utf-8")
+
+        cleanup_job_scratch(str(job_dir), keep_checkpoint=True)
+
+        assert all((job_dir / name).exists() for name in preserved)
+        assert not (job_dir / "audio_16k.wav").exists()
+        assert not (job_dir / "partial.tmp").exists()
 
 
 class TestPhase4BWorkerCommandHandling:
@@ -316,4 +414,77 @@ class TestPhase4BWorkerCommandHandling:
         assert "offline cache missing" in errors[0]["data"]["message"]
         chk = json.loads((job_dir / "checkpoint.json").read_text(encoding="utf-8"))
         assert chk["status"] == "FAILED"
+
+    @pytest.mark.parametrize(
+        ("scoring_fails", "expected_status", "expected_event"),
+        [(True, STATE_PARTIAL, "partial"), (False, STATE_COMPLETED_EMPTY, "complete")],
+    )
+    def test_run_reports_candidate_failure_or_explicit_empty_success(
+        self, tmp_path, capsys, monkeypatch, scoring_fails, expected_status, expected_event
+    ):
+        from types import SimpleNamespace
+        from scripts.intelligence import analysis_worker, candidate_scorer, coarse_analyzer, timeline_integrator, visual_prober, window_clusterer
+
+        job_id = f"job_result_{expected_status.lower()}"
+        vod_id = "vod_result"
+        cache_root = tmp_path / "cache"
+        vod_path = tmp_path / "vod.mp4"
+        vod_path.write_bytes(b"video")
+        job_dir = cache_root / job_id
+
+        class FakeVisualProber:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def run(self, *args, **kwargs):
+                return SimpleNamespace(to_dict=lambda: {})
+
+        class FakeTimelineIntegrator:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def integrate(self, **kwargs):
+                return SimpleNamespace(vod_id=vod_id, duration_sec=10.0, missing_modalities=[])
+
+        class FakeWindowClusterer:
+            def cluster_and_window(self, timeline):
+                return []
+
+        class FailingCandidateScorer:
+            def score_and_rank(self, *args, **kwargs):
+                raise RuntimeError("candidate scorer unavailable")
+
+        monkeypatch.setattr(analysis_worker, "run_coarse_analysis", lambda **kwargs: coarse_analyzer.MultiModalTriageLedger(duration_sec=10.0))
+        monkeypatch.setattr(analysis_worker, "_listen_for_commands", lambda *args, **kwargs: None)
+        monkeypatch.setattr(visual_prober, "VisualProber", FakeVisualProber)
+        monkeypatch.setattr(timeline_integrator, "TimelineIntegrator", FakeTimelineIntegrator)
+        monkeypatch.setattr(window_clusterer, "WindowClusterer", FakeWindowClusterer)
+        if scoring_fails:
+            monkeypatch.setattr(candidate_scorer, "CandidateScorer", FailingCandidateScorer)
+
+        run({
+            "job_id": job_id,
+            "vod_id": vod_id,
+            "vod_path": str(vod_path),
+            "duration_sec": 10.0,
+            "has_audio": False,
+            "has_video": True,
+            "cache_root": str(cache_root),
+            "model_dir": str(tmp_path / "models"),
+        })
+
+        events = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.strip()]
+        final_events = [event for event in events if event["event"] in {"complete", "partial"}]
+        assert len(final_events) == 1
+        assert final_events[0]["event"] == expected_event
+        checkpoint = json.loads((job_dir / "checkpoint.json").read_text(encoding="utf-8"))
+        assert checkpoint["status"] == expected_status
+        if scoring_fails:
+            assert "candidate scorer unavailable" in checkpoint["error_message"]
+            assert not (job_dir / "candidate_highlights.json").exists()
+        else:
+            assert checkpoint["candidate_count"] == 0
+            candidate_ledger = json.loads((job_dir / "candidate_highlights.json").read_text(encoding="utf-8"))
+            assert candidate_ledger["job_id"] == job_id
+            assert candidate_ledger["candidates"] == []
 

@@ -42,6 +42,12 @@ def _make_probe(
     channels: int = 2,
     audio_bit_rate: str | None = "192000",
 ) -> dict:
+    fps_parts = fps.split("/")
+    fps_value = float(fps_parts[0]) / float(fps_parts[1]) if len(fps_parts) == 2 else float(fps)
+    video_packets = [
+        {"pts_time": f"{frame_index / fps_value:.9f}"}
+        for frame_index in range(round(duration * fps_value))
+    ] if duration is not None and fps_value > 0 else []
     streams = [
         {
             "codec_type": "video",
@@ -64,12 +70,67 @@ def _make_probe(
         streams.append(astream)
     return {
         "streams": streams,
+        "video_packets": video_packets,
         "format": {
             "format_name": format_name,
             "duration": str(duration) if duration is not None else None,
             "bit_rate": format_bit_rate,
         },
     }
+
+
+def test_gate3_requires_cfr_packet_timestamps_and_expected_frame_count():
+    packets = [{"pts_time": f"{index / 60.0:.9f}"} for index in range(120)]
+    valid = qa.evaluate_frame_timing(packets, duration_sec=2.0, fps=60.0)
+    assert valid["status"] == qa.STATUS_PASS
+    assert valid["checks"]["video_packet_count_valid"] is True
+    assert valid["checks"]["packet_cadence_valid"] is True
+
+    dropped = packets[:60] + packets[61:]
+    missing_frame = qa.evaluate_frame_timing(dropped, duration_sec=2.0, fps=60.0)
+    assert missing_frame["status"] == qa.STATUS_FAIL
+    assert missing_frame["checks"]["packet_cadence_valid"] is False
+
+    missing_last_frame = qa.evaluate_frame_timing(packets[:-1], duration_sec=2.0, fps=60.0)
+    assert missing_last_frame["status"] == qa.STATUS_FAIL
+    assert missing_last_frame["checks"]["video_packet_count_valid"] is False
+
+    irregular = list(packets)
+    irregular[61] = {"pts_time": "1.050000000"}
+    bad_cadence = qa.evaluate_frame_timing(irregular, duration_sec=2.0, fps=60.0)
+    assert bad_cadence["status"] == qa.STATUS_FAIL
+
+    unavailable = qa.evaluate_frame_timing([], duration_sec=2.0, fps=60.0)
+    assert unavailable["status"] == qa.STATUS_ERROR
+    assert unavailable["passed"] is False
+    assert qa.evaluate_frame_timing(packets, duration_sec=float("nan"), fps=60.0)["status"] == qa.STATUS_ERROR
+    assert qa.evaluate_frame_timing(packets, duration_sec=2.0, fps=float("inf"))["status"] == qa.STATUS_ERROR
+
+
+def test_gate3_packet_probe_uses_bounded_ffprobe_and_rejects_malformed_output(monkeypatch):
+    from types import SimpleNamespace
+
+    calls = []
+
+    def fake_run_subprocess(command, **kwargs):
+        calls.append((command, kwargs))
+        return SimpleNamespace(returncode=0, stdout='{"packets":[{"pts_time":"0.000"}]}', stderr="")
+
+    monkeypatch.setattr(qa._runtime_safety, "run_subprocess", fake_run_subprocess)
+    assert qa.probe_video_packets("clip.mp4") == [{"pts_time": "0.000"}]
+    command, options = calls[0]
+    assert "-show_packets" in command
+    assert "packet=pts_time" in command
+    assert options["timeout_sec"] > 0
+    assert options["runner"] is subprocess.run
+
+    monkeypatch.setattr(
+        qa._runtime_safety,
+        "run_subprocess",
+        lambda *args, **kwargs: SimpleNamespace(returncode=0, stdout="{}", stderr=""),
+    )
+    with pytest.raises(RuntimeError, match="packets list"):
+        qa.probe_video_packets("clip.mp4")
 
 
 def _make_ebur128_stderr(lufs: str = "-16.0", tp: str = "-3.0", lra: str = "3.2") -> str:
@@ -405,7 +466,11 @@ def test_validate_video_gate_integrity_missing_meta_and_mode_reporting(tmp_path)
         assert rep_missing["passed"] is False
         assert rep_missing["gates"]["subtitles"]["status"] == qa.STATUS_INDETERMINATE
         assert rep_missing["seven_gates"]["gate_6_subtitles"]["status"] == qa.STATUS_INDETERMINATE
-        assert rep_missing["seven_gates"]["gate_5_watermark"]["status"] == qa.STATUS_PASS
+        assert rep_missing["seven_gates"]["gate_3_frame_rate"]["status"] == qa.STATUS_PASS
+        assert rep_missing["seven_gates"]["gate_5_watermark"]["status"] == qa.STATUS_INDETERMINATE
+        assert rep_missing["seven_gates"]["gate_5_watermark"]["passed"] is False
+        assert rep_missing["gates"]["watermark"]["recognition"]["confidence"] is None
+        assert "confidence" in rep_missing["gates"]["watermark"]["recognition"]["reason"]
 
         # Audio measurement error cannot pass
         with patch("scripts.qa_validate.probe_media", return_value=probe_20s), \
@@ -438,8 +503,8 @@ def test_validate_video_gate_integrity_missing_meta_and_mode_reporting(tmp_path)
                 allow_short_fixture=True,
                 temp_dir=tmp_path / "t3",
             )
-        assert rep_fix["status"] == qa.STATUS_PASS
-        assert rep_fix["passed"] is True
+        assert rep_fix["status"] == qa.STATUS_INDETERMINATE
+        assert rep_fix["passed"] is False
         assert rep_fix["validation_mode"] == "test_short_fixture"
         assert rep_fix["summary"]["production_duration_compliant"] is False
 
@@ -533,7 +598,9 @@ def test_validate_video_worker_budget_and_corrupt_mp4_fail_closed(tmp_path):
          patch("scripts.qa_validate.verify_rendered_pixel_compliance", side_effect=_spy_verify_pix):
         rep = qa.validate_video("dummy.mp4", subtitle_cards=[{"start_sec": 1.0, "end_sec": 19.0, "text": "HI"}], temp_dir=tmp_path)
 
-    assert rep["passed"] is True
+    assert rep["passed"] is False
+    assert rep["seven_gates"]["gate_3_frame_rate"]["passed"] is True
+    assert rep["seven_gates"]["gate_5_watermark"]["status"] == qa.STATUS_INDETERMINATE
     assert observed_max_workers and observed_max_workers[0] <= 3  # 1 audio thread + <=3 pixel threads <= 4 total
 
     # Real corrupt MP4 with no mocks fails closed across all gates
