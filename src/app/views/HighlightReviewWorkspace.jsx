@@ -1,5 +1,11 @@
-import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
-import { useSearchParams, useNavigate } from 'react-router-dom';
+import React, {
+  useState,
+  useEffect,
+  useCallback,
+  useMemo,
+  useRef,
+} from "react";
+import { useSearchParams, useNavigate } from "react-router-dom";
 import {
   Film,
   Download,
@@ -18,18 +24,19 @@ import {
   Save,
   ShieldAlert,
   ShieldCheck,
-} from 'lucide-react';
-import MasterPlayer from '../components/review/MasterPlayer';
-import TrimTimeline from '../components/review/TrimTimeline';
-import CandidateQueue from '../components/review/CandidateQueue';
-import EvidenceInspector from '../components/review/EvidenceInspector';
-import ExportHandoffModal from '../components/review/ExportHandoffModal';
-import { synthesizeCandidates } from '../utils/candidateSynthesizer';
-import { projectSubtitleCardsForHandoff } from '../utils/subtitleUtils';
+} from "lucide-react";
+import MasterPlayer from "../components/review/MasterPlayer";
+import TrimTimeline from "../components/review/TrimTimeline";
+import CandidateQueue from "../components/review/CandidateQueue";
+import EvidenceInspector from "../components/review/EvidenceInspector";
+import ExportHandoffModal from "../components/review/ExportHandoffModal";
+import { synthesizeCandidates } from "../utils/candidateSynthesizer";
+import { projectSubtitleCardsForHandoff } from "../utils/subtitleUtils";
 import {
   createReviewPersistenceController,
   mergeLoadedCandidatesWithLocalEdits,
-} from '../utils/reviewPersistence';
+} from "../utils/reviewPersistence";
+import { clampTrimRange } from "../utils/trimUtils";
 import {
   isBridgeAvailable,
   listVods,
@@ -53,28 +60,32 @@ import {
   onAnalysisEvent,
   onRenderEvent,
   getVideoUrl,
-} from '../utils/electronClient';
+} from "../utils/electronClient";
 
-export const DEFAULT_UI_RENDER_ENGINE = 'ffmpeg';
+export const DEFAULT_UI_RENDER_ENGINE = "ffmpeg";
 
 export function summarizeRenderPayload(msg) {
-  if (msg && msg.summary && typeof msg.summary.allPassed === 'boolean') {
+  if (msg && msg.summary && typeof msg.summary.allPassed === "boolean") {
     return msg.summary;
   }
   const renders = Array.isArray(msg && msg.renders) ? msg.renders : [];
   const normalized = renders.map((r) => {
-    const qaPassed = Boolean(r && r.status === 'SUCCESS' && r.qa_passed === true);
+    const qaPassed = Boolean(
+      r && r.status === "SUCCESS" && r.qa_passed === true,
+    );
     const sevenGates = r && r.qa_result && r.qa_result.seven_gates;
     const failedGates = qaPassed
       ? []
-      : sevenGates && typeof sevenGates === 'object'
+      : sevenGates && typeof sevenGates === "object"
         ? Object.entries(sevenGates)
             .filter(([, g]) => !g || g.passed !== true)
-            .map(([name, g]) => `${name} (${g && g.status ? g.status : 'FAIL'})`)
-        : ['overall_qa_failed'];
+            .map(
+              ([name, g]) => `${name} (${g && g.status ? g.status : "FAIL"})`,
+            )
+        : ["overall_qa_failed"];
     return {
       candidate_id: (r && r.candidate_id) || null,
-      status: (r && r.status) || 'FAILED',
+      status: (r && r.status) || "FAILED",
       qa_passed: qaPassed,
       failed_gates: failedGates,
     };
@@ -88,39 +99,48 @@ export function summarizeRenderPayload(msg) {
     passedCount,
     failedCount,
     allPassed,
-    status: normalized.length === 0 ? 'QA_FAILED' : (allPassed ? 'COMPLETED' : 'QA_FAILED'),
+    status:
+      normalized.length === 0
+        ? "QA_FAILED"
+        : allPassed
+          ? "COMPLETED"
+          : "QA_FAILED",
   };
 }
 
 export function formatAnalysisStage(stage) {
-  if (!stage) return 'Preparing';
+  if (!stage) return "Preparing";
   switch (stage.toUpperCase()) {
-    case 'PREPARING':
-      return 'Stage 0: Preparing Media';
-    case 'COARSE_MULTI_MODAL_ANALYSIS':
-      return 'Stage 1: Coarse Multi-Modal Analysis';
-    case 'MULTI_MODAL_TRIAGE':
-      return 'Stage 2: Multi-Modal Triage';
-    case 'DETAILED_ANALYSIS':
-      return 'Stage 3: Detailed Speech & Acoustic Analysis';
-    case 'VISUAL_SCENE_PROBING':
-      return 'Stage 4: Visual Scene Probing';
-    case 'HIGHLIGHT_SCORING':
-      return 'Stage 5: Candidate Highlight Scoring';
-    case 'COMPLETED':
-      return 'Analysis Completed';
-    case 'PAUSED':
-      return 'Analysis Paused';
-    case 'PAUSING':
-      return 'Pausing Analysis...';
-    case 'CANCELING':
-      return 'Canceling Analysis...';
-    case 'CANCELED':
-      return 'Analysis Canceled';
-    case 'FAILED':
-      return 'Analysis Failed';
+    case "PREPARING":
+      return "Stage 0: Preparing Media";
+    case "COARSE_MULTI_MODAL_ANALYSIS":
+      return "Stage 1: Coarse Multi-Modal Analysis";
+    case "MULTI_MODAL_TRIAGE":
+      return "Stage 2: Multi-Modal Triage";
+    case "DETAILED_ANALYSIS":
+      return "Stage 3: Detailed Speech & Acoustic Analysis";
+    case "VISUAL_SCENE_PROBING":
+      return "Stage 4: Visual Scene Probing";
+    case "HIGHLIGHT_SCORING":
+      return "Stage 5: Candidate Highlight Scoring";
+    case "COMPLETED":
+      return "Analysis Completed";
+    case "COMPLETED_EMPTY":
+      return "Analysis Completed, No Candidates";
+    case "PARTIAL":
+      return "Analysis Partially Completed";
+    case "PAUSED":
+      return "Analysis Paused";
+    case "PAUSING":
+      return "Pausing Analysis...";
+    case "CANCELING":
+      return "Canceling Analysis...";
+    case "CANCELED":
+      return "Analysis Canceled";
+    case "FAILED":
+      return "Analysis Failed";
     default:
-      return stage.replace(/_/g, ' ');
+      return stage.replace(/_/g, " ");
   }
 }
 
@@ -129,8 +149,12 @@ export default function HighlightReviewWorkspace() {
   const navigate = useNavigate();
 
   const [vods, setVods] = useState([]);
-  const [selectedVodId, setSelectedVodId] = useState(searchParams.get('vodId') || null);
-  const [activeJobId, setActiveJobId] = useState(searchParams.get('jobId') || null);
+  const [selectedVodId, setSelectedVodId] = useState(
+    searchParams.get("vodId") || null,
+  );
+  const [activeJobId, setActiveJobId] = useState(
+    searchParams.get("jobId") || null,
+  );
 
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState(null);
@@ -140,7 +164,10 @@ export default function HighlightReviewWorkspace() {
   const [detailedEvidence, setDetailedEvidence] = useState(null);
   const [visualEvidence, setVisualEvidence] = useState(null);
   const [reviewState, setReviewState] = useState(null);
-  const [subtitleSaveState, setSubtitleSaveState] = useState({ status: 'IDLE', error: null });
+  const [subtitleSaveState, setSubtitleSaveState] = useState({
+    status: "IDLE",
+    error: null,
+  });
 
   // Synthesized Candidates
   const [candidates, setCandidates] = useState([]);
@@ -157,9 +184,13 @@ export default function HighlightReviewWorkspace() {
   const candidatesRef = useRef([]);
   const activeJobIdRef = useRef(activeJobId);
   activeJobIdRef.current = activeJobId;
+  const activeJobVodIdRef = useRef(null);
+  const selectedVodIdRef = useRef(selectedVodId);
+  selectedVodIdRef.current = selectedVodId;
   const selectedCandidateIdRef = useRef(selectedCandidateId);
   selectedCandidateIdRef.current = selectedCandidateId;
   const loadSeqRef = useRef(0);
+  const selectionSeqRef = useRef(0);
   const seekSeqRef = useRef(0);
   const draftFlushRef = useRef(null);
 
@@ -185,19 +216,23 @@ export default function HighlightReviewWorkspace() {
   // Load VOD library on mount
   useEffect(() => {
     let active = true;
-    listVods().then((list) => {
-      if (!active) return;
-      setVods(list);
-      if (!selectedVodId && list.length > 0) {
-        setSelectedVodId(list[0].id);
-      }
-    }).catch((err) => {
-      if (active) {
-        setVods([]);
-        setError(err.message);
-      }
-    });
-    return () => { active = false; };
+    listVods()
+      .then((list) => {
+        if (!active) return;
+        setVods(list);
+        if (!selectedVodId && list.length > 0) {
+          setSelectedVodId(list[0].id);
+        }
+      })
+      .catch((err) => {
+        if (active) {
+          setVods([]);
+          setError(err.message);
+        }
+      });
+    return () => {
+      active = false;
+    };
   }, [selectedVodId]);
 
   // Find currently selected VOD record
@@ -206,71 +241,132 @@ export default function HighlightReviewWorkspace() {
   }, [vods, selectedVodId]);
 
   // Load intelligence evidence and review state for the selected VOD
-  const loadWorkspaceData = useCallback(async (overrideJobId) => {
-    if (!selectedVod || !isBridgeAvailable()) return;
-    const seq = ++loadSeqRef.current;
-    setIsLoading(true);
-    setError(null);
+  const loadWorkspaceData = useCallback(
+    async (overrideJobId) => {
+      if (!selectedVod || !isBridgeAvailable()) return;
+      const seq = ++loadSeqRef.current;
+      setIsLoading(true);
+      setError(null);
 
-    try {
-      const targetJobId = (typeof overrideJobId === 'string' ? overrideJobId : null) || activeJobIdRef.current || `job_${selectedVod.id}_acceptance`;
+      try {
+        const requestedJobId =
+          (typeof overrideJobId === "string" ? overrideJobId : null) ||
+          activeJobIdRef.current;
+        const jobs = Array.isArray(selectedVod.analysisJobs)
+          ? selectedVod.analysisJobs
+          : [];
+        const targetJobId = requestedJobId || jobs[0]?.jobId || null;
 
-      // Flush pending saves on reload/analysis completion for the active job before reading disk state.
-      if (persistenceRef.current.hasPendingWork(targetJobId)) {
-        await persistenceRef.current.flush(targetJobId).catch(() => {});
-      }
-      const revAtStart = persistenceRef.current.getLatestRevision(targetJobId);
-
-      const [ledger, detailed, visual, revState, highlights] = await Promise.all([
-        getTriageLedger(targetJobId).catch(() => null),
-        getDetailedEvidence(targetJobId).catch(() => null),
-        getVisualEvidence(targetJobId).catch(() => null),
-        getReviewState(targetJobId).catch(() => null),
-        getCandidateHighlights(targetJobId).catch(() => null),
-      ]);
-
-      if (loadSeqRef.current !== seq) return;
-
-      setTriageLedger(ledger);
-      setDetailedEvidence(detailed);
-      setVisualEvidence(visual);
-      setReviewState(revState || { version: 1, job_id: targetJobId, candidates: {} });
-      setActiveJobId(targetJobId);
-      activeJobIdRef.current = targetJobId;
-
-      getRenderOutputs(targetJobId)
-        .then((outputs) => {
-          if (loadSeqRef.current === seq) {
-            setRenderOutputs(outputs);
-          }
-        })
-        .catch(() => {});
-
-      const synth = synthesizeCandidates(ledger, detailed, visual, revState, highlights);
-      const protectedIds = persistenceRef.current.getDirtyCandidateIds(targetJobId, revAtStart);
-      const mergedCandidates = mergeLoadedCandidatesWithLocalEdits(synth, candidatesRef.current, protectedIds);
-      candidatesRef.current = mergedCandidates;
-      setCandidates(mergedCandidates);
-
-      if (mergedCandidates.length > 0) {
-        const currentSelected = selectedCandidateIdRef.current;
-        const stillExists = currentSelected && mergedCandidates.some((c) => c.id === currentSelected);
-        if (!stillExists) {
-          setSelectedCandidateId(mergedCandidates[0].id);
+        const activeJobMatchesVod =
+          requestedJobId === activeJobIdRef.current &&
+          activeJobVodIdRef.current === selectedVod.id;
+        if (
+          requestedJobId &&
+          !jobs.some((job) => job.jobId === requestedJobId) &&
+          !activeJobMatchesVod
+        ) {
+          throw new Error(
+            `Analysis job ${requestedJobId} is not associated with VOD ${selectedVod.id}`,
+          );
         }
-      } else {
-        setSelectedCandidateId(null);
+        if (!targetJobId) {
+          setTriageLedger(null);
+          setDetailedEvidence(null);
+          setVisualEvidence(null);
+          setReviewState(null);
+          setRenderOutputs([]);
+          candidatesRef.current = [];
+          setCandidates([]);
+          setSelectedCandidateId(null);
+          setActiveJobId(null);
+          activeJobIdRef.current = null;
+          setCurrentPlaySec(0);
+          setSeekTargetSec(null);
+          setRenderStatus("IDLE");
+          setRenderSummary(null);
+          return;
+        }
+
+        // Flush pending saves on reload/analysis completion for the active job before reading disk state.
+        if (persistenceRef.current.hasPendingWork(targetJobId)) {
+          await persistenceRef.current.flush(targetJobId);
+        }
+        const revAtStart =
+          persistenceRef.current.getLatestRevision(targetJobId);
+
+        const [ledger, detailed, visual, revState, highlights] =
+          await Promise.all([
+            getTriageLedger(targetJobId).catch(() => null),
+            getDetailedEvidence(targetJobId).catch(() => null),
+            getVisualEvidence(targetJobId).catch(() => null),
+            getReviewState(targetJobId).catch(() => null),
+            getCandidateHighlights(targetJobId).catch(() => null),
+          ]);
+
+        if (loadSeqRef.current !== seq) return;
+
+        setTriageLedger(ledger);
+        setDetailedEvidence(detailed);
+        setVisualEvidence(visual);
+        setReviewState(
+          revState || { version: 1, job_id: targetJobId, candidates: {} },
+        );
+        setActiveJobId(targetJobId);
+        activeJobIdRef.current = targetJobId;
+        const targetJob = jobs.find((job) => job.jobId === targetJobId);
+        setAnalysisStatus(targetJob?.status || "UNKNOWN");
+        setAnalysisStage(targetJob?.status || "");
+
+        getRenderOutputs(targetJobId)
+          .then((outputs) => {
+            if (loadSeqRef.current === seq) {
+              setRenderOutputs(outputs);
+            }
+          })
+          .catch(() => {});
+
+        const synth = synthesizeCandidates(
+          ledger,
+          detailed,
+          visual,
+          revState,
+          highlights,
+        );
+        const protectedIds = persistenceRef.current.getDirtyCandidateIds(
+          targetJobId,
+          revAtStart,
+        );
+        const mergedCandidates = mergeLoadedCandidatesWithLocalEdits(
+          synth,
+          candidatesRef.current,
+          protectedIds,
+        );
+        candidatesRef.current = mergedCandidates;
+        setCandidates(mergedCandidates);
+
+        if (mergedCandidates.length > 0) {
+          const currentSelected = selectedCandidateIdRef.current;
+          const stillExists =
+            currentSelected &&
+            mergedCandidates.some((c) => c.id === currentSelected);
+          if (!stillExists) {
+            setSelectedCandidateId(mergedCandidates[0].id);
+          }
+        } else {
+          setSelectedCandidateId(null);
+        }
+      } catch (err) {
+        if (loadSeqRef.current === seq) {
+          setError(`Failed to load review data: ${err.message}`);
+        }
+      } finally {
+        if (loadSeqRef.current === seq) {
+          setIsLoading(false);
+        }
       }
-    } catch (err) {
-      if (loadSeqRef.current === seq) {
-        setError(`Failed to load review data: ${err.message}`);
-      }
-    } finally {
-      if (loadSeqRef.current === seq) {
-        setIsLoading(false);
-      }
-    }
-  }, [selectedVod]);
+    },
+    [selectedVod],
+  );
 
   useEffect(() => {
     loadWorkspaceData();
@@ -285,11 +381,17 @@ export default function HighlightReviewWorkspace() {
         if (!isCurrent) return;
         if (active.active) {
           setIsAnalyzing(true);
-          setAnalysisStatus('RUNNING');
+          setAnalysisStatus("RUNNING");
+          activeJobIdRef.current = active.jobId;
+          activeJobVodIdRef.current = selectedVod.id;
           setActiveJobId(active.jobId);
         } else {
           setIsAnalyzing(false);
-          setAnalysisStatus('IDLE');
+          const job = selectedVod.analysisJobs?.find(
+            (item) => item.jobId === activeJobIdRef.current,
+          );
+          setAnalysisStatus(job?.status || "IDLE");
+          setAnalysisStage(job?.status || "");
         }
       })
       .catch(() => {});
@@ -301,18 +403,18 @@ export default function HighlightReviewWorkspace() {
   // Analysis Worker Controls (Slice 3B.4 & Phase 4B)
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [analysisPercent, setAnalysisPercent] = useState(0);
-  const [analysisStage, setAnalysisStage] = useState('');
-  const [analysisMessage, setAnalysisMessage] = useState('');
-  const [analysisStatus, setAnalysisStatus] = useState('IDLE');
+  const [analysisStage, setAnalysisStage] = useState("");
+  const [analysisMessage, setAnalysisMessage] = useState("");
+  const [analysisStatus, setAnalysisStatus] = useState("IDLE");
 
   // Render Execution Controls
   const [renderEngine, setRenderEngine] = useState(DEFAULT_UI_RENDER_ENGINE);
   const [selectedBgm, setSelectedBgm] = useState(null);
   const [isRendering, setIsRendering] = useState(false);
   const [renderPercent, setRenderPercent] = useState(0);
-  const [renderStage, setRenderStage] = useState('');
-  const [renderMessage, setRenderMessage] = useState('');
-  const [renderStatus, setRenderStatus] = useState('IDLE');
+  const [renderStage, setRenderStage] = useState("");
+  const [renderMessage, setRenderMessage] = useState("");
+  const [renderStatus, setRenderStatus] = useState("IDLE");
   const [renderSummary, setRenderSummary] = useState(null);
   const [renderOutputs, setRenderOutputs] = useState([]);
   const [exportNotice, setExportNotice] = useState(null);
@@ -324,49 +426,88 @@ export default function HighlightReviewWorkspace() {
       if (!msg) return;
       const eventJobId = msg.data?.job_id;
       // Stale event isolation: ignore events from jobs other than activeJobId if activeJobId is known
-      if (eventJobId && activeJobId && eventJobId !== activeJobId) {
+      if (msg.data?.vod_id && msg.data.vod_id !== selectedVodIdRef.current) {
+        return;
+      }
+      if (eventJobId && msg.data?.vod_id)
+        activeJobVodIdRef.current = msg.data.vod_id;
+      if (
+        eventJobId &&
+        activeJobIdRef.current &&
+        eventJobId !== activeJobIdRef.current
+      ) {
         return;
       }
 
-      if (msg.event === 'progress') {
+      if (msg.event === "progress") {
         setIsAnalyzing(true);
-        setAnalysisStatus('RUNNING');
+        setAnalysisStatus("RUNNING");
         const data = msg.data || {};
         if (data.percent != null) setAnalysisPercent(Math.round(data.percent));
         if (data.stage) setAnalysisStage(data.stage);
         if (data.message) setAnalysisMessage(data.message);
-        if (data.job_id && !activeJobId) setActiveJobId(data.job_id);
-      } else if (msg.event === 'complete') {
+        if (data.job_id && !activeJobIdRef.current) {
+          activeJobIdRef.current = data.job_id;
+          setActiveJobId(data.job_id);
+        }
+      } else if (msg.event === "complete") {
+        const completedStatus = msg.data?.status || "COMPLETED";
         setIsAnalyzing(false);
-        setAnalysisStatus('COMPLETED');
+        setAnalysisStatus(completedStatus);
         setAnalysisPercent(100);
-        setAnalysisStage('COMPLETED');
-        setAnalysisMessage('Analysis complete');
+        setAnalysisStage(completedStatus);
+        setAnalysisMessage(
+          completedStatus === "COMPLETED_EMPTY"
+            ? "Analysis complete; no candidates found"
+            : "Analysis complete",
+        );
         const completedJobId = msg.data?.job_id || activeJobIdRef.current;
         if (completedJobId) {
           activeJobIdRef.current = completedJobId;
           setActiveJobId(completedJobId);
+          listVods()
+            .then(setVods)
+            .catch(() => {});
         }
         // Flush any valid inline subtitle draft before reloading so analysis completion never drops user edits.
         if (draftFlushRef.current) {
           draftFlushRef.current();
         }
         loadWorkspaceData(completedJobId);
-      } else if (msg.event === 'paused') {
+      } else if (msg.event === "partial") {
         setIsAnalyzing(false);
-        setAnalysisStatus('PAUSED');
-        setAnalysisStage('PAUSED');
-        setAnalysisMessage(msg.data?.message || 'Analysis paused by user');
-      } else if (msg.event === 'canceled') {
+        setAnalysisStatus("PARTIAL");
+        setAnalysisStage("PARTIAL");
+        setAnalysisMessage(
+          msg.data?.message || "Candidate results could not be validated",
+        );
+        setError(
+          msg.data?.message ||
+            "Analysis produced partial results; candidate output is unavailable.",
+        );
+        const partialJobId = msg.data?.job_id || activeJobIdRef.current;
+        if (partialJobId) {
+          activeJobIdRef.current = partialJobId;
+          setActiveJobId(partialJobId);
+        }
+        listVods()
+          .then(setVods)
+          .catch(() => {});
+      } else if (msg.event === "paused") {
         setIsAnalyzing(false);
-        setAnalysisStatus('CANCELED');
-        setAnalysisStage('CANCELED');
-        setAnalysisMessage(msg.data?.message || 'Worker execution canceled');
-      } else if (msg.event === 'error') {
+        setAnalysisStatus("PAUSED");
+        setAnalysisStage("PAUSED");
+        setAnalysisMessage(msg.data?.message || "Analysis paused by user");
+      } else if (msg.event === "canceled") {
         setIsAnalyzing(false);
-        setAnalysisStatus('FAILED');
-        setAnalysisStage('FAILED');
-        setError(msg.data?.message || 'Worker error');
+        setAnalysisStatus("CANCELED");
+        setAnalysisStage("CANCELED");
+        setAnalysisMessage(msg.data?.message || "Worker execution canceled");
+      } else if (msg.event === "error") {
+        setIsAnalyzing(false);
+        setAnalysisStatus("FAILED");
+        setAnalysisStage("FAILED");
+        setError(msg.data?.message || "Worker error");
       }
     });
   }, [loadWorkspaceData, activeJobId]);
@@ -375,59 +516,76 @@ export default function HighlightReviewWorkspace() {
   useEffect(() => {
     return onRenderEvent((msg) => {
       if (!msg) return;
-      if (msg.event === 'progress') {
+      const eventJobId = msg.job_id || msg.data?.job_id;
+      if (eventJobId && eventJobId !== activeJobIdRef.current) return;
+      if (msg.event === "progress") {
         setIsRendering(true);
-        setRenderStatus('RUNNING');
+        setRenderStatus("RUNNING");
         setExportNotice(null);
         if (msg.percent != null) setRenderPercent(Math.round(msg.percent));
         if (msg.stage) setRenderStage(msg.stage);
-        if (msg.candidate_id) setRenderMessage(`Rendering ${msg.candidate_id}: ${msg.stage}`);
-      } else if (msg.event === 'completed') {
+        if (msg.candidate_id)
+          setRenderMessage(`Rendering ${msg.candidate_id}: ${msg.stage}`);
+      } else if (msg.event === "completed") {
         const summary = summarizeRenderPayload(msg);
         renderSummaryRef.current = summary;
         setRenderSummary(summary);
         setIsRendering(false);
         setRenderPercent(100);
         if (summary.allPassed) {
-          setRenderStatus('COMPLETED');
-          setRenderMessage(`All ${summary.passedCount} rendered MP4(s) passed 7-gate QA`);
+          setRenderStatus("COMPLETED");
+          setRenderMessage(
+            `All ${summary.passedCount} rendered MP4(s) passed 7-gate QA`,
+          );
         } else {
-          setRenderStatus('QA_FAILED');
-          setRenderMessage(`${summary.failedCount} of ${summary.totalCount} clip(s) failed QA validation`);
+          setRenderStatus("QA_FAILED");
+          setRenderMessage(
+            `${summary.failedCount} of ${summary.totalCount} clip(s) failed QA validation`,
+          );
         }
         if (activeJobId) {
-          getRenderOutputs(activeJobId).then(setRenderOutputs).catch(() => {});
+          getRenderOutputs(activeJobId)
+            .then(setRenderOutputs)
+            .catch(() => {});
         }
-      } else if (msg.event === 'render_finished') {
+      } else if (msg.event === "render_finished") {
         setIsRendering(false);
         setRenderPercent(100);
         const hasPayload = Array.isArray(msg.renders) && msg.renders.length > 0;
-        const summary = hasPayload ? summarizeRenderPayload(msg) : renderSummaryRef.current;
+        const summary = hasPayload
+          ? summarizeRenderPayload(msg)
+          : renderSummaryRef.current;
         if (summary && summary.allPassed) {
           renderSummaryRef.current = summary;
           setRenderSummary(summary);
-          setRenderStatus('COMPLETED');
-          setRenderMessage(`All ${summary.passedCount} rendered MP4(s) passed 7-gate QA`);
+          setRenderStatus("COMPLETED");
+          setRenderMessage(
+            `All ${summary.passedCount} rendered MP4(s) passed 7-gate QA`,
+          );
         } else if (summary) {
           renderSummaryRef.current = summary;
           setRenderSummary(summary);
-          setRenderStatus('QA_FAILED');
-          setRenderMessage(`${summary.failedCount} of ${summary.totalCount} clip(s) failed QA validation`);
+          setRenderStatus("QA_FAILED");
+          setRenderMessage(
+            `${summary.failedCount} of ${summary.totalCount} clip(s) failed QA validation`,
+          );
         } else {
-          setRenderStatus('QA_FAILED');
-          setRenderMessage('Render exited without QA verification results');
+          setRenderStatus("QA_FAILED");
+          setRenderMessage("Render exited without QA verification results");
         }
         if (activeJobId) {
-          getRenderOutputs(activeJobId).then(setRenderOutputs).catch(() => {});
+          getRenderOutputs(activeJobId)
+            .then(setRenderOutputs)
+            .catch(() => {});
         }
-      } else if (msg.event === 'render_error' || msg.event === 'error') {
+      } else if (msg.event === "render_error" || msg.event === "error") {
         setIsRendering(false);
-        setRenderStatus('FAILED');
-        setError(msg.message || 'Rendering error occurred');
-      } else if (msg.event === 'render_canceled') {
+        setRenderStatus("FAILED");
+        setError(msg.message || "Rendering error occurred");
+      } else if (msg.event === "render_canceled") {
         setIsRendering(false);
-        setRenderStatus('CANCELED');
-        setRenderMessage('Rendering canceled by user');
+        setRenderStatus("CANCELED");
+        setRenderMessage("Rendering canceled by user");
       }
     });
   }, [activeJobId]);
@@ -438,58 +596,86 @@ export default function HighlightReviewWorkspace() {
   }, [candidates, selectedCandidateId]);
 
   // Apply candidate review updates synchronously to candidatesRef and queue serialized persistence
-  const applyCandidatesUpdate = useCallback((updater, editedCandidateId = null) => {
-    const prev = candidatesRef.current;
-    const next = typeof updater === 'function' ? updater(prev) : updater;
-    candidatesRef.current = next;
-    setCandidates(next);
-    const targetJobId = activeJobIdRef.current;
-    if (targetJobId && isBridgeAvailable()) {
-      persistenceRef.current.scheduleSave(targetJobId, next, editedCandidateId).catch((err) => {
-        console.error('Failed to save review state:', err);
-      });
-    }
-  }, []);
+  const applyCandidatesUpdate = useCallback(
+    (updater, editedCandidateId = null) => {
+      const prev = candidatesRef.current;
+      const next = typeof updater === "function" ? updater(prev) : updater;
+      candidatesRef.current = next;
+      setCandidates(next);
+      const targetJobId = activeJobIdRef.current;
+      if (targetJobId && isBridgeAvailable()) {
+        persistenceRef.current
+          .scheduleSave(targetJobId, next, editedCandidateId)
+          .catch((err) => {
+            console.error("Failed to save review state:", err);
+          });
+      }
+    },
+    [],
+  );
 
   // Commit any active inline draft and flush pending async saves before navigation/export
-  const flushPendingEditsBeforeAction = useCallback(async ({ throwOnDraftError = true } = {}) => {
-    if (draftFlushRef.current) {
-      const draftResult = draftFlushRef.current();
-      if (draftResult && draftResult.ok === false) {
-        if (throwOnDraftError) {
-          throw new Error(draftResult.error || 'Fix subtitle validation errors before continuing.');
+  const flushPendingEditsBeforeAction = useCallback(
+    async ({ throwOnDraftError = true } = {}) => {
+      if (draftFlushRef.current) {
+        const draftResult = draftFlushRef.current();
+        if (draftResult && draftResult.ok === false) {
+          if (throwOnDraftError) {
+            throw new Error(
+              draftResult.error ||
+                "Fix subtitle validation errors before continuing.",
+            );
+          }
+          setError(
+            draftResult.error ||
+              "Fix subtitle validation errors before continuing.",
+          );
+          return null;
         }
-        setError(draftResult.error || 'Fix subtitle validation errors before continuing.');
-        return null;
       }
-    }
-    const targetJobId = activeJobIdRef.current;
-    if (targetJobId && isBridgeAvailable()) {
-      await persistenceRef.current.flush(targetJobId);
-    }
-    return candidatesRef.current;
-  }, []);
+      const targetJobId = activeJobIdRef.current;
+      if (targetJobId && isBridgeAvailable()) {
+        await persistenceRef.current.flush(targetJobId);
+      }
+      return candidatesRef.current;
+    },
+    [],
+  );
 
   // Update candidate status (PENDING / APPROVED / REJECTED)
   const handleUpdateStatus = (candidateId, newStatus) => {
     applyCandidatesUpdate(
-      (prev) => prev.map((c) => (c.id === candidateId ? { ...c, status: newStatus } : c)),
-      candidateId
+      (prev) =>
+        prev.map((c) =>
+          c.id === candidateId ? { ...c, status: newStatus } : c,
+        ),
+      candidateId,
     );
   };
 
   // Update trim bounds
   const handleTrimChange = ({ trimStartSec, trimEndSec }) => {
     if (!selectedCandidateId) return;
+    const range = clampTrimRange({
+      trimStartSec,
+      trimEndSec,
+      totalDurationSec: selectedVod?.meta?.duration || 0,
+    });
     applyCandidatesUpdate(
       (prev) =>
         prev.map((c) =>
           c.id === selectedCandidateId
-            ? { ...c, trim_start_sec: trimStartSec, trim_end_sec: trimEndSec }
-            : c
+            ? {
+                ...c,
+                trim_start_sec: range.trimStartSec,
+                trim_end_sec: range.trimEndSec,
+              }
+            : c,
         ),
-      selectedCandidateId
+      selectedCandidateId,
     );
+    if (currentPlaySec < range.trimStartSec) handleSeek(range.trimStartSec);
+    else if (currentPlaySec > range.trimEndSec) handleSeek(range.trimEndSec);
   };
 
   // Reset trim bounds to original AI detection interval
@@ -506,8 +692,10 @@ export default function HighlightReviewWorkspace() {
     if (!selectedCandidateId) return;
     applyCandidatesUpdate(
       (prev) =>
-        prev.map((c) => (c.id === selectedCandidateId ? { ...c, crop_offset_x: newOffset } : c)),
-      selectedCandidateId
+        prev.map((c) =>
+          c.id === selectedCandidateId ? { ...c, crop_offset_x: newOffset } : c,
+        ),
+      selectedCandidateId,
     );
   };
 
@@ -515,23 +703,31 @@ export default function HighlightReviewWorkspace() {
   const handleUpdateNotes = (notes) => {
     if (!selectedCandidateId) return;
     applyCandidatesUpdate(
-      (prev) => prev.map((c) => (c.id === selectedCandidateId ? { ...c, notes } : c)),
-      selectedCandidateId
+      (prev) =>
+        prev.map((c) => (c.id === selectedCandidateId ? { ...c, notes } : c)),
+      selectedCandidateId,
     );
   };
 
   // Update editable subtitle cards for a candidate without touching immutable speech_segments
-  const handleUpdateSubtitleCards = useCallback((candidateId, nextCards, hasCustomSubtitles = true) => {
-    applyCandidatesUpdate(
-      (prev) =>
-        prev.map((c) =>
-          c.id === candidateId
-            ? { ...c, subtitle_cards: nextCards, has_custom_subtitles: Boolean(hasCustomSubtitles) }
-            : c
-        ),
-      candidateId
-    );
-  }, [applyCandidatesUpdate]);
+  const handleUpdateSubtitleCards = useCallback(
+    (candidateId, nextCards, hasCustomSubtitles = true) => {
+      applyCandidatesUpdate(
+        (prev) =>
+          prev.map((c) =>
+            c.id === candidateId
+              ? {
+                  ...c,
+                  subtitle_cards: nextCards,
+                  has_custom_subtitles: Boolean(hasCustomSubtitles),
+                }
+              : c,
+          ),
+        candidateId,
+      );
+    },
+    [applyCandidatesUpdate],
+  );
 
   // Programmatic seek helper using a monotonic sequence so repeated seeks always apply
   const handleSeek = useCallback((sec) => {
@@ -543,7 +739,9 @@ export default function HighlightReviewWorkspace() {
   // Candidate selection from queue (flushes active drafts and queued saves first)
   const handleSelectCandidate = async (cand) => {
     try {
-      const flushed = await flushPendingEditsBeforeAction({ throwOnDraftError: true });
+      const flushed = await flushPendingEditsBeforeAction({
+        throwOnDraftError: true,
+      });
       if (!flushed) return;
     } catch (err) {
       setError(err.message);
@@ -555,17 +753,78 @@ export default function HighlightReviewWorkspace() {
 
   // Switch selected VOD safely after flushing pending edits on the previous job
   const handleSelectVod = async (nextVodId) => {
+    const selectionSeq = ++selectionSeqRef.current;
     try {
-      await flushPendingEditsBeforeAction({ throwOnDraftError: false });
-    } catch {
-      // Non-fatal on VOD change
+      await flushPendingEditsBeforeAction({ throwOnDraftError: true });
+    } catch (err) {
+      setError(`Could not save edits before switching VOD: ${err.message}`);
+      return;
     }
+    if (selectionSeq !== selectionSeqRef.current) return;
+    loadSeqRef.current += 1;
+    selectedVodIdRef.current = nextVodId;
+    activeJobVodIdRef.current = null;
     setActiveJobId(null);
     activeJobIdRef.current = null;
     candidatesRef.current = [];
+    setTriageLedger(null);
+    setDetailedEvidence(null);
+    setVisualEvidence(null);
+    setReviewState(null);
+    setRenderOutputs([]);
     setCandidates([]);
     setSelectedCandidateId(null);
+    setCurrentPlaySec(0);
+    setSeekTargetSec(null);
+    setIsAnalyzing(false);
+    setAnalysisStatus("IDLE");
+    setAnalysisStage("");
+    setSubtitleSaveState({ status: "IDLE", error: null });
+    setRenderStatus("IDLE");
+    setRenderSummary(null);
     setSelectedVodId(nextVodId);
+  };
+
+  const handleSelectJob = async (nextJobId) => {
+    if (!nextJobId || nextJobId === activeJobIdRef.current) return;
+    const selectionSeq = ++selectionSeqRef.current;
+    try {
+      await flushPendingEditsBeforeAction({ throwOnDraftError: true });
+    } catch (err) {
+      setError(
+        `Could not save edits before switching analysis jobs: ${err.message}`,
+      );
+      return;
+    }
+    if (selectionSeq !== selectionSeqRef.current) return;
+    if (!selectedVod?.analysisJobs?.some((job) => job.jobId === nextJobId)) {
+      setError("The selected analysis job is not associated with this VOD.");
+      return;
+    }
+    loadSeqRef.current += 1;
+    candidatesRef.current = [];
+    setTriageLedger(null);
+    setDetailedEvidence(null);
+    setVisualEvidence(null);
+    setReviewState(null);
+    setRenderOutputs([]);
+    setCandidates([]);
+    setSelectedCandidateId(null);
+    setCurrentPlaySec(0);
+    setSeekTargetSec(null);
+    setIsAnalyzing(false);
+    setAnalysisStage("");
+    setSubtitleSaveState({ status: "IDLE", error: null });
+    setRenderStatus("IDLE");
+    setRenderSummary(null);
+    activeJobIdRef.current = nextJobId;
+    activeJobVodIdRef.current = selectedVod.id;
+    setActiveJobId(nextJobId);
+    const job = selectedVod.analysisJobs.find(
+      (item) => item.jobId === nextJobId,
+    );
+    setAnalysisStatus(job.status);
+    loadWorkspaceData(nextJobId);
   };
 
   // Open export modal after flushing any pending subtitle edits
@@ -582,20 +841,24 @@ export default function HighlightReviewWorkspace() {
   // Confirm export handoff contract using freshly flushed candidate state
   const handleConfirmExport = async () => {
     if (!selectedVod || !activeJobIdRef.current) {
-      throw new Error('Missing active VOD or job ID for handoff export');
+      throw new Error("Missing active VOD or job ID for handoff export");
     }
 
-    const latestCandidates = await flushPendingEditsBeforeAction({ throwOnDraftError: true });
+    const latestCandidates = await flushPendingEditsBeforeAction({
+      throwOnDraftError: true,
+    });
     const targetJobId = activeJobIdRef.current;
-    const approvedList = (latestCandidates || candidatesRef.current).filter((c) => c.status === 'APPROVED');
+    const approvedList = (latestCandidates || candidatesRef.current).filter(
+      (c) => c.status === "APPROVED",
+    );
     if (approvedList.length === 0) {
-      throw new Error('No candidates approved for export');
+      throw new Error("No candidates approved for export");
     }
 
     const handoffPayload = {
       job_id: targetJobId,
       vod_id: selectedVod.id,
-      source_path: selectedVod.storedPath || '',
+      source_path: selectedVod.storedPath || "",
       source_duration_sec: selectedVod.meta?.duration || 0,
       ...(selectedBgm ? { bgm_path: selectedBgm.filePath } : {}),
       approved_candidates: approvedList.map((c) => ({
@@ -608,28 +871,28 @@ export default function HighlightReviewWorkspace() {
         trim_start_sec: c.trim_start_sec,
         trim_end_sec: c.trim_end_sec,
         crop_9_16: {
-          x_offset_pct: c.crop_offset_x ?? 0.50,
+          x_offset_pct: c.crop_offset_x ?? 0.5,
           top_band_px: 460,
           center_band_px: 1000,
           bottom_band_px: 460,
         },
         watermark: {
-          text: '[ SIDE ] • oX',
+          text: "[ SIDE ] • oX",
           anchor_y: 428,
         },
         subtitle: {
           anchor_y: 1562,
-          font: 'Bungee',
+          font: "Bungee",
         },
         subtitle_cards: projectSubtitleCardsForHandoff(
           c.subtitle_cards || [],
           c.trim_start_sec,
-          c.trim_end_sec
+          c.trim_end_sec,
         ),
-        speech_text: (c.speech_segments || []).map((s) => s.text).join(' '),
+        speech_text: (c.speech_segments || []).map((s) => s.text).join(" "),
         speech_segments: c.speech_segments || [],
         acoustic_events: c.acoustic_events || [],
-        notes: c.notes || '',
+        notes: c.notes || "",
       })),
     };
 
@@ -639,11 +902,17 @@ export default function HighlightReviewWorkspace() {
   // Start analysis job for currently selected VOD
   const handleStartAnalysis = async () => {
     if (!selectedVod) return;
+    try {
+      await flushPendingEditsBeforeAction({ throwOnDraftError: true });
+    } catch (err) {
+      setError(`Could not save edits before starting analysis: ${err.message}`);
+      return;
+    }
     setIsAnalyzing(true);
-    setAnalysisStatus('RUNNING');
+    setAnalysisStatus("RUNNING");
     setAnalysisPercent(0);
-    setAnalysisStage('PREPARING');
-    setAnalysisMessage('Starting analysis worker...');
+    setAnalysisStage("PREPARING");
+    setAnalysisMessage("Starting analysis worker...");
     setError(null);
     try {
       const res = await startAnalysis({
@@ -653,10 +922,27 @@ export default function HighlightReviewWorkspace() {
         hasAudio: true,
         hasVideo: true,
       });
+      activeJobIdRef.current = res.jobId;
+      activeJobVodIdRef.current = selectedVod.id;
       setActiveJobId(res.jobId);
+      candidatesRef.current = [];
+      setCandidates([]);
+      setSelectedCandidateId(null);
+      setTriageLedger(null);
+      setDetailedEvidence(null);
+      setVisualEvidence(null);
+      setReviewState(null);
+      setRenderOutputs([]);
+      setCurrentPlaySec(0);
+      setSeekTargetSec(null);
+      setRenderStatus("IDLE");
+      setRenderSummary(null);
+      listVods()
+        .then(setVods)
+        .catch(() => {});
     } catch (err) {
       setIsAnalyzing(false);
-      setAnalysisStatus('FAILED');
+      setAnalysisStatus("FAILED");
       setError(`Failed to start analysis: ${err.message}`);
     }
   };
@@ -666,8 +952,8 @@ export default function HighlightReviewWorkspace() {
     if (!activeJobId) return;
     const prevStage = analysisStage;
     const prevStatus = analysisStatus;
-    setAnalysisStage('PAUSING');
-    setAnalysisMessage('Pausing analysis...');
+    setAnalysisStage("PAUSING");
+    setAnalysisMessage("Pausing analysis...");
     try {
       await pauseAnalysis(activeJobId);
       // Authoritative transition to PAUSED confirmed by onAnalysisEvent
@@ -682,8 +968,8 @@ export default function HighlightReviewWorkspace() {
   const handleResumeAnalysis = async () => {
     if (!selectedVod || !activeJobId) return;
     setIsAnalyzing(true);
-    setAnalysisStatus('RUNNING');
-    setAnalysisMessage('Resuming analysis worker...');
+    setAnalysisStatus("RUNNING");
+    setAnalysisMessage("Resuming analysis worker...");
     setError(null);
     try {
       const res = await startAnalysis({
@@ -694,10 +980,11 @@ export default function HighlightReviewWorkspace() {
         hasVideo: true,
         resumeJobId: activeJobId,
       });
+      activeJobVodIdRef.current = selectedVod.id;
       setActiveJobId(res.jobId);
     } catch (err) {
       setIsAnalyzing(false);
-      setAnalysisStatus('FAILED');
+      setAnalysisStatus("FAILED");
       setError(`Failed to resume analysis: ${err.message}`);
     }
   };
@@ -707,12 +994,12 @@ export default function HighlightReviewWorkspace() {
     if (!activeJobId) return;
     const prevStage = analysisStage;
     const prevStatus = analysisStatus;
-    setAnalysisStage('CANCELING');
-    setAnalysisMessage('Canceling analysis...');
+    setAnalysisStage("CANCELING");
+    setAnalysisMessage("Canceling analysis...");
     try {
       const res = await cancelAnalysis(activeJobId);
       if (!res.ok) {
-        setError(res.error || 'Failed to cancel analysis');
+        setError(res.error || "Failed to cancel analysis");
         setAnalysisStage(prevStage);
         setAnalysisStatus(prevStatus);
       }
@@ -748,21 +1035,21 @@ export default function HighlightReviewWorkspace() {
       setRenderSummary(null);
       setExportNotice(null);
       setIsRendering(true);
-      setRenderStatus('RUNNING');
+      setRenderStatus("RUNNING");
       setRenderPercent(0);
-      setRenderStage('INITIALIZING');
+      setRenderStage("INITIALIZING");
       setRenderMessage(`Preparing render orchestrator (${renderEngine})...`);
       setError(null);
       await handleConfirmExport();
       await startRender({
         jobId: activeJobId,
         engine: renderEngine,
-        encoder: 'auto',
+        encoder: "auto",
         bgmPath: selectedBgm ? selectedBgm.filePath : null,
       });
     } catch (err) {
       setIsRendering(false);
-      setRenderStatus('FAILED');
+      setRenderStatus("FAILED");
       setError(`Failed to start render: ${err.message}`);
     }
   };
@@ -773,10 +1060,10 @@ export default function HighlightReviewWorkspace() {
     try {
       await cancelRender(activeJobId);
       setIsRendering(false);
-      setRenderStatus('CANCELED');
-      setRenderMessage('Render canceled by user');
+      setRenderStatus("CANCELED");
+      setRenderMessage("Render canceled by user");
     } catch (err) {
-      console.error('Failed to cancel render:', err);
+      console.error("Failed to cancel render:", err);
       setError(`Failed to cancel render: ${err.message}`);
     }
   };
@@ -794,7 +1081,9 @@ export default function HighlightReviewWorkspace() {
   const handleSaveApprovedCopy = async (outputItem) => {
     if (!activeJobId || !outputItem) return;
     if (!outputItem.approved_export_eligible) {
-      setError(`Export blocked: ${outputItem.filename} did not pass 7-gate QA.`);
+      setError(
+        `Export blocked: ${outputItem.filename} did not pass 7-gate QA.`,
+      );
       return;
     }
     try {
@@ -811,7 +1100,9 @@ export default function HighlightReviewWorkspace() {
     }
   };
 
-  const approvedCount = candidates.filter((c) => c.status === 'APPROVED').length;
+  const approvedCount = candidates.filter(
+    (c) => c.status === "APPROVED",
+  ).length;
   const videoSrc = selectedVod ? getVideoUrl(selectedVod.id) : null;
 
   return (
@@ -819,19 +1110,39 @@ export default function HighlightReviewWorkspace() {
       {/* Workspace Top Header Bar */}
       <header style={styles.header}>
         <div style={styles.headerLeft}>
-          <Film size={18} aria-hidden="true" style={{ color: '#38bdf8' }} />
+          <Film size={18} aria-hidden="true" style={{ color: "#38bdf8" }} />
           <h1 style={styles.h1}>Highlight Review Workspace</h1>
 
           {/* VOD Selector Dropdown */}
           <select
-            value={selectedVodId || ''}
+            value={selectedVodId || ""}
             onChange={(e) => handleSelectVod(e.target.value)}
             style={styles.vodSelect}
             aria-label="Select VOD to review"
           >
             {vods.map((v) => (
               <option key={v.id} value={v.id}>
-                {v.originalName} ({v.meta?.duration ? `${Math.round(v.meta.duration)}s` : 'Unknown'})
+                {v.originalName} (
+                {v.meta?.duration
+                  ? `${Math.round(v.meta.duration)}s`
+                  : "Unknown"}
+                )
+              </option>
+            ))}
+          </select>
+          <select
+            value={activeJobId || ""}
+            onChange={(e) => handleSelectJob(e.target.value)}
+            style={styles.vodSelect}
+            aria-label="Select analysis job"
+            disabled={!selectedVod?.analysisJobs?.length}
+          >
+            <option value="">Select analysis job</option>
+            {(selectedVod?.analysisJobs || []).map((job) => (
+              <option key={job.jobId} value={job.jobId}>
+                {job.status}
+                {job.needsRecovery ? " · Recovery needed" : ""}
+                {job.hasCandidateResults ? "" : " · Results unavailable"}
               </option>
             ))}
           </select>
@@ -839,34 +1150,42 @@ export default function HighlightReviewWorkspace() {
 
         <div style={styles.headerRight}>
           {isAnalyzing ? (
-            <div style={{ display: 'flex', gap: '6px' }}>
+            <div style={{ display: "flex", gap: "6px" }}>
               <button
                 style={styles.pauseJobBtn}
                 onClick={handlePauseAnalysis}
-                disabled={analysisStage === 'PAUSING' || analysisStage === 'CANCELING'}
+                disabled={
+                  analysisStage === "PAUSING" || analysisStage === "CANCELING"
+                }
                 title="Pause running analysis job"
                 aria-label="Pause running analysis job"
               >
                 <Pause size={14} aria-hidden="true" />
-                <span>{analysisStage === 'PAUSING' ? 'Pausing...' : 'Pause'}</span>
+                <span>
+                  {analysisStage === "PAUSING" ? "Pausing..." : "Pause"}
+                </span>
               </button>
               <button
                 style={styles.cancelJobBtn}
                 onClick={handleCancelAnalysis}
-                disabled={analysisStage === 'CANCELING'}
+                disabled={analysisStage === "CANCELING"}
                 title="Cancel running analysis job"
                 aria-label="Cancel running analysis job"
               >
                 <XCircle size={14} aria-hidden="true" />
-                <span>{analysisStage === 'CANCELING' ? 'Canceling...' : 'Cancel Analysis'}</span>
+                <span>
+                  {analysisStage === "CANCELING"
+                    ? "Canceling..."
+                    : "Cancel Analysis"}
+                </span>
               </button>
             </div>
-          ) : analysisStatus === 'PAUSED' ? (
-            <div style={{ display: 'flex', gap: '6px' }}>
+          ) : analysisStatus === "PAUSED" ? (
+            <div style={{ display: "flex", gap: "6px" }}>
               <button
                 style={styles.resumeJobBtn}
                 onClick={handleResumeAnalysis}
-                disabled={analysisStage === 'CANCELING'}
+                disabled={analysisStage === "CANCELING"}
                 title="Resume paused analysis job"
                 aria-label="Resume paused analysis job"
               >
@@ -876,12 +1195,14 @@ export default function HighlightReviewWorkspace() {
               <button
                 style={styles.cancelJobBtn}
                 onClick={handleCancelAnalysis}
-                disabled={analysisStage === 'CANCELING'}
+                disabled={analysisStage === "CANCELING"}
                 title="Cancel paused analysis job"
                 aria-label="Cancel paused analysis job"
               >
                 <XCircle size={14} aria-hidden="true" />
-                <span>{analysisStage === 'CANCELING' ? 'Canceling...' : 'Cancel'}</span>
+                <span>
+                  {analysisStage === "CANCELING" ? "Canceling..." : "Cancel"}
+                </span>
               </button>
             </div>
           ) : (
@@ -893,7 +1214,9 @@ export default function HighlightReviewWorkspace() {
               aria-label="Run AI highlight analysis"
             >
               <Sparkles size={14} aria-hidden="true" />
-              <span>{candidates.length > 0 ? 'Re-analyze VOD' : 'Run AI Analysis'}</span>
+              <span>
+                {candidates.length > 0 ? "Re-analyze VOD" : "Run AI Analysis"}
+              </span>
             </button>
           )}
 
@@ -917,7 +1240,11 @@ export default function HighlightReviewWorkspace() {
             }}
             onClick={handleOpenExportModal}
             disabled={approvedCount === 0}
-            title={approvedCount === 0 ? 'Approve at least 1 candidate to export handoff' : 'Export Handoff Contract'}
+            title={
+              approvedCount === 0
+                ? "Approve at least 1 candidate to export handoff"
+                : "Export Handoff Contract"
+            }
             aria-label="Export Handoff Contract for Rendering"
           >
             <Download size={14} aria-hidden="true" />
@@ -942,10 +1269,16 @@ export default function HighlightReviewWorkspace() {
             disabled={isRendering}
             style={styles.bgmSelectBtn}
             aria-label="Select Background Music Audio"
-            title={selectedBgm ? `Selected BGM: ${selectedBgm.filePath}` : 'Optional: choose local BGM track for sidechain-ducked mix'}
+            title={
+              selectedBgm
+                ? `Selected BGM: ${selectedBgm.filePath}`
+                : "Optional: choose local BGM track for sidechain-ducked mix"
+            }
           >
             <Music size={13} aria-hidden="true" />
-            <span>{selectedBgm ? `BGM: ${selectedBgm.filename}` : 'Select BGM'}</span>
+            <span>
+              {selectedBgm ? `BGM: ${selectedBgm.filename}` : "Select BGM"}
+            </span>
           </button>
           {selectedBgm && (
             <button
@@ -963,49 +1296,82 @@ export default function HighlightReviewWorkspace() {
           <button
             style={{
               ...styles.renderBtn,
-              ...(approvedCount === 0 || isRendering ? styles.exportBtnDisabled : {}),
+              ...(approvedCount === 0 || isRendering
+                ? styles.exportBtnDisabled
+                : {}),
             }}
             onClick={handleStartRender}
             disabled={approvedCount === 0 || isRendering}
-            title={approvedCount === 0 ? 'Approve at least 1 candidate to render' : 'Render approved moments into branded vertical MP4 videos'}
+            title={
+              approvedCount === 0
+                ? "Approve at least 1 candidate to render"
+                : "Render approved moments into branded vertical MP4 videos"
+            }
             aria-label="Render approved moments into branded vertical MP4 videos"
           >
             <Film size={14} aria-hidden="true" />
-            <span>{isRendering ? 'Rendering...' : `Render MP4 (${approvedCount})`}</span>
+            <span>
+              {isRendering ? "Rendering..." : `Render MP4 (${approvedCount})`}
+            </span>
           </button>
         </div>
       </header>
 
       {/* Analysis Progress Banner */}
-      {(isAnalyzing || analysisStatus === 'RUNNING' || analysisStatus === 'PAUSED' || analysisStage === 'PAUSING' || analysisStage === 'CANCELING') && (
-        <div style={analysisStatus === 'PAUSED' ? styles.analysisPausedBanner : styles.analysisBanner} role="status" aria-live="polite">
+      {(isAnalyzing ||
+        analysisStatus === "RUNNING" ||
+        analysisStatus === "PAUSED" ||
+        analysisStage === "PAUSING" ||
+        analysisStage === "CANCELING") && (
+        <div
+          style={
+            analysisStatus === "PAUSED"
+              ? styles.analysisPausedBanner
+              : styles.analysisBanner
+          }
+          role="status"
+          aria-live="polite"
+        >
           <div style={styles.bannerInfo}>
             <div style={styles.bannerTitleRow}>
-              <span style={analysisStatus === 'PAUSED' ? styles.stageBadgePaused : styles.stageBadge}>{formatAnalysisStage(analysisStage)}</span>
+              <span
+                style={
+                  analysisStatus === "PAUSED"
+                    ? styles.stageBadgePaused
+                    : styles.stageBadge
+                }
+              >
+                {formatAnalysisStage(analysisStage)}
+              </span>
               <span style={styles.bannerPercent}>{analysisPercent}%</span>
               <span style={styles.bannerMsg}>{analysisMessage}</span>
             </div>
             <div style={styles.progressBarBg}>
-              <div style={{
-                ...styles.progressBarFill,
-                width: `${analysisPercent}%`,
-                background: analysisStatus === 'PAUSED' ? '#eab308' : '#38bdf8',
-              }} />
+              <div
+                style={{
+                  ...styles.progressBarFill,
+                  width: `${analysisPercent}%`,
+                  background:
+                    analysisStatus === "PAUSED" ? "#eab308" : "#38bdf8",
+                }}
+              />
             </div>
           </div>
-          <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
-            {isAnalyzing && analysisStage !== 'PAUSING' && analysisStage !== 'CANCELING' && (
-              <button
-                style={styles.bannerPauseBtn}
-                onClick={handlePauseAnalysis}
-                aria-label="Pause active analysis"
-                title="Pause active analysis"
-              >
-                <Pause size={13} aria-hidden="true" />
-                Pause
-              </button>
-            )}
-            {analysisStatus === 'PAUSED' && analysisStage !== 'CANCELING' && (
+          <div style={{ display: "flex", gap: "6px", alignItems: "center" }}>
+            {isAnalyzing &&
+              analysisStage !== "PAUSING" &&
+              analysisStage !== "CANCELING" && (
+                <button
+                  style={styles.bannerPauseBtn}
+                  onClick={handlePauseAnalysis}
+                  aria-label="Pause active analysis"
+                  title="Pause active analysis"
+                >
+                  <Pause size={13} aria-hidden="true" />
+                  Pause
+                </button>
+              )}
+            {analysisStatus === "PAUSED" && analysisStage !== "CANCELING" && (
               <button
                 style={styles.bannerResumeBtn}
                 onClick={handleResumeAnalysis}
@@ -1019,28 +1385,47 @@ export default function HighlightReviewWorkspace() {
             <button
               style={styles.bannerCancelBtn}
               onClick={handleCancelAnalysis}
-              disabled={analysisStage === 'CANCELING'}
+              disabled={analysisStage === "CANCELING"}
               aria-label="Cancel active analysis"
               title="Cancel active analysis"
             >
               <XCircle size={13} aria-hidden="true" />
-              {analysisStage === 'CANCELING' ? 'Canceling...' : 'Cancel'}
+              {analysisStage === "CANCELING" ? "Canceling..." : "Cancel"}
             </button>
           </div>
         </div>
       )}
+      {analysisStatus === "COMPLETED_EMPTY" && (
+        <div style={styles.analysisResultNotice} role="status">
+          Analysis completed successfully, but found no candidate moments.
+        </div>
+      )}
+      {analysisStatus === "PARTIAL" && (
+        <div style={styles.analysisPartialNotice} role="alert">
+          {analysisMessage ||
+            "Analysis is partial. Candidate results need recovery."}
+        </div>
+      )}
 
       {/* Render Progress Banner */}
-      {(isRendering || renderStatus === 'RUNNING') && (
+      {(isRendering || renderStatus === "RUNNING") && (
         <div style={styles.renderBanner} role="status" aria-live="polite">
           <div style={styles.bannerInfo}>
             <div style={styles.bannerTitleRow}>
-              <span style={styles.renderStageBadge}>{renderStage || 'RENDERING'}</span>
+              <span style={styles.renderStageBadge}>
+                {renderStage || "RENDERING"}
+              </span>
               <span style={styles.bannerPercent}>{renderPercent}%</span>
               <span style={styles.bannerMsg}>{renderMessage}</span>
             </div>
             <div style={styles.progressBarBg}>
-              <div style={{ ...styles.progressBarFill, width: `${renderPercent}%`, background: '#22c55e' }} />
+              <div
+                style={{
+                  ...styles.progressBarFill,
+                  width: `${renderPercent}%`,
+                  background: "#22c55e",
+                }}
+              />
             </div>
           </div>
           <button
@@ -1054,9 +1439,13 @@ export default function HighlightReviewWorkspace() {
         </div>
       )}
 
-      {renderStatus === 'COMPLETED' && (
+      {renderStatus === "COMPLETED" && (
         <div style={styles.renderSuccessBanner} role="status">
-          <CheckCircle2 size={14} aria-hidden="true" style={{ color: '#22c55e' }} />
+          <CheckCircle2
+            size={14}
+            aria-hidden="true"
+            style={{ color: "#22c55e" }}
+          />
           <span>
             {renderSummary
               ? `Render completed: ${renderSummary.passedCount}/${renderSummary.totalCount} MP4(s) passed 7-gate QA (out/renders/${activeJobId}).`
@@ -1065,24 +1454,40 @@ export default function HighlightReviewWorkspace() {
         </div>
       )}
 
-      {renderStatus === 'QA_FAILED' && (
+      {renderStatus === "QA_FAILED" && (
         <div style={styles.renderQaFailedBanner} role="alert">
-          <ShieldAlert size={14} aria-hidden="true" style={{ color: '#f59e0b' }} />
+          <ShieldAlert
+            size={14}
+            aria-hidden="true"
+            style={{ color: "#f59e0b" }}
+          />
           <span>
-            QA validation failed{renderSummary ? ` (${renderSummary.passedCount}/${renderSummary.totalCount} passed)` : ''}: review failed gates below. Production export is blocked for failed clips.
+            QA validation failed
+            {renderSummary
+              ? ` (${renderSummary.passedCount}/${renderSummary.totalCount} passed)`
+              : ""}
+            : review failed gates below. Production export is blocked for failed
+            clips.
           </span>
         </div>
       )}
 
       {exportNotice && (
         <div style={styles.renderSuccessBanner} role="status">
-          <CheckCircle2 size={14} aria-hidden="true" style={{ color: '#22c55e' }} />
+          <CheckCircle2
+            size={14}
+            aria-hidden="true"
+            style={{ color: "#22c55e" }}
+          />
           <span>{exportNotice}</span>
         </div>
       )}
 
       {renderOutputs.length > 0 && activeJobId && (
-        <div style={styles.renderOutputsBar} aria-label="Rendered outputs and QA status">
+        <div
+          style={styles.renderOutputsBar}
+          aria-label="Rendered outputs and QA status"
+        >
           <div style={styles.renderOutputsHeader}>
             <span style={styles.renderOutputsTitle}>
               Rendered MP4 Outputs ({renderOutputs.length})
@@ -1098,29 +1503,49 @@ export default function HighlightReviewWorkspace() {
           </div>
           <div style={styles.renderOutputsList}>
             {renderOutputs.map((item) => {
-              const qaPassed = Boolean(item.qa_passed && item.approved_export_eligible);
-              const failedList = Array.isArray(item.failed_gates) ? item.failed_gates : [];
+              const qaPassed = Boolean(
+                item.qa_passed && item.approved_export_eligible,
+              );
+              const failedList = Array.isArray(item.failed_gates)
+                ? item.failed_gates
+                : [];
               return (
                 <div key={item.filename} style={styles.renderOutputCard}>
                   <div style={styles.renderOutputMeta}>
                     {qaPassed ? (
-                      <ShieldCheck size={14} aria-hidden="true" style={{ color: '#22c55e', flexShrink: 0 }} />
+                      <ShieldCheck
+                        size={14}
+                        aria-hidden="true"
+                        style={{ color: "#22c55e", flexShrink: 0 }}
+                      />
                     ) : (
-                      <ShieldAlert size={14} aria-hidden="true" style={{ color: '#ef4444', flexShrink: 0 }} />
+                      <ShieldAlert
+                        size={14}
+                        aria-hidden="true"
+                        style={{ color: "#ef4444", flexShrink: 0 }}
+                      />
                     )}
-                    <span style={styles.renderOutputFilename}>{item.filename}</span>
-                    <span style={qaPassed ? styles.qaPassBadge : styles.qaFailBadge}>
-                      {qaPassed ? 'QA PASS (7/7)' : `QA ${item.qa_status || 'FAIL'}`}
+                    <span style={styles.renderOutputFilename}>
+                      {item.filename}
+                    </span>
+                    <span
+                      style={qaPassed ? styles.qaPassBadge : styles.qaFailBadge}
+                    >
+                      {qaPassed
+                        ? "QA PASS (7/7)"
+                        : `QA ${item.qa_status || "FAIL"}`}
                     </span>
                     {item.encoder && (
-                      <span style={styles.metaTag}>{item.engine || 'ffmpeg'} / {item.encoder}</span>
+                      <span style={styles.metaTag}>
+                        {item.engine || "ffmpeg"} / {item.encoder}
+                      </span>
                     )}
                     {item.bgm_applied && (
                       <span style={styles.metaTag}>BGM Ducked Mix</span>
                     )}
                     {!qaPassed && failedList.length > 0 && (
                       <span style={styles.failedGatesText}>
-                        Failed: {failedList.join(', ')}
+                        Failed: {failedList.join(", ")}
                       </span>
                     )}
                   </div>
@@ -1140,10 +1565,16 @@ export default function HighlightReviewWorkspace() {
                       }}
                       disabled={!qaPassed}
                       onClick={() => handleSaveApprovedCopy(item)}
-                      title={qaPassed ? 'Save a copy of this QA-approved MP4' : 'Blocked: clip did not pass 7-gate QA'}
+                      title={
+                        qaPassed
+                          ? "Save a copy of this QA-approved MP4"
+                          : "Blocked: clip did not pass 7-gate QA"
+                      }
                     >
                       <Save size={12} aria-hidden="true" />
-                      <span>{qaPassed ? 'Save Approved Copy' : 'Export Blocked'}</span>
+                      <span>
+                        {qaPassed ? "Save Approved Copy" : "Export Blocked"}
+                      </span>
                     </button>
                   </div>
                 </div>
@@ -1153,7 +1584,7 @@ export default function HighlightReviewWorkspace() {
         </div>
       )}
 
-      {analysisStatus === 'CANCELED' && (
+      {analysisStatus === "CANCELED" && (
         <div style={styles.canceledBanner} role="status">
           <AlertCircle size={14} aria-hidden="true" />
           <span>Analysis was canceled by user. Partial results saved.</span>
@@ -1180,12 +1611,19 @@ export default function HighlightReviewWorkspace() {
         </section>
 
         {/* Center Column: Master Player + 9:16 Crop Guide + Trim Timeline */}
-        <section style={styles.centerCol} aria-label="Master player and trim controls">
+        <section
+          style={styles.centerCol}
+          aria-label="Master player and trim controls"
+        >
           <MasterPlayer
             src={videoSrc}
             trimStartSec={selectedCandidate?.trim_start_sec || 0}
-            trimEndSec={selectedCandidate?.trim_end_sec || selectedVod?.meta?.duration || 30}
-            cropOffsetX={selectedCandidate?.crop_offset_x ?? 0.50}
+            trimEndSec={
+              selectedCandidate?.trim_end_sec ||
+              selectedVod?.meta?.duration ||
+              30
+            }
+            cropOffsetX={selectedCandidate?.crop_offset_x ?? 0.5}
             subtitleCards={selectedCandidate?.subtitle_cards || []}
             onChangeCropOffsetX={handleChangeCropOffsetX}
             onTimeUpdate={setCurrentPlaySec}
@@ -1206,7 +1644,10 @@ export default function HighlightReviewWorkspace() {
         </section>
 
         {/* Right Column: Evidence Inspector & Subtitle Editor */}
-        <section style={styles.rightCol} aria-label="Evidence and subtitle editor">
+        <section
+          style={styles.rightCol}
+          aria-label="Evidence and subtitle editor"
+        >
           <EvidenceInspector
             candidate={selectedCandidate}
             currentPlaySec={currentPlaySec}
@@ -1224,7 +1665,7 @@ export default function HighlightReviewWorkspace() {
       <ExportHandoffModal
         isOpen={isExportModalOpen}
         onClose={() => setIsExportModalOpen(false)}
-        approvedCandidates={candidates.filter((c) => c.status === 'APPROVED')}
+        approvedCandidates={candidates.filter((c) => c.status === "APPROVED")}
         vod={selectedVod}
         jobId={activeJobId}
         onConfirmExport={handleConfirmExport}
@@ -1236,483 +1677,497 @@ export default function HighlightReviewWorkspace() {
 
 const styles = {
   workspace: {
-    display: 'flex',
-    flexDirection: 'column',
-    height: '100vh',
-    background: '#0a0a0c',
-    color: '#e4e4e7',
-    overflow: 'hidden',
+    display: "flex",
+    flexDirection: "column",
+    height: "100vh",
+    background: "#0a0a0c",
+    color: "#e4e4e7",
+    overflow: "hidden",
   },
   header: {
-    display: 'flex',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    padding: '10px 18px',
-    background: '#121214',
-    borderBottom: '1px solid #27272a',
+    display: "flex",
+    justifyContent: "space-between",
+    alignItems: "center",
+    padding: "10px 18px",
+    background: "#121214",
+    borderBottom: "1px solid #27272a",
     flexShrink: 0,
   },
   headerLeft: {
-    display: 'flex',
-    alignItems: 'center',
+    display: "flex",
+    alignItems: "center",
     gap: 12,
   },
   h1: {
     fontSize: 15,
     fontWeight: 700,
-    color: '#ffffff',
+    color: "#ffffff",
     margin: 0,
-    letterSpacing: '0.02em',
+    letterSpacing: "0.02em",
   },
   vodSelect: {
-    background: '#1c1c1f',
-    border: '1px solid #27272a',
+    background: "#1c1c1f",
+    border: "1px solid #27272a",
     borderRadius: 4,
-    color: '#e4e4e7',
+    color: "#e4e4e7",
     fontSize: 12,
-    padding: '4px 8px',
-    outline: 'none',
+    padding: "4px 8px",
+    outline: "none",
   },
   headerRight: {
-    display: 'flex',
-    alignItems: 'center',
+    display: "flex",
+    alignItems: "center",
     gap: 8,
   },
   runAnalysisBtn: {
-    display: 'flex',
-    alignItems: 'center',
+    display: "flex",
+    alignItems: "center",
     gap: 5,
-    background: '#15803d',
-    border: '1px solid #22c55e',
-    color: '#ffffff',
-    padding: '6px 12px',
+    background: "#15803d",
+    border: "1px solid #22c55e",
+    color: "#ffffff",
+    padding: "6px 12px",
     borderRadius: 4,
     fontSize: 12,
     fontWeight: 600,
-    cursor: 'pointer',
+    cursor: "pointer",
   },
   cancelJobBtn: {
-    display: 'flex',
-    alignItems: 'center',
+    display: "flex",
+    alignItems: "center",
     gap: 5,
-    background: '#b91c1c',
-    border: '1px solid #ef4444',
-    color: '#ffffff',
-    padding: '6px 12px',
+    background: "#b91c1c",
+    border: "1px solid #ef4444",
+    color: "#ffffff",
+    padding: "6px 12px",
     borderRadius: 4,
     fontSize: 12,
     fontWeight: 600,
-    cursor: 'pointer',
+    cursor: "pointer",
   },
   pauseJobBtn: {
-    display: 'flex',
-    alignItems: 'center',
+    display: "flex",
+    alignItems: "center",
     gap: 6,
-    background: '#78350f',
-    border: '1px solid #f59e0b',
-    color: '#fef3c7',
-    padding: '6px 12px',
+    background: "#78350f",
+    border: "1px solid #f59e0b",
+    color: "#fef3c7",
+    padding: "6px 12px",
     borderRadius: 4,
     fontSize: 12,
     fontWeight: 600,
-    cursor: 'pointer',
+    cursor: "pointer",
   },
   resumeJobBtn: {
-    display: 'flex',
-    alignItems: 'center',
+    display: "flex",
+    alignItems: "center",
     gap: 6,
-    background: '#064e3b',
-    border: '1px solid #10b981',
-    color: '#ecfdf5',
-    padding: '6px 12px',
+    background: "#064e3b",
+    border: "1px solid #10b981",
+    color: "#ecfdf5",
+    padding: "6px 12px",
     borderRadius: 4,
     fontSize: 12,
     fontWeight: 600,
-    cursor: 'pointer',
+    cursor: "pointer",
   },
   refreshBtn: {
-    display: 'flex',
-    alignItems: 'center',
+    display: "flex",
+    alignItems: "center",
     gap: 4,
-    background: '#1c1c1f',
-    border: '1px solid #27272a',
-    color: '#a1a1aa',
-    padding: '6px 10px',
+    background: "#1c1c1f",
+    border: "1px solid #27272a",
+    color: "#a1a1aa",
+    padding: "6px 10px",
     borderRadius: 4,
     fontSize: 12,
-    cursor: 'pointer',
+    cursor: "pointer",
   },
   exportBtn: {
-    display: 'flex',
-    alignItems: 'center',
+    display: "flex",
+    alignItems: "center",
     gap: 6,
-    background: '#0284c7',
-    border: '1px solid #38bdf8',
-    color: '#ffffff',
-    padding: '6px 12px',
+    background: "#0284c7",
+    border: "1px solid #38bdf8",
+    color: "#ffffff",
+    padding: "6px 12px",
     borderRadius: 4,
     fontSize: 12,
     fontWeight: 600,
-    cursor: 'pointer',
-    transition: 'background 0.15s, opacity 0.15s',
+    cursor: "pointer",
+    transition: "background 0.15s, opacity 0.15s",
   },
   exportBtnDisabled: {
     opacity: 0.5,
-    cursor: 'not-allowed',
-    background: '#27272a',
-    border: '1px solid #3f3f46',
+    cursor: "not-allowed",
+    background: "#27272a",
+    border: "1px solid #3f3f46",
   },
   renderBtn: {
-    display: 'flex',
-    alignItems: 'center',
+    display: "flex",
+    alignItems: "center",
     gap: 6,
-    background: '#16a34a',
-    border: '1px solid #22c55e',
-    color: '#ffffff',
-    padding: '6px 12px',
+    background: "#16a34a",
+    border: "1px solid #22c55e",
+    color: "#ffffff",
+    padding: "6px 12px",
     borderRadius: 4,
     fontSize: 12,
     fontWeight: 600,
-    cursor: 'pointer',
-    transition: 'all 0.15s ease',
+    cursor: "pointer",
+    transition: "all 0.15s ease",
   },
   renderBanner: {
-    display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    background: '#042f2e',
-    borderBottom: '1px solid #14b8a6',
-    padding: '8px 18px',
-    color: '#ccfbf1',
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "space-between",
+    background: "#042f2e",
+    borderBottom: "1px solid #14b8a6",
+    padding: "8px 18px",
+    color: "#ccfbf1",
     flexShrink: 0,
   },
   renderStageBadge: {
     fontSize: 10,
     fontWeight: 700,
-    fontFamily: 'monospace',
-    color: '#4ade80',
-    background: '#14532d',
-    padding: '1px 6px',
+    fontFamily: "monospace",
+    color: "#4ade80",
+    background: "#14532d",
+    padding: "1px 6px",
     borderRadius: 3,
   },
   renderSuccessBanner: {
-    display: 'flex',
-    alignItems: 'center',
+    display: "flex",
+    alignItems: "center",
     gap: 6,
-    background: 'rgba(34, 197, 94, 0.15)',
-    borderBottom: '1px solid #22c55e',
-    color: '#4ade80',
-    padding: '6px 18px',
+    background: "rgba(34, 197, 94, 0.15)",
+    borderBottom: "1px solid #22c55e",
+    color: "#4ade80",
+    padding: "6px 18px",
     fontSize: 11,
   },
   renderQaFailedBanner: {
-    display: 'flex',
-    alignItems: 'center',
+    display: "flex",
+    alignItems: "center",
     gap: 6,
-    background: 'rgba(245, 158, 11, 0.16)',
-    borderBottom: '1px solid #f59e0b',
-    color: '#fbbf24',
-    padding: '7px 18px',
+    background: "rgba(245, 158, 11, 0.16)",
+    borderBottom: "1px solid #f59e0b",
+    color: "#fbbf24",
+    padding: "7px 18px",
     fontSize: 11,
     fontWeight: 600,
   },
   engineSelect: {
-    background: '#161b26',
-    border: '1px solid #2e384b',
-    color: '#e2e8f0',
+    background: "#161b26",
+    border: "1px solid #2e384b",
+    color: "#e2e8f0",
     borderRadius: 4,
-    padding: '5px 8px',
+    padding: "5px 8px",
     fontSize: 11,
     fontWeight: 600,
-    cursor: 'pointer',
+    cursor: "pointer",
   },
   bgmSelectBtn: {
-    display: 'inline-flex',
-    alignItems: 'center',
+    display: "inline-flex",
+    alignItems: "center",
     gap: 5,
-    background: '#161b26',
-    border: '1px solid #2e384b',
-    color: '#cbd5e1',
+    background: "#161b26",
+    border: "1px solid #2e384b",
+    color: "#cbd5e1",
     borderRadius: 4,
-    padding: '5px 9px',
+    padding: "5px 9px",
     fontSize: 11,
     fontWeight: 600,
-    cursor: 'pointer',
+    cursor: "pointer",
     maxWidth: 165,
-    overflow: 'hidden',
-    textOverflow: 'ellipsis',
-    whiteSpace: 'nowrap',
+    overflow: "hidden",
+    textOverflow: "ellipsis",
+    whiteSpace: "nowrap",
   },
   bgmClearBtn: {
-    background: '#1e293b',
-    border: '1px solid #334155',
-    color: '#cbd5e1',
+    background: "#1e293b",
+    border: "1px solid #334155",
+    color: "#cbd5e1",
     borderRadius: 4,
-    padding: '4px 7px',
+    padding: "4px 7px",
     fontSize: 12,
     fontWeight: 700,
-    cursor: 'pointer',
+    cursor: "pointer",
   },
   renderOutputsBar: {
-    background: '#101521',
-    borderBottom: '1px solid #232b3b',
-    padding: '8px 18px',
-    display: 'flex',
-    flexDirection: 'column',
+    background: "#101521",
+    borderBottom: "1px solid #232b3b",
+    padding: "8px 18px",
+    display: "flex",
+    flexDirection: "column",
     gap: 6,
     flexShrink: 0,
   },
   renderOutputsHeader: {
-    display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'space-between',
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "space-between",
     gap: 12,
   },
   renderOutputsTitle: {
     fontSize: 11,
     fontWeight: 700,
-    color: '#cbd5e1',
-    textTransform: 'uppercase',
-    letterSpacing: '0.04em',
+    color: "#cbd5e1",
+    textTransform: "uppercase",
+    letterSpacing: "0.04em",
   },
   renderOutputsList: {
-    display: 'flex',
-    flexDirection: 'column',
+    display: "flex",
+    flexDirection: "column",
     gap: 4,
   },
   renderOutputCard: {
-    display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'space-between',
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "space-between",
     gap: 10,
-    background: '#161d2d',
-    border: '1px solid #263147',
+    background: "#161d2d",
+    border: "1px solid #263147",
     borderRadius: 4,
-    padding: '5px 10px',
-    flexWrap: 'wrap',
+    padding: "5px 10px",
+    flexWrap: "wrap",
   },
   renderOutputMeta: {
-    display: 'flex',
-    alignItems: 'center',
+    display: "flex",
+    alignItems: "center",
     gap: 8,
-    flexWrap: 'wrap',
+    flexWrap: "wrap",
     fontSize: 11,
-    color: '#e2e8f0',
+    color: "#e2e8f0",
   },
   renderOutputFilename: {
-    fontFamily: 'monospace',
+    fontFamily: "monospace",
     fontWeight: 600,
-    color: '#f8fafc',
+    color: "#f8fafc",
   },
   qaPassBadge: {
     fontSize: 10,
     fontWeight: 700,
-    color: '#4ade80',
-    background: 'rgba(34, 197, 94, 0.16)',
-    border: '1px solid rgba(34, 197, 94, 0.4)',
-    padding: '1px 6px',
+    color: "#4ade80",
+    background: "rgba(34, 197, 94, 0.16)",
+    border: "1px solid rgba(34, 197, 94, 0.4)",
+    padding: "1px 6px",
     borderRadius: 3,
   },
   qaFailBadge: {
     fontSize: 10,
     fontWeight: 700,
-    color: '#fca5a5',
-    background: 'rgba(239, 68, 68, 0.16)',
-    border: '1px solid rgba(239, 68, 68, 0.45)',
-    padding: '1px 6px',
+    color: "#fca5a5",
+    background: "rgba(239, 68, 68, 0.16)",
+    border: "1px solid rgba(239, 68, 68, 0.45)",
+    padding: "1px 6px",
     borderRadius: 3,
   },
   metaTag: {
     fontSize: 10,
-    color: '#94a3b8',
-    fontFamily: 'monospace',
+    color: "#94a3b8",
+    fontFamily: "monospace",
   },
   failedGatesText: {
     fontSize: 11,
-    color: '#fbbf24',
+    color: "#fbbf24",
   },
   renderOutputActions: {
-    display: 'flex',
-    alignItems: 'center',
+    display: "flex",
+    alignItems: "center",
     gap: 6,
   },
   outputActionBtn: {
-    display: 'inline-flex',
-    alignItems: 'center',
+    display: "inline-flex",
+    alignItems: "center",
     gap: 5,
-    background: '#1e293b',
-    border: '1px solid #334155',
-    color: '#e2e8f0',
-    padding: '4px 9px',
+    background: "#1e293b",
+    border: "1px solid #334155",
+    color: "#e2e8f0",
+    padding: "4px 9px",
     borderRadius: 4,
     fontSize: 11,
     fontWeight: 600,
-    cursor: 'pointer',
+    cursor: "pointer",
   },
   saveCopyBtn: {
-    display: 'inline-flex',
-    alignItems: 'center',
+    display: "inline-flex",
+    alignItems: "center",
     gap: 5,
-    background: '#15803d',
-    border: '1px solid #22c55e',
-    color: '#ffffff',
-    padding: '4px 9px',
+    background: "#15803d",
+    border: "1px solid #22c55e",
+    color: "#ffffff",
+    padding: "4px 9px",
     borderRadius: 4,
     fontSize: 11,
     fontWeight: 600,
-    cursor: 'pointer',
+    cursor: "pointer",
   },
   saveCopyBtnDisabled: {
-    background: '#1f2937',
-    borderColor: '#374151',
-    color: '#6b7280',
-    cursor: 'not-allowed',
+    background: "#1f2937",
+    borderColor: "#374151",
+    color: "#6b7280",
+    cursor: "not-allowed",
   },
   errorAlert: {
-    display: 'flex',
-    alignItems: 'center',
+    display: "flex",
+    alignItems: "center",
     gap: 6,
-    background: 'rgba(239, 68, 68, 0.15)',
-    borderBottom: '1px solid #ef4444',
-    color: '#ef4444',
-    padding: '8px 18px',
+    background: "rgba(239, 68, 68, 0.15)",
+    borderBottom: "1px solid #ef4444",
+    color: "#ef4444",
+    padding: "8px 18px",
     fontSize: 12,
   },
   analysisBanner: {
-    display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'space-between',
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "space-between",
     gap: 16,
-    background: '#082f49',
-    borderBottom: '1px solid #0284c7',
-    padding: '8px 18px',
+    background: "#082f49",
+    borderBottom: "1px solid #0284c7",
+    padding: "8px 18px",
   },
   analysisPausedBanner: {
-    display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'space-between',
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "space-between",
     gap: 16,
-    background: '#422006',
-    borderBottom: '1px solid #eab308',
-    padding: '8px 18px',
+    background: "#422006",
+    borderBottom: "1px solid #eab308",
+    padding: "8px 18px",
+  },
+  analysisResultNotice: {
+    background: "#14251b",
+    borderBottom: "1px solid #34734a",
+    color: "#c4f1d0",
+    padding: "9px 18px",
+    fontSize: 12,
+  },
+  analysisPartialNotice: {
+    background: "#321818",
+    borderBottom: "1px solid #8b3a3a",
+    color: "#ffd0d0",
+    padding: "9px 18px",
+    fontSize: 12,
   },
   bannerInfo: {
     flex: 1,
-    display: 'flex',
-    flexDirection: 'column',
+    display: "flex",
+    flexDirection: "column",
     gap: 4,
   },
   bannerTitleRow: {
-    display: 'flex',
-    alignItems: 'center',
+    display: "flex",
+    alignItems: "center",
     gap: 8,
   },
   stageBadge: {
     fontSize: 10,
     fontWeight: 700,
-    fontFamily: 'monospace',
-    color: '#38bdf8',
-    background: '#0c4a6e',
-    padding: '1px 6px',
+    fontFamily: "monospace",
+    color: "#38bdf8",
+    background: "#0c4a6e",
+    padding: "1px 6px",
     borderRadius: 3,
   },
   stageBadgePaused: {
     fontSize: 10,
     fontWeight: 700,
-    fontFamily: 'monospace',
-    color: '#facc15',
-    background: '#713f12',
-    padding: '1px 6px',
+    fontFamily: "monospace",
+    color: "#facc15",
+    background: "#713f12",
+    padding: "1px 6px",
     borderRadius: 3,
   },
   bannerPercent: {
     fontSize: 11,
     fontWeight: 700,
-    fontFamily: 'monospace',
-    color: '#ffffff',
+    fontFamily: "monospace",
+    color: "#ffffff",
   },
   bannerMsg: {
     fontSize: 11,
-    color: '#bae6fd',
+    color: "#bae6fd",
   },
   progressBarBg: {
     height: 4,
-    background: 'rgba(255, 255, 255, 0.15)',
+    background: "rgba(255, 255, 255, 0.15)",
     borderRadius: 2,
-    overflow: 'hidden',
+    overflow: "hidden",
   },
   progressBarFill: {
-    height: '100%',
-    background: '#38bdf8',
-    transition: 'width 0.2s',
+    height: "100%",
+    background: "#38bdf8",
+    transition: "width 0.2s",
   },
   bannerPauseBtn: {
-    display: 'flex',
-    alignItems: 'center',
+    display: "flex",
+    alignItems: "center",
     gap: 4,
-    background: '#78350f',
-    border: '1px solid #f59e0b',
-    color: '#fde68a',
-    padding: '4px 8px',
+    background: "#78350f",
+    border: "1px solid #f59e0b",
+    color: "#fde68a",
+    padding: "4px 8px",
     borderRadius: 4,
     fontSize: 11,
-    cursor: 'pointer',
+    cursor: "pointer",
   },
   bannerResumeBtn: {
-    display: 'flex',
-    alignItems: 'center',
+    display: "flex",
+    alignItems: "center",
     gap: 4,
-    background: '#064e3b',
-    border: '1px solid #10b981',
-    color: '#a7f3d0',
-    padding: '4px 8px',
+    background: "#064e3b",
+    border: "1px solid #10b981",
+    color: "#a7f3d0",
+    padding: "4px 8px",
     borderRadius: 4,
     fontSize: 11,
-    cursor: 'pointer',
+    cursor: "pointer",
   },
   bannerCancelBtn: {
-    display: 'flex',
-    alignItems: 'center',
+    display: "flex",
+    alignItems: "center",
     gap: 4,
-    background: '#7f1d1d',
-    border: '1px solid #ef4444',
-    color: '#fca5a5',
-    padding: '4px 8px',
+    background: "#7f1d1d",
+    border: "1px solid #ef4444",
+    color: "#fca5a5",
+    padding: "4px 8px",
     borderRadius: 4,
     fontSize: 11,
-    cursor: 'pointer',
+    cursor: "pointer",
   },
   canceledBanner: {
-    display: 'flex',
-    alignItems: 'center',
+    display: "flex",
+    alignItems: "center",
     gap: 6,
-    background: 'rgba(245, 158, 11, 0.15)',
-    borderBottom: '1px solid #f59e0b',
-    color: '#f59e0b',
-    padding: '6px 18px',
+    background: "rgba(245, 158, 11, 0.15)",
+    borderBottom: "1px solid #f59e0b",
+    color: "#f59e0b",
+    padding: "6px 18px",
     fontSize: 11,
   },
   mainGrid: {
     flex: 1,
-    display: 'grid',
-    gridTemplateColumns: '310px 1fr clamp(340px, 29vw, 400px)',
+    display: "grid",
+    gridTemplateColumns: "310px 1fr clamp(340px, 29vw, 400px)",
     gap: 12,
     padding: 12,
-    overflow: 'hidden',
+    overflow: "hidden",
   },
   leftCol: {
-    height: '100%',
-    overflow: 'hidden',
+    height: "100%",
+    overflow: "hidden",
   },
   centerCol: {
-    display: 'flex',
-    flexDirection: 'column',
+    display: "flex",
+    flexDirection: "column",
     gap: 10,
-    height: '100%',
-    overflowY: 'auto',
+    height: "100%",
+    overflowY: "auto",
   },
   rightCol: {
-    height: '100%',
-    overflow: 'hidden',
+    height: "100%",
+    overflow: "hidden",
   },
 };

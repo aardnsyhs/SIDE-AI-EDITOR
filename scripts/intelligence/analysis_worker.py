@@ -32,6 +32,7 @@ args_json_path: path to a JSON file containing:
 """
 
 import json
+import math
 import os
 import sys
 import threading
@@ -140,6 +141,73 @@ def handle_flow_control(cancel_event: threading.Event, pause_event: threading.Ev
         emit("paused", {"job_id": job.job_id, "vod_id": job.vod_id, "message": "Analysis paused by user"})
         return False
     return True
+
+
+def validate_candidate_ledger(path: str, *, job_id: str, vod_id: str, duration_sec: float) -> int:
+    """Validate candidate output provenance and bounds before marking analysis successful."""
+    if not math.isfinite(duration_sec) or duration_sec <= 0:
+        raise ValueError("Source VOD duration must be finite and positive")
+    try:
+        with open(path, encoding="utf-8") as handle:
+            ledger = json.load(handle)
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Candidate ledger is missing or invalid JSON: {exc}") from exc
+
+    if not isinstance(ledger, dict):
+        raise ValueError("Candidate ledger must be a JSON object")
+    if ledger.get("job_id") != job_id or ledger.get("vod_id") != vod_id:
+        raise ValueError("Candidate ledger job_id or vod_id does not match the active job")
+    raw_duration = ledger.get("total_duration_sec")
+    if (
+        isinstance(raw_duration, bool)
+        or not isinstance(raw_duration, (int, float))
+        or not math.isfinite(raw_duration)
+        or raw_duration <= 0
+        or abs(raw_duration - duration_sec) > max(0.1, duration_sec * 0.001)
+    ):
+        raise ValueError("Candidate ledger duration does not match the source VOD")
+
+    candidates = ledger.get("candidates")
+    summary = ledger.get("summary")
+    if not isinstance(candidates, list) or not isinstance(summary, dict):
+        raise ValueError("Candidate ledger must contain candidates and summary")
+    total_candidates = summary.get("total_candidates")
+    if type(total_candidates) is not int or total_candidates != len(candidates):
+        raise ValueError("Candidate ledger summary count does not match its candidates")
+
+    seen_ids = set()
+    for candidate in candidates:
+        if not isinstance(candidate, dict):
+            raise ValueError("Candidate entry must be an object")
+        candidate_id = candidate.get("candidate_id")
+        if not isinstance(candidate_id, str) or not candidate_id or candidate_id in seen_ids:
+            raise ValueError("Candidate IDs must be non-empty and unique")
+        seen_ids.add(candidate_id)
+        start = candidate.get("window_start_sec")
+        end = candidate.get("window_end_sec")
+        if (
+            isinstance(start, bool)
+            or isinstance(end, bool)
+            or not isinstance(start, (int, float))
+            or not isinstance(end, (int, float))
+            or not math.isfinite(start)
+            or not math.isfinite(end)
+            or start < 0
+            or start >= end
+            or end > duration_sec + 0.05
+        ):
+            raise ValueError(f"Candidate {candidate_id} has invalid time bounds")
+        for field in ("ranking_score", "confidence"):
+            value = candidate.get(field)
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+                or not 0.0 <= value <= 1.0
+            ):
+                raise ValueError(f"Candidate {candidate_id} has invalid {field}")
+
+    return len(candidates)
 
 
 # ---------------------------------------------------------------------------
@@ -366,6 +434,8 @@ def run(args: dict) -> None:
 
     # ---- Stage 5: Candidate Highlight Scoring (Slice 4A & 4B) ------------
     candidate_ledger_path = None
+    candidate_count = None
+    candidate_error = None
     job.transition(STATE_HIGHLIGHT_SCORING, "Scoring and ranking highlight candidates")
     emit_progress(job_id, STATE_HIGHLIGHT_SCORING, 90.0, "Integrating multi-modal timeline")
 
@@ -396,19 +466,45 @@ def run(args: dict) -> None:
         emit_progress(job_id, STATE_HIGHLIGHT_SCORING, 97.0, f"Scoring {len(windows)} candidate windows")
         scorer = CandidateScorer()
         highlight_ledger = scorer.score_and_rank(windows, timeline)
+        highlight_ledger.job_id = job_id
 
         candidate_ledger_path = os.path.join(job_dir, "candidate_highlights.json")
         highlight_ledger.save(candidate_ledger_path)
+        candidate_count = validate_candidate_ledger(
+            candidate_ledger_path,
+            job_id=job_id,
+            vod_id=vod_id,
+            duration_sec=duration_sec,
+        )
         emit_progress(job_id, STATE_HIGHLIGHT_SCORING, 99.0, f"Generated {len(highlight_ledger.candidates)} candidates")
     except Exception as exc:
-        emit("warning", {"message": f"Candidate highlight scoring warning: {exc}"})
+        candidate_error = f"Candidate highlight scoring failed validation: {exc}"
 
     if not check_flow():
+        return
+
+    if candidate_error is not None or candidate_count is None:
+        candidate_error = candidate_error or "Candidate scoring did not produce a validated ledger"
+        job.mark_partial(
+            candidate_error,
+            triage_ledger_path=ledger_path,
+            detailed_evidence_path=detailed_evidence_path,
+            visual_evidence_path=visual_evidence_path,
+            candidate_highlights_path=candidate_ledger_path,
+        )
+        emit("partial", {
+            "job_id": job_id,
+            "vod_id": vod_id,
+            "status": job.checkpoint.status,
+            "message": candidate_error,
+            "candidate_highlights_path": candidate_ledger_path,
+        })
         return
 
     # ---- Complete ---------------------------------------------------------
     job.mark_completed(
         ledger_path,
+        candidate_count=candidate_count,
         detailed_evidence_path=detailed_evidence_path,
         visual_evidence_path=visual_evidence_path,
         candidate_highlights_path=candidate_ledger_path,
@@ -420,6 +516,8 @@ def run(args: dict) -> None:
         "detailed_evidence_path": detailed_evidence_path,
         "visual_evidence_path": visual_evidence_path,
         "candidate_highlights_path": candidate_ledger_path,
+        "status": job.checkpoint.status,
+        "candidate_count": candidate_count,
         "summary": summary,
     })
 

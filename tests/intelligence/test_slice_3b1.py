@@ -560,7 +560,7 @@ class TestAnalysisJob:
         ledger = Path(job_dir) / "triage_ledger.json"
         ledger.write_text("{}")
         job = AnalysisJob("j5", "v1", "/media/v.mp4", job_dir, 1)
-        job.mark_completed(str(ledger))
+        job.mark_completed(str(ledger), candidate_count=0)
         # WAV must be removed; ledger preserved
         assert not wav.exists(), "audio_16k.wav must be unlinked after completion"
         assert ledger.exists(), "triage_ledger.json must be preserved"

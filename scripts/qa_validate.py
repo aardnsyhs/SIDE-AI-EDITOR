@@ -15,6 +15,7 @@ import argparse
 import concurrent.futures
 import importlib
 import json
+import math
 import subprocess
 import sys
 from pathlib import Path
@@ -245,6 +246,91 @@ def verify_rendered_pixel_compliance(
     )
 
 
+def probe_video_packets(video_path: str | Path) -> list[dict[str, Any]]:
+    cmd = [
+        "ffprobe", "-v", "error", "-select_streams", "v:0", "-show_packets",
+        "-show_entries", "packet=pts_time", "-of", "json", str(video_path),
+    ]
+    result = _runtime_safety.run_subprocess(
+        cmd,
+        timeout_sec=_runtime_safety.FFPROBE_TIMEOUT_SEC,
+        text=True,
+        runner=subprocess.run,
+        logger=logger,
+        context="qa_probe_video_packets",
+    )
+    if result.returncode != 0:
+        error = _runtime_safety.decode_stderr_excerpt(result.stderr, 400)
+        raise RuntimeError(error or f"ffprobe exited with code {result.returncode}")
+    try:
+        payload = json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"Malformed ffprobe packet output: {exc}") from exc
+    packets = payload.get("packets") if isinstance(payload, dict) else None
+    if not isinstance(packets, list):
+        raise RuntimeError("ffprobe packet output is missing a packets list")
+    return packets
+
+
+def evaluate_frame_timing(
+    packets: list[dict[str, Any]],
+    duration_sec: float | None,
+    fps: float,
+) -> dict[str, Any]:
+    if not isinstance(packets, list) or not packets:
+        return {"status": STATUS_ERROR, "passed": False, "error": "No video packet timestamps were available", "checks": {}}
+    if (
+        isinstance(duration_sec, bool)
+        or not isinstance(duration_sec, (int, float))
+        or not math.isfinite(duration_sec)
+        or duration_sec <= 0
+        or isinstance(fps, bool)
+        or not isinstance(fps, (int, float))
+        or not math.isfinite(fps)
+        or fps <= 0
+    ):
+        return {"status": STATUS_ERROR, "passed": False, "error": "Frame timing requires a valid duration and frame rate", "checks": {}}
+
+    timestamps = [_to_finite_float(packet.get("pts_time")) if isinstance(packet, dict) else None for packet in packets]
+    if any(timestamp is None for timestamp in timestamps):
+        return {"status": STATUS_ERROR, "passed": False, "error": "A video packet is missing a finite PTS timestamp", "checks": {}}
+    ordered = sorted(timestamps)
+    frame_interval = 1.0 / fps
+    intervals = [right - left for left, right in zip(ordered, ordered[1:], strict=False)]
+    expected_count = round(duration_sec * fps)
+    frame_count_valid = len(ordered) == expected_count
+    timestamps_unique = all(interval > 0 for interval in intervals)
+    cadence_tolerance = max(0.001, frame_interval * 0.10)
+    cadence_valid = bool(intervals) and all(abs(interval - frame_interval) <= cadence_tolerance for interval in intervals)
+    checks = {
+        "video_packet_count_valid": frame_count_valid,
+        "packet_pts_unique": timestamps_unique,
+        "packet_cadence_valid": cadence_valid,
+    }
+    passed = all(checks.values())
+    return {
+        "status": STATUS_PASS if passed else STATUS_FAIL,
+        "passed": passed,
+        "checks": checks,
+        "measurements": {
+            "packet_count": len(ordered),
+            "expected_packet_count": expected_count,
+            "target_fps": fps,
+            "expected_frame_interval_sec": frame_interval,
+            "max_observed_gap_sec": max(intervals) if intervals else None,
+            "irregular_interval_count": sum(abs(interval - frame_interval) > cadence_tolerance for interval in intervals),
+        },
+    }
+
+
+def verify_frame_timing(video_path: str | Path, duration_sec: float | None, fps: float) -> dict[str, Any]:
+    try:
+        packets = probe_video_packets(video_path)
+    except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+        return {"status": STATUS_ERROR, "passed": False, "error": str(exc), "checks": {}}
+    return evaluate_frame_timing(packets, duration_sec, fps)
+
+
 def _aggregate_status(statuses: list[str]) -> str:
     if any(s == STATUS_FAIL for s in statuses):
         return STATUS_FAIL
@@ -281,6 +367,7 @@ def validate_video(
         duration_res = evaluate_duration({}, allow_short_fixture=allow_short_fixture)
         pixel_res = {"status": STATUS_ERROR, "passed": False, "error": err_msg, "checks": {}, "measurements": {}, "sampled_frames": []}
         subtitle_res = {"status": STATUS_ERROR, "passed": False, "state": "UNAVAILABLE", "error": err_msg}
+        frame_timing_res = {"status": STATUS_ERROR, "passed": False, "error": err_msg, "checks": {}}
     else:
         container_res = evaluate_container_and_streams(probe)
         duration_res = evaluate_duration(probe, allow_short_fixture=allow_short_fixture)
@@ -288,6 +375,12 @@ def validate_video(
         v_meas = container_res.get("measurements", {}).get("video", {})
         fps = v_meas.get("fps") or 60.0
         dur_val = duration_res.get("duration_sec")
+        packet_fixture = probe.get("video_packets") if isinstance(probe, dict) else None
+        frame_timing_res = (
+            evaluate_frame_timing(packet_fixture, dur_val, float(fps))
+            if packet_fixture is not None
+            else verify_frame_timing(video_path, dur_val, float(fps))
+        )
 
         file_sha256 = None
         if Path(video_path).is_file():
@@ -349,15 +442,31 @@ def validate_video(
 
     g1_ok = all(bool(c_checks.get(k, False)) for k in ("container_mp4", "codec_h264", "audio_stream_present", "audio_codec_aac", "audio_sample_rate_48000", "audio_stereo", "audio_stream_bitrate_valid"))
     g2_ok = all(bool(c_checks.get(k, False)) for k in ("video_stream_present", "width_1080", "height_1920"))
-    g3_ok = bool(c_checks.get("video_stream_present", False)) and bool(c_checks.get("fps_60", False))
-    g5_ok = all(bool(p_checks.get(k, False)) for k in ("frame_readable", "watermark_width_valid", "watermark_height_valid", "watermark_center_x_valid", "watermark_center_y_valid", "watermark_no_shadow"))
+    g3_ok = bool(c_checks.get("video_stream_present", False)) and bool(c_checks.get("fps_60", False)) and frame_timing_res["passed"]
+    g3_status = STATUS_ERROR if c_err or frame_timing_res["status"] == STATUS_ERROR else (STATUS_PASS if g3_ok else STATUS_FAIL)
+    watermark_recognition = {
+        "status": STATUS_INDETERMINATE,
+        "provider": None,
+        "confidence": None,
+        "minimum_confidence": 0.90,
+        "reason": "No local watermark recognizer exposes calibrated recognition confidence; pixel geometry is diagnostic only.",
+    }
+    gate5_status = STATUS_ERROR if wm_err else STATUS_INDETERMINATE
+    watermark_res = {
+        "status": gate5_status,
+        "passed": False,
+        "recognition": watermark_recognition,
+        "geometry_checks": {
+            key: value for key, value in p_checks.items() if key.startswith("watermark_")
+        },
+    }
 
     seven_gates = {
         "gate_1_container_and_codec": {"status": STATUS_ERROR if c_err else (STATUS_PASS if g1_ok else STATUS_FAIL), "passed": (not c_err) and g1_ok},
         "gate_2_geometry": {"status": STATUS_ERROR if c_err else (STATUS_PASS if g2_ok else STATUS_FAIL), "passed": (not c_err) and g2_ok},
-        "gate_3_frame_rate": {"status": STATUS_ERROR if c_err else (STATUS_PASS if g3_ok else STATUS_FAIL), "passed": (not c_err) and g3_ok},
+        "gate_3_frame_rate": {"status": g3_status, "passed": g3_status == STATUS_PASS, "evidence": frame_timing_res},
         "gate_4_audio_compliance": {"status": audio_res["status"], "passed": audio_res["passed"]},
-        "gate_5_watermark": {"status": STATUS_ERROR if wm_err else (STATUS_PASS if g5_ok else STATUS_FAIL), "passed": (not wm_err) and g5_ok},
+        "gate_5_watermark": {"status": gate5_status, "passed": False, "evidence": watermark_res},
         "gate_6_subtitles": {"status": subtitle_res["status"], "passed": subtitle_res["passed"]},
         "gate_7_duration": {"status": duration_res["status"], "passed": duration_res["passed"], "mode": duration_res["mode"]},
     }
@@ -367,6 +476,8 @@ def validate_video(
         audio_res["status"],
         config_res["status"],
         pixel_res["status"],
+        frame_timing_res["status"],
+        watermark_res["status"],
         duration_res["status"],
         subtitle_res["status"],
     ]
@@ -383,6 +494,8 @@ def validate_video(
             "audio": audio_res,
             "configuration": config_res,
             "rendered_pixels": pixel_res,
+            "frame_timing": frame_timing_res,
+            "watermark": watermark_res,
             "subtitles": subtitle_res,
             "duration": duration_res,
         },
@@ -392,6 +505,8 @@ def validate_video(
             "validation_mode": duration_res["mode"],
             "configuration_compliance": config_res["passed"],
             "rendered_pixel_compliance": pixel_res["passed"],
+            "frame_timing_compliance": frame_timing_res["passed"],
+            "watermark_recognition_compliance": False,
             "subtitle_compliance": subtitle_res["passed"],
             "duration_compliance": duration_res["passed"],
             "production_duration_compliant": duration_res.get("production_compliant", False),

@@ -698,7 +698,7 @@ def test_stage3_1_orchestrator_real_handoff_populated_empty_edited_missing(tmp_p
     assert qa_emp["gates"]["subtitles"]["status"] == "PASS"
     assert qa_emp["gates"]["subtitles"]["checks"]["subtitle_absent_as_expected"] is True
 
-    # Scenario E: Missing metadata propagates INDETERMINATE and passed=False
+    # Scenario E: Missing metadata stays INDETERMINATE; independent failed gates remain visible.
     cand_missing = {
         "candidate_id": "s31_missing",
         "trim_start_sec": 0.1,
@@ -716,7 +716,9 @@ def test_stage3_1_orchestrator_real_handoff_populated_empty_edited_missing(tmp_p
         allow_short_fixture=True,
     )
     assert res_miss["qa_passed"] is False
-    assert res_miss["qa_result"]["status"] == "INDETERMINATE"
+    assert res_miss["qa_result"]["status"] == "FAIL"
+    assert res_miss["qa_result"]["seven_gates"]["gate_3_frame_rate"]["status"] == "FAIL"
+    assert res_miss["qa_result"]["seven_gates"]["gate_5_watermark"]["status"] == "INDETERMINATE"
     assert res_miss["qa_result"]["gates"]["subtitles"]["status"] == "INDETERMINATE"
 
 

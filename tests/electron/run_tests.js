@@ -6,30 +6,31 @@
  * Run: node tests/electron/run_tests.js
  */
 
-'use strict';
+"use strict";
 
-const assert = require('assert');
-const fs = require('fs');
-const path = require('path');
-const crypto = require('crypto');
-const os = require('os');
+const assert = require("assert");
+const fs = require("fs");
+const path = require("path");
+const crypto = require("crypto");
+const os = require("os");
 
 // ---- Inline the helper functions from main.js so we can test them without
 //      booting Electron (app.getPath() is unavailable outside Electron).
 
 function parseProbedMeta(raw) {
-  const videoStream = (raw.streams || []).find((s) => s.codec_type === 'video');
-  const audioStream = (raw.streams || []).find((s) => s.codec_type === 'audio');
+  const videoStream = (raw.streams || []).find((s) => s.codec_type === "video");
+  const audioStream = (raw.streams || []).find((s) => s.codec_type === "audio");
   const fmt = raw.format || {};
-  if (!videoStream) throw new Error('No video stream found in file');
+  if (!videoStream) throw new Error("No video stream found in file");
   let fps = null;
   const rFrameRate = videoStream.r_frame_rate || videoStream.avg_frame_rate;
-  if (rFrameRate && rFrameRate.includes('/')) {
-    const [n, d] = rFrameRate.split('/').map(Number);
+  if (rFrameRate && rFrameRate.includes("/")) {
+    const [n, d] = rFrameRate.split("/").map(Number);
     if (d !== 0) fps = Math.round((n / d) * 100) / 100;
   }
   return {
-    duration: parseFloat(fmt.duration) || parseFloat(videoStream.duration) || null,
+    duration:
+      parseFloat(fmt.duration) || parseFloat(videoStream.duration) || null,
     width: videoStream.width || null,
     height: videoStream.height || null,
     fps,
@@ -44,33 +45,37 @@ function parseProbedMeta(raw) {
 
 function loadRegistry(regFile) {
   try {
-    if (fs.existsSync(regFile)) return JSON.parse(fs.readFileSync(regFile, 'utf8'));
-  } catch { }
+    if (fs.existsSync(regFile))
+      return JSON.parse(fs.readFileSync(regFile, "utf8"));
+  } catch {}
   return { version: 1, vods: [] };
 }
 
 function saveRegistry(reg, regFile) {
-  const tmp = regFile + '.tmp';
-  fs.writeFileSync(tmp, JSON.stringify(reg, null, 2), 'utf8');
+  const tmp = regFile + ".tmp";
+  fs.writeFileSync(tmp, JSON.stringify(reg, null, 2), "utf8");
   fs.renameSync(tmp, regFile);
 }
 
 function computeHeaderFingerprint(filePath) {
   const BUF = 1024 * 1024;
-  const fd = fs.openSync(filePath, 'r');
+  const fd = fs.openSync(filePath, "r");
   const buf = Buffer.alloc(BUF);
   const bytesRead = fs.readSync(fd, buf, 0, BUF, 0);
   fs.closeSync(fd);
-  return crypto.createHash('sha256').update(buf.subarray(0, bytesRead)).digest('hex');
+  return crypto
+    .createHash("sha256")
+    .update(buf.subarray(0, bytesRead))
+    .digest("hex");
 }
 
 function computeFullSha256(filePath) {
   return new Promise((resolve, reject) => {
-    const hash = crypto.createHash('sha256');
+    const hash = crypto.createHash("sha256");
     const stream = fs.createReadStream(filePath);
-    stream.on('data', (chunk) => hash.update(chunk));
-    stream.on('error', reject);
-    stream.on('end', () => resolve(hash.digest('hex')));
+    stream.on("data", (chunk) => hash.update(chunk));
+    stream.on("error", reject);
+    stream.on("end", () => resolve(hash.digest("hex")));
   });
 }
 
@@ -81,7 +86,10 @@ async function checkDuplicate(filePath, reg) {
 
   const candidates = reg.vods.filter((v) => {
     const vSize = v.meta?.fileSize || v.fileSize;
-    return vSize === fileSize || (v.headerFingerprint && v.headerFingerprint === headerFingerprint);
+    return (
+      vSize === fileSize ||
+      (v.headerFingerprint && v.headerFingerprint === headerFingerprint)
+    );
   });
 
   if (candidates.length === 0) return { duplicate: false };
@@ -89,7 +97,11 @@ async function checkDuplicate(filePath, reg) {
   const fullSha256 = await computeFullSha256(filePath);
   for (const candidate of candidates) {
     let candidateSha = candidate.sha256;
-    if (!candidateSha && candidate.storedPath && fs.existsSync(candidate.storedPath)) {
+    if (
+      !candidateSha &&
+      candidate.storedPath &&
+      fs.existsSync(candidate.storedPath)
+    ) {
       candidateSha = await computeFullSha256(candidate.storedPath);
     }
     if (candidateSha === fullSha256) {
@@ -107,7 +119,7 @@ function assertSafeDest(destPath, mediaDir) {
   const resolved = path.resolve(destPath);
   const base = path.resolve(mediaDir);
   if (!resolved.startsWith(base + path.sep) && resolved !== base) {
-    throw new Error('Destination path escapes media directory');
+    throw new Error("Destination path escapes media directory");
   }
 }
 
@@ -116,12 +128,12 @@ function assertSafeDataPath(targetPath, dataDir) {
   const resolved = path.resolve(targetPath);
   const base = path.resolve(dataDir);
   if (!resolved.startsWith(base + path.sep) && resolved !== base) {
-    throw new Error('Target path escapes application data directory');
+    throw new Error("Target path escapes application data directory");
   }
 }
 
 function assertSafeJobId(jobId) {
-  if (typeof jobId !== 'string' || !/^job_[a-zA-Z0-9_-]+$/.test(jobId)) {
+  if (typeof jobId !== "string" || !/^job_[a-zA-Z0-9_-]+$/.test(jobId)) {
     throw new Error(`Invalid job ID: ${jobId}`);
   }
 }
@@ -129,8 +141,10 @@ function assertSafeJobId(jobId) {
 function terminateProcessTree(worker) {
   if (!worker || !worker.pid) return;
   worker.terminated = true;
-  if (typeof worker.kill === 'function') {
-    try { worker.kill(); } catch { }
+  if (typeof worker.kill === "function") {
+    try {
+      worker.kill();
+    } catch {}
   }
 }
 
@@ -138,7 +152,7 @@ function terminateAllWorkers(workersMap) {
   for (const [jobId, worker] of workersMap.entries()) {
     try {
       terminateProcessTree(worker);
-    } catch { }
+    } catch {}
   }
   workersMap.clear();
 }
@@ -150,93 +164,138 @@ function test(name, fn) {
   tests.push({ name, fn });
 }
 
-console.log('\nElectron helper unit tests\n');
+console.log("\nElectron helper unit tests\n");
 
 // parseProbedMeta
-test('parseProbedMeta: extracts video fields', () => {
+test("parseProbedMeta: extracts video fields", () => {
   const raw = {
-    streams: [{ codec_type: 'video', codec_name: 'h264', width: 1920, height: 1080, r_frame_rate: '30/1' }],
-    format: { duration: '120.5', size: '500000000', format_name: 'mov,mp4,m4a,3gp,3g2,mj2' },
+    streams: [
+      {
+        codec_type: "video",
+        codec_name: "h264",
+        width: 1920,
+        height: 1080,
+        r_frame_rate: "30/1",
+      },
+    ],
+    format: {
+      duration: "120.5",
+      size: "500000000",
+      format_name: "mov,mp4,m4a,3gp,3g2,mj2",
+    },
   };
   const meta = parseProbedMeta(raw);
   assert.strictEqual(meta.width, 1920);
   assert.strictEqual(meta.height, 1080);
   assert.strictEqual(meta.fps, 30);
-  assert.strictEqual(meta.videoCodec, 'h264');
+  assert.strictEqual(meta.videoCodec, "h264");
   assert.ok(meta.duration > 0);
 });
 
-test('parseProbedMeta: handles 29.97 fps fraction', () => {
+test("parseProbedMeta: handles 29.97 fps fraction", () => {
   const raw = {
-    streams: [{ codec_type: 'video', codec_name: 'h264', width: 1280, height: 720, r_frame_rate: '30000/1001' }],
-    format: { duration: '60', size: '1000', format_name: 'matroska,webm' },
+    streams: [
+      {
+        codec_type: "video",
+        codec_name: "h264",
+        width: 1280,
+        height: 720,
+        r_frame_rate: "30000/1001",
+      },
+    ],
+    format: { duration: "60", size: "1000", format_name: "matroska,webm" },
   };
   const meta = parseProbedMeta(raw);
   assert.ok(meta.fps > 29 && meta.fps < 30, `fps was ${meta.fps}`);
 });
 
-test('parseProbedMeta: extracts audio fields when present', () => {
+test("parseProbedMeta: extracts audio fields when present", () => {
   const raw = {
     streams: [
-      { codec_type: 'video', codec_name: 'h264', width: 1280, height: 720, r_frame_rate: '60/1' },
-      { codec_type: 'audio', codec_name: 'aac', channels: 2, sample_rate: '48000' },
+      {
+        codec_type: "video",
+        codec_name: "h264",
+        width: 1280,
+        height: 720,
+        r_frame_rate: "60/1",
+      },
+      {
+        codec_type: "audio",
+        codec_name: "aac",
+        channels: 2,
+        sample_rate: "48000",
+      },
     ],
-    format: { duration: '30', size: '100000', format_name: 'mp4' },
+    format: { duration: "30", size: "100000", format_name: "mp4" },
   };
   const meta = parseProbedMeta(raw);
-  assert.strictEqual(meta.audioCodec, 'aac');
+  assert.strictEqual(meta.audioCodec, "aac");
   assert.strictEqual(meta.audioChannels, 2);
   assert.strictEqual(meta.audioSampleRate, 48000);
 });
 
-test('parseProbedMeta: null audio when no audio stream', () => {
+test("parseProbedMeta: null audio when no audio stream", () => {
   const raw = {
-    streams: [{ codec_type: 'video', codec_name: 'h264', width: 1920, height: 1080, r_frame_rate: '25/1' }],
-    format: { duration: '10', size: '5000', format_name: 'mp4' },
+    streams: [
+      {
+        codec_type: "video",
+        codec_name: "h264",
+        width: 1920,
+        height: 1080,
+        r_frame_rate: "25/1",
+      },
+    ],
+    format: { duration: "10", size: "5000", format_name: "mp4" },
   };
   const meta = parseProbedMeta(raw);
   assert.strictEqual(meta.audioCodec, null);
   assert.strictEqual(meta.audioChannels, null);
 });
 
-test('parseProbedMeta: throws when no video stream', () => {
-  const raw = { streams: [{ codec_type: 'audio', codec_name: 'mp3' }], format: {} };
+test("parseProbedMeta: throws when no video stream", () => {
+  const raw = {
+    streams: [{ codec_type: "audio", codec_name: "mp3" }],
+    format: {},
+  };
   assert.throws(() => parseProbedMeta(raw), /No video stream/);
 });
 
 // Registry
-test('loadRegistry: returns default on missing file', () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'side-test-'));
-  const regFile = path.join(tmpDir, 'vod-registry.json');
+test("loadRegistry: returns default on missing file", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-test-"));
+  const regFile = path.join(tmpDir, "vod-registry.json");
   const reg = loadRegistry(regFile);
   assert.deepStrictEqual(reg, { version: 1, vods: [] });
   fs.rmSync(tmpDir, { recursive: true });
 });
 
-test('saveRegistry and loadRegistry: round-trip', () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'side-test-'));
-  const regFile = path.join(tmpDir, 'vod-registry.json');
-  const reg = { version: 1, vods: [{ id: 'vod_001', originalName: 'test.mp4', status: 'imported' }] };
+test("saveRegistry and loadRegistry: round-trip", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-test-"));
+  const regFile = path.join(tmpDir, "vod-registry.json");
+  const reg = {
+    version: 1,
+    vods: [{ id: "vod_001", originalName: "test.mp4", status: "imported" }],
+  };
   saveRegistry(reg, regFile);
   const loaded = loadRegistry(regFile);
-  assert.strictEqual(loaded.vods[0].id, 'vod_001');
+  assert.strictEqual(loaded.vods[0].id, "vod_001");
   fs.rmSync(tmpDir, { recursive: true });
 });
 
-test('saveRegistry: corrupted file returns default on next load', () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'side-test-'));
-  const regFile = path.join(tmpDir, 'vod-registry.json');
-  fs.writeFileSync(regFile, 'NOT JSON }{{{', 'utf8');
+test("saveRegistry: corrupted file returns default on next load", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-test-"));
+  const regFile = path.join(tmpDir, "vod-registry.json");
+  fs.writeFileSync(regFile, "NOT JSON }{{{", "utf8");
   const reg = loadRegistry(regFile);
   assert.deepStrictEqual(reg, { version: 1, vods: [] });
   fs.rmSync(tmpDir, { recursive: true });
 });
 
 // fileFingerprint
-test('fileFingerprint: same content produces same hash', () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'side-test-'));
-  const f1 = path.join(tmpDir, 'a.bin');
-  const f2 = path.join(tmpDir, 'b.bin');
+test("fileFingerprint: same content produces same hash", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-test-"));
+  const f1 = path.join(tmpDir, "a.bin");
+  const f2 = path.join(tmpDir, "b.bin");
   const data = crypto.randomBytes(2048);
   fs.writeFileSync(f1, data);
   fs.writeFileSync(f2, data);
@@ -244,10 +303,10 @@ test('fileFingerprint: same content produces same hash', () => {
   fs.rmSync(tmpDir, { recursive: true });
 });
 
-test('fileFingerprint: different content produces different hash', () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'side-test-'));
-  const f1 = path.join(tmpDir, 'a.bin');
-  const f2 = path.join(tmpDir, 'b.bin');
+test("fileFingerprint: different content produces different hash", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-test-"));
+  const f1 = path.join(tmpDir, "a.bin");
+  const f2 = path.join(tmpDir, "b.bin");
   fs.writeFileSync(f1, crypto.randomBytes(2048));
   fs.writeFileSync(f2, crypto.randomBytes(2048));
   assert.notStrictEqual(fileFingerprint(f1), fileFingerprint(f2));
@@ -255,87 +314,109 @@ test('fileFingerprint: different content produces different hash', () => {
 });
 
 // assertSafeDest
-test('assertSafeDest: valid path inside media dir passes', () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'side-test-'));
-  const mediaDir = path.join(tmpDir, 'media');
-  const dest = path.join(mediaDir, 'sub', 'file.mp4');
+test("assertSafeDest: valid path inside media dir passes", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-test-"));
+  const mediaDir = path.join(tmpDir, "media");
+  const dest = path.join(mediaDir, "sub", "file.mp4");
   // Should not throw.
   assertSafeDest(dest, mediaDir);
   fs.rmSync(tmpDir, { recursive: true });
 });
 
-test('assertSafeDest: path traversal is rejected', () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'side-test-'));
-  const mediaDir = path.join(tmpDir, 'media');
-  const malicious = path.join(mediaDir, '..', '..', 'etc', 'passwd');
-  assert.throws(() => assertSafeDest(malicious, mediaDir), /escapes media directory/);
+test("assertSafeDest: path traversal is rejected", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-test-"));
+  const mediaDir = path.join(tmpDir, "media");
+  const malicious = path.join(mediaDir, "..", "..", "etc", "passwd");
+  assert.throws(
+    () => assertSafeDest(malicious, mediaDir),
+    /escapes media directory/,
+  );
   fs.rmSync(tmpDir, { recursive: true });
 });
 
-test('assertSafeDataPath: valid path inside data dir passes', () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'side-test-'));
-  const target = path.join(tmpDir, 'media', 'test.mp4');
+test("assertSafeDataPath: valid path inside data dir passes", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-test-"));
+  const target = path.join(tmpDir, "media", "test.mp4");
   assertSafeDataPath(target, tmpDir);
   fs.rmSync(tmpDir, { recursive: true });
 });
 
-test('assertSafeDataPath: path traversal is rejected', () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'side-test-'));
-  const malicious = path.join(tmpDir, '..', 'escaped.txt');
-  assert.throws(() => assertSafeDataPath(malicious, tmpDir), /escapes application data directory/);
+test("assertSafeDataPath: path traversal is rejected", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-test-"));
+  const malicious = path.join(tmpDir, "..", "escaped.txt");
+  assert.throws(
+    () => assertSafeDataPath(malicious, tmpDir),
+    /escapes application data directory/,
+  );
   fs.rmSync(tmpDir, { recursive: true });
 });
 
 // assertSafeJobId tests (Task 01)
-test('assertSafeJobId: valid job IDs pass', () => {
-  assert.doesNotThrow(() => assertSafeJobId('job_vod1_123456'));
-  assert.doesNotThrow(() => assertSafeJobId('job_abc-def_ghi-789'));
-  assert.doesNotThrow(() => assertSafeJobId('job_test_VOD_001'));
+test("assertSafeJobId: valid job IDs pass", () => {
+  assert.doesNotThrow(() => assertSafeJobId("job_vod1_123456"));
+  assert.doesNotThrow(() => assertSafeJobId("job_abc-def_ghi-789"));
+  assert.doesNotThrow(() => assertSafeJobId("job_test_VOD_001"));
 });
 
-test('assertSafeJobId: empty or non-string IDs rejected', () => {
-  assert.throws(() => assertSafeJobId(''), /Invalid job ID/);
+test("assertSafeJobId: empty or non-string IDs rejected", () => {
+  assert.throws(() => assertSafeJobId(""), /Invalid job ID/);
   assert.throws(() => assertSafeJobId(null), /Invalid job ID/);
   assert.throws(() => assertSafeJobId(undefined), /Invalid job ID/);
   assert.throws(() => assertSafeJobId(12345), /Invalid job ID/);
 });
 
-test('assertSafeJobId: relative and parent traversal rejected', () => {
-  assert.throws(() => assertSafeJobId('../job_123'), /Invalid job ID/);
-  assert.throws(() => assertSafeJobId('../../etc/passwd'), /Invalid job ID/);
-  assert.throws(() => assertSafeJobId('job_123/../../escaped'), /Invalid job ID/);
+test("assertSafeJobId: relative and parent traversal rejected", () => {
+  assert.throws(() => assertSafeJobId("../job_123"), /Invalid job ID/);
+  assert.throws(() => assertSafeJobId("../../etc/passwd"), /Invalid job ID/);
+  assert.throws(
+    () => assertSafeJobId("job_123/../../escaped"),
+    /Invalid job ID/,
+  );
 });
 
-test('assertSafeJobId: Windows style traversal rejected', () => {
-  assert.throws(() => assertSafeJobId('..\\job_123'), /Invalid job ID/);
-  assert.throws(() => assertSafeJobId('job_123\\..\\..\\escaped'), /Invalid job ID/);
+test("assertSafeJobId: Windows style traversal rejected", () => {
+  assert.throws(() => assertSafeJobId("..\\job_123"), /Invalid job ID/);
+  assert.throws(
+    () => assertSafeJobId("job_123\\..\\..\\escaped"),
+    /Invalid job ID/,
+  );
 });
 
-test('assertSafeJobId: absolute paths rejected', () => {
-  assert.throws(() => assertSafeJobId('/job_123'), /Invalid job ID/);
-  assert.throws(() => assertSafeJobId('C:\\job_123'), /Invalid job ID/);
+test("assertSafeJobId: absolute paths rejected", () => {
+  assert.throws(() => assertSafeJobId("/job_123"), /Invalid job ID/);
+  assert.throws(() => assertSafeJobId("C:\\job_123"), /Invalid job ID/);
 });
 
-test('assertSafeJobId: special shell characters rejected', () => {
-  assert.throws(() => assertSafeJobId('job_123;rm -rf'), /Invalid job ID/);
-  assert.throws(() => assertSafeJobId('job_123&calc'), /Invalid job ID/);
-  assert.throws(() => assertSafeJobId('job_123$FOO'), /Invalid job ID/);
-  assert.throws(() => assertSafeJobId('job 123'), /Invalid job ID/);
+test("assertSafeJobId: special shell characters rejected", () => {
+  assert.throws(() => assertSafeJobId("job_123;rm -rf"), /Invalid job ID/);
+  assert.throws(() => assertSafeJobId("job_123&calc"), /Invalid job ID/);
+  assert.throws(() => assertSafeJobId("job_123$FOO"), /Invalid job ID/);
+  assert.throws(() => assertSafeJobId("job 123"), /Invalid job ID/);
 });
 
 // Worker lifecycle tests (Task 02)
-test('worker lifecycle: terminateProcessTree handles null and dead workers safely', () => {
+test("worker lifecycle: terminateProcessTree handles null and dead workers safely", () => {
   assert.doesNotThrow(() => terminateProcessTree(null));
   assert.doesNotThrow(() => terminateProcessTree({}));
   assert.doesNotThrow(() => terminateProcessTree({ pid: 0 }));
 });
 
-test('worker lifecycle: terminateAllWorkers cleans up multiple active workers', () => {
+test("worker lifecycle: terminateAllWorkers cleans up multiple active workers", () => {
   const map = new Map();
-  const w1 = { pid: 1001, kill: () => { w1.killed = true; } };
-  const w2 = { pid: 1002, kill: () => { w2.killed = true; } };
-  map.set('job_1', w1);
-  map.set('job_2', w2);
+  const w1 = {
+    pid: 1001,
+    kill: () => {
+      w1.killed = true;
+    },
+  };
+  const w2 = {
+    pid: 1002,
+    kill: () => {
+      w2.killed = true;
+    },
+  };
+  map.set("job_1", w1);
+  map.set("job_2", w2);
 
   assert.strictEqual(map.size, 2);
   terminateAllWorkers(map);
@@ -344,7 +425,7 @@ test('worker lifecycle: terminateAllWorkers cleans up multiple active workers', 
   assert.strictEqual(w2.terminated, true);
 });
 
-test('worker lifecycle: repeated terminateAllWorkers is idempotent', () => {
+test("worker lifecycle: repeated terminateAllWorkers is idempotent", () => {
   const map = new Map();
   assert.doesNotThrow(() => terminateAllWorkers(map));
   assert.doesNotThrow(() => terminateAllWorkers(map));
@@ -352,14 +433,14 @@ test('worker lifecycle: repeated terminateAllWorkers is idempotent', () => {
 });
 
 // Listener isolation test (Task 05)
-test('onAnalysisEvent: listener cleanup removes only specific subscriber without affecting others', () => {
-  const EventEmitter = require('events');
+test("onAnalysisEvent: listener cleanup removes only specific subscriber without affecting others", () => {
+  const EventEmitter = require("events");
   const mockIpc = new EventEmitter();
 
   function subscribe(ipc, cb) {
     const handler = (_e, msg) => cb(msg);
-    ipc.on('vod:analysis-event', handler);
-    return () => ipc.removeListener('vod:analysis-event', handler);
+    ipc.on("vod:analysis-event", handler);
+    return () => ipc.removeListener("vod:analysis-event", handler);
   }
 
   const events1 = [];
@@ -368,44 +449,56 @@ test('onAnalysisEvent: listener cleanup removes only specific subscriber without
   const unsub1 = subscribe(mockIpc, (msg) => events1.push(msg));
   const unsub2 = subscribe(mockIpc, (msg) => events2.push(msg));
 
-  mockIpc.emit('vod:analysis-event', null, { stage: 'EVENT_1' });
+  mockIpc.emit("vod:analysis-event", null, { stage: "EVENT_1" });
   assert.strictEqual(events1.length, 1);
   assert.strictEqual(events2.length, 1);
 
   unsub1();
 
-  mockIpc.emit('vod:analysis-event', null, { stage: 'EVENT_2' });
-  assert.strictEqual(events1.length, 1, 'Subscriber 1 should NOT receive event after unsubscribing');
-  assert.strictEqual(events2.length, 2, 'Subscriber 2 MUST continue receiving events');
+  mockIpc.emit("vod:analysis-event", null, { stage: "EVENT_2" });
+  assert.strictEqual(
+    events1.length,
+    1,
+    "Subscriber 1 should NOT receive event after unsubscribing",
+  );
+  assert.strictEqual(
+    events2.length,
+    2,
+    "Subscriber 2 MUST continue receiving events",
+  );
 
   assert.doesNotThrow(() => unsub1());
 
   unsub2();
-  mockIpc.emit('vod:analysis-event', null, { stage: 'EVENT_3' });
-  assert.strictEqual(events2.length, 2, 'Subscriber 2 should NOT receive events after unsubscribing');
+  mockIpc.emit("vod:analysis-event", null, { stage: "EVENT_3" });
+  assert.strictEqual(
+    events2.length,
+    2,
+    "Subscriber 2 should NOT receive events after unsubscribing",
+  );
 });
 
 // Full SHA-256 and duplicate verification tests
-test('computeFullSha256: hashes complete stream correctly', async () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'side-test-'));
-  const f = path.join(tmpDir, 'sample.bin');
-  const data = Buffer.from('HelloWorldFromSideAiVideoEditor');
+test("computeFullSha256: hashes complete stream correctly", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-test-"));
+  const f = path.join(tmpDir, "sample.bin");
+  const data = Buffer.from("HelloWorldFromSideAiVideoEditor");
   fs.writeFileSync(f, data);
-  const expectedHash = crypto.createHash('sha256').update(data).digest('hex');
+  const expectedHash = crypto.createHash("sha256").update(data).digest("hex");
   const actualHash = await computeFullSha256(f);
   assert.strictEqual(actualHash, expectedHash);
   fs.rmSync(tmpDir, { recursive: true });
 });
 
-test('duplicate check: files sharing initial 1 MB but different remainder are NOT duplicates', async () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'side-test-'));
-  const f1 = path.join(tmpDir, 'video1.mp4');
-  const f2 = path.join(tmpDir, 'video2.mp4');
+test("duplicate check: files sharing initial 1 MB but different remainder are NOT duplicates", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-test-"));
+  const f1 = path.join(tmpDir, "video1.mp4");
+  const f2 = path.join(tmpDir, "video2.mp4");
 
   // Shared 1 MB header
   const sharedHeader = crypto.randomBytes(1024 * 1024);
-  const tail1 = Buffer.from('STREAM_A_TAIL_DIFFERENT_CONTENT_11111');
-  const tail2 = Buffer.from('STREAM_B_TAIL_DIFFERENT_CONTENT_22222');
+  const tail1 = Buffer.from("STREAM_A_TAIL_DIFFERENT_CONTENT_11111");
+  const tail2 = Buffer.from("STREAM_B_TAIL_DIFFERENT_CONTENT_22222");
 
   fs.writeFileSync(f1, Buffer.concat([sharedHeader, tail1]));
   fs.writeFileSync(f2, Buffer.concat([sharedHeader, tail2]));
@@ -413,37 +506,51 @@ test('duplicate check: files sharing initial 1 MB but different remainder are NO
   // Preliminary header fingerprints must match
   const hp1 = computeHeaderFingerprint(f1);
   const hp2 = computeHeaderFingerprint(f2);
-  assert.strictEqual(hp1, hp2, 'Header fingerprints should match for identical 1 MB prefix');
+  assert.strictEqual(
+    hp1,
+    hp2,
+    "Header fingerprints should match for identical 1 MB prefix",
+  );
 
   // Full SHA-256 must differ
   const sha1 = await computeFullSha256(f1);
   const sha2 = await computeFullSha256(f2);
-  assert.notStrictEqual(sha1, sha2, 'Full SHA-256 must differ for different tail contents');
+  assert.notStrictEqual(
+    sha1,
+    sha2,
+    "Full SHA-256 must differ for different tail contents",
+  );
 
   // Register f1 in registry
   const reg = {
     version: 1,
-    vods: [{
-      id: 'vod_001',
-      originalName: 'video1.mp4',
-      storedPath: f1,
-      sha256: sha1,
-      headerFingerprint: hp1,
-      meta: { fileSize: fs.statSync(f1).size },
-    }],
+    vods: [
+      {
+        id: "vod_001",
+        originalName: "video1.mp4",
+        storedPath: f1,
+        sha256: sha1,
+        headerFingerprint: hp1,
+        meta: { fileSize: fs.statSync(f1).size },
+      },
+    ],
   };
 
   // Checking f2 against reg must return duplicate: false
   const res = await checkDuplicate(f2, reg);
-  assert.strictEqual(res.duplicate, false, 'Files with identical header but different body must NOT be classified as duplicate');
+  assert.strictEqual(
+    res.duplicate,
+    false,
+    "Files with identical header but different body must NOT be classified as duplicate",
+  );
 
   fs.rmSync(tmpDir, { recursive: true });
 });
 
-test('duplicate check: byte-identical files ARE classified as duplicate', async () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'side-test-'));
-  const f1 = path.join(tmpDir, 'source.mp4');
-  const f2 = path.join(tmpDir, 'copy.mp4');
+test("duplicate check: byte-identical files ARE classified as duplicate", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-test-"));
+  const f1 = path.join(tmpDir, "source.mp4");
+  const f2 = path.join(tmpDir, "copy.mp4");
 
   const content = crypto.randomBytes(2 * 1024 * 1024); // 2 MB
   fs.writeFileSync(f1, content);
@@ -454,27 +561,33 @@ test('duplicate check: byte-identical files ARE classified as duplicate', async 
 
   const reg = {
     version: 1,
-    vods: [{
-      id: 'vod_orig',
-      originalName: 'source.mp4',
-      storedPath: f1,
-      sha256: sha1,
-      headerFingerprint: hp1,
-      meta: { fileSize: content.length },
-    }],
+    vods: [
+      {
+        id: "vod_orig",
+        originalName: "source.mp4",
+        storedPath: f1,
+        sha256: sha1,
+        headerFingerprint: hp1,
+        meta: { fileSize: content.length },
+      },
+    ],
   };
 
   const res = await checkDuplicate(f2, reg);
-  assert.strictEqual(res.duplicate, true, 'Byte-identical content must be classified as duplicate');
-  assert.strictEqual(res.vod.id, 'vod_orig');
+  assert.strictEqual(
+    res.duplicate,
+    true,
+    "Byte-identical content must be classified as duplicate",
+  );
+  assert.strictEqual(res.vod.id, "vod_orig");
 
   fs.rmSync(tmpDir, { recursive: true });
 });
 
-test('duplicate check: different file sizes are eliminated without false positive', async () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'side-test-'));
-  const f1 = path.join(tmpDir, 'small.mp4');
-  const f2 = path.join(tmpDir, 'large.mp4');
+test("duplicate check: different file sizes are eliminated without false positive", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-test-"));
+  const f1 = path.join(tmpDir, "small.mp4");
+  const f2 = path.join(tmpDir, "large.mp4");
 
   fs.writeFileSync(f1, crypto.randomBytes(1000));
   fs.writeFileSync(f2, crypto.randomBytes(2000));
@@ -484,14 +597,16 @@ test('duplicate check: different file sizes are eliminated without false positiv
 
   const reg = {
     version: 1,
-    vods: [{
-      id: 'vod_small',
-      originalName: 'small.mp4',
-      storedPath: f1,
-      sha256: sha1,
-      headerFingerprint: hp1,
-      meta: { fileSize: 1000 },
-    }],
+    vods: [
+      {
+        id: "vod_small",
+        originalName: "small.mp4",
+        storedPath: f1,
+        sha256: sha1,
+        headerFingerprint: hp1,
+        meta: { fileSize: 1000 },
+      },
+    ],
   };
 
   const res = await checkDuplicate(f2, reg);
@@ -500,9 +615,9 @@ test('duplicate check: different file sizes are eliminated without false positiv
   fs.rmSync(tmpDir, { recursive: true });
 });
 
-test('source preservation: original file stat and hash remain unmodified', async () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'side-test-'));
-  const f = path.join(tmpDir, 'original.mp4');
+test("source preservation: original file stat and hash remain unmodified", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-test-"));
+  const f = path.join(tmpDir, "original.mp4");
   const data = crypto.randomBytes(5000);
   fs.writeFileSync(f, data);
 
@@ -513,7 +628,14 @@ test('source preservation: original file stat and hash remain unmodified', async
   await checkDuplicate(f, { version: 1, vods: [] });
   await checkDuplicate(f, {
     version: 1,
-    vods: [{ id: 'other', storedPath: f, sha256: hashBefore, meta: { fileSize: 5000 } }],
+    vods: [
+      {
+        id: "other",
+        storedPath: f,
+        sha256: hashBefore,
+        meta: { fileSize: 5000 },
+      },
+    ],
   });
 
   const statAfter = fs.statSync(f);
@@ -533,64 +655,67 @@ const {
   validateHandoffContract,
   resolveMediaFile,
   BRAND_INVARIANTS,
-} = require(path.join(__dirname, '../../electron/review_helpers'));
+} = require(path.join(__dirname, "../../electron/review_helpers"));
 
-test('validateReviewState: accepts valid review state', () => {
+test("validateReviewState: accepts valid review state", () => {
   const valid = {
     version: 1,
-    job_id: 'job_test_001',
+    job_id: "job_test_001",
     candidates: {
       cand_1: {
-        status: 'APPROVED',
+        status: "APPROVED",
         trim_start_sec: 10.0,
         trim_end_sec: 45.0,
         crop_offset_x: 0.52,
-        notes: 'High action pursuit',
+        notes: "High action pursuit",
       },
       cand_2: {
-        status: 'REJECTED',
+        status: "REJECTED",
         trim_start_sec: 50.0,
         trim_end_sec: 75.0,
-        crop_offset_x: 0.50,
+        crop_offset_x: 0.5,
       },
     },
   };
   assert.strictEqual(validateReviewState(valid), true);
 });
 
-test('validateReviewState: rejects invalid status', () => {
+test("validateReviewState: rejects invalid status", () => {
   const invalid = {
     version: 1,
-    job_id: 'job_test_001',
+    job_id: "job_test_001",
     candidates: {
-      cand_1: { status: 'MAYBE' },
+      cand_1: { status: "MAYBE" },
     },
   };
   assert.throws(() => validateReviewState(invalid), /Invalid status/);
 });
 
-test('validateReviewState: rejects invalid trim bounds (trim_end <= trim_start)', () => {
+test("validateReviewState: rejects invalid trim bounds (trim_end <= trim_start)", () => {
   const invalid = {
     version: 1,
-    job_id: 'job_test_001',
+    job_id: "job_test_001",
     candidates: {
       cand_1: {
-        status: 'APPROVED',
+        status: "APPROVED",
         trim_start_sec: 30.0,
         trim_end_sec: 25.0,
       },
     },
   };
-  assert.throws(() => validateReviewState(invalid), /must be greater than trim_start_sec/);
+  assert.throws(
+    () => validateReviewState(invalid),
+    /must be greater than trim_start_sec/,
+  );
 });
 
-test('validateReviewState: rejects invalid crop offset', () => {
+test("validateReviewState: rejects invalid crop offset", () => {
   const invalid = {
     version: 1,
-    job_id: 'job_test_001',
+    job_id: "job_test_001",
     candidates: {
       cand_1: {
-        status: 'APPROVED',
+        status: "APPROVED",
         trim_start_sec: 0.0,
         trim_end_sec: 15.0,
         crop_offset_x: 1.5,
@@ -600,16 +725,16 @@ test('validateReviewState: rejects invalid crop offset', () => {
   assert.throws(() => validateReviewState(invalid), /between 0\.0 and 1\.0/);
 });
 
-test('validateHandoffContract: accepts valid handoff payload', () => {
+test("validateHandoffContract: accepts valid handoff payload", () => {
   const valid = {
-    job_id: 'job_test_001',
-    vod_id: 'vod_123',
-    source_path: 'D:/media/vod.mp4',
+    job_id: "job_test_001",
+    vod_id: "vod_123",
+    source_path: "D:/media/vod.mp4",
     source_duration_sec: 120.0,
     approved_candidates: [
       {
-        candidate_id: 'cand_1',
-        scenario: 'VEHICLE_PURSUIT',
+        candidate_id: "cand_1",
+        scenario: "VEHICLE_PURSUIT",
         confidence: 0.88,
         original_start_sec: 10.0,
         original_end_sec: 40.0,
@@ -627,40 +752,46 @@ test('validateHandoffContract: accepts valid handoff payload', () => {
   assert.strictEqual(validateHandoffContract(valid, { duration: 120.0 }), true);
 });
 
-test('validateHandoffContract: rejects empty approved candidates', () => {
+test("validateHandoffContract: rejects empty approved candidates", () => {
   const invalid = {
-    job_id: 'job_test_001',
-    vod_id: 'vod_123',
-    source_path: 'D:/media/vod.mp4',
+    job_id: "job_test_001",
+    vod_id: "vod_123",
+    source_path: "D:/media/vod.mp4",
     approved_candidates: [],
   };
-  assert.throws(() => validateHandoffContract(invalid), /at least one approved candidate/);
+  assert.throws(
+    () => validateHandoffContract(invalid),
+    /at least one approved candidate/,
+  );
 });
 
-test('validateHandoffContract: rejects candidate exceeding source duration', () => {
+test("validateHandoffContract: rejects candidate exceeding source duration", () => {
   const invalid = {
-    job_id: 'job_test_001',
-    vod_id: 'vod_123',
-    source_path: 'D:/media/vod.mp4',
+    job_id: "job_test_001",
+    vod_id: "vod_123",
+    source_path: "D:/media/vod.mp4",
     approved_candidates: [
       {
-        candidate_id: 'cand_1',
+        candidate_id: "cand_1",
         trim_start_sec: 10.0,
         trim_end_sec: 150.0,
       },
     ],
   };
-  assert.throws(() => validateHandoffContract(invalid, { duration: 60.0 }), /exceeds source duration/);
+  assert.throws(
+    () => validateHandoffContract(invalid, { duration: 60.0 }),
+    /exceeds source duration/,
+  );
 });
 
-test('validateHandoffContract: rejects invalid brand layout band coordinates', () => {
+test("validateHandoffContract: rejects invalid brand layout band coordinates", () => {
   const invalid = {
-    job_id: 'job_test_001',
-    vod_id: 'vod_123',
-    source_path: 'D:/media/vod.mp4',
+    job_id: "job_test_001",
+    vod_id: "vod_123",
+    source_path: "D:/media/vod.mp4",
     approved_candidates: [
       {
-        candidate_id: 'cand_1',
+        candidate_id: "cand_1",
         trim_start_sec: 5.0,
         trim_end_sec: 25.0,
         crop_9_16: {
@@ -671,55 +802,74 @@ test('validateHandoffContract: rejects invalid brand layout band coordinates', (
       },
     ],
   };
-  assert.throws(() => validateHandoffContract(invalid, { duration: 60.0 }), /top_band_px must be 460/);
+  assert.throws(
+    () => validateHandoffContract(invalid, { duration: 60.0 }),
+    /top_band_px must be 460/,
+  );
 });
 
-test('resolveMediaFile: resolves registered VOD path', () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'side-media-'));
-  const dummyFile = path.join(tmpDir, 'test_vod.mp4');
-  fs.writeFileSync(dummyFile, 'test-bytes');
+test("resolveMediaFile: resolves registered VOD path", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-media-"));
+  const dummyFile = path.join(tmpDir, "test_vod.mp4");
+  fs.writeFileSync(dummyFile, "test-bytes");
 
   const reg = {
     version: 1,
-    vods: [{ id: 'vod_safe_1', storedPath: dummyFile }],
+    vods: [{ id: "vod_safe_1", storedPath: dummyFile }],
   };
 
-  const resolved = resolveMediaFile('vod-media://vod/vod_safe_1', reg, tmpDir);
+  const resolved = resolveMediaFile("vod-media://vod/vod_safe_1", reg, tmpDir);
   assert.strictEqual(resolved, path.resolve(dummyFile));
 
   fs.rmSync(tmpDir, { recursive: true });
 });
 
-test('resolveMediaFile: rejects unknown VOD ID', () => {
+test("resolveMediaFile: rejects unknown VOD ID", () => {
   const reg = { version: 1, vods: [] };
-  const resolved = resolveMediaFile('vod-media://vod/nonexistent', reg, 'D:/media');
+  const resolved = resolveMediaFile(
+    "vod-media://vod/nonexistent",
+    reg,
+    "D:/media",
+  );
   assert.strictEqual(resolved, null);
 });
 
-test('resolveMediaFile: rejects directory traversal attacks on media endpoint', () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'side-media-'));
+test("resolveMediaFile: rejects directory traversal attacks on media endpoint", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-media-"));
   const reg = { version: 1, vods: [] };
 
-  assert.strictEqual(resolveMediaFile('vod-media://media/..%2F..%2Fwindows%2Fsystem.ini', reg, tmpDir), null);
-  assert.strictEqual(resolveMediaFile('vod-media://media/../../secret.txt', reg, tmpDir), null);
+  assert.strictEqual(
+    resolveMediaFile(
+      "vod-media://media/..%2F..%2Fwindows%2Fsystem.ini",
+      reg,
+      tmpDir,
+    ),
+    null,
+  );
+  assert.strictEqual(
+    resolveMediaFile("vod-media://media/../../secret.txt", reg, tmpDir),
+    null,
+  );
 
   fs.rmSync(tmpDir, { recursive: true });
 });
 
 // ---- Candidate Synthesizer & Review Workflow Tests (Slice 3B.4) ------------
 
-const { synthesizeCandidates } = require(path.join(__dirname, '../../src/app/utils/candidateSynthesizer'));
+const { synthesizeCandidates } = require(
+  path.join(__dirname, "../../src/app/utils/candidateSynthesizer"),
+);
 
-test('synthesizeCandidates: generates multimodal candidates with attached evidence', () => {
+test("synthesizeCandidates: generates multimodal candidates with attached evidence", () => {
   const visualEvidence = {
     correlated_moments: [
       {
-        moment_id: 'moment_10_40',
+        moment_id: "moment_10_40",
         start_sec: 10.0,
         end_sec: 40.0,
         duration_sec: 30.0,
-        scenario_type: 'VEHICLE_PURSUIT',
-        concordance: 'CONCORDANT',
+        scenario_type: "VEHICLE_PURSUIT",
+        concordance: "CONCORDANT",
         overall_confidence: 0.91,
       },
     ],
@@ -727,38 +877,64 @@ test('synthesizeCandidates: generates multimodal candidates with attached eviden
 
   const detailedEvidence = {
     speech_segments: [
-      { start_sec: 12.0, end_sec: 18.0, text: 'Suspect vehicle heading north!' },
-      { start_sec: 25.0, end_sec: 30.0, text: 'Requesting pit maneuver permission.' },
-      { start_sec: 75.0, end_sec: 80.0, text: 'Completely outside moment.' },
+      {
+        start_sec: 12.0,
+        end_sec: 18.0,
+        text: "Suspect vehicle heading north!",
+      },
+      {
+        start_sec: 25.0,
+        end_sec: 30.0,
+        text: "Requesting pit maneuver permission.",
+      },
+      { start_sec: 75.0, end_sec: 80.0, text: "Completely outside moment." },
     ],
     acoustic_events: [
-      { start_sec: 11.0, end_sec: 35.0, display_name: 'Siren', peak_score: 0.94 },
-      { start_sec: 60.0, end_sec: 65.0, display_name: 'Screaming', peak_score: 0.8 },
+      {
+        start_sec: 11.0,
+        end_sec: 35.0,
+        display_name: "Siren",
+        peak_score: 0.94,
+      },
+      {
+        start_sec: 60.0,
+        end_sec: 65.0,
+        display_name: "Screaming",
+        peak_score: 0.8,
+      },
     ],
   };
 
-  const results = synthesizeCandidates(null, detailedEvidence, visualEvidence, null);
+  const results = synthesizeCandidates(
+    null,
+    detailedEvidence,
+    visualEvidence,
+    null,
+  );
 
   assert.strictEqual(results.length, 1);
   const m = results[0];
-  assert.strictEqual(m.id, 'moment_10_40');
-  assert.strictEqual(m.scenario, 'VEHICLE_PURSUIT');
-  assert.strictEqual(m.concordance, 'CONCORDANT');
-  assert.strictEqual(m.status, 'PENDING');
+  assert.strictEqual(m.id, "moment_10_40");
+  assert.strictEqual(m.scenario, "VEHICLE_PURSUIT");
+  assert.strictEqual(m.concordance, "CONCORDANT");
+  assert.strictEqual(m.status, "PENDING");
   assert.strictEqual(m.original_start_sec, 10.0);
   assert.strictEqual(m.original_end_sec, 40.0);
   assert.strictEqual(m.trim_start_sec, 10.0);
   assert.strictEqual(m.trim_end_sec, 40.0);
-  assert.strictEqual(m.crop_offset_x, 0.50);
+  assert.strictEqual(m.crop_offset_x, 0.5);
 
   // Attached evidence in range
   assert.strictEqual(m.speech_segments.length, 2);
-  assert.strictEqual(m.speech_segments[0].text, 'Suspect vehicle heading north!');
+  assert.strictEqual(
+    m.speech_segments[0].text,
+    "Suspect vehicle heading north!",
+  );
   assert.strictEqual(m.acoustic_events.length, 1);
-  assert.strictEqual(m.acoustic_events[0].display_name, 'Siren');
+  assert.strictEqual(m.acoustic_events[0].display_name, "Siren");
 });
 
-test('synthesizeCandidates: fallback to coarse triage intervals when no visual evidence', () => {
+test("synthesizeCandidates: fallback to coarse triage intervals when no visual evidence", () => {
   const triageLedger = {
     triage_intervals: [
       {
@@ -766,7 +942,7 @@ test('synthesizeCandidates: fallback to coarse triage intervals when no visual e
         start_sec: 0.0,
         end_sec: 15.0,
         duration_sec: 15.0,
-        pacing_tier: 'P1_DENSE',
+        pacing_tier: "P1_DENSE",
         heuristic_score: 0.85,
       },
       {
@@ -774,7 +950,7 @@ test('synthesizeCandidates: fallback to coarse triage intervals when no visual e
         start_sec: 15.0,
         end_sec: 30.0,
         duration_sec: 15.0,
-        pacing_tier: 'P3_SPARSE', // should be excluded from candidate moments
+        pacing_tier: "P3_SPARSE", // should be excluded from candidate moments
         heuristic_score: 0.2,
       },
       {
@@ -782,7 +958,7 @@ test('synthesizeCandidates: fallback to coarse triage intervals when no visual e
         start_sec: 30.0,
         end_sec: 45.0,
         duration_sec: 15.0,
-        pacing_tier: 'P2_PACED',
+        pacing_tier: "P2_PACED",
         heuristic_score: 0.65,
       },
     ],
@@ -791,21 +967,21 @@ test('synthesizeCandidates: fallback to coarse triage intervals when no visual e
   const results = synthesizeCandidates(triageLedger, null, null, null);
   assert.strictEqual(results.length, 2);
   assert.strictEqual(results[0].original_start_sec, 0.0);
-  assert.strictEqual(results[0].scenario, 'CONFRONTATION');
+  assert.strictEqual(results[0].scenario, "CONFRONTATION");
   assert.strictEqual(results[1].original_start_sec, 30.0);
-  assert.strictEqual(results[1].scenario, 'AMBIENT_TRANSITION');
+  assert.strictEqual(results[1].scenario, "AMBIENT_TRANSITION");
 });
 
-test('synthesizeCandidates: preserves user review edits without mutating AI bounds', () => {
+test("synthesizeCandidates: preserves user review edits without mutating AI bounds", () => {
   const visualEvidence = {
     correlated_moments: [
       {
-        moment_id: 'moment_10_40',
+        moment_id: "moment_10_40",
         start_sec: 10.0,
         end_sec: 40.0,
         duration_sec: 30.0,
-        scenario_type: 'COMBAT',
-        concordance: 'CONCORDANT',
+        scenario_type: "COMBAT",
+        concordance: "CONCORDANT",
         overall_confidence: 0.88,
       },
     ],
@@ -814,11 +990,11 @@ test('synthesizeCandidates: preserves user review edits without mutating AI boun
   const reviewState = {
     candidates: {
       moment_10_40: {
-        status: 'APPROVED',
+        status: "APPROVED",
         trim_start_sec: 14.2,
         trim_end_sec: 36.5,
         crop_offset_x: 0.68,
-        notes: 'Intense firefight near legion square',
+        notes: "Intense firefight near legion square",
       },
     },
   };
@@ -832,19 +1008,19 @@ test('synthesizeCandidates: preserves user review edits without mutating AI boun
   assert.strictEqual(m.original_end_sec, 40.0);
 
   // User edits are reflected
-  assert.strictEqual(m.status, 'APPROVED');
+  assert.strictEqual(m.status, "APPROVED");
   assert.strictEqual(m.trim_start_sec, 14.2);
   assert.strictEqual(m.trim_end_sec, 36.5);
   assert.strictEqual(m.crop_offset_x, 0.68);
-  assert.strictEqual(m.notes, 'Intense firefight near legion square');
+  assert.strictEqual(m.notes, "Intense firefight near legion square");
 });
 
-test('synthesizeCandidates: safe confidence and scenario fallbacks (Task C)', () => {
+test("synthesizeCandidates: safe confidence and scenario fallbacks (Task C)", () => {
   // Case 1: Path 0 Canonical with missing confidence & missing scenario
   const canonicalMissing = {
     candidates: [
       {
-        candidate_id: 'cand_empty_fields',
+        candidate_id: "cand_empty_fields",
         window_start_sec: 20.0,
         window_end_sec: 50.0,
         core_start_sec: 25.0,
@@ -854,10 +1030,10 @@ test('synthesizeCandidates: safe confidence and scenario fallbacks (Task C)', ()
         // confidence and scenario omitted
       },
       {
-        candidate_id: 'cand_valid_fields',
-        scenario: 'POLICE_ENCOUNTER',
+        candidate_id: "cand_valid_fields",
+        scenario: "POLICE_ENCOUNTER",
         confidence: 0.85,
-        ranking_score: 0.90,
+        ranking_score: 0.9,
         window_start_sec: 60.0,
         window_end_sec: 90.0,
       },
@@ -866,22 +1042,22 @@ test('synthesizeCandidates: safe confidence and scenario fallbacks (Task C)', ()
 
   const res0 = synthesizeCandidates(null, null, null, null, canonicalMissing);
   assert.strictEqual(res0.length, 2);
-  const c0 = res0.find((x) => x.id === 'cand_empty_fields');
+  const c0 = res0.find((x) => x.id === "cand_empty_fields");
   assert.strictEqual(c0.confidence, null);
   assert.strictEqual(c0.overall_confidence, null);
-  assert.strictEqual(c0.scenario, 'UNKNOWN');
+  assert.strictEqual(c0.scenario, "UNKNOWN");
   assert.strictEqual(c0.actual_pre_margin_sec, 5.0);
   assert.strictEqual(c0.actual_post_margin_sec, 5.0);
 
-  const c0Valid = res0.find((x) => x.id === 'cand_valid_fields');
+  const c0Valid = res0.find((x) => x.id === "cand_valid_fields");
   assert.strictEqual(c0Valid.confidence, 0.85);
-  assert.strictEqual(c0Valid.scenario, 'POLICE_ENCOUNTER');
+  assert.strictEqual(c0Valid.scenario, "POLICE_ENCOUNTER");
 
   // Case 2: Path 1 Visual Fallback with missing scenario & null confidence
   const visualFallback = {
     correlated_moments: [
       {
-        moment_id: 'mom_fallback',
+        moment_id: "mom_fallback",
         start_sec: 10.0,
         end_sec: 40.0,
         confidence: null,
@@ -892,7 +1068,7 @@ test('synthesizeCandidates: safe confidence and scenario fallbacks (Task C)', ()
   const res1 = synthesizeCandidates(null, null, visualFallback, null, null);
   assert.strictEqual(res1.length, 1);
   assert.strictEqual(res1[0].confidence, null);
-  assert.strictEqual(res1[0].scenario, 'UNKNOWN'); // Must NOT default to 'CONFRONTATION'
+  assert.strictEqual(res1[0].scenario, "UNKNOWN"); // Must NOT default to 'CONFRONTATION'
 
   // Case 3: Path 2 Coarse Fallback with missing heuristic_score
   const triageFallback = {
@@ -901,7 +1077,7 @@ test('synthesizeCandidates: safe confidence and scenario fallbacks (Task C)', ()
         interval_idx: 0,
         start_sec: 0.0,
         end_sec: 10.0,
-        pacing_tier: 'P1_DENSE',
+        pacing_tier: "P1_DENSE",
         // heuristic_score omitted
       },
     ],
@@ -911,9 +1087,9 @@ test('synthesizeCandidates: safe confidence and scenario fallbacks (Task C)', ()
   assert.strictEqual(res2[0].confidence, null); // Must NOT invent 0.75 or 0.80
 });
 
-test('review workflow: end-to-end load, review, and handoff contract export', () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'side-review-test-'));
-  const jobId = 'job_e2e_review_test';
+test("review workflow: end-to-end load, review, and handoff contract export", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-review-test-"));
+  const jobId = "job_e2e_review_test";
   const jobDir = path.join(tmpDir, jobId);
   fs.mkdirSync(jobDir, { recursive: true });
 
@@ -921,19 +1097,19 @@ test('review workflow: end-to-end load, review, and handoff contract export', ()
   const visualEvidence = {
     correlated_moments: [
       {
-        moment_id: 'mom_1',
+        moment_id: "mom_1",
         start_sec: 5.0,
         end_sec: 35.0,
-        scenario_type: 'VEHICLE_PURSUIT',
-        concordance: 'CONCORDANT',
+        scenario_type: "VEHICLE_PURSUIT",
+        concordance: "CONCORDANT",
         overall_confidence: 0.92,
       },
       {
-        moment_id: 'mom_2',
+        moment_id: "mom_2",
         start_sec: 40.0,
         end_sec: 70.0,
-        scenario_type: 'CONFRONTATION',
-        concordance: 'AUDIO_ONLY',
+        scenario_type: "CONFRONTATION",
+        concordance: "AUDIO_ONLY",
         overall_confidence: 0.78,
       },
     ],
@@ -943,14 +1119,14 @@ test('review workflow: end-to-end load, review, and handoff contract export', ()
   assert.strictEqual(candidates.length, 2);
 
   // 2. User approves mom_1 with custom trim and crop
-  candidates[0].status = 'APPROVED';
+  candidates[0].status = "APPROVED";
   candidates[0].trim_start_sec = 8.0;
   candidates[0].trim_end_sec = 32.0;
   candidates[0].crop_offset_x = 0.55;
-  candidates[0].notes = 'Great chase sequence';
+  candidates[0].notes = "Great chase sequence";
 
   // mom_2 remains PENDING or REJECTED
-  candidates[1].status = 'REJECTED';
+  candidates[1].status = "REJECTED";
 
   // 3. Save review state
   const reviewStateToSave = {
@@ -972,18 +1148,18 @@ test('review workflow: end-to-end load, review, and handoff contract export', ()
   };
 
   assert.strictEqual(validateReviewState(reviewStateToSave), true);
-  const reviewStatePath = path.join(jobDir, 'review_state.json');
+  const reviewStatePath = path.join(jobDir, "review_state.json");
   fs.writeFileSync(reviewStatePath, JSON.stringify(reviewStateToSave, null, 2));
   assert.strictEqual(fs.existsSync(reviewStatePath), true);
 
   // 4. Generate handoff contract for approved moments
-  const approvedList = candidates.filter((c) => c.status === 'APPROVED');
+  const approvedList = candidates.filter((c) => c.status === "APPROVED");
   assert.strictEqual(approvedList.length, 1);
 
   const handoffPayload = {
     job_id: jobId,
-    vod_id: 'vod_test_123',
-    source_path: path.join(tmpDir, 'source.mp4'),
+    vod_id: "vod_test_123",
+    source_path: path.join(tmpDir, "source.mp4"),
     source_duration_sec: 100.0,
     approved_candidates: approvedList.map((c) => ({
       candidate_id: c.id,
@@ -1006,45 +1182,57 @@ test('review workflow: end-to-end load, review, and handoff contract export', ()
       },
       subtitle: {
         anchor_y: BRAND_INVARIANTS.subtitle.anchorY,
-        font: 'Bungee',
+        font: "Bungee",
       },
       notes: c.notes,
     })),
   };
 
-  assert.strictEqual(validateHandoffContract(handoffPayload, { duration: 100.0 }), true);
-  const handoffPath = path.join(jobDir, 'render_handoff.json');
+  assert.strictEqual(
+    validateHandoffContract(handoffPayload, { duration: 100.0 }),
+    true,
+  );
+  const handoffPath = path.join(jobDir, "render_handoff.json");
   fs.writeFileSync(handoffPath, JSON.stringify(handoffPayload, null, 2));
 
   // 5. Verify exported file
   assert.strictEqual(fs.existsSync(handoffPath), true);
-  const readBack = JSON.parse(fs.readFileSync(handoffPath, 'utf8'));
+  const readBack = JSON.parse(fs.readFileSync(handoffPath, "utf8"));
   assert.strictEqual(readBack.approved_candidates.length, 1);
-  assert.strictEqual(readBack.approved_candidates[0].candidate_id, 'mom_1');
+  assert.strictEqual(readBack.approved_candidates[0].candidate_id, "mom_1");
   assert.strictEqual(readBack.approved_candidates[0].trim_start_sec, 8.0);
   assert.strictEqual(readBack.approved_candidates[0].trim_end_sec, 32.0);
-  assert.strictEqual(readBack.approved_candidates[0].crop_9_16.top_band_px, 460);
-  assert.strictEqual(readBack.approved_candidates[0].crop_9_16.center_band_px, 1000);
-  assert.strictEqual(readBack.approved_candidates[0].crop_9_16.bottom_band_px, 460);
+  assert.strictEqual(
+    readBack.approved_candidates[0].crop_9_16.top_band_px,
+    460,
+  );
+  assert.strictEqual(
+    readBack.approved_candidates[0].crop_9_16.center_band_px,
+    1000,
+  );
+  assert.strictEqual(
+    readBack.approved_candidates[0].crop_9_16.bottom_band_px,
+    460,
+  );
   assert.strictEqual(readBack.approved_candidates[0].watermark.anchor_y, 428);
   assert.strictEqual(readBack.approved_candidates[0].subtitle.anchor_y, 1562);
 
   fs.rmSync(tmpDir, { recursive: true });
 });
 
-test('render handoff and output discovery contract validation', () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'side-render-test-'));
-  const jobId = 'job_render_discovery_001';
-  const outDir = path.join(tmpDir, 'renders', jobId);
+test("render handoff and output discovery contract validation", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-render-test-"));
+  const jobId = "job_render_discovery_001";
+  const outDir = path.join(tmpDir, "renders", jobId);
   fs.mkdirSync(outDir, { recursive: true });
 
   // Simulate rendered MP4 output files
-  const mp4_1 = path.join(outDir, 'cand_1.mp4');
-  const mp4_2 = path.join(outDir, 'cand_2.mp4');
-  fs.writeFileSync(mp4_1, 'dummy video content 1');
-  fs.writeFileSync(mp4_2, 'dummy video content 2');
+  const mp4_1 = path.join(outDir, "cand_1.mp4");
+  const mp4_2 = path.join(outDir, "cand_2.mp4");
+  fs.writeFileSync(mp4_1, "dummy video content 1");
+  fs.writeFileSync(mp4_2, "dummy video content 2");
 
-  const files = fs.readdirSync(outDir).filter((f) => f.endsWith('.mp4'));
+  const files = fs.readdirSync(outDir).filter((f) => f.endsWith(".mp4"));
   assert.strictEqual(files.length, 2);
 
   const outputs = files.map((f) => {
@@ -1057,8 +1245,8 @@ test('render handoff and output discovery contract validation', () => {
     };
   });
 
-  assert.strictEqual(outputs[0].filename, 'cand_1.mp4');
-  assert.strictEqual(outputs[1].filename, 'cand_2.mp4');
+  assert.strictEqual(outputs[0].filename, "cand_1.mp4");
+  assert.strictEqual(outputs[1].filename, "cand_2.mp4");
   assert.strictEqual(outputs[0].sizeBytes > 0, true);
 
   fs.rmSync(tmpDir, { recursive: true });
@@ -1067,34 +1255,38 @@ test('render handoff and output discovery contract validation', () => {
 // ---- Phase 4B: Worker Lifecycle, Progress & Review Workspace Unit Tests ----
 
 function formatAnalysisStage(stage) {
-  if (!stage) return 'Preparing';
+  if (!stage) return "Preparing";
   switch (stage.toUpperCase()) {
-    case 'PREPARING':
-      return 'Stage 0: Preparing Media';
-    case 'COARSE_MULTI_MODAL_ANALYSIS':
-      return 'Stage 1: Coarse Multi-Modal Analysis';
-    case 'MULTI_MODAL_TRIAGE':
-      return 'Stage 2: Multi-Modal Triage';
-    case 'DETAILED_ANALYSIS':
-      return 'Stage 3: Detailed Speech & Acoustic Analysis';
-    case 'VISUAL_SCENE_PROBING':
-      return 'Stage 4: Visual Scene Probing';
-    case 'HIGHLIGHT_SCORING':
-      return 'Stage 5: Candidate Highlight Scoring';
-    case 'COMPLETED':
-      return 'Analysis Completed';
-    case 'PAUSED':
-      return 'Analysis Paused';
-    case 'PAUSING':
-      return 'Pausing Analysis...';
-    case 'CANCELING':
-      return 'Canceling Analysis...';
-    case 'CANCELED':
-      return 'Analysis Canceled';
-    case 'FAILED':
-      return 'Analysis Failed';
+    case "PREPARING":
+      return "Stage 0: Preparing Media";
+    case "COARSE_MULTI_MODAL_ANALYSIS":
+      return "Stage 1: Coarse Multi-Modal Analysis";
+    case "MULTI_MODAL_TRIAGE":
+      return "Stage 2: Multi-Modal Triage";
+    case "DETAILED_ANALYSIS":
+      return "Stage 3: Detailed Speech & Acoustic Analysis";
+    case "VISUAL_SCENE_PROBING":
+      return "Stage 4: Visual Scene Probing";
+    case "HIGHLIGHT_SCORING":
+      return "Stage 5: Candidate Highlight Scoring";
+    case "COMPLETED":
+      return "Analysis Completed";
+    case "COMPLETED_EMPTY":
+      return "Analysis Completed, No Candidates";
+    case "PARTIAL":
+      return "Analysis Partially Completed";
+    case "PAUSED":
+      return "Analysis Paused";
+    case "PAUSING":
+      return "Pausing Analysis...";
+    case "CANCELING":
+      return "Canceling Analysis...";
+    case "CANCELED":
+      return "Analysis Canceled";
+    case "FAILED":
+      return "Analysis Failed";
     default:
-      return stage.replace(/_/g, ' ');
+      return stage.replace(/_/g, " ");
   }
 }
 
@@ -1106,36 +1298,55 @@ function createWorkerManager(cacheDir) {
     if (activeWorkersByVod.has(vodId)) {
       const existingJobId = activeWorkersByVod.get(vodId);
       const existingWorker = activeWorkers.get(existingJobId);
-      if (existingWorker && !existingWorker.killed && !existingWorker.terminated && existingWorker.exitCode === null) {
-        throw new Error(`An analysis worker is already active for this VOD (job: ${existingJobId})`);
+      if (
+        existingWorker &&
+        !existingWorker.killed &&
+        !existingWorker.terminated &&
+        existingWorker.exitCode === null
+      ) {
+        throw new Error(
+          `An analysis worker is already active for this VOD (job: ${existingJobId})`,
+        );
       }
       activeWorkersByVod.delete(vodId);
       if (existingJobId) activeWorkers.delete(existingJobId);
     }
 
     if (resumeJobId && cacheDir) {
-      const chkPath = path.join(cacheDir, resumeJobId, 'checkpoint.json');
+      const chkPath = path.join(cacheDir, resumeJobId, "checkpoint.json");
       if (!fs.existsSync(chkPath)) {
-        throw new Error(`Cannot resume job ${resumeJobId}: checkpoint file not found`);
+        throw new Error(
+          `Cannot resume job ${resumeJobId}: checkpoint file not found`,
+        );
       }
-      const cp = JSON.parse(fs.readFileSync(chkPath, 'utf8'));
+      const cp = JSON.parse(fs.readFileSync(chkPath, "utf8"));
       if (cp.job_id && cp.job_id !== resumeJobId) {
-        throw new Error(`Cannot resume job ${resumeJobId}: checkpoint job_id mismatch`);
+        throw new Error(
+          `Cannot resume job ${resumeJobId}: checkpoint job_id mismatch`,
+        );
       }
       if (cp.vod_id && cp.vod_id !== vodId) {
-        throw new Error(`Cannot resume job ${resumeJobId}: checkpoint vod_id mismatch`);
+        throw new Error(
+          `Cannot resume job ${resumeJobId}: checkpoint vod_id mismatch`,
+        );
       }
-      if (cp.status === 'CANCELED') {
-        throw new Error(`Cannot resume job ${resumeJobId}: job has been canceled`);
+      if (cp.status === "CANCELED") {
+        throw new Error(
+          `Cannot resume job ${resumeJobId}: job has been canceled`,
+        );
       }
-      if (cp.status === 'COMPLETED') {
-        throw new Error(`Cannot resume job ${resumeJobId}: job has already completed`);
+      if (cp.status === "COMPLETED") {
+        throw new Error(
+          `Cannot resume job ${resumeJobId}: job has already completed`,
+        );
       }
-      if (cp.status === 'FAILED') {
+      if (cp.status === "FAILED") {
         throw new Error(`Cannot resume job ${resumeJobId}: job has failed`);
       }
-      if (cp.status !== 'PAUSED') {
-        throw new Error(`Cannot resume job ${resumeJobId}: job is not in PAUSED state (${cp.status})`);
+      if (cp.status !== "PAUSED") {
+        throw new Error(
+          `Cannot resume job ${resumeJobId}: job is not in PAUSED state (${cp.status})`,
+        );
       }
     }
 
@@ -1149,7 +1360,12 @@ function createWorkerManager(cacheDir) {
       const activeJobId = activeWorkersByVod.get(vodId);
       if (activeJobId) {
         const worker = activeWorkers.get(activeJobId);
-        if (worker && !worker.killed && !worker.terminated && worker.exitCode === null) {
+        if (
+          worker &&
+          !worker.killed &&
+          !worker.terminated &&
+          worker.exitCode === null
+        ) {
           return { active: true, jobId: activeJobId, vodId, pid: worker.pid };
         }
       }
@@ -1157,7 +1373,12 @@ function createWorkerManager(cacheDir) {
     }
     if (jobId) {
       const worker = activeWorkers.get(jobId);
-      if (worker && !worker.killed && !worker.terminated && worker.exitCode === null) {
+      if (
+        worker &&
+        !worker.killed &&
+        !worker.terminated &&
+        worker.exitCode === null
+      ) {
         return { active: true, jobId, pid: worker.pid };
       }
       return { active: false };
@@ -1168,32 +1389,43 @@ function createWorkerManager(cacheDir) {
   function pauseAnalysis(jobId) {
     const worker = activeWorkers.get(jobId);
     if (!worker || worker.killed || worker.terminated) {
-      throw new Error(`Cannot pause: no active worker process found for job ${jobId}`);
+      throw new Error(
+        `Cannot pause: no active worker process found for job ${jobId}`,
+      );
     }
-    if (worker.stdin && typeof worker.stdin.write === 'function') {
-      worker.stdin.write(JSON.stringify({ command: 'pause' }) + '\n');
+    if (worker.stdin && typeof worker.stdin.write === "function") {
+      worker.stdin.write(JSON.stringify({ command: "pause" }) + "\n");
     }
-    return { ok: true, jobId, status: 'pause_requested' };
+    return { ok: true, jobId, status: "pause_requested" };
   }
 
   function cancelAnalysis(jobId) {
     const worker = activeWorkers.get(jobId);
-    const isLiveWorker = !!(worker && !worker.killed && !worker.terminated && worker.exitCode === null);
+    const isLiveWorker = !!(
+      worker &&
+      !worker.killed &&
+      !worker.terminated &&
+      worker.exitCode === null
+    );
     if (isLiveWorker) {
-      if (worker.stdin && typeof worker.stdin.write === 'function') {
-        worker.stdin.write(JSON.stringify({ command: 'cancel' }) + '\n');
+      if (worker.stdin && typeof worker.stdin.write === "function") {
+        worker.stdin.write(JSON.stringify({ command: "cancel" }) + "\n");
       }
-      return { ok: true, jobId, status: 'cancel_requested', signalSent: true };
+      return { ok: true, jobId, status: "cancel_requested", signalSent: true };
     }
 
     if (cacheDir) {
-      const chkPath = path.join(cacheDir, jobId, 'checkpoint.json');
+      const chkPath = path.join(cacheDir, jobId, "checkpoint.json");
       if (!fs.existsSync(chkPath)) {
         activeWorkers.delete(jobId);
-        return { ok: false, jobId, error: `Checkpoint not found for job ${jobId}` };
+        return {
+          ok: false,
+          jobId,
+          error: `Checkpoint not found for job ${jobId}`,
+        };
       }
 
-      const cp = JSON.parse(fs.readFileSync(chkPath, 'utf8'));
+      const cp = JSON.parse(fs.readFileSync(chkPath, "utf8"));
       if (cp.job_id && cp.job_id !== jobId) {
         return {
           ok: false,
@@ -1210,34 +1442,34 @@ function createWorkerManager(cacheDir) {
         activeWorkers.delete(jobId);
       };
 
-      if (cp.status === 'PAUSED') {
-        cp.status = 'CANCELED';
+      if (cp.status === "PAUSED") {
+        cp.status = "CANCELED";
         cp.updated_at = new Date().toISOString();
-        fs.writeFileSync(chkPath, JSON.stringify(cp, null, 2), 'utf8');
+        fs.writeFileSync(chkPath, JSON.stringify(cp, null, 2), "utf8");
         cleanVodMapping();
-        return { ok: true, jobId, status: 'CANCELED', signalSent: false };
+        return { ok: true, jobId, status: "CANCELED", signalSent: false };
       }
 
-      if (cp.status === 'CANCELED') {
+      if (cp.status === "CANCELED") {
         cleanVodMapping();
-        return { ok: true, jobId, status: 'CANCELED', signalSent: false };
+        return { ok: true, jobId, status: "CANCELED", signalSent: false };
       }
 
-      if (cp.status === 'COMPLETED') {
+      if (cp.status === "COMPLETED") {
         return {
           ok: false,
           jobId,
-          status: 'COMPLETED',
+          status: "COMPLETED",
           error: `Cannot cancel job ${jobId}: job has already completed`,
           signalSent: false,
         };
       }
 
-      if (cp.status === 'FAILED') {
+      if (cp.status === "FAILED") {
         return {
           ok: false,
           jobId,
-          status: 'FAILED',
+          status: "FAILED",
           error: `Cannot cancel job ${jobId}: job has already failed`,
           signalSent: false,
         };
@@ -1245,16 +1477,16 @@ function createWorkerManager(cacheDir) {
 
       // Stale RUNNING or active checkpoint with no live worker process:
       // Must not be silently treated as confirmed paused job. Explicitly mark as FAILED.
-      cp.status = 'FAILED';
-      cp.error = 'Worker process not active for running job';
+      cp.status = "FAILED";
+      cp.error = "Worker process not active for running job";
       cp.updated_at = new Date().toISOString();
-      fs.writeFileSync(chkPath, JSON.stringify(cp, null, 2), 'utf8');
+      fs.writeFileSync(chkPath, JSON.stringify(cp, null, 2), "utf8");
       cleanVodMapping();
       return {
         ok: false,
         jobId,
-        status: 'FAILED',
-        error: 'Worker process not active for running job',
+        status: "FAILED",
+        error: "Worker process not active for running job",
         signalSent: false,
       };
     }
@@ -1263,89 +1495,173 @@ function createWorkerManager(cacheDir) {
       activeWorkers.delete(jobId);
     }
 
-    return { ok: true, jobId, status: 'CANCELED', signalSent: false };
+    return { ok: true, jobId, status: "CANCELED", signalSent: false };
   }
 
-  return { activeWorkers, activeWorkersByVod, startAnalysis, getActiveAnalysis, pauseAnalysis, cancelAnalysis };
+  return {
+    activeWorkers,
+    activeWorkersByVod,
+    startAnalysis,
+    getActiveAnalysis,
+    pauseAnalysis,
+    cancelAnalysis,
+  };
 }
 
-test('formatAnalysisStage: maps all pipeline stages and terminal states to clean labels', () => {
-  assert.strictEqual(formatAnalysisStage('PREPARING'), 'Stage 0: Preparing Media');
-  assert.strictEqual(formatAnalysisStage('COARSE_MULTI_MODAL_ANALYSIS'), 'Stage 1: Coarse Multi-Modal Analysis');
-  assert.strictEqual(formatAnalysisStage('MULTI_MODAL_TRIAGE'), 'Stage 2: Multi-Modal Triage');
-  assert.strictEqual(formatAnalysisStage('DETAILED_ANALYSIS'), 'Stage 3: Detailed Speech & Acoustic Analysis');
-  assert.strictEqual(formatAnalysisStage('VISUAL_SCENE_PROBING'), 'Stage 4: Visual Scene Probing');
-  assert.strictEqual(formatAnalysisStage('HIGHLIGHT_SCORING'), 'Stage 5: Candidate Highlight Scoring');
-  assert.strictEqual(formatAnalysisStage('COMPLETED'), 'Analysis Completed');
-  assert.strictEqual(formatAnalysisStage('PAUSED'), 'Analysis Paused');
-  assert.strictEqual(formatAnalysisStage('CANCELED'), 'Analysis Canceled');
-  assert.strictEqual(formatAnalysisStage('FAILED'), 'Analysis Failed');
-  assert.strictEqual(formatAnalysisStage(null), 'Preparing');
-  assert.strictEqual(formatAnalysisStage('CUSTOM_PHASE'), 'CUSTOM PHASE');
+test("formatAnalysisStage: maps all pipeline stages and terminal states to clean labels", () => {
+  assert.strictEqual(
+    formatAnalysisStage("PREPARING"),
+    "Stage 0: Preparing Media",
+  );
+  assert.strictEqual(
+    formatAnalysisStage("COARSE_MULTI_MODAL_ANALYSIS"),
+    "Stage 1: Coarse Multi-Modal Analysis",
+  );
+  assert.strictEqual(
+    formatAnalysisStage("MULTI_MODAL_TRIAGE"),
+    "Stage 2: Multi-Modal Triage",
+  );
+  assert.strictEqual(
+    formatAnalysisStage("DETAILED_ANALYSIS"),
+    "Stage 3: Detailed Speech & Acoustic Analysis",
+  );
+  assert.strictEqual(
+    formatAnalysisStage("VISUAL_SCENE_PROBING"),
+    "Stage 4: Visual Scene Probing",
+  );
+  assert.strictEqual(
+    formatAnalysisStage("HIGHLIGHT_SCORING"),
+    "Stage 5: Candidate Highlight Scoring",
+  );
+  assert.strictEqual(formatAnalysisStage("COMPLETED"), "Analysis Completed");
+  assert.strictEqual(
+    formatAnalysisStage("COMPLETED_EMPTY"),
+    "Analysis Completed, No Candidates",
+  );
+  assert.strictEqual(
+    formatAnalysisStage("PARTIAL"),
+    "Analysis Partially Completed",
+  );
+  assert.strictEqual(formatAnalysisStage("PAUSED"), "Analysis Paused");
+  assert.strictEqual(formatAnalysisStage("CANCELED"), "Analysis Canceled");
+  assert.strictEqual(formatAnalysisStage("FAILED"), "Analysis Failed");
+  assert.strictEqual(formatAnalysisStage(null), "Preparing");
+  assert.strictEqual(formatAnalysisStage("CUSTOM_PHASE"), "CUSTOM PHASE");
 });
 
-test('worker lifecycle: prevent duplicate active worker for same VOD', () => {
+test("worker lifecycle: prevent duplicate active worker for same VOD", () => {
   const manager = createWorkerManager();
-  const worker1 = { pid: 101, killed: false, terminated: false, exitCode: null };
-  const worker2 = { pid: 102, killed: false, terminated: false, exitCode: null };
+  const worker1 = {
+    pid: 101,
+    killed: false,
+    terminated: false,
+    exitCode: null,
+  };
+  const worker2 = {
+    pid: 102,
+    killed: false,
+    terminated: false,
+    exitCode: null,
+  };
 
   // First worker starts cleanly
-  manager.startAnalysis({ vodId: 'vod_alpha', jobId: 'job_alpha_01', worker: worker1 });
-  assert.strictEqual(manager.activeWorkersByVod.get('vod_alpha'), 'job_alpha_01');
+  manager.startAnalysis({
+    vodId: "vod_alpha",
+    jobId: "job_alpha_01",
+    worker: worker1,
+  });
+  assert.strictEqual(
+    manager.activeWorkersByVod.get("vod_alpha"),
+    "job_alpha_01",
+  );
 
   // Attempt duplicate for same VOD must throw
   assert.throws(() => {
-    manager.startAnalysis({ vodId: 'vod_alpha', jobId: 'job_alpha_02', worker: worker2 });
+    manager.startAnalysis({
+      vodId: "vod_alpha",
+      jobId: "job_alpha_02",
+      worker: worker2,
+    });
   }, /already active for this VOD/);
 
   // Different VOD starts without issue
-  const worker3 = { pid: 103, killed: false, terminated: false, exitCode: null };
-  manager.startAnalysis({ vodId: 'vod_beta', jobId: 'job_beta_01', worker: worker3 });
-  assert.strictEqual(manager.activeWorkersByVod.get('vod_beta'), 'job_beta_01');
+  const worker3 = {
+    pid: 103,
+    killed: false,
+    terminated: false,
+    exitCode: null,
+  };
+  manager.startAnalysis({
+    vodId: "vod_beta",
+    jobId: "job_beta_01",
+    worker: worker3,
+  });
+  assert.strictEqual(manager.activeWorkersByVod.get("vod_beta"), "job_beta_01");
 });
 
-test('worker lifecycle: allow new worker after previous worker exits', () => {
+test("worker lifecycle: allow new worker after previous worker exits", () => {
   const manager = createWorkerManager();
-  const worker1 = { pid: 201, killed: false, terminated: false, exitCode: null };
-  manager.startAnalysis({ vodId: 'vod_gamma', jobId: 'job_gamma_01', worker: worker1 });
+  const worker1 = {
+    pid: 201,
+    killed: false,
+    terminated: false,
+    exitCode: null,
+  };
+  manager.startAnalysis({
+    vodId: "vod_gamma",
+    jobId: "job_gamma_01",
+    worker: worker1,
+  });
 
   // Simulate worker exit
   worker1.exitCode = 0;
 
   // Next worker for same VOD should now succeed
-  const worker2 = { pid: 202, killed: false, terminated: false, exitCode: null };
-  const res = manager.startAnalysis({ vodId: 'vod_gamma', jobId: 'job_gamma_02', worker: worker2 });
-  assert.strictEqual(res.jobId, 'job_gamma_02');
-  assert.strictEqual(manager.activeWorkersByVod.get('vod_gamma'), 'job_gamma_02');
+  const worker2 = {
+    pid: 202,
+    killed: false,
+    terminated: false,
+    exitCode: null,
+  };
+  const res = manager.startAnalysis({
+    vodId: "vod_gamma",
+    jobId: "job_gamma_02",
+    worker: worker2,
+  });
+  assert.strictEqual(res.jobId, "job_gamma_02");
+  assert.strictEqual(
+    manager.activeWorkersByVod.get("vod_gamma"),
+    "job_gamma_02",
+  );
 });
 
-test('worker lifecycle: getActiveAnalysis queries running worker state', () => {
+test("worker lifecycle: getActiveAnalysis queries running worker state", () => {
   const manager = createWorkerManager();
   const worker = { pid: 301, killed: false, terminated: false, exitCode: null };
-  manager.startAnalysis({ vodId: 'vod_delta', jobId: 'job_delta_01', worker });
+  manager.startAnalysis({ vodId: "vod_delta", jobId: "job_delta_01", worker });
 
   // Query by VOD ID
-  const vodQuery = manager.getActiveAnalysis({ vodId: 'vod_delta' });
+  const vodQuery = manager.getActiveAnalysis({ vodId: "vod_delta" });
   assert.strictEqual(vodQuery.active, true);
-  assert.strictEqual(vodQuery.jobId, 'job_delta_01');
+  assert.strictEqual(vodQuery.jobId, "job_delta_01");
   assert.strictEqual(vodQuery.pid, 301);
 
   // Query by Job ID
-  const jobQuery = manager.getActiveAnalysis({ jobId: 'job_delta_01' });
+  const jobQuery = manager.getActiveAnalysis({ jobId: "job_delta_01" });
   assert.strictEqual(jobQuery.active, true);
   assert.strictEqual(jobQuery.pid, 301);
 
   // Query non-existent
-  const missingVod = manager.getActiveAnalysis({ vodId: 'vod_unknown' });
+  const missingVod = manager.getActiveAnalysis({ vodId: "vod_unknown" });
   assert.strictEqual(missingVod.active, false);
 
-  const missingJob = manager.getActiveAnalysis({ jobId: 'job_unknown' });
+  const missingJob = manager.getActiveAnalysis({ jobId: "job_unknown" });
   assert.strictEqual(missingJob.active, false);
 });
 
-test('worker lifecycle: pauseAnalysis writes JSON command to worker stdin', () => {
+test("worker lifecycle: pauseAnalysis writes JSON command to worker stdin", () => {
   const manager = createWorkerManager();
-  let writtenData = '';
+  let writtenData = "";
   const worker = {
     pid: 401,
     killed: false,
@@ -1357,16 +1673,16 @@ test('worker lifecycle: pauseAnalysis writes JSON command to worker stdin', () =
       },
     },
   };
-  manager.startAnalysis({ vodId: 'vod_epsilon', jobId: 'job_eps_01', worker });
+  manager.startAnalysis({ vodId: "vod_epsilon", jobId: "job_eps_01", worker });
 
-  const res = manager.pauseAnalysis('job_eps_01');
+  const res = manager.pauseAnalysis("job_eps_01");
   assert.strictEqual(res.ok, true);
-  assert.strictEqual(res.status, 'pause_requested');
+  assert.strictEqual(res.status, "pause_requested");
   assert.strictEqual(writtenData, '{"command":"pause"}\n');
 });
 
-test('onAnalysisEvent: isolates progress events by job_id', () => {
-  const activeJobId = 'job_target_001';
+test("onAnalysisEvent: isolates progress events by job_id", () => {
+  const activeJobId = "job_target_001";
   let processedEvent = null;
 
   function handleEvent(msg) {
@@ -1380,164 +1696,199 @@ test('onAnalysisEvent: isolates progress events by job_id', () => {
 
   // Event from different job must be ignored
   handleEvent({
-    event: 'progress',
-    data: { job_id: 'job_stale_999', percent: 45, stage: 'MULTI_MODAL_TRIAGE' },
+    event: "progress",
+    data: { job_id: "job_stale_999", percent: 45, stage: "MULTI_MODAL_TRIAGE" },
   });
   assert.strictEqual(processedEvent, null);
 
   // Event from active job must pass through
   handleEvent({
-    event: 'progress',
-    data: { job_id: 'job_target_001', percent: 94, stage: 'HIGHLIGHT_SCORING' },
+    event: "progress",
+    data: { job_id: "job_target_001", percent: 94, stage: "HIGHLIGHT_SCORING" },
   });
   assert.notStrictEqual(processedEvent, null);
   assert.strictEqual(processedEvent.data.percent, 94);
-  assert.strictEqual(processedEvent.data.stage, 'HIGHLIGHT_SCORING');
+  assert.strictEqual(processedEvent.data.stage, "HIGHLIGHT_SCORING");
 });
 
-test('onAnalysisEvent: transitions correctly on complete, canceled, paused, and error', () => {
-  let state = { isAnalyzing: false, status: 'IDLE', percent: 0, stage: '', message: '' };
+test("onAnalysisEvent: transitions correctly on complete, canceled, paused, and error", () => {
+  let state = {
+    isAnalyzing: false,
+    status: "IDLE",
+    percent: 0,
+    stage: "",
+    message: "",
+  };
 
   function reducer(msg) {
-    if (msg.event === 'progress') {
+    if (msg.event === "progress") {
       state.isAnalyzing = true;
-      state.status = 'RUNNING';
+      state.status = "RUNNING";
       state.percent = Math.round(msg.data.percent);
       state.stage = msg.data.stage;
       state.message = msg.data.message;
-    } else if (msg.event === 'complete') {
+    } else if (msg.event === "complete") {
       state.isAnalyzing = false;
-      state.status = 'COMPLETED';
+      state.status = "COMPLETED";
       state.percent = 100;
-      state.stage = 'COMPLETED';
-      state.message = 'Analysis complete';
-    } else if (msg.event === 'paused') {
+      state.stage = "COMPLETED";
+      state.message = "Analysis complete";
+    } else if (msg.event === "paused") {
       state.isAnalyzing = false;
-      state.status = 'PAUSED';
-      state.stage = 'PAUSED';
-      state.message = msg.data?.message || 'Analysis paused by user';
-    } else if (msg.event === 'canceled') {
+      state.status = "PAUSED";
+      state.stage = "PAUSED";
+      state.message = msg.data?.message || "Analysis paused by user";
+    } else if (msg.event === "canceled") {
       state.isAnalyzing = false;
-      state.status = 'CANCELED';
-      state.stage = 'CANCELED';
-      state.message = msg.data?.message || 'Worker execution canceled';
-    } else if (msg.event === 'error') {
+      state.status = "CANCELED";
+      state.stage = "CANCELED";
+      state.message = msg.data?.message || "Worker execution canceled";
+    } else if (msg.event === "error") {
       state.isAnalyzing = false;
-      state.status = 'FAILED';
-      state.stage = 'FAILED';
-      state.message = msg.data?.message || 'Worker error';
+      state.status = "FAILED";
+      state.stage = "FAILED";
+      state.message = msg.data?.message || "Worker error";
     }
   }
 
   // 1. Progress in Stage 5
   reducer({
-    event: 'progress',
-    data: { job_id: 'job_1', percent: 97.2, stage: 'HIGHLIGHT_SCORING', message: 'Scoring candidate windows' },
+    event: "progress",
+    data: {
+      job_id: "job_1",
+      percent: 97.2,
+      stage: "HIGHLIGHT_SCORING",
+      message: "Scoring candidate windows",
+    },
   });
   assert.strictEqual(state.isAnalyzing, true);
-  assert.strictEqual(state.status, 'RUNNING');
+  assert.strictEqual(state.status, "RUNNING");
   assert.strictEqual(state.percent, 97);
-  assert.strictEqual(state.stage, 'HIGHLIGHT_SCORING');
+  assert.strictEqual(state.stage, "HIGHLIGHT_SCORING");
 
   // 2. Pause
-  reducer({ event: 'paused', data: { job_id: 'job_1', message: 'Analysis paused by user' } });
+  reducer({
+    event: "paused",
+    data: { job_id: "job_1", message: "Analysis paused by user" },
+  });
   assert.strictEqual(state.isAnalyzing, false);
-  assert.strictEqual(state.status, 'PAUSED');
+  assert.strictEqual(state.status, "PAUSED");
 
   // 3. Resume & complete
-  reducer({ event: 'complete', data: { job_id: 'job_1' } });
+  reducer({ event: "complete", data: { job_id: "job_1" } });
   assert.strictEqual(state.isAnalyzing, false);
-  assert.strictEqual(state.status, 'COMPLETED');
+  assert.strictEqual(state.status, "COMPLETED");
   assert.strictEqual(state.percent, 100);
 
   // 4. Cancel
-  reducer({ event: 'canceled', data: { job_id: 'job_1' } });
-  assert.strictEqual(state.status, 'CANCELED');
+  reducer({ event: "canceled", data: { job_id: "job_1" } });
+  assert.strictEqual(state.status, "CANCELED");
 
   // 5. Error
-  reducer({ event: 'error', data: { job_id: 'job_1', message: 'Out of memory' } });
-  assert.strictEqual(state.status, 'FAILED');
-  assert.strictEqual(state.message, 'Out of memory');
+  reducer({
+    event: "error",
+    data: { job_id: "job_1", message: "Out of memory" },
+  });
+  assert.strictEqual(state.status, "FAILED");
+  assert.strictEqual(state.message, "Out of memory");
 });
 
 // ---- Phase 4B Targeted Paused-Cancel Regression Tests ----
 
-test('lifecycle: running worker -> Pause -> confirmed PAUSED', () => {
+test("lifecycle: running worker -> Pause -> confirmed PAUSED", () => {
   const manager = createWorkerManager();
-  let written = '';
+  let written = "";
   const worker = {
     pid: 501,
     killed: false,
     terminated: false,
     exitCode: null,
-    stdin: { write: (d) => { written += d; } },
+    stdin: {
+      write: (d) => {
+        written += d;
+      },
+    },
   };
-  manager.startAnalysis({ vodId: 'vod_p1', jobId: 'job_p1', worker });
-  const res = manager.pauseAnalysis('job_p1');
+  manager.startAnalysis({ vodId: "vod_p1", jobId: "job_p1", worker });
+  const res = manager.pauseAnalysis("job_p1");
   assert.strictEqual(res.ok, true);
   assert.strictEqual(written, '{"command":"pause"}\n');
 
   // Authoritative event confirmation
-  let uiState = { status: 'RUNNING', stage: 'PAUSING' };
+  let uiState = { status: "RUNNING", stage: "PAUSING" };
   function onEvent(msg) {
-    if (msg.event === 'paused') {
-      uiState.status = 'PAUSED';
-      uiState.stage = 'PAUSED';
+    if (msg.event === "paused") {
+      uiState.status = "PAUSED";
+      uiState.stage = "PAUSED";
     }
   }
-  onEvent({ event: 'paused', data: { job_id: 'job_p1' } });
-  assert.strictEqual(uiState.status, 'PAUSED');
-  assert.strictEqual(uiState.stage, 'PAUSED');
+  onEvent({ event: "paused", data: { job_id: "job_p1" } });
+  assert.strictEqual(uiState.status, "PAUSED");
+  assert.strictEqual(uiState.stage, "PAUSED");
 });
 
-test('lifecycle: paused worker -> Cancel -> persisted CANCELED', () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'side-cancel-test-'));
-  const jobDir = path.join(tmpDir, 'job_paused_01');
+test("lifecycle: paused worker -> Cancel -> persisted CANCELED", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-cancel-test-"));
+  const jobDir = path.join(tmpDir, "job_paused_01");
   fs.mkdirSync(jobDir, { recursive: true });
 
-  const chkPath = path.join(jobDir, 'checkpoint.json');
-  fs.writeFileSync(chkPath, JSON.stringify({
-    job_id: 'job_paused_01',
-    vod_id: 'vod_target',
-    status: 'PAUSED',
-  }, null, 2));
+  const chkPath = path.join(jobDir, "checkpoint.json");
+  fs.writeFileSync(
+    chkPath,
+    JSON.stringify(
+      {
+        job_id: "job_paused_01",
+        vod_id: "vod_target",
+        status: "PAUSED",
+      },
+      null,
+      2,
+    ),
+  );
 
   const manager = createWorkerManager(tmpDir);
   // Worker process has already exited after pause
-  const res = manager.cancelAnalysis('job_paused_01');
+  const res = manager.cancelAnalysis("job_paused_01");
   assert.strictEqual(res.ok, true);
-  assert.strictEqual(res.status, 'CANCELED');
+  assert.strictEqual(res.status, "CANCELED");
 
   // Verify checkpoint.json on disk updated to CANCELED
-  const readBack = JSON.parse(fs.readFileSync(chkPath, 'utf8'));
-  assert.strictEqual(readBack.status, 'CANCELED');
+  const readBack = JSON.parse(fs.readFileSync(chkPath, "utf8"));
+  assert.strictEqual(readBack.status, "CANCELED");
   assert.ok(readBack.updated_at);
 
   fs.rmSync(tmpDir, { recursive: true });
 });
 
-test('lifecycle: paused worker -> Cancel -> Resume attempt is rejected', () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'side-resume-test-'));
-  const jobDir = path.join(tmpDir, 'job_paused_02');
+test("lifecycle: paused worker -> Cancel -> Resume attempt is rejected", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-resume-test-"));
+  const jobDir = path.join(tmpDir, "job_paused_02");
   fs.mkdirSync(jobDir, { recursive: true });
 
-  const chkPath = path.join(jobDir, 'checkpoint.json');
-  fs.writeFileSync(chkPath, JSON.stringify({
-    job_id: 'job_paused_02',
-    vod_id: 'vod_target_2',
-    status: 'PAUSED',
-  }, null, 2));
+  const chkPath = path.join(jobDir, "checkpoint.json");
+  fs.writeFileSync(
+    chkPath,
+    JSON.stringify(
+      {
+        job_id: "job_paused_02",
+        vod_id: "vod_target_2",
+        status: "PAUSED",
+      },
+      null,
+      2,
+    ),
+  );
 
   const manager = createWorkerManager(tmpDir);
-  manager.cancelAnalysis('job_paused_02');
+  manager.cancelAnalysis("job_paused_02");
 
   // Resume attempt on canceled job must throw
   const worker = { pid: 601, killed: false, terminated: false, exitCode: null };
   assert.throws(() => {
     manager.startAnalysis({
-      vodId: 'vod_target_2',
-      jobId: 'job_paused_02',
-      resumeJobId: 'job_paused_02',
+      vodId: "vod_target_2",
+      jobId: "job_paused_02",
+      resumeJobId: "job_paused_02",
       worker,
     });
   }, /Cannot resume job.*canceled/);
@@ -1545,71 +1896,91 @@ test('lifecycle: paused worker -> Cancel -> Resume attempt is rejected', () => {
   fs.rmSync(tmpDir, { recursive: true });
 });
 
-test('lifecycle: repeated cancellation remains safe and idempotent', () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'side-idem-test-'));
-  const jobDir = path.join(tmpDir, 'job_idem_01');
+test("lifecycle: repeated cancellation remains safe and idempotent", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-idem-test-"));
+  const jobDir = path.join(tmpDir, "job_idem_01");
   fs.mkdirSync(jobDir, { recursive: true });
 
-  const chkPath = path.join(jobDir, 'checkpoint.json');
-  fs.writeFileSync(chkPath, JSON.stringify({
-    job_id: 'job_idem_01',
-    vod_id: 'vod_idem',
-    status: 'PAUSED',
-  }, null, 2));
+  const chkPath = path.join(jobDir, "checkpoint.json");
+  fs.writeFileSync(
+    chkPath,
+    JSON.stringify(
+      {
+        job_id: "job_idem_01",
+        vod_id: "vod_idem",
+        status: "PAUSED",
+      },
+      null,
+      2,
+    ),
+  );
 
   const manager = createWorkerManager(tmpDir);
-  const res1 = manager.cancelAnalysis('job_idem_01');
+  const res1 = manager.cancelAnalysis("job_idem_01");
   assert.strictEqual(res1.ok, true);
 
-  const res2 = manager.cancelAnalysis('job_idem_01');
+  const res2 = manager.cancelAnalysis("job_idem_01");
   assert.strictEqual(res2.ok, true);
 
-  const readBack = JSON.parse(fs.readFileSync(chkPath, 'utf8'));
-  assert.strictEqual(readBack.status, 'CANCELED');
+  const readBack = JSON.parse(fs.readFileSync(chkPath, "utf8"));
+  assert.strictEqual(readBack.status, "CANCELED");
 
   fs.rmSync(tmpDir, { recursive: true });
 });
 
-test('lifecycle: canceling an old job cannot affect a newer job on the same VOD', () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'side-ownership-test-'));
-  const jobDir1 = path.join(tmpDir, 'job_old_1');
+test("lifecycle: canceling an old job cannot affect a newer job on the same VOD", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-ownership-test-"));
+  const jobDir1 = path.join(tmpDir, "job_old_1");
   fs.mkdirSync(jobDir1, { recursive: true });
-  fs.writeFileSync(path.join(jobDir1, 'checkpoint.json'), JSON.stringify({
-    job_id: 'job_old_1',
-    vod_id: 'vod_shared',
-    status: 'PAUSED',
-  }));
+  fs.writeFileSync(
+    path.join(jobDir1, "checkpoint.json"),
+    JSON.stringify({
+      job_id: "job_old_1",
+      vod_id: "vod_shared",
+      status: "PAUSED",
+    }),
+  );
 
   const manager = createWorkerManager(tmpDir);
   // Worker 2 is currently running for the same VOD
-  const worker2 = { pid: 702, killed: false, terminated: false, exitCode: null };
-  manager.startAnalysis({ vodId: 'vod_shared', jobId: 'job_new_2', worker: worker2 });
-  assert.strictEqual(manager.activeWorkersByVod.get('vod_shared'), 'job_new_2');
+  const worker2 = {
+    pid: 702,
+    killed: false,
+    terminated: false,
+    exitCode: null,
+  };
+  manager.startAnalysis({
+    vodId: "vod_shared",
+    jobId: "job_new_2",
+    worker: worker2,
+  });
+  assert.strictEqual(manager.activeWorkersByVod.get("vod_shared"), "job_new_2");
 
   // Cancel old job
-  const res = manager.cancelAnalysis('job_old_1');
+  const res = manager.cancelAnalysis("job_old_1");
   assert.strictEqual(res.ok, true);
 
   // Newer worker mapping MUST remain untouched
-  assert.strictEqual(manager.activeWorkersByVod.get('vod_shared'), 'job_new_2');
-  assert.strictEqual(manager.activeWorkers.has('job_new_2'), true);
+  assert.strictEqual(manager.activeWorkersByVod.get("vod_shared"), "job_new_2");
+  assert.strictEqual(manager.activeWorkers.has("job_new_2"), true);
 
   fs.rmSync(tmpDir, { recursive: true });
 });
 
-test('lifecycle: UI does not display terminal PAUSED/CANCELED status before confirmation', async () => {
-  let uiState = { status: 'RUNNING', stage: 'RUNNING', error: null };
+test("lifecycle: UI does not display terminal PAUSED/CANCELED status before confirmation", async () => {
+  let uiState = { status: "RUNNING", stage: "RUNNING", error: null };
 
   // Simulated pause click handler
   async function handlePauseClick(api) {
     const prevStage = uiState.stage;
     const prevStatus = uiState.status;
-    uiState.stage = 'PAUSING';
+    uiState.stage = "PAUSING";
     try {
       await api.pause();
       // Terminal state NOT set here; wait for onEvent
     } catch (err) {
-      uiState.error = 'Failed to pause analysis: ' + (err.message || 'Unknown error');
+      uiState.error =
+        "Failed to pause analysis: " + (err.message || "Unknown error");
       uiState.stage = prevStage;
       uiState.status = prevStatus;
     }
@@ -1619,12 +1990,13 @@ test('lifecycle: UI does not display terminal PAUSED/CANCELED status before conf
   async function handleCancelClick(api) {
     const prevStage = uiState.stage;
     const prevStatus = uiState.status;
-    uiState.stage = 'CANCELING';
+    uiState.stage = "CANCELING";
     try {
       await api.cancel();
       // Terminal state NOT set here; wait for onEvent
     } catch (err) {
-      uiState.error = 'Failed to cancel analysis: ' + (err.message || 'Unknown error');
+      uiState.error =
+        "Failed to cancel analysis: " + (err.message || "Unknown error");
       uiState.stage = prevStage;
       uiState.status = prevStatus;
     }
@@ -1633,128 +2005,159 @@ test('lifecycle: UI does not display terminal PAUSED/CANCELED status before conf
   // 1. Pause clicked: stage is PAUSING, status is still RUNNING
   let pauseResolved = false;
   const mockApi = {
-    pause: () => new Promise((r) => { pauseResolved = true; r(); }),
+    pause: () =>
+      new Promise((r) => {
+        pauseResolved = true;
+        r();
+      }),
     cancel: () => Promise.resolve(),
   };
 
   await handlePauseClick(mockApi);
   assert.strictEqual(pauseResolved, true);
-  assert.strictEqual(uiState.stage, 'PAUSING');
-  assert.strictEqual(uiState.status, 'RUNNING'); // NOT terminal PAUSED yet
+  assert.strictEqual(uiState.stage, "PAUSING");
+  assert.strictEqual(uiState.status, "RUNNING"); // NOT terminal PAUSED yet
 
   // 2. Authoritative event arrives
-  uiState.status = 'PAUSED';
-  uiState.stage = 'PAUSED';
-  assert.strictEqual(uiState.status, 'PAUSED');
+  uiState.status = "PAUSED";
+  uiState.stage = "PAUSED";
+  assert.strictEqual(uiState.status, "PAUSED");
 
   // 3. Cancel clicked: stage is CANCELING, status is still PAUSED
   await handleCancelClick(mockApi);
-  assert.strictEqual(uiState.stage, 'CANCELING');
-  assert.strictEqual(uiState.status, 'PAUSED'); // NOT terminal CANCELED yet
+  assert.strictEqual(uiState.stage, "CANCELING");
+  assert.strictEqual(uiState.status, "PAUSED"); // NOT terminal CANCELED yet
 
   // 4. Authoritative event arrives
-  uiState.status = 'CANCELED';
-  uiState.stage = 'CANCELED';
-  assert.strictEqual(uiState.status, 'CANCELED');
+  uiState.status = "CANCELED";
+  uiState.stage = "CANCELED";
+  assert.strictEqual(uiState.status, "CANCELED");
 
   // 5. Error handling: if API fails, terminal state is never displayed
-  uiState = { status: 'RUNNING', stage: 'COARSE_MULTI_MODAL_ANALYSIS', error: null };
+  uiState = {
+    status: "RUNNING",
+    stage: "COARSE_MULTI_MODAL_ANALYSIS",
+    error: null,
+  };
   const failingApi = {
-    cancel: () => Promise.reject(new Error('IPC failed')),
+    cancel: () => Promise.reject(new Error("IPC failed")),
   };
   await handleCancelClick(failingApi);
-  assert.strictEqual(uiState.status, 'RUNNING');
-  assert.strictEqual(uiState.stage, 'COARSE_MULTI_MODAL_ANALYSIS');
-  assert.strictEqual(uiState.error, 'Failed to cancel analysis: IPC failed');
+  assert.strictEqual(uiState.status, "RUNNING");
+  assert.strictEqual(uiState.stage, "COARSE_MULTI_MODAL_ANALYSIS");
+  assert.strictEqual(uiState.error, "Failed to cancel analysis: IPC failed");
 });
 
-test('lifecycle: canceling a completed job does not overwrite COMPLETED', () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'side-complete-cancel-'));
-  const jobDir = path.join(tmpDir, 'job_completed_01');
+test("lifecycle: canceling a completed job does not overwrite COMPLETED", () => {
+  const tmpDir = fs.mkdtempSync(
+    path.join(os.tmpdir(), "side-complete-cancel-"),
+  );
+  const jobDir = path.join(tmpDir, "job_completed_01");
   fs.mkdirSync(jobDir, { recursive: true });
 
-  const chkPath = path.join(jobDir, 'checkpoint.json');
-  fs.writeFileSync(chkPath, JSON.stringify({
-    job_id: 'job_completed_01',
-    vod_id: 'vod_done',
-    status: 'COMPLETED',
-    updated_at: '2026-11-24T12:00:00.000Z',
-  }, null, 2));
+  const chkPath = path.join(jobDir, "checkpoint.json");
+  fs.writeFileSync(
+    chkPath,
+    JSON.stringify(
+      {
+        job_id: "job_completed_01",
+        vod_id: "vod_done",
+        status: "COMPLETED",
+        updated_at: "2026-11-24T12:00:00.000Z",
+      },
+      null,
+      2,
+    ),
+  );
 
   const manager = createWorkerManager(tmpDir);
-  const res = manager.cancelAnalysis('job_completed_01');
+  const res = manager.cancelAnalysis("job_completed_01");
   assert.strictEqual(res.ok, false);
-  assert.strictEqual(res.status, 'COMPLETED');
+  assert.strictEqual(res.status, "COMPLETED");
   assert.match(res.error, /already completed/);
 
   // Checkpoint MUST remain COMPLETED and unmodified
-  const readBack = JSON.parse(fs.readFileSync(chkPath, 'utf8'));
-  assert.strictEqual(readBack.status, 'COMPLETED');
-  assert.strictEqual(readBack.updated_at, '2026-11-24T12:00:00.000Z');
+  const readBack = JSON.parse(fs.readFileSync(chkPath, "utf8"));
+  assert.strictEqual(readBack.status, "COMPLETED");
+  assert.strictEqual(readBack.updated_at, "2026-11-24T12:00:00.000Z");
 
   fs.rmSync(tmpDir, { recursive: true });
 });
 
-test('lifecycle: canceling a failed job does not overwrite FAILED', () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'side-failed-cancel-'));
-  const jobDir = path.join(tmpDir, 'job_failed_01');
+test("lifecycle: canceling a failed job does not overwrite FAILED", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-failed-cancel-"));
+  const jobDir = path.join(tmpDir, "job_failed_01");
   fs.mkdirSync(jobDir, { recursive: true });
 
-  const chkPath = path.join(jobDir, 'checkpoint.json');
-  fs.writeFileSync(chkPath, JSON.stringify({
-    job_id: 'job_failed_01',
-    vod_id: 'vod_err',
-    status: 'FAILED',
-    error: 'Out of memory during triage',
-    updated_at: '2026-11-24T12:00:00.000Z',
-  }, null, 2));
+  const chkPath = path.join(jobDir, "checkpoint.json");
+  fs.writeFileSync(
+    chkPath,
+    JSON.stringify(
+      {
+        job_id: "job_failed_01",
+        vod_id: "vod_err",
+        status: "FAILED",
+        error: "Out of memory during triage",
+        updated_at: "2026-11-24T12:00:00.000Z",
+      },
+      null,
+      2,
+    ),
+  );
 
   const manager = createWorkerManager(tmpDir);
-  const res = manager.cancelAnalysis('job_failed_01');
+  const res = manager.cancelAnalysis("job_failed_01");
   assert.strictEqual(res.ok, false);
-  assert.strictEqual(res.status, 'FAILED');
+  assert.strictEqual(res.status, "FAILED");
   assert.match(res.error, /already failed/);
 
   // Checkpoint MUST remain FAILED and unmodified
-  const readBack = JSON.parse(fs.readFileSync(chkPath, 'utf8'));
-  assert.strictEqual(readBack.status, 'FAILED');
-  assert.strictEqual(readBack.error, 'Out of memory during triage');
-  assert.strictEqual(readBack.updated_at, '2026-11-24T12:00:00.000Z');
+  const readBack = JSON.parse(fs.readFileSync(chkPath, "utf8"));
+  assert.strictEqual(readBack.status, "FAILED");
+  assert.strictEqual(readBack.error, "Out of memory during triage");
+  assert.strictEqual(readBack.updated_at, "2026-11-24T12:00:00.000Z");
 
   fs.rmSync(tmpDir, { recursive: true });
 });
 
-test('lifecycle: stale RUNNING checkpoint with no active worker is handled safely', () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'side-stale-running-'));
-  const jobDir = path.join(tmpDir, 'job_stale_01');
+test("lifecycle: stale RUNNING checkpoint with no active worker is handled safely", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-stale-running-"));
+  const jobDir = path.join(tmpDir, "job_stale_01");
   fs.mkdirSync(jobDir, { recursive: true });
 
-  const chkPath = path.join(jobDir, 'checkpoint.json');
-  fs.writeFileSync(chkPath, JSON.stringify({
-    job_id: 'job_stale_01',
-    vod_id: 'vod_stale',
-    status: 'COARSE_MULTI_MODAL_ANALYSIS',
-  }, null, 2));
+  const chkPath = path.join(jobDir, "checkpoint.json");
+  fs.writeFileSync(
+    chkPath,
+    JSON.stringify(
+      {
+        job_id: "job_stale_01",
+        vod_id: "vod_stale",
+        status: "COARSE_MULTI_MODAL_ANALYSIS",
+      },
+      null,
+      2,
+    ),
+  );
 
   const manager = createWorkerManager(tmpDir);
   // No active worker process in manager.activeWorkers
-  const res = manager.cancelAnalysis('job_stale_01');
+  const res = manager.cancelAnalysis("job_stale_01");
   assert.strictEqual(res.ok, false);
-  assert.strictEqual(res.status, 'FAILED');
+  assert.strictEqual(res.status, "FAILED");
   assert.match(res.error, /Worker process not active/);
 
   // Checkpoint MUST be explicitly marked FAILED rather than silently treated as paused
-  const readBack = JSON.parse(fs.readFileSync(chkPath, 'utf8'));
-  assert.strictEqual(readBack.status, 'FAILED');
+  const readBack = JSON.parse(fs.readFileSync(chkPath, "utf8"));
+  assert.strictEqual(readBack.status, "FAILED");
   assert.match(readBack.error, /Worker process not active/);
 
   // Subsequent resume attempt MUST be rejected
   const worker = { pid: 901, killed: false, terminated: false, exitCode: null };
   assert.throws(() => {
     manager.startAnalysis({
-      vodId: 'vod_stale',
-      jobId: 'job_stale_01',
-      resumeJobId: 'job_stale_01',
+      vodId: "vod_stale",
+      jobId: "job_stale_01",
+      resumeJobId: "job_stale_01",
       worker,
     });
   }, /Cannot resume job.*failed/);
@@ -1762,63 +2165,77 @@ test('lifecycle: stale RUNNING checkpoint with no active worker is handled safel
   fs.rmSync(tmpDir, { recursive: true });
 });
 
-test('lifecycle: concurrent or sequential cancel/resume cannot violate terminal-state guarantees', () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'side-race-term-'));
+test("lifecycle: concurrent or sequential cancel/resume cannot violate terminal-state guarantees", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-race-term-"));
   const manager = createWorkerManager(tmpDir);
 
   // 1. Paused job -> Cancel -> Resume attempt fails with canceled error
-  const jobDir1 = path.join(tmpDir, 'job_race_01');
+  const jobDir1 = path.join(tmpDir, "job_race_01");
   fs.mkdirSync(jobDir1, { recursive: true });
-  fs.writeFileSync(path.join(jobDir1, 'checkpoint.json'), JSON.stringify({
-    job_id: 'job_race_01',
-    vod_id: 'vod_race_1',
-    status: 'PAUSED',
-  }));
+  fs.writeFileSync(
+    path.join(jobDir1, "checkpoint.json"),
+    JSON.stringify({
+      job_id: "job_race_01",
+      vod_id: "vod_race_1",
+      status: "PAUSED",
+    }),
+  );
 
-  const cancelRes = manager.cancelAnalysis('job_race_01');
+  const cancelRes = manager.cancelAnalysis("job_race_01");
   assert.strictEqual(cancelRes.ok, true);
-  assert.strictEqual(cancelRes.status, 'CANCELED');
+  assert.strictEqual(cancelRes.status, "CANCELED");
 
-  const worker1 = { pid: 911, killed: false, terminated: false, exitCode: null };
+  const worker1 = {
+    pid: 911,
+    killed: false,
+    terminated: false,
+    exitCode: null,
+  };
   assert.throws(() => {
     manager.startAnalysis({
-      vodId: 'vod_race_1',
-      jobId: 'job_race_01',
-      resumeJobId: 'job_race_01',
+      vodId: "vod_race_1",
+      jobId: "job_race_01",
+      resumeJobId: "job_race_01",
       worker: worker1,
     });
   }, /Cannot resume job.*canceled/);
 
   // 2. Completed job cannot be canceled or resumed
-  const jobDir2 = path.join(tmpDir, 'job_race_02');
+  const jobDir2 = path.join(tmpDir, "job_race_02");
   fs.mkdirSync(jobDir2, { recursive: true });
-  fs.writeFileSync(path.join(jobDir2, 'checkpoint.json'), JSON.stringify({
-    job_id: 'job_race_02',
-    vod_id: 'vod_race_2',
-    status: 'COMPLETED',
-  }));
+  fs.writeFileSync(
+    path.join(jobDir2, "checkpoint.json"),
+    JSON.stringify({
+      job_id: "job_race_02",
+      vod_id: "vod_race_2",
+      status: "COMPLETED",
+    }),
+  );
 
-  const compCancelRes = manager.cancelAnalysis('job_race_02');
+  const compCancelRes = manager.cancelAnalysis("job_race_02");
   assert.strictEqual(compCancelRes.ok, false);
-  assert.strictEqual(compCancelRes.status, 'COMPLETED');
+  assert.strictEqual(compCancelRes.status, "COMPLETED");
 
   assert.throws(() => {
     manager.startAnalysis({
-      vodId: 'vod_race_2',
-      jobId: 'job_race_02',
-      resumeJobId: 'job_race_02',
+      vodId: "vod_race_2",
+      jobId: "job_race_02",
+      resumeJobId: "job_race_02",
       worker: worker1,
     });
   }, /Cannot resume job.*completed/);
 
   // 3. Resume launched first -> active worker -> cancel routes to live worker
-  const jobDir3 = path.join(tmpDir, 'job_race_03');
+  const jobDir3 = path.join(tmpDir, "job_race_03");
   fs.mkdirSync(jobDir3, { recursive: true });
-  fs.writeFileSync(path.join(jobDir3, 'checkpoint.json'), JSON.stringify({
-    job_id: 'job_race_03',
-    vod_id: 'vod_race_3',
-    status: 'PAUSED',
-  }));
+  fs.writeFileSync(
+    path.join(jobDir3, "checkpoint.json"),
+    JSON.stringify({
+      job_id: "job_race_03",
+      vod_id: "vod_race_3",
+      status: "PAUSED",
+    }),
+  );
 
   let cancelCmdWritten = false;
   const liveWorker = {
@@ -1826,17 +2243,21 @@ test('lifecycle: concurrent or sequential cancel/resume cannot violate terminal-
     killed: false,
     terminated: false,
     exitCode: null,
-    stdin: { write: (d) => { if (d.includes('cancel')) cancelCmdWritten = true; } },
+    stdin: {
+      write: (d) => {
+        if (d.includes("cancel")) cancelCmdWritten = true;
+      },
+    },
   };
   manager.startAnalysis({
-    vodId: 'vod_race_3',
-    jobId: 'job_race_03',
-    resumeJobId: 'job_race_03',
+    vodId: "vod_race_3",
+    jobId: "job_race_03",
+    resumeJobId: "job_race_03",
     worker: liveWorker,
   });
-  assert.strictEqual(manager.activeWorkers.has('job_race_03'), true);
+  assert.strictEqual(manager.activeWorkers.has("job_race_03"), true);
 
-  const activeCancelRes = manager.cancelAnalysis('job_race_03');
+  const activeCancelRes = manager.cancelAnalysis("job_race_03");
   assert.strictEqual(activeCancelRes.ok, true);
   assert.strictEqual(activeCancelRes.signalSent, true);
   assert.strictEqual(cancelCmdWritten, true);
@@ -1844,20 +2265,27 @@ test('lifecycle: concurrent or sequential cancel/resume cannot violate terminal-
   fs.rmSync(tmpDir, { recursive: true });
 });
 
-test('lifecycle: existing running-worker cancellation still works', () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'side-running-cancel-'));
-  const jobDir = path.join(tmpDir, 'job_run_01');
+test("lifecycle: existing running-worker cancellation still works", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-running-cancel-"));
+  const jobDir = path.join(tmpDir, "job_run_01");
   fs.mkdirSync(jobDir, { recursive: true });
 
-  const chkPath = path.join(jobDir, 'checkpoint.json');
-  fs.writeFileSync(chkPath, JSON.stringify({
-    job_id: 'job_run_01',
-    vod_id: 'vod_running',
-    status: 'COARSE_MULTI_MODAL_ANALYSIS',
-  }, null, 2));
+  const chkPath = path.join(jobDir, "checkpoint.json");
+  fs.writeFileSync(
+    chkPath,
+    JSON.stringify(
+      {
+        job_id: "job_run_01",
+        vod_id: "vod_running",
+        status: "COARSE_MULTI_MODAL_ANALYSIS",
+      },
+      null,
+      2,
+    ),
+  );
 
   const manager = createWorkerManager(tmpDir);
-  let written = '';
+  let written = "";
   const worker = {
     pid: 801,
     killed: false,
@@ -1867,21 +2295,21 @@ test('lifecycle: existing running-worker cancellation still works', () => {
       write: (d) => {
         written += d;
         // In real execution, worker process receives cancel command and transitions checkpoint
-        const cp = JSON.parse(fs.readFileSync(chkPath, 'utf8'));
-        cp.status = 'CANCELED';
-        fs.writeFileSync(chkPath, JSON.stringify(cp, null, 2), 'utf8');
+        const cp = JSON.parse(fs.readFileSync(chkPath, "utf8"));
+        cp.status = "CANCELED";
+        fs.writeFileSync(chkPath, JSON.stringify(cp, null, 2), "utf8");
       },
     },
   };
-  manager.startAnalysis({ vodId: 'vod_running', jobId: 'job_run_01', worker });
+  manager.startAnalysis({ vodId: "vod_running", jobId: "job_run_01", worker });
 
-  const res = manager.cancelAnalysis('job_run_01');
+  const res = manager.cancelAnalysis("job_run_01");
   assert.strictEqual(res.ok, true);
   assert.strictEqual(res.signalSent, true);
   assert.strictEqual(written, '{"command":"cancel"}\n');
 
-  const readBack = JSON.parse(fs.readFileSync(chkPath, 'utf8'));
-  assert.strictEqual(readBack.status, 'CANCELED');
+  const readBack = JSON.parse(fs.readFileSync(chkPath, "utf8"));
+  assert.strictEqual(readBack.status, "CANCELED");
 
   fs.rmSync(tmpDir, { recursive: true });
 });
@@ -1898,11 +2326,11 @@ const {
   mergeSubtitleCards,
   deleteSubtitleCard,
   projectSubtitleCardsForHandoff,
-} = require(path.join(__dirname, '../../src/app/utils/subtitleUtils'));
+} = require(path.join(__dirname, "../../src/app/utils/subtitleUtils"));
 
-test('phase 4c.1: extracts nested intervals[].speech_segments in candidateSynthesizer', () => {
+test("phase 4c.1: extracts nested intervals[].speech_segments in candidateSynthesizer", () => {
   const detailedEvidence = {
-    schema_kind: 'detailed_analysis_evidence',
+    schema_kind: "detailed_analysis_evidence",
     intervals: [
       {
         interval_index: 0,
@@ -1912,25 +2340,62 @@ test('phase 4c.1: extracts nested intervals[].speech_segments in candidateSynthe
           {
             start_sec: 12.0,
             end_sec: 16.0,
-            text: 'Warga jangan lari ke tol paleto',
+            text: "Warga jangan lari ke tol paleto",
             words: [
-              { word: 'Warga', start_sec: 12.0, end_sec: 12.4, token_probability: 0.9 },
-              { word: 'jangan', start_sec: 12.5, end_sec: 13.0, token_probability: 0.9 },
-              { word: 'lari', start_sec: 13.1, end_sec: 13.5, token_probability: 0.9 },
-              { word: 'ke', start_sec: 13.6, end_sec: 13.8, token_probability: 0.9 },
-              { word: 'tol', start_sec: 13.9, end_sec: 14.3, token_probability: 0.9 },
-              { word: 'paleto', start_sec: 14.4, end_sec: 15.8, token_probability: 0.9 },
+              {
+                word: "Warga",
+                start_sec: 12.0,
+                end_sec: 12.4,
+                token_probability: 0.9,
+              },
+              {
+                word: "jangan",
+                start_sec: 12.5,
+                end_sec: 13.0,
+                token_probability: 0.9,
+              },
+              {
+                word: "lari",
+                start_sec: 13.1,
+                end_sec: 13.5,
+                token_probability: 0.9,
+              },
+              {
+                word: "ke",
+                start_sec: 13.6,
+                end_sec: 13.8,
+                token_probability: 0.9,
+              },
+              {
+                word: "tol",
+                start_sec: 13.9,
+                end_sec: 14.3,
+                token_probability: 0.9,
+              },
+              {
+                word: "paleto",
+                start_sec: 14.4,
+                end_sec: 15.8,
+                token_probability: 0.9,
+              },
             ],
           },
         ],
-        acoustic_events: [{ start_sec: 11.0, end_sec: 14.0, display_name: 'Siren', peak_score: 0.9 }],
+        acoustic_events: [
+          {
+            start_sec: 11.0,
+            end_sec: 14.0,
+            display_name: "Siren",
+            peak_score: 0.9,
+          },
+        ],
       },
       {
         interval_index: 1,
         start_sec: 30.0,
         end_sec: 50.0,
         speech_segments: [
-          { start_sec: 42.0, end_sec: 45.0, text: 'Outside window' },
+          { start_sec: 42.0, end_sec: 45.0, text: "Outside window" },
         ],
       },
     ],
@@ -1938,14 +2403,28 @@ test('phase 4c.1: extracts nested intervals[].speech_segments in candidateSynthe
 
   const visualEvidence = {
     correlated_moments: [
-      { moment_id: 'mom_nested_1', start_sec: 10.0, end_sec: 30.0, scenario_type: 'POLICE_ENCOUNTER', overall_confidence: 0.88 },
+      {
+        moment_id: "mom_nested_1",
+        start_sec: 10.0,
+        end_sec: 30.0,
+        scenario_type: "POLICE_ENCOUNTER",
+        overall_confidence: 0.88,
+      },
     ],
   };
 
-  const candidates = synthesizeCandidates(null, detailedEvidence, visualEvidence, null);
+  const candidates = synthesizeCandidates(
+    null,
+    detailedEvidence,
+    visualEvidence,
+    null,
+  );
   assert.strictEqual(candidates.length, 1);
   assert.strictEqual(candidates[0].speech_segments.length, 1);
-  assert.strictEqual(candidates[0].speech_segments[0].text, 'Warga jangan lari ke tol paleto');
+  assert.strictEqual(
+    candidates[0].speech_segments[0].text,
+    "Warga jangan lari ke tol paleto",
+  );
   assert.strictEqual(candidates[0].acoustic_events.length, 1);
   assert.strictEqual(candidates[0].subtitle_cards.length, 1);
   assert.strictEqual(candidates[0].subtitle_cards[0].start_sec, 12.0);
@@ -1953,22 +2432,22 @@ test('phase 4c.1: extracts nested intervals[].speech_segments in candidateSynthe
   assert.strictEqual(candidates[0].has_custom_subtitles, false);
 });
 
-test('phase 4c.1: AI card generation uses word-level timing and 3-6 word grouping', () => {
+test("phase 4c.1: AI card generation uses word-level timing and 3-6 word grouping", () => {
   const segs = [
     {
       start_sec: 5.0,
       end_sec: 14.0,
-      text: 'satu dua tiga empat lima enam tujuh delapan sembilan',
+      text: "satu dua tiga empat lima enam tujuh delapan sembilan",
       words: [
-        { word: 'satu', start_sec: 5.1, end_sec: 5.5 },
-        { word: 'dua', start_sec: 5.6, end_sec: 6.0 },
-        { word: 'tiga', start_sec: 6.1, end_sec: 6.5 },
-        { word: 'empat', start_sec: 6.6, end_sec: 7.0 },
-        { word: 'lima', start_sec: 7.5, end_sec: 8.0 },
-        { word: 'enam', start_sec: 8.1, end_sec: 8.5 },
-        { word: 'tujuh', start_sec: 8.6, end_sec: 9.0 },
-        { word: 'delapan', start_sec: 9.1, end_sec: 9.5 },
-        { word: 'sembilan', start_sec: 9.6, end_sec: 10.2 },
+        { word: "satu", start_sec: 5.1, end_sec: 5.5 },
+        { word: "dua", start_sec: 5.6, end_sec: 6.0 },
+        { word: "tiga", start_sec: 6.1, end_sec: 6.5 },
+        { word: "empat", start_sec: 6.6, end_sec: 7.0 },
+        { word: "lima", start_sec: 7.5, end_sec: 8.0 },
+        { word: "enam", start_sec: 8.1, end_sec: 8.5 },
+        { word: "tujuh", start_sec: 8.6, end_sec: 9.0 },
+        { word: "delapan", start_sec: 9.1, end_sec: 9.5 },
+        { word: "sembilan", start_sec: 9.6, end_sec: 10.2 },
       ],
     },
   ];
@@ -1976,21 +2455,25 @@ test('phase 4c.1: AI card generation uses word-level timing and 3-6 word groupin
   const cards = buildSubtitleCardsFromSpeech(segs);
   // 9 words splits as [4, 5] so every card stays inside 3-6 words.
   assert.strictEqual(cards.length, 2);
-  assert.strictEqual(cards[0].id, 'sub-1');
-  assert.strictEqual(cards[0].source, 'ai');
+  assert.strictEqual(cards[0].id, "sub-1");
+  assert.strictEqual(cards[0].source, "ai");
   assert.strictEqual(cards[0].start_sec, 5.1);
   assert.strictEqual(cards[0].end_sec, 7.0);
   assert.strictEqual(cards[0].words.length, 4);
-  assert.strictEqual(cards[1].id, 'sub-2');
+  assert.strictEqual(cards[1].id, "sub-2");
   assert.strictEqual(cards[1].start_sec, 7.5);
   assert.strictEqual(cards[1].end_sec, 10.2);
   assert.strictEqual(cards[1].words.length, 5);
   assert.strictEqual(validateSubtitleCards(cards), true);
 });
 
-test('phase 4c.1: deterministic fallback when word-level timing is unavailable', () => {
+test("phase 4c.1: deterministic fallback when word-level timing is unavailable", () => {
   const segs = [
-    { start_sec: 20.0, end_sec: 28.0, text: 'one two three four five six seven eight' },
+    {
+      start_sec: 20.0,
+      end_sec: 28.0,
+      text: "one two three four five six seven eight",
+    },
   ];
   const cardsA = buildSubtitleCardsFromSpeech(segs);
   const cardsB = buildSubtitleCardsFromSpeech(segs);
@@ -2005,100 +2488,181 @@ test('phase 4c.1: deterministic fallback when word-level timing is unavailable',
   assert.strictEqual(validateSubtitleCards(cardsA), true);
 });
 
-test('phase 4c.1: manual subtitle card creation on zero-speech candidate', () => {
+test("phase 4c.1: manual subtitle card creation on zero-speech candidate", () => {
   const visualEvidence = {
     correlated_moments: [
-      { moment_id: 'mom_silent_action', start_sec: 10.0, end_sec: 35.0, scenario_type: 'VEHICLE_PURSUIT', overall_confidence: 0.7 },
+      {
+        moment_id: "mom_silent_action",
+        start_sec: 10.0,
+        end_sec: 35.0,
+        scenario_type: "VEHICLE_PURSUIT",
+        overall_confidence: 0.7,
+      },
     ],
   };
   const cands = synthesizeCandidates(null, null, visualEvidence, null);
   assert.strictEqual(cands[0].speech_segments.length, 0);
   assert.deepStrictEqual(cands[0].subtitle_cards, []);
 
-  const manual = createManualSubtitleCard({ start_sec: 12.5, end_sec: 15.0, text: 'KABUR PAK' }, cands[0].subtitle_cards);
-  assert.strictEqual(manual.source, 'manual');
+  const manual = createManualSubtitleCard(
+    { start_sec: 12.5, end_sec: 15.0, text: "KABUR PAK" },
+    cands[0].subtitle_cards,
+  );
+  assert.strictEqual(manual.source, "manual");
   const nextCards = insertSubtitleCardSorted(cands[0].subtitle_cards, manual);
   assert.strictEqual(nextCards.length, 1);
-  assert.strictEqual(nextCards[0].text, 'KABUR PAK');
+  assert.strictEqual(nextCards[0].text, "KABUR PAK");
   assert.strictEqual(validateSubtitleCards(nextCards), true);
 });
 
-test('phase 4c.1: timestamp, duration, overlap, and word-level validation', () => {
-  assert.throws(() => validateSubtitleCards([
-    { id: 's1', start_sec: -1, end_sec: 2, text: 'bad', source: 'ai' },
-  ]), /start_sec/);
+test("phase 4c.1: timestamp, duration, overlap, and word-level validation", () => {
+  assert.throws(
+    () =>
+      validateSubtitleCards([
+        { id: "s1", start_sec: -1, end_sec: 2, text: "bad", source: "ai" },
+      ]),
+    /start_sec/,
+  );
 
-  assert.throws(() => validateSubtitleCards([
-    { id: 's1', start_sec: NaN, end_sec: 2, text: 'bad', source: 'ai' },
-  ]), /start_sec/);
+  assert.throws(
+    () =>
+      validateSubtitleCards([
+        { id: "s1", start_sec: NaN, end_sec: 2, text: "bad", source: "ai" },
+      ]),
+    /start_sec/,
+  );
 
-  assert.throws(() => validateSubtitleCards([
-    { id: 's1', start_sec: 5.0, end_sec: 5.05, text: 'short', source: 'manual' },
-  ]), /Duration too short/);
+  assert.throws(
+    () =>
+      validateSubtitleCards([
+        {
+          id: "s1",
+          start_sec: 5.0,
+          end_sec: 5.05,
+          text: "short",
+          source: "manual",
+        },
+      ]),
+    /Duration too short/,
+  );
 
-  assert.throws(() => validateSubtitleCards([
-    { id: 's1', start_sec: 5.0, end_sec: 7.0, text: '   ', source: 'manual' },
-  ]), /cannot be empty/);
+  assert.throws(
+    () =>
+      validateSubtitleCards([
+        {
+          id: "s1",
+          start_sec: 5.0,
+          end_sec: 7.0,
+          text: "   ",
+          source: "manual",
+        },
+      ]),
+    /cannot be empty/,
+  );
 
-  assert.throws(() => validateSubtitleCards([
-    { id: 's1', start_sec: 5.0, end_sec: 7.0, text: 'hi', source: 'unknown' },
-  ]), /Invalid source/);
+  assert.throws(
+    () =>
+      validateSubtitleCards([
+        {
+          id: "s1",
+          start_sec: 5.0,
+          end_sec: 7.0,
+          text: "hi",
+          source: "unknown",
+        },
+      ]),
+    /Invalid source/,
+  );
 
   // Overlap detection
-  assert.throws(() => validateSubtitleCards([
-    { id: 's1', start_sec: 1.0, end_sec: 4.0, text: 'first', source: 'ai' },
-    { id: 's2', start_sec: 3.5, end_sec: 6.0, text: 'second', source: 'ai' },
-  ]), /Overlapping/);
+  assert.throws(
+    () =>
+      validateSubtitleCards([
+        { id: "s1", start_sec: 1.0, end_sec: 4.0, text: "first", source: "ai" },
+        {
+          id: "s2",
+          start_sec: 3.5,
+          end_sec: 6.0,
+          text: "second",
+          source: "ai",
+        },
+      ]),
+    /Overlapping/,
+  );
 
   // Word-level timing out of card bounds
-  assert.throws(() => validateSubtitleCards([
-    {
-      id: 's1',
-      start_sec: 2.0,
-      end_sec: 4.0,
-      text: 'word out',
-      source: 'ai',
-      words: [{ word: 'word', start_sec: 1.5, end_sec: 2.5 }],
-    },
-  ]), /outside card bounds/);
+  assert.throws(
+    () =>
+      validateSubtitleCards([
+        {
+          id: "s1",
+          start_sec: 2.0,
+          end_sec: 4.0,
+          text: "word out",
+          source: "ai",
+          words: [{ word: "word", start_sec: 1.5, end_sec: 2.5 }],
+        },
+      ]),
+    /outside card bounds/,
+  );
 
   // Word-level inverted timing
-  assert.throws(() => validateSubtitleCards([
-    {
-      id: 's1',
-      start_sec: 2.0,
-      end_sec: 4.0,
-      text: 'word inv',
-      source: 'ai',
-      words: [{ word: 'word', start_sec: 3.0, end_sec: 2.5 }],
-    },
-  ]), /must be >= start_sec/);
+  assert.throws(
+    () =>
+      validateSubtitleCards([
+        {
+          id: "s1",
+          start_sec: 2.0,
+          end_sec: 4.0,
+          text: "word inv",
+          source: "ai",
+          words: [{ word: "word", start_sec: 3.0, end_sec: 2.5 }],
+        },
+      ]),
+    /must be >= start_sec/,
+  );
 
   // Review state validator catches overlapping subtitle cards
-  assert.throws(() => validateReviewState({
-    version: 1,
-    job_id: 'job_val_test',
-    candidates: {
-      c1: {
-        status: 'APPROVED',
-        subtitle_cards: [
-          { id: 's1', start_sec: 1.0, end_sec: 3.0, text: 'A', source: 'ai' },
-          { id: 's2', start_sec: 2.5, end_sec: 4.0, text: 'B', source: 'ai' },
-        ],
-      },
-    },
-  }), /Overlapping/);
+  assert.throws(
+    () =>
+      validateReviewState({
+        version: 1,
+        job_id: "job_val_test",
+        candidates: {
+          c1: {
+            status: "APPROVED",
+            subtitle_cards: [
+              {
+                id: "s1",
+                start_sec: 1.0,
+                end_sec: 3.0,
+                text: "A",
+                source: "ai",
+              },
+              {
+                id: "s2",
+                start_sec: 2.5,
+                end_sec: 4.0,
+                text: "B",
+                source: "ai",
+              },
+            ],
+          },
+        },
+      }),
+    /Overlapping/,
+  );
 });
 
-test('phase 4c.1: editing utilities, review persistence, explicit empty array, and AI immutability', () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'side-p4c1-persist-'));
+test("phase 4c.1: editing utilities, review persistence, explicit empty array, and AI immutability", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-p4c1-persist-"));
   const detailedEvidence = {
-    schema_kind: 'detailed_analysis_evidence',
+    schema_kind: "detailed_analysis_evidence",
     intervals: [
       {
         interval_index: 0,
         speech_segments: [
-          { start_sec: 10.0, end_sec: 14.0, text: 'sultan ketilang di paleto' },
+          { start_sec: 10.0, end_sec: 14.0, text: "sultan ketilang di paleto" },
         ],
       },
     ],
@@ -2107,32 +2671,45 @@ test('phase 4c.1: editing utilities, review persistence, explicit empty array, a
 
   const visualEvidence = {
     correlated_moments: [
-      { moment_id: 'cand_p4c1', start_sec: 10.0, end_sec: 30.0, scenario_type: 'POLICE_ENCOUNTER', overall_confidence: 0.9 },
+      {
+        moment_id: "cand_p4c1",
+        start_sec: 10.0,
+        end_sec: 30.0,
+        scenario_type: "POLICE_ENCOUNTER",
+        overall_confidence: 0.9,
+      },
     ],
   };
 
   // Initial load without subtitle_cards in reviewState -> AI defaults generated
-  const initialCands = synthesizeCandidates(null, detailedEvidence, visualEvidence, null);
+  const initialCands = synthesizeCandidates(
+    null,
+    detailedEvidence,
+    visualEvidence,
+    null,
+  );
   assert.strictEqual(initialCands[0].subtitle_cards.length, 1);
   assert.strictEqual(initialCands[0].has_custom_subtitles, false);
 
   // Edit text, split, merge, then persist to review_state.json
-  let edited = updateSubtitleCard(initialCands[0].subtitle_cards, 'sub-1', { text: 'sultan kena tilang di paleto' });
-  edited = splitSubtitleCard(edited, 'sub-1', 12.0);
+  let edited = updateSubtitleCard(initialCands[0].subtitle_cards, "sub-1", {
+    text: "sultan kena tilang di paleto",
+  });
+  edited = splitSubtitleCard(edited, "sub-1", 12.0);
   assert.strictEqual(edited.length, 2);
-  assert.strictEqual(edited[0].id, 'sub-1');
-  edited = mergeSubtitleCards(edited, 'sub-1');
+  assert.strictEqual(edited[0].id, "sub-1");
+  edited = mergeSubtitleCards(edited, "sub-1");
   assert.strictEqual(edited.length, 1);
-  assert.strictEqual(edited[0].id, 'sub-1');
-  assert.strictEqual(edited[0].text, 'sultan kena tilang di paleto');
+  assert.strictEqual(edited[0].id, "sub-1");
+  assert.strictEqual(edited[0].text, "sultan kena tilang di paleto");
 
-  const reviewStatePath = path.join(tmpDir, 'review_state.json');
+  const reviewStatePath = path.join(tmpDir, "review_state.json");
   const savedReview = {
     version: 1,
-    job_id: 'job_p4c1',
+    job_id: "job_p4c1",
     candidates: {
       cand_p4c1: {
-        status: 'APPROVED',
+        status: "APPROVED",
         trim_start_sec: 10.0,
         trim_end_sec: 25.0,
         subtitle_cards: edited,
@@ -2140,116 +2717,185 @@ test('phase 4c.1: editing utilities, review persistence, explicit empty array, a
     },
   };
   assert.strictEqual(validateReviewState(savedReview), true);
-  fs.writeFileSync(reviewStatePath, JSON.stringify(savedReview, null, 2), 'utf8');
+  fs.writeFileSync(
+    reviewStatePath,
+    JSON.stringify(savedReview, null, 2),
+    "utf8",
+  );
 
   // Reload and verify edits survive even when re-synthesized against AI evidence
-  const reloadedReview = JSON.parse(fs.readFileSync(reviewStatePath, 'utf8'));
-  const reloadedCands = synthesizeCandidates(null, detailedEvidence, visualEvidence, reloadedReview);
+  const reloadedReview = JSON.parse(fs.readFileSync(reviewStatePath, "utf8"));
+  const reloadedCands = synthesizeCandidates(
+    null,
+    detailedEvidence,
+    visualEvidence,
+    reloadedReview,
+  );
   assert.strictEqual(reloadedCands[0].has_custom_subtitles, true);
-  assert.strictEqual(reloadedCands[0].subtitle_cards[0].text, 'sultan kena tilang di paleto');
-  assert.strictEqual(reloadedCands[0].speech_segments[0].text, 'sultan ketilang di paleto');
+  assert.strictEqual(
+    reloadedCands[0].subtitle_cards[0].text,
+    "sultan kena tilang di paleto",
+  );
+  assert.strictEqual(
+    reloadedCands[0].speech_segments[0].text,
+    "sultan ketilang di paleto",
+  );
   assert.strictEqual(JSON.stringify(detailedEvidence), aiSnapshot);
 
   // Explicit empty array survives reload and prevents AI regeneration
-  const clearedCards = deleteSubtitleCard(reloadedCands[0].subtitle_cards, 'sub-1');
+  const clearedCards = deleteSubtitleCard(
+    reloadedCands[0].subtitle_cards,
+    "sub-1",
+  );
   assert.deepStrictEqual(clearedCards, []);
   const clearedReview = {
     version: 1,
-    job_id: 'job_p4c1',
+    job_id: "job_p4c1",
     candidates: {
-      cand_p4c1: { status: 'APPROVED', trim_start_sec: 10.0, trim_end_sec: 25.0, subtitle_cards: clearedCards },
+      cand_p4c1: {
+        status: "APPROVED",
+        trim_start_sec: 10.0,
+        trim_end_sec: 25.0,
+        subtitle_cards: clearedCards,
+      },
     },
   };
   assert.strictEqual(validateReviewState(clearedReview), true);
-  const afterClearCands = synthesizeCandidates(null, detailedEvidence, visualEvidence, clearedReview);
+  const afterClearCands = synthesizeCandidates(
+    null,
+    detailedEvidence,
+    visualEvidence,
+    clearedReview,
+  );
   assert.strictEqual(afterClearCands[0].has_custom_subtitles, true);
   assert.deepStrictEqual(afterClearCands[0].subtitle_cards, []);
 
   fs.rmSync(tmpDir, { recursive: true });
 });
 
-test('phase 4c.1: trim intersection, VOD-to-clip conversion, 60fps frames, and handoff validation', () => {
+test("phase 4c.1: trim intersection, VOD-to-clip conversion, 60fps frames, and handoff validation", () => {
   const vodCards = [
-    { id: 'c_before', start_sec: 2.0, end_sec: 8.0, text: 'before trim', source: 'ai' },
-    { id: 'c_edge_tiny', start_sec: 9.0, end_sec: 10.02, text: 'negligible edge', source: 'ai' },
     {
-      id: 'c_left_partial',
+      id: "c_before",
+      start_sec: 2.0,
+      end_sec: 8.0,
+      text: "before trim",
+      source: "ai",
+    },
+    {
+      id: "c_edge_tiny",
+      start_sec: 9.0,
+      end_sec: 10.02,
+      text: "negligible edge",
+      source: "ai",
+    },
+    {
+      id: "c_left_partial",
       start_sec: 9.5,
       end_sec: 12.0,
-      text: 'halo masuk bro',
-      source: 'manual',
+      text: "halo masuk bro",
+      source: "manual",
       words: [
-        { word: 'halo', start_sec: 9.5, end_sec: 9.9 },
-        { word: 'masuk', start_sec: 9.9, end_sec: 10.5 },
-        { word: 'bro', start_sec: 11.0, end_sec: 11.8 },
+        { word: "halo", start_sec: 9.5, end_sec: 9.9 },
+        { word: "masuk", start_sec: 9.9, end_sec: 10.5 },
+        { word: "bro", start_sec: 11.0, end_sec: 11.8 },
       ],
     },
-    { id: 'c_inside', start_sec: 12.5, end_sec: 15.0, text: 'gaspoll terus', source: 'ai' },
-    { id: 'c_right_partial', start_sec: 19.0, end_sec: 23.0, text: 'henti dulu', source: 'manual' },
-    { id: 'c_after', start_sec: 25.0, end_sec: 28.0, text: 'after trim', source: 'ai' },
+    {
+      id: "c_inside",
+      start_sec: 12.5,
+      end_sec: 15.0,
+      text: "gaspoll terus",
+      source: "ai",
+    },
+    {
+      id: "c_right_partial",
+      start_sec: 19.0,
+      end_sec: 23.0,
+      text: "henti dulu",
+      source: "manual",
+    },
+    {
+      id: "c_after",
+      start_sec: 25.0,
+      end_sec: 28.0,
+      text: "after trim",
+      source: "ai",
+    },
   ];
 
   // Trim interval [10.0, 20.0] -> duration 10.0s (600 frames)
   const projected = projectSubtitleCardsForHandoff(vodCards, 10.0, 20.0, 60);
   assert.strictEqual(projected.length, 3);
 
-  assert.strictEqual(projected[0].id, 'c_left_partial');
+  assert.strictEqual(projected[0].id, "c_left_partial");
   assert.strictEqual(projected[0].vod_start_sec, 10.0);
   assert.strictEqual(projected[0].vod_end_sec, 12.0);
   assert.strictEqual(projected[0].start_sec, 0.0);
   assert.strictEqual(projected[0].end_sec, 2.0);
   assert.strictEqual(projected[0].startFrame, 0);
   assert.strictEqual(projected[0].endFrame, 120);
-  assert.strictEqual(projected[0].text, 'HALO MASUK BRO');
+  assert.strictEqual(projected[0].text, "HALO MASUK BRO");
   assert.strictEqual(projected[0].words.length, 2);
-  assert.strictEqual(projected[0].words[0].word, 'MASUK');
+  assert.strictEqual(projected[0].words[0].word, "MASUK");
   assert.strictEqual(projected[0].words[0].vod_start_sec, 10.0);
   assert.strictEqual(projected[0].words[0].vod_end_sec, 10.5);
   assert.strictEqual(projected[0].words[0].start_sec, 0.0);
   assert.strictEqual(projected[0].words[0].end_sec, 0.5);
   assert.strictEqual(projected[0].words[0].startFrame, 0);
   assert.strictEqual(projected[0].words[0].endFrame, 30);
-  assert.strictEqual(projected[0].words[1].word, 'BRO');
+  assert.strictEqual(projected[0].words[1].word, "BRO");
   assert.strictEqual(projected[0].words[1].vod_start_sec, 11.0);
   assert.strictEqual(projected[0].words[1].startFrame, 60);
   assert.strictEqual(projected[0].words[1].endFrame, 108);
 
-  assert.strictEqual(projected[1].id, 'c_inside');
+  assert.strictEqual(projected[1].id, "c_inside");
   assert.strictEqual(projected[1].start_sec, 2.5);
   assert.strictEqual(projected[1].end_sec, 5.0);
   assert.strictEqual(projected[1].startFrame, 150);
   assert.strictEqual(projected[1].endFrame, 300);
-  assert.strictEqual(projected[1].text, 'GASPOLL TERUS');
+  assert.strictEqual(projected[1].text, "GASPOLL TERUS");
 
-  assert.strictEqual(projected[2].id, 'c_right_partial');
+  assert.strictEqual(projected[2].id, "c_right_partial");
   assert.strictEqual(projected[2].vod_start_sec, 19.0);
   assert.strictEqual(projected[2].vod_end_sec, 20.0);
   assert.strictEqual(projected[2].start_sec, 9.0);
   assert.strictEqual(projected[2].end_sec, 10.0);
   assert.strictEqual(projected[2].startFrame, 540);
   assert.strictEqual(projected[2].endFrame, 600);
-  assert.strictEqual(projected[2].text, 'HENTI DULU');
+  assert.strictEqual(projected[2].text, "HENTI DULU");
 
   const handoffPayload = {
-    job_id: 'job_handoff_p4c1',
-    vod_id: 'vod_1',
-    source_path: 'D:/media/vod.mp4',
+    job_id: "job_handoff_p4c1",
+    vod_id: "vod_1",
+    source_path: "D:/media/vod.mp4",
     source_duration_sec: 40.0,
     approved_candidates: [
       {
-        candidate_id: 'cand_1',
+        candidate_id: "cand_1",
         trim_start_sec: 10.0,
         trim_end_sec: 20.0,
-        crop_9_16: { x_offset_pct: 0.5, top_band_px: 460, center_band_px: 1000, bottom_band_px: 460 },
+        crop_9_16: {
+          x_offset_pct: 0.5,
+          top_band_px: 460,
+          center_band_px: 1000,
+          bottom_band_px: 460,
+        },
         subtitle_cards: projected,
       },
     ],
   };
-  assert.strictEqual(validateHandoffContract(handoffPayload, { duration: 40.0 }), true);
+  assert.strictEqual(
+    validateHandoffContract(handoffPayload, { duration: 40.0 }),
+    true,
+  );
 
   // Explicit empty subtitle_cards array passes handoff contract validation
   handoffPayload.approved_candidates[0].subtitle_cards = [];
-  assert.strictEqual(validateHandoffContract(handoffPayload, { duration: 40.0 }), true);
+  assert.strictEqual(
+    validateHandoffContract(handoffPayload, { duration: 40.0 }),
+    true,
+  );
 });
 
 // ---- Phase 4C.2: Interactive Subtitle Editor UI, Word-Level Sync & Lifecycle Safety Tests ----
@@ -2261,237 +2907,331 @@ const {
   resolveSplitTargetSec,
   suggestManualCardBounds,
   getSubtitleCardWarnings,
-} = require(path.join(__dirname, '../../src/app/utils/subtitleUtils'));
+} = require(path.join(__dirname, "../../src/app/utils/subtitleUtils"));
 
 const {
   buildReviewStatePayload,
   createReviewPersistenceController,
   mergeLoadedCandidatesWithLocalEdits,
-} = require(path.join(__dirname, '../../src/app/utils/reviewPersistence'));
+} = require(path.join(__dirname, "../../src/app/utils/reviewPersistence"));
 
 function loadJsxComponentForTest(relPath) {
   const absPath = path.resolve(__dirname, relPath);
-  const Module = require('module');
-  const babel = require('@babel/core');
+  const Module = require("module");
+  const babel = require("@babel/core");
   const mod = new Module(absPath, module);
   mod.filename = absPath;
   mod.paths = Module._nodeModulePaths(path.dirname(absPath));
-  const src = fs.readFileSync(absPath, 'utf8');
+  const src = fs.readFileSync(absPath, "utf8");
   const compiled = babel.transformSync(src, {
     filename: absPath,
     presets: [
-      ['@babel/preset-env', { modules: 'commonjs' }],
-      ['@babel/preset-react', { runtime: 'automatic' }],
+      ["@babel/preset-env", { modules: "commonjs" }],
+      ["@babel/preset-react", { runtime: "automatic" }],
     ],
   });
   const localRequire = (reqPath) => {
     if (/\.(ttf|woff2?|otf)$/i.test(reqPath)) {
       return `assets/fonts/${path.basename(reqPath)}`;
     }
-    if (reqPath.startsWith('.')) {
+    if (reqPath.startsWith(".")) {
       const candidate = path.resolve(path.dirname(absPath), reqPath);
-      if (fs.existsSync(candidate + '.jsx')) {
-        return loadJsxComponentForTest(path.relative(__dirname, candidate + '.jsx'));
+      if (fs.existsSync(candidate + ".jsx")) {
+        return loadJsxComponentForTest(
+          path.relative(__dirname, candidate + ".jsx"),
+        );
       }
       return require(candidate);
     }
     return require(reqPath);
   };
-  const fn = new Function('exports', 'require', 'module', '__filename', '__dirname', compiled.code);
+  const fn = new Function(
+    "exports",
+    "require",
+    "module",
+    "__filename",
+    "__dirname",
+    compiled.code,
+  );
   fn(mod.exports, localRequire, mod, absPath, path.dirname(absPath));
   return mod.exports.default || mod.exports;
 }
 
-const React = require('react');
-const { renderToStaticMarkup } = require('react-dom/server');
+const React = require("react");
+const { renderToStaticMarkup } = require("react-dom/server");
 
-test('phase 4c.2: inline text editing commits changes and drops stale word timings', () => {
+test("phase 4c.2: inline text editing commits changes and drops stale word timings", () => {
   const initial = [
     {
-      id: 'sub-1',
+      id: "sub-1",
       start_sec: 10.0,
       end_sec: 13.0,
-      text: 'warga stop sini',
-      source: 'ai',
+      text: "warga stop sini",
+      source: "ai",
       words: [
-        { word: 'warga', start_sec: 10.0, end_sec: 10.8 },
-        { word: 'stop', start_sec: 11.0, end_sec: 11.8 },
-        { word: 'sini', start_sec: 12.0, end_sec: 12.9 },
+        { word: "warga", start_sec: 10.0, end_sec: 10.8 },
+        { word: "stop", start_sec: 11.0, end_sec: 11.8 },
+        { word: "sini", start_sec: 12.0, end_sec: 12.9 },
       ],
     },
   ];
-  const edited = updateSubtitleCard(initial, 'sub-1', { text: 'warga berhenti sekarang' });
-  assert.strictEqual(edited[0].text, 'warga berhenti sekarang');
+  const edited = updateSubtitleCard(initial, "sub-1", {
+    text: "warga berhenti sekarang",
+  });
+  assert.strictEqual(edited[0].text, "warga berhenti sekarang");
   assert.strictEqual(edited[0].words, undefined);
-  assert.throws(() => updateSubtitleCard(initial, 'sub-1', { text: '   ' }), /cannot be empty/);
+  assert.throws(
+    () => updateSubtitleCard(initial, "sub-1", { text: "   " }),
+    /cannot be empty/,
+  );
 });
 
-test('phase 4c.2: adding manual cards sorts chronologically and enforces non-overlap validation', () => {
+test("phase 4c.2: adding manual cards sorts chronologically and enforces non-overlap validation", () => {
   const base = [
-    { id: 'sub-1', start_sec: 10.0, end_sec: 12.0, text: 'kartu satu', source: 'ai' },
-    { id: 'sub-2', start_sec: 16.0, end_sec: 18.0, text: 'kartu dua', source: 'ai' },
+    {
+      id: "sub-1",
+      start_sec: 10.0,
+      end_sec: 12.0,
+      text: "kartu satu",
+      source: "ai",
+    },
+    {
+      id: "sub-2",
+      start_sec: 16.0,
+      end_sec: 18.0,
+      text: "kartu dua",
+      source: "ai",
+    },
   ];
-  const middle = createManualSubtitleCard({ start_sec: 13.0, end_sec: 15.0, text: 'sisipan manual' }, base);
+  const middle = createManualSubtitleCard(
+    { start_sec: 13.0, end_sec: 15.0, text: "sisipan manual" },
+    base,
+  );
   const sorted = insertSubtitleCardSorted(base, middle);
-  assert.deepStrictEqual(sorted.map((c) => c.id), ['sub-1', 'sub-manual-1', 'sub-2']);
-  assert.strictEqual(sorted[1].source, 'manual');
+  assert.deepStrictEqual(
+    sorted.map((c) => c.id),
+    ["sub-1", "sub-manual-1", "sub-2"],
+  );
+  assert.strictEqual(sorted[1].source, "manual");
 
-  const badOverlap = createManualSubtitleCard({ start_sec: 11.5, end_sec: 14.0, text: 'tabrakan' }, base);
-  assert.throws(() => insertSubtitleCardSorted(base, badOverlap), /Overlapping/);
+  const badOverlap = createManualSubtitleCard(
+    { start_sec: 11.5, end_sec: 14.0, text: "tabrakan" },
+    base,
+  );
+  assert.throws(
+    () => insertSubtitleCardSorted(base, badOverlap),
+    /Overlapping/,
+  );
 });
 
-test('phase 4c.2: deleting cards removes target and preserves explicit empty array', () => {
+test("phase 4c.2: deleting cards removes target and preserves explicit empty array", () => {
   const cards = [
-    { id: 'sub-1', start_sec: 5.0, end_sec: 7.0, text: 'satu', source: 'ai' },
-    { id: 'sub-2', start_sec: 8.0, end_sec: 10.0, text: 'dua', source: 'ai' },
+    { id: "sub-1", start_sec: 5.0, end_sec: 7.0, text: "satu", source: "ai" },
+    { id: "sub-2", start_sec: 8.0, end_sec: 10.0, text: "dua", source: "ai" },
   ];
-  const afterFirst = deleteSubtitleCard(cards, 'sub-1');
+  const afterFirst = deleteSubtitleCard(cards, "sub-1");
   assert.strictEqual(afterFirst.length, 1);
-  assert.strictEqual(afterFirst[0].id, 'sub-2');
+  assert.strictEqual(afterFirst[0].id, "sub-2");
 
-  const afterAll = deleteSubtitleCard(afterFirst, 'sub-2');
+  const afterAll = deleteSubtitleCard(afterFirst, "sub-2");
   assert.deepStrictEqual(afterAll, []);
-  assert.throws(() => deleteSubtitleCard(afterAll, 'missing'), /not found/);
+  assert.throws(() => deleteSubtitleCard(afterAll, "missing"), /not found/);
 });
 
-test('phase 4c.2: splitting cards at midpoint and playhead distributes text and words cleanly', () => {
+test("phase 4c.2: splitting cards at midpoint and playhead distributes text and words cleanly", () => {
   const cards = [
     {
-      id: 'sub-1',
+      id: "sub-1",
       start_sec: 10.0,
       end_sec: 14.0,
-      text: 'satu dua tiga empat',
-      source: 'ai',
+      text: "satu dua tiga empat",
+      source: "ai",
       words: [
-        { word: 'satu', start_sec: 10.0, end_sec: 10.8 },
-        { word: 'dua', start_sec: 10.9, end_sec: 11.7 },
-        { word: 'tiga', start_sec: 12.1, end_sec: 12.9 },
-        { word: 'empat', start_sec: 13.0, end_sec: 13.9 },
+        { word: "satu", start_sec: 10.0, end_sec: 10.8 },
+        { word: "dua", start_sec: 10.9, end_sec: 11.7 },
+        { word: "tiga", start_sec: 12.1, end_sec: 12.9 },
+        { word: "empat", start_sec: 13.0, end_sec: 13.9 },
       ],
     },
   ];
-  const splitPlay = splitSubtitleCard(cards, 'sub-1', 12.0);
+  const splitPlay = splitSubtitleCard(cards, "sub-1", 12.0);
   assert.strictEqual(splitPlay.length, 2);
-  assert.strictEqual(splitPlay[0].text, 'satu dua');
+  assert.strictEqual(splitPlay[0].text, "satu dua");
   assert.strictEqual(splitPlay[0].end_sec, 12.0);
   assert.strictEqual(splitPlay[0].words.length, 2);
-  assert.strictEqual(splitPlay[1].text, 'tiga empat');
+  assert.strictEqual(splitPlay[1].text, "tiga empat");
   assert.strictEqual(splitPlay[1].start_sec, 12.0);
   assert.strictEqual(splitPlay[1].words.length, 2);
 
   // Single-word card rejects splitting cleanly
   assert.throws(
-    () => splitSubtitleCard([{ id: 's1', start_sec: 1.0, end_sec: 3.0, text: 'GASPOLL', source: 'manual' }], 's1', 2.0),
-    /at least 2 words/
+    () =>
+      splitSubtitleCard(
+        [
+          {
+            id: "s1",
+            start_sec: 1.0,
+            end_sec: 3.0,
+            text: "GASPOLL",
+            source: "manual",
+          },
+        ],
+        "s1",
+        2.0,
+      ),
+    /at least 2 words/,
   );
 });
 
-test('phase 4c.2: merging cards combines text, preserves bounds, and concats word timings', () => {
+test("phase 4c.2: merging cards combines text, preserves bounds, and concats word timings", () => {
   const cards = [
     {
-      id: 'sub-1',
+      id: "sub-1",
       start_sec: 10.0,
       end_sec: 12.0,
-      text: 'ayo jalan',
-      source: 'ai',
+      text: "ayo jalan",
+      source: "ai",
       words: [
-        { word: 'ayo', start_sec: 10.0, end_sec: 10.8 },
-        { word: 'jalan', start_sec: 10.9, end_sec: 11.8 },
+        { word: "ayo", start_sec: 10.0, end_sec: 10.8 },
+        { word: "jalan", start_sec: 10.9, end_sec: 11.8 },
       ],
     },
     {
-      id: 'sub-2',
+      id: "sub-2",
       start_sec: 12.2,
       end_sec: 14.0,
-      text: 'ke kota',
-      source: 'manual',
+      text: "ke kota",
+      source: "manual",
       words: [
-        { word: 'ke', start_sec: 12.2, end_sec: 12.8 },
-        { word: 'kota', start_sec: 12.9, end_sec: 13.9 },
+        { word: "ke", start_sec: 12.2, end_sec: 12.8 },
+        { word: "kota", start_sec: 12.9, end_sec: 13.9 },
       ],
     },
   ];
-  const merged = mergeSubtitleCards(cards, 'sub-1');
+  const merged = mergeSubtitleCards(cards, "sub-1");
   assert.strictEqual(merged.length, 1);
   assert.strictEqual(merged[0].start_sec, 10.0);
   assert.strictEqual(merged[0].end_sec, 14.0);
-  assert.strictEqual(merged[0].text, 'ayo jalan ke kota');
-  assert.strictEqual(merged[0].source, 'manual');
+  assert.strictEqual(merged[0].text, "ayo jalan ke kota");
+  assert.strictEqual(merged[0].source, "manual");
   assert.strictEqual(merged[0].words.length, 4);
-  assert.throws(() => mergeSubtitleCards(merged, 'sub-1'), /missing following card/);
+  assert.throws(
+    () => mergeSubtitleCards(merged, "sub-1"),
+    /missing following card/,
+  );
 });
 
-test('phase 4c.2: resetting AI-derived cards restores original AI timing, text, and words', () => {
+test("phase 4c.2: resetting AI-derived cards restores original AI timing, text, and words", () => {
   const speechSegments = [
     {
       start_sec: 10.0,
       end_sec: 14.0,
-      text: 'polisi datang cepat',
+      text: "polisi datang cepat",
       words: [
-        { word: 'polisi', start_sec: 10.2, end_sec: 11.0 },
-        { word: 'datang', start_sec: 11.2, end_sec: 12.0 },
-        { word: 'cepat', start_sec: 12.2, end_sec: 13.5 },
+        { word: "polisi", start_sec: 10.2, end_sec: 11.0 },
+        { word: "datang", start_sec: 11.2, end_sec: 12.0 },
+        { word: "cepat", start_sec: 12.2, end_sec: 13.5 },
       ],
     },
   ];
   const aiCards = buildSubtitleCardsFromSpeech(speechSegments);
-  let edited = updateSubtitleCard(aiCards, 'sub-1', { text: 'edited manual text', start_sec: 10.5, end_sec: 13.0 });
+  let edited = updateSubtitleCard(aiCards, "sub-1", {
+    text: "edited manual text",
+    start_sec: 10.5,
+    end_sec: 13.0,
+  });
   assert.strictEqual(edited[0].words, undefined);
 
-  const restored = resetSubtitleCardToAi(edited, 'sub-1', speechSegments);
-  assert.strictEqual(restored[0].text, 'polisi datang cepat');
+  const restored = resetSubtitleCardToAi(edited, "sub-1", speechSegments);
+  assert.strictEqual(restored[0].text, "polisi datang cepat");
   assert.strictEqual(restored[0].start_sec, 10.2);
   assert.strictEqual(restored[0].end_sec, 13.5);
   assert.strictEqual(restored[0].words.length, 3);
 
   const withManual = insertSubtitleCardSorted(
     restored,
-    createManualSubtitleCard({ start_sec: 14.0, end_sec: 16.0, text: 'tambahan' }, restored)
+    createManualSubtitleCard(
+      { start_sec: 14.0, end_sec: 16.0, text: "tambahan" },
+      restored,
+    ),
   );
-  assert.throws(() => resetSubtitleCardToAi(withManual, 'sub-manual-1', speechSegments), /Original AI content unavailable/);
+  assert.throws(
+    () => resetSubtitleCardToAi(withManual, "sub-manual-1", speechSegments),
+    /Original AI content unavailable/,
+  );
 });
 
-test('phase 4c.2: start/end timing edits and 0.1s increments enforce valid bounds', () => {
+test("phase 4c.2: start/end timing edits and 0.1s increments enforce valid bounds", () => {
   const cards = [
     {
-      id: 'sub-1',
+      id: "sub-1",
       start_sec: 10.0,
       end_sec: 12.0,
-      text: 'cek waktu',
-      source: 'ai',
+      text: "cek waktu",
+      source: "ai",
       words: [
-        { word: 'cek', start_sec: 10.1, end_sec: 10.8 },
-        { word: 'waktu', start_sec: 11.0, end_sec: 11.9 },
+        { word: "cek", start_sec: 10.1, end_sec: 10.8 },
+        { word: "waktu", start_sec: 11.0, end_sec: 11.9 },
       ],
     },
-    { id: 'sub-2', start_sec: 12.1, end_sec: 14.0, text: 'berikut', source: 'ai' },
+    {
+      id: "sub-2",
+      start_sec: 12.1,
+      end_sec: 14.0,
+      text: "berikut",
+      source: "ai",
+    },
   ];
 
   // Widening start by -0.1s preserves valid word timings
-  const widened = nudgeSubtitleCardTiming(cards, 'sub-1', 'start_sec', -0.1);
+  const widened = nudgeSubtitleCardTiming(cards, "sub-1", "start_sec", -0.1);
   assert.strictEqual(widened[0].start_sec, 9.9);
   assert.strictEqual(widened[0].words.length, 2);
 
   // Pushing end into adjacent card (+0.2s -> 12.2s > 12.1s) rejects overlap cleanly
-  assert.throws(() => nudgeSubtitleCardTiming(widened, 'sub-1', 'end_sec', 0.2), /Overlapping/);
+  assert.throws(
+    () => nudgeSubtitleCardTiming(widened, "sub-1", "end_sec", 0.2),
+    /Overlapping/,
+  );
 
   // Shrinking below minimum 0.1s card duration fails validation
-  assert.throws(() => updateSubtitleCard(cards, 'sub-1', { end_sec: 10.05 }), /Duration too short/);
+  assert.throws(
+    () => updateSubtitleCard(cards, "sub-1", { end_sec: 10.05 }),
+    /Duration too short/,
+  );
 
   // Warning detection flags long lines and out-of-trim cards
   const warnLong = getSubtitleCardWarnings(
-    { id: 'w1', start_sec: 35.0, end_sec: 37.0, text: 'teks sangat panjang sekali melebihi batas karakter ideal', source: 'manual' },
+    {
+      id: "w1",
+      start_sec: 35.0,
+      end_sec: 37.0,
+      text: "teks sangat panjang sekali melebihi batas karakter ideal",
+      source: "manual",
+    },
     10.0,
-    25.0
+    25.0,
   );
-  assert.ok(warnLong.some((w) => w.code === 'OUTSIDE_TRIM'));
-  assert.ok(warnLong.some((w) => w.code === 'LINE_TOO_LONG'));
+  assert.ok(warnLong.some((w) => w.code === "OUTSIDE_TRIM"));
+  assert.ok(warnLong.some((w) => w.code === "LINE_TOO_LONG"));
 });
 
-test('phase 4c.2: playhead-based split and manual bound suggestion respect card and gap limits', () => {
+test("phase 4c.2: playhead-based split and manual bound suggestion respect card and gap limits", () => {
   const cards = [
-    { id: 'sub-1', start_sec: 10.0, end_sec: 14.0, text: 'kiri kanan', source: 'ai' },
-    { id: 'sub-2', start_sec: 17.0, end_sec: 19.0, text: 'lanjut bro', source: 'ai' },
+    {
+      id: "sub-1",
+      start_sec: 10.0,
+      end_sec: 14.0,
+      text: "kiri kanan",
+      source: "ai",
+    },
+    {
+      id: "sub-2",
+      start_sec: 17.0,
+      end_sec: 19.0,
+      text: "lanjut bro",
+      source: "ai",
+    },
   ];
 
   // Playhead inside split bounds -> split uses exact playhead
@@ -2510,75 +3250,98 @@ test('phase 4c.2: playhead-based split and manual bound suggestion respect card 
   const suggested = suggestManualCardBounds(cards, 14.5, 10.0, 25.0, 60.0);
   assert.strictEqual(suggested.start_sec, 14.5);
   assert.strictEqual(suggested.end_sec, 16.5);
-  const manual = createManualSubtitleCard({ ...suggested, text: 'jeda aman' }, cards);
+  const manual = createManualSubtitleCard(
+    { ...suggested, text: "jeda aman" },
+    cards,
+  );
   const inserted = insertSubtitleCardSorted(cards, manual);
   assert.strictEqual(inserted.length, 3);
 });
 
-test('phase 4c.2: active-card playback synchronization matches half-open bounds cleanly', () => {
+test("phase 4c.2: active-card playback synchronization matches half-open bounds cleanly", () => {
   const cards = [
-    { id: 'sub-1', start_sec: 10.0, end_sec: 12.0, text: 'satu', source: 'ai' },
-    { id: 'sub-2', start_sec: 12.0, end_sec: 15.0, text: 'dua', source: 'ai' },
+    { id: "sub-1", start_sec: 10.0, end_sec: 12.0, text: "satu", source: "ai" },
+    { id: "sub-2", start_sec: 12.0, end_sec: 15.0, text: "dua", source: "ai" },
   ];
 
-  assert.deepStrictEqual(findActiveSubtitleSync(cards, 9.5), { activeCardId: null, activeCardIndex: -1, activeWordIndex: -1 });
-  assert.strictEqual(findActiveSubtitleSync(cards, 10.0).activeCardId, 'sub-1');
-  assert.strictEqual(findActiveSubtitleSync(cards, 11.99).activeCardId, 'sub-1');
+  assert.deepStrictEqual(findActiveSubtitleSync(cards, 9.5), {
+    activeCardId: null,
+    activeCardIndex: -1,
+    activeWordIndex: -1,
+  });
+  assert.strictEqual(findActiveSubtitleSync(cards, 10.0).activeCardId, "sub-1");
+  assert.strictEqual(
+    findActiveSubtitleSync(cards, 11.99).activeCardId,
+    "sub-1",
+  );
   // At exact boundary 12.0s, half-open [10,12) hands off cleanly to sub-2 without double activation
-  assert.strictEqual(findActiveSubtitleSync(cards, 12.0).activeCardId, 'sub-2');
+  assert.strictEqual(findActiveSubtitleSync(cards, 12.0).activeCardId, "sub-2");
   assert.strictEqual(findActiveSubtitleSync(cards, 15.0).activeCardId, null);
 });
 
-test('phase 4c.2: active-word synchronization and SubtitleEditorPanel highlight rendering', () => {
+test("phase 4c.2: active-word synchronization and SubtitleEditorPanel highlight rendering", () => {
   const cards = [
     {
-      id: 'sub-1',
+      id: "sub-1",
       start_sec: 10.0,
       end_sec: 13.0,
-      text: 'gas pol terus',
-      source: 'ai',
+      text: "gas pol terus",
+      source: "ai",
       words: [
-        { word: 'gas', start_sec: 10.0, end_sec: 10.8 },
-        { word: 'pol', start_sec: 11.0, end_sec: 11.8 },
-        { word: 'terus', start_sec: 12.0, end_sec: 12.9 },
+        { word: "gas", start_sec: 10.0, end_sec: 10.8 },
+        { word: "pol", start_sec: 11.0, end_sec: 11.8 },
+        { word: "terus", start_sec: 12.0, end_sec: 12.9 },
       ],
     },
   ];
   const syncWord1 = findActiveSubtitleSync(cards, 11.25);
-  assert.strictEqual(syncWord1.activeCardId, 'sub-1');
+  assert.strictEqual(syncWord1.activeCardId, "sub-1");
   assert.strictEqual(syncWord1.activeWordIndex, 1);
 
-  const SubtitleEditorPanel = loadJsxComponentForTest('../../src/app/components/review/SubtitleEditorPanel.jsx');
+  const SubtitleEditorPanel = loadJsxComponentForTest(
+    "../../src/app/components/review/SubtitleEditorPanel.jsx",
+  );
   const html = renderToStaticMarkup(
     React.createElement(SubtitleEditorPanel, {
       candidate: {
-        id: 'cand-sync',
+        id: "cand-sync",
         trim_start_sec: 8.0,
         trim_end_sec: 16.0,
-        speech_segments: [{ start_sec: 10.0, end_sec: 13.0, text: 'gas pol terus', words: cards[0].words }],
+        speech_segments: [
+          {
+            start_sec: 10.0,
+            end_sec: 13.0,
+            text: "gas pol terus",
+            words: cards[0].words,
+          },
+        ],
         subtitle_cards: cards,
         has_custom_subtitles: false,
       },
       currentPlaySec: 11.25,
       onSeek: () => {},
       onUpdateSubtitleCards: () => {},
-    })
+    }),
   );
-  assert.ok(html.includes('PLAYING'));
-  assert.ok(html.includes('Seek to word pol at 11.00 seconds'));
-  assert.ok(html.includes('text-decoration:underline'));
+  assert.ok(html.includes("PLAYING"));
+  assert.ok(html.includes("Seek to word pol at 11.00 seconds"));
+  assert.ok(html.includes("text-decoration:underline"));
 
   // EvidenceInspector includes Subtitles tab alongside immutable Dialogue tab
-  const EvidenceInspector = loadJsxComponentForTest('../../src/app/components/review/EvidenceInspector.jsx');
+  const EvidenceInspector = loadJsxComponentForTest(
+    "../../src/app/components/review/EvidenceInspector.jsx",
+  );
   const inspectorHtml = renderToStaticMarkup(
     React.createElement(EvidenceInspector, {
       candidate: {
-        id: 'cand-sync',
-        scenario: 'VEHICLE_PURSUIT',
-        concordance: 'CONCORDANT',
+        id: "cand-sync",
+        scenario: "VEHICLE_PURSUIT",
+        concordance: "CONCORDANT",
         trim_start_sec: 8.0,
         trim_end_sec: 16.0,
-        speech_segments: [{ start_sec: 10.0, end_sec: 13.0, text: 'gas pol terus' }],
+        speech_segments: [
+          { start_sec: 10.0, end_sec: 13.0, text: "gas pol terus" },
+        ],
         acoustic_events: [],
         subtitle_cards: cards,
       },
@@ -2586,13 +3349,13 @@ test('phase 4c.2: active-word synchronization and SubtitleEditorPanel highlight 
       onSeek: () => {},
       onUpdateNotes: () => {},
       onUpdateSubtitleCards: () => {},
-    })
+    }),
   );
-  assert.ok(inspectorHtml.includes('Subtitles (1)'));
-  assert.ok(inspectorHtml.includes('Dialogue (1)'));
+  assert.ok(inspectorHtml.includes("Subtitles (1)"));
+  assert.ok(inspectorHtml.includes("Dialogue (1)"));
 });
 
-test('phase 4c.2: click-to-seek renders card/word seek triggers and monotonic repeated seeks', () => {
+test("phase 4c.2: click-to-seek renders card/word seek triggers and monotonic repeated seeks", () => {
   const seekLog = [];
   let seq = 0;
   function emitSeek(sec) {
@@ -2604,24 +3367,26 @@ test('phase 4c.2: click-to-seek renders card/word seek triggers and monotonic re
   assert.strictEqual(seekLog.length, 2);
   assert.notStrictEqual(seekLog[0].seq, seekLog[1].seq);
 
-  const SubtitleEditorPanel = loadJsxComponentForTest('../../src/app/components/review/SubtitleEditorPanel.jsx');
+  const SubtitleEditorPanel = loadJsxComponentForTest(
+    "../../src/app/components/review/SubtitleEditorPanel.jsx",
+  );
   const html = renderToStaticMarkup(
     React.createElement(SubtitleEditorPanel, {
       candidate: {
-        id: 'cand-seek',
+        id: "cand-seek",
         trim_start_sec: 10.0,
         trim_end_sec: 20.0,
         speech_segments: [],
         subtitle_cards: [
           {
-            id: 'sub-1',
+            id: "sub-1",
             start_sec: 12.0,
             end_sec: 14.5,
-            text: 'belok kiri',
-            source: 'ai',
+            text: "belok kiri",
+            source: "ai",
             words: [
-              { word: 'belok', start_sec: 12.0, end_sec: 13.0 },
-              { word: 'kiri', start_sec: 13.1, end_sec: 14.4 },
+              { word: "belok", start_sec: 12.0, end_sec: 13.0 },
+              { word: "kiri", start_sec: 13.1, end_sec: 14.4 },
             ],
           },
         ],
@@ -2629,66 +3394,92 @@ test('phase 4c.2: click-to-seek renders card/word seek triggers and monotonic re
       currentPlaySec: 12.2,
       onSeek: emitSeek,
       onUpdateSubtitleCards: () => {},
-    })
+    }),
   );
-  assert.ok(html.includes('aria-label="Seek to subtitle card 1 at 12.00 seconds"'));
+  assert.ok(
+    html.includes('aria-label="Seek to subtitle card 1 at 12.00 seconds"'),
+  );
   assert.ok(html.includes('aria-label="Seek to word kiri at 13.10 seconds"'));
 });
 
-test('phase 4c.2: behavior without word-level timing retains card sync without inventing words', () => {
+test("phase 4c.2: behavior without word-level timing retains card sync without inventing words", () => {
   const segOnlyCard = [
-    { id: 'sub-1', start_sec: 20.0, end_sec: 24.0, text: 'kalimat tanpa kata', source: 'ai' },
+    {
+      id: "sub-1",
+      start_sec: 20.0,
+      end_sec: 24.0,
+      text: "kalimat tanpa kata",
+      source: "ai",
+    },
   ];
   const sync = findActiveSubtitleSync(segOnlyCard, 21.5);
-  assert.strictEqual(sync.activeCardId, 'sub-1');
+  assert.strictEqual(sync.activeCardId, "sub-1");
   assert.strictEqual(sync.activeWordIndex, -1);
   assert.strictEqual(segOnlyCard[0].words, undefined);
 
-  const SubtitleEditorPanel = loadJsxComponentForTest('../../src/app/components/review/SubtitleEditorPanel.jsx');
+  const SubtitleEditorPanel = loadJsxComponentForTest(
+    "../../src/app/components/review/SubtitleEditorPanel.jsx",
+  );
   const html = renderToStaticMarkup(
     React.createElement(SubtitleEditorPanel, {
       candidate: {
-        id: 'cand-no-words',
+        id: "cand-no-words",
         trim_start_sec: 18.0,
         trim_end_sec: 26.0,
-        speech_segments: [{ start_sec: 20.0, end_sec: 24.0, text: 'kalimat tanpa kata' }],
+        speech_segments: [
+          { start_sec: 20.0, end_sec: 24.0, text: "kalimat tanpa kata" },
+        ],
         subtitle_cards: segOnlyCard,
       },
       currentPlaySec: 21.5,
       onSeek: () => {},
       onUpdateSubtitleCards: () => {},
-    })
+    }),
   );
-  assert.ok(html.includes('PLAYING'));
-  assert.ok(html.includes('Card sync only (no word timestamps)'));
+  assert.ok(html.includes("PLAYING"));
+  assert.ok(html.includes("Card sync only (no word timestamps)"));
   assert.ok(!html.includes('aria-label="Word timestamps"'));
 });
 
-test('phase 4c.2: zero-speech manual editing empty state, full CRUD, and handoff export', () => {
+test("phase 4c.2: zero-speech manual editing empty state, full CRUD, and handoff export", () => {
   const visual = {
     correlated_moments: [
-      { moment_id: 'cand_zero', start_sec: 10.0, end_sec: 30.0, scenario_type: 'VEHICLE_PURSUIT', overall_confidence: 0.75 },
+      {
+        moment_id: "cand_zero",
+        start_sec: 10.0,
+        end_sec: 30.0,
+        scenario_type: "VEHICLE_PURSUIT",
+        overall_confidence: 0.75,
+      },
     ],
   };
   const cands = synthesizeCandidates(null, null, visual, null);
   assert.strictEqual(cands[0].speech_segments.length, 0);
   assert.deepStrictEqual(cands[0].subtitle_cards, []);
 
-  const SubtitleEditorPanel = loadJsxComponentForTest('../../src/app/components/review/SubtitleEditorPanel.jsx');
+  const SubtitleEditorPanel = loadJsxComponentForTest(
+    "../../src/app/components/review/SubtitleEditorPanel.jsx",
+  );
   const emptyHtml = renderToStaticMarkup(
     React.createElement(SubtitleEditorPanel, {
       candidate: cands[0],
       currentPlaySec: 12.0,
       onSeek: () => {},
       onUpdateSubtitleCards: () => {},
-    })
+    }),
   );
-  assert.ok(emptyHtml.includes('Zero-speech clip: no detected speech.'));
-  assert.ok(emptyHtml.includes('Add Manual Subtitle'));
+  assert.ok(emptyHtml.includes("Zero-speech clip: no detected speech."));
+  assert.ok(emptyHtml.includes("Add Manual Subtitle"));
 
   // Full manual edit cycle: create -> edit -> split -> merge -> delete -> export
-  let cards = insertSubtitleCardSorted([], createManualSubtitleCard({ start_sec: 12.0, end_sec: 16.0, text: 'sirine keras banget' }, []));
-  cards = updateSubtitleCard(cards, cards[0].id, { text: 'kejar terus pak' });
+  let cards = insertSubtitleCardSorted(
+    [],
+    createManualSubtitleCard(
+      { start_sec: 12.0, end_sec: 16.0, text: "sirine keras banget" },
+      [],
+    ),
+  );
+  cards = updateSubtitleCard(cards, cards[0].id, { text: "kejar terus pak" });
   cards = splitSubtitleCard(cards, cards[0].id, 14.0);
   assert.strictEqual(cards.length, 2);
   cards = mergeSubtitleCards(cards, cards[0].id);
@@ -2696,8 +3487,8 @@ test('phase 4c.2: zero-speech manual editing empty state, full CRUD, and handoff
 
   const projected = projectSubtitleCardsForHandoff(cards, 10.0, 25.0, 60);
   assert.strictEqual(projected.length, 1);
-  assert.strictEqual(projected[0].source, 'manual');
-  assert.strictEqual(projected[0].text, 'KEJAR TERUS PAK');
+  assert.strictEqual(projected[0].source, "manual");
+  assert.strictEqual(projected[0].text, "KEJAR TERUS PAK");
   assert.strictEqual(projected[0].startFrame, 120);
   assert.strictEqual(projected[0].endFrame, 360);
 
@@ -2705,56 +3496,84 @@ test('phase 4c.2: zero-speech manual editing empty state, full CRUD, and handoff
   assert.deepStrictEqual(deletedAll, []);
 });
 
-test('phase 4c.2: review-state persistence, validation, and full reload roundtrip', async () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'side-p4c2-roundtrip-'));
-  const reviewPath = path.join(tmpDir, 'review_state.json');
+test("phase 4c.2: review-state persistence, validation, and full reload roundtrip", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-p4c2-roundtrip-"));
+  const reviewPath = path.join(tmpDir, "review_state.json");
 
   const persistence = createReviewPersistenceController({
     saveFn: async (jobId, payload) => {
       validateReviewState(payload);
-      fs.writeFileSync(reviewPath, JSON.stringify(payload, null, 2), 'utf8');
+      fs.writeFileSync(reviewPath, JSON.stringify(payload, null, 2), "utf8");
     },
   });
 
   const detailed = {
     intervals: [
-      { interval_index: 0, speech_segments: [{ start_sec: 5.0, end_sec: 9.0, text: 'awal mula cerita' }] },
+      {
+        interval_index: 0,
+        speech_segments: [
+          { start_sec: 5.0, end_sec: 9.0, text: "awal mula cerita" },
+        ],
+      },
     ],
   };
   const visual = {
     correlated_moments: [
-      { moment_id: 'c_rt', start_sec: 5.0, end_sec: 20.0, scenario_type: 'COMBAT', overall_confidence: 0.85 },
+      {
+        moment_id: "c_rt",
+        start_sec: 5.0,
+        end_sec: 20.0,
+        scenario_type: "COMBAT",
+        overall_confidence: 0.85,
+      },
     ],
   };
 
   const cands = synthesizeCandidates(null, detailed, visual, null);
-  cands[0].subtitle_cards = updateSubtitleCard(cands[0].subtitle_cards, 'sub-1', { text: 'teks editor final' });
+  cands[0].subtitle_cards = updateSubtitleCard(
+    cands[0].subtitle_cards,
+    "sub-1",
+    { text: "teks editor final" },
+  );
   cands[0].has_custom_subtitles = true;
 
-  await persistence.scheduleSave('job_rt', cands, 'sub-1');
-  await persistence.flush('job_rt');
+  await persistence.scheduleSave("job_rt", cands, "sub-1");
+  await persistence.flush("job_rt");
 
-  const diskReview = JSON.parse(fs.readFileSync(reviewPath, 'utf8'));
+  const diskReview = JSON.parse(fs.readFileSync(reviewPath, "utf8"));
   const reloaded = synthesizeCandidates(null, detailed, visual, diskReview);
   assert.strictEqual(reloaded[0].has_custom_subtitles, true);
-  assert.strictEqual(reloaded[0].subtitle_cards[0].text, 'teks editor final');
+  assert.strictEqual(reloaded[0].subtitle_cards[0].text, "teks editor final");
 
   fs.rmSync(tmpDir, { recursive: true });
 });
 
-test('phase 4c.2: explicit empty subtitle_cards array survives persistence and export', async () => {
+test("phase 4c.2: explicit empty subtitle_cards array survives persistence and export", async () => {
   const detailed = {
-    speech_segments: [{ start_sec: 10.0, end_sec: 14.0, text: 'jangan munculkan lagi' }],
+    speech_segments: [
+      { start_sec: 10.0, end_sec: 14.0, text: "jangan munculkan lagi" },
+    ],
   };
   const visual = {
-    correlated_moments: [{ moment_id: 'c_empty', start_sec: 10.0, end_sec: 20.0, scenario_type: 'CONFRONTATION', overall_confidence: 0.9 }],
+    correlated_moments: [
+      {
+        moment_id: "c_empty",
+        start_sec: 10.0,
+        end_sec: 20.0,
+        scenario_type: "CONFRONTATION",
+        overall_confidence: 0.9,
+      },
+    ],
   };
   const cands = synthesizeCandidates(null, detailed, visual, null);
-  cands[0].status = 'APPROVED';
-  cands[0].subtitle_cards = deleteSubtitleCard(cands[0].subtitle_cards, 'sub-1');
+  cands[0].status = "APPROVED";
+  cands[0].subtitle_cards = deleteSubtitleCard(
+    cands[0].subtitle_cards,
+    "sub-1",
+  );
   cands[0].has_custom_subtitles = true;
 
-  const payload = buildReviewStatePayload('job_empty_p4c2', cands);
+  const payload = buildReviewStatePayload("job_empty_p4c2", cands);
   assert.strictEqual(validateReviewState(payload), true);
   assert.deepStrictEqual(payload.candidates.c_empty.subtitle_cards, []);
 
@@ -2762,11 +3581,16 @@ test('phase 4c.2: explicit empty subtitle_cards array survives persistence and e
   assert.strictEqual(reloaded[0].has_custom_subtitles, true);
   assert.deepStrictEqual(reloaded[0].subtitle_cards, []);
 
-  const projected = projectSubtitleCardsForHandoff(reloaded[0].subtitle_cards, 10.0, 20.0, 60);
+  const projected = projectSubtitleCardsForHandoff(
+    reloaded[0].subtitle_cards,
+    10.0,
+    20.0,
+    60,
+  );
   assert.deepStrictEqual(projected, []);
 });
 
-test('phase 4c.2: stale async save isolation, candidate switch, and analysis event protection', async () => {
+test("phase 4c.2: stale async save isolation, candidate switch, and analysis event protection", async () => {
   const savedWrites = [];
   let releaseFirstWrite;
   let callNum = 0;
@@ -2776,52 +3600,68 @@ test('phase 4c.2: stale async save isolation, candidate switch, and analysis eve
       callNum += 1;
       const myCall = callNum;
       if (myCall === 1) {
-        await new Promise((resolve) => { releaseFirstWrite = resolve; });
+        await new Promise((resolve) => {
+          releaseFirstWrite = resolve;
+        });
       }
       savedWrites.push(payload.candidates.cand_1.subtitle_cards[0].text);
     },
   });
 
-  const makeCands = (text) => ([
+  const makeCands = (text) => [
     {
-      id: 'cand_1',
-      status: 'APPROVED',
+      id: "cand_1",
+      status: "APPROVED",
       trim_start_sec: 10.0,
       trim_end_sec: 20.0,
       crop_offset_x: 0.5,
-      notes: '',
+      notes: "",
       has_custom_subtitles: true,
-      subtitle_cards: [{ id: 'sub-1', start_sec: 11.0, end_sec: 13.0, text, source: 'manual' }],
+      subtitle_cards: [
+        { id: "sub-1", start_sec: 11.0, end_sec: 13.0, text, source: "manual" },
+      ],
     },
-  ]);
+  ];
 
   // Trigger write 1 (blocks on slow I/O), then rapid edits 2 and 3 while write 1 is in flight
-  const p1 = persistence.scheduleSave('job_race', makeCands('edit_1_stale'), 'cand_1');
-  const p2 = persistence.scheduleSave('job_race', makeCands('edit_2_skipped'), 'cand_1');
-  const p3 = persistence.scheduleSave('job_race', makeCands('edit_3_newest'), 'cand_1');
+  const p1 = persistence.scheduleSave(
+    "job_race",
+    makeCands("edit_1_stale"),
+    "cand_1",
+  );
+  const p2 = persistence.scheduleSave(
+    "job_race",
+    makeCands("edit_2_skipped"),
+    "cand_1",
+  );
+  const p3 = persistence.scheduleSave(
+    "job_race",
+    makeCands("edit_3_newest"),
+    "cand_1",
+  );
 
   // While write 1 hasn't settled, merging against stale background analysis load protects cand_1's edit_3_newest
   const revSnapshot = 0;
-  const dirtyIds = persistence.getDirtyCandidateIds('job_race', revSnapshot);
-  assert.strictEqual(dirtyIds.has('cand_1'), true);
+  const dirtyIds = persistence.getDirtyCandidateIds("job_race", revSnapshot);
+  assert.strictEqual(dirtyIds.has("cand_1"), true);
 
-  const staleLoadedFromAnalysis = makeCands('stale_disk_or_ai');
+  const staleLoadedFromAnalysis = makeCands("stale_disk_or_ai");
   const protectedMerge = mergeLoadedCandidatesWithLocalEdits(
     staleLoadedFromAnalysis,
-    makeCands('edit_3_newest'),
-    dirtyIds
+    makeCands("edit_3_newest"),
+    dirtyIds,
   );
-  assert.strictEqual(protectedMerge[0].subtitle_cards[0].text, 'edit_3_newest');
+  assert.strictEqual(protectedMerge[0].subtitle_cards[0].text, "edit_3_newest");
 
   releaseFirstWrite();
   await Promise.all([p1, p2, p3]);
-  await persistence.flush('job_race');
+  await persistence.flush("job_race");
 
   // Single-flight coalesced edit_2_skipped and wrote edit_3_newest last
-  assert.deepStrictEqual(savedWrites, ['edit_1_stale', 'edit_3_newest']);
+  assert.deepStrictEqual(savedWrites, ["edit_1_stale", "edit_3_newest"]);
 });
 
-test('phase 4c.2: pending-save flushing before export guarantees latest subtitle cards in handoff', async () => {
+test("phase 4c.2: pending-save flushing before export guarantees latest subtitle cards in handoff", async () => {
   const persistedOnDisk = new Map();
   const persistence = createReviewPersistenceController({
     saveFn: async (jobId, payload) => {
@@ -2832,53 +3672,75 @@ test('phase 4c.2: pending-save flushing before export guarantees latest subtitle
 
   const cands = [
     {
-      id: 'cand_exp',
-      status: 'APPROVED',
+      id: "cand_exp",
+      status: "APPROVED",
       trim_start_sec: 10.0,
       trim_end_sec: 20.0,
       crop_offset_x: 0.5,
-      notes: '',
+      notes: "",
       has_custom_subtitles: true,
       subtitle_cards: [
-        { id: 'sub-1', start_sec: 12.0, end_sec: 15.0, text: 'sebelum export', source: 'manual' },
+        {
+          id: "sub-1",
+          start_sec: 12.0,
+          end_sec: 15.0,
+          text: "sebelum export",
+          source: "manual",
+        },
       ],
     },
   ];
 
   // Queue delayed save right before flushing for export
-  const pendingPromise = persistence.scheduleSave('job_exp', cands, 'cand_exp');
-  assert.strictEqual(persistedOnDisk.has('job_exp'), false);
+  const pendingPromise = persistence.scheduleSave("job_exp", cands, "cand_exp");
+  assert.strictEqual(persistedOnDisk.has("job_exp"), false);
 
-  await persistence.flush('job_exp');
+  await persistence.flush("job_exp");
   await pendingPromise;
   assert.strictEqual(
-    persistedOnDisk.get('job_exp').candidates.cand_exp.subtitle_cards[0].text,
-    'sebelum export'
+    persistedOnDisk.get("job_exp").candidates.cand_exp.subtitle_cards[0].text,
+    "sebelum export",
   );
 
-  const handoffCards = projectSubtitleCardsForHandoff(cands[0].subtitle_cards, 10.0, 20.0, 60);
+  const handoffCards = projectSubtitleCardsForHandoff(
+    cands[0].subtitle_cards,
+    10.0,
+    20.0,
+    60,
+  );
   const handoff = {
-    job_id: 'job_exp',
-    vod_id: 'vod_exp',
-    source_path: 'D:/media/vod_exp.mp4',
+    job_id: "job_exp",
+    vod_id: "vod_exp",
+    source_path: "D:/media/vod_exp.mp4",
     source_duration_sec: 40.0,
     approved_candidates: [
       {
-        candidate_id: 'cand_exp',
+        candidate_id: "cand_exp",
         trim_start_sec: 10.0,
         trim_end_sec: 20.0,
-        crop_9_16: { x_offset_pct: 0.5, top_band_px: 460, center_band_px: 1000, bottom_band_px: 460 },
+        crop_9_16: {
+          x_offset_pct: 0.5,
+          top_band_px: 460,
+          center_band_px: 1000,
+          bottom_band_px: 460,
+        },
         subtitle_cards: handoffCards,
       },
     ],
   };
-  assert.strictEqual(validateHandoffContract(handoff, { duration: 40.0 }), true);
-  assert.strictEqual(handoff.approved_candidates[0].subtitle_cards[0].text, 'SEBELUM EXPORT');
+  assert.strictEqual(
+    validateHandoffContract(handoff, { duration: 40.0 }),
+    true,
+  );
+  assert.strictEqual(
+    handoff.approved_candidates[0].subtitle_cards[0].text,
+    "SEBELUM EXPORT",
+  );
 });
 
-test('phase 4c.2: full editing session preserves AI detailed_evidence and speech_segments immutability', () => {
+test("phase 4c.2: full editing session preserves AI detailed_evidence and speech_segments immutability", () => {
   const detailedEvidence = {
-    schema_kind: 'detailed_analysis_evidence',
+    schema_kind: "detailed_analysis_evidence",
     intervals: [
       {
         interval_index: 0,
@@ -2886,13 +3748,13 @@ test('phase 4c.2: full editing session preserves AI detailed_evidence and speech
           {
             start_sec: 10.0,
             end_sec: 15.0,
-            text: 'original ai dialogue satu dua',
+            text: "original ai dialogue satu dua",
             words: [
-              { word: 'original', start_sec: 10.0, end_sec: 11.0 },
-              { word: 'ai', start_sec: 11.1, end_sec: 12.0 },
-              { word: 'dialogue', start_sec: 12.1, end_sec: 13.0 },
-              { word: 'satu', start_sec: 13.1, end_sec: 14.0 },
-              { word: 'dua', start_sec: 14.1, end_sec: 14.9 },
+              { word: "original", start_sec: 10.0, end_sec: 11.0 },
+              { word: "ai", start_sec: 11.1, end_sec: 12.0 },
+              { word: "dialogue", start_sec: 12.1, end_sec: 13.0 },
+              { word: "satu", start_sec: 13.1, end_sec: 14.0 },
+              { word: "dua", start_sec: 14.1, end_sec: 14.9 },
             ],
           },
         ],
@@ -2901,18 +3763,37 @@ test('phase 4c.2: full editing session preserves AI detailed_evidence and speech
   };
   const visualEvidence = {
     correlated_moments: [
-      { moment_id: 'cand_imm', start_sec: 10.0, end_sec: 25.0, scenario_type: 'POLICE_ENCOUNTER', overall_confidence: 0.92 },
+      {
+        moment_id: "cand_imm",
+        start_sec: 10.0,
+        end_sec: 25.0,
+        scenario_type: "POLICE_ENCOUNTER",
+        overall_confidence: 0.92,
+      },
     ],
   };
   const evidenceSnapshot = JSON.stringify(detailedEvidence);
-  const cands = synthesizeCandidates(null, detailedEvidence, visualEvidence, null);
+  const cands = synthesizeCandidates(
+    null,
+    detailedEvidence,
+    visualEvidence,
+    null,
+  );
   const segSnapshot = JSON.stringify(cands[0].speech_segments);
 
-  let cards = updateSubtitleCard(cands[0].subtitle_cards, 'sub-1', { text: 'user rewritten line' });
-  cards = nudgeSubtitleCardTiming(cards, 'sub-1', 'end_sec', 0.1);
-  cards = insertSubtitleCardSorted(cards, createManualSubtitleCard({ start_sec: 16.0, end_sec: 18.0, text: 'extra note' }, cards));
-  cards = mergeSubtitleCards(cards, 'sub-1');
-  cards = splitSubtitleCard(cards, 'sub-1', 14.0);
+  let cards = updateSubtitleCard(cands[0].subtitle_cards, "sub-1", {
+    text: "user rewritten line",
+  });
+  cards = nudgeSubtitleCardTiming(cards, "sub-1", "end_sec", 0.1);
+  cards = insertSubtitleCardSorted(
+    cards,
+    createManualSubtitleCard(
+      { start_sec: 16.0, end_sec: 18.0, text: "extra note" },
+      cards,
+    ),
+  );
+  cards = mergeSubtitleCards(cards, "sub-1");
+  cards = splitSubtitleCard(cards, "sub-1", 14.0);
   cards = deleteSubtitleCard(cards, cards[1].id);
   projectSubtitleCardsForHandoff(cards, 10.0, 25.0, 60);
 
@@ -2920,36 +3801,48 @@ test('phase 4c.2: full editing session preserves AI detailed_evidence and speech
   assert.strictEqual(JSON.stringify(cands[0].speech_segments), segSnapshot);
 });
 
-test('phase 4c.2 regression: HighlightReviewWorkspace mounts cleanly inside MemoryRouter context', () => {
-  const { MemoryRouter, Routes, Route } = require('react-router-dom');
-  const HighlightReviewWorkspace = loadJsxComponentForTest('../../src/app/views/HighlightReviewWorkspace.jsx');
+test("phase 4c.2 regression: HighlightReviewWorkspace mounts cleanly inside MemoryRouter context", () => {
+  const { MemoryRouter, Routes, Route } = require("react-router-dom");
+  const HighlightReviewWorkspace = loadJsxComponentForTest(
+    "../../src/app/views/HighlightReviewWorkspace.jsx",
+  );
 
   const html = renderToStaticMarkup(
     React.createElement(
       MemoryRouter,
-      { initialEntries: ['/review?vodId=vod_smoke_reg&jobId=job_smoke_reg'] },
+      { initialEntries: ["/review?vodId=vod_smoke_reg&jobId=job_smoke_reg"] },
       React.createElement(
         Routes,
         null,
         React.createElement(Route, {
-          path: '/review',
+          path: "/review",
           element: React.createElement(HighlightReviewWorkspace),
-        })
-      )
-    )
+        }),
+      ),
+    ),
   );
 
-  assert.ok(html.includes('Highlight Review Workspace'));
-  assert.ok(html.includes('Candidate Moments'));
-  assert.ok(html.includes('Select a candidate moment to inspect evidence and edit subtitles.'));
+  assert.ok(html.includes("Highlight Review Workspace"));
+  assert.ok(html.includes("Candidate Moments"));
+  assert.ok(
+    html.includes(
+      "Select a candidate moment to inspect evidence and edit subtitles.",
+    ),
+  );
 });
 
 // ---- Phase 4C.3: Live 9:16 Player Subtitle Overlay Tests ----
 
-test('phase 4c.3: CropGuide916 uses frozen config/typography.json and config/layout.json values and Bungee Regular font', () => {
-  const layoutConfig = require(path.join(__dirname, '../../config/layout.json'));
-  const typoConfig = require(path.join(__dirname, '../../config/typography.json'));
-  const CropGuide916 = loadJsxComponentForTest('../../src/app/components/review/CropGuide916.jsx');
+test("phase 4c.3: CropGuide916 uses frozen config/typography.json and config/layout.json values and Bungee Regular font", () => {
+  const layoutConfig = require(
+    path.join(__dirname, "../../config/layout.json"),
+  );
+  const typoConfig = require(
+    path.join(__dirname, "../../config/typography.json"),
+  );
+  const CropGuide916 = loadJsxComponentForTest(
+    "../../src/app/components/review/CropGuide916.jsx",
+  );
 
   const html = renderToStaticMarkup(
     React.createElement(CropGuide916, {
@@ -2957,20 +3850,23 @@ test('phase 4c.3: CropGuide916 uses frozen config/typography.json and config/lay
       showOverlay: true,
       showGuides: true,
       activeSubtitleCard: {
-        id: 'sub-live-1',
+        id: "sub-live-1",
         start_sec: 1.0,
         end_sec: 3.0,
-        text: 'halo warga paleto',
-        source: 'manual',
+        text: "halo warga paleto",
+        source: "manual",
       },
-    })
+    }),
   );
 
   // Uses real Bungee-Regular.ttf @font-face (never Impact approximation)
-  assert.ok(html.includes('Bungee-Regular.ttf'));
-  assert.ok(html.includes(`font-family:'${typoConfig.subtitles.font_family}'`) || html.includes(typoConfig.subtitles.font_family));
-  assert.ok(!html.includes('Impact'));
-  assert.ok(!html.includes('SAMPLE SUBTITLE'));
+  assert.ok(html.includes("Bungee-Regular.ttf"));
+  assert.ok(
+    html.includes(`font-family:'${typoConfig.subtitles.font_family}'`) ||
+      html.includes(typoConfig.subtitles.font_family),
+  );
+  assert.ok(!html.includes("Impact"));
+  assert.ok(!html.includes("SAMPLE SUBTITLE"));
 
   // Exact frozen 1080x1920 virtual stage geometry and subtitle anchor_y / font_size / margins
   assert.ok(html.includes(`width:${layoutConfig.canvas.width}px`));
@@ -2980,12 +3876,14 @@ test('phase 4c.3: CropGuide916 uses frozen config/typography.json and config/lay
   assert.ok(html.includes(`max-width:${typoConfig.subtitles.max_width_px}px`));
   assert.ok(html.includes(`text-transform:uppercase`));
   assert.ok(html.includes(`top:${typoConfig.watermark.anchor_y}px`));
-  assert.ok(html.includes('halo warga paleto'));
+  assert.ok(html.includes("halo warga paleto"));
   assert.ok(html.includes(typoConfig.watermark.text));
 });
 
-test('phase 4c.3: CropGuide916 omits subtitle overlay cleanly when activeSubtitleCard is null or empty', () => {
-  const CropGuide916 = loadJsxComponentForTest('../../src/app/components/review/CropGuide916.jsx');
+test("phase 4c.3: CropGuide916 omits subtitle overlay cleanly when activeSubtitleCard is null or empty", () => {
+  const CropGuide916 = loadJsxComponentForTest(
+    "../../src/app/components/review/CropGuide916.jsx",
+  );
 
   const nullHtml = renderToStaticMarkup(
     React.createElement(CropGuide916, {
@@ -2993,55 +3891,69 @@ test('phase 4c.3: CropGuide916 omits subtitle overlay cleanly when activeSubtitl
       showOverlay: true,
       showGuides: true,
       activeSubtitleCard: null,
-    })
+    }),
   );
   assert.ok(!nullHtml.includes('data-testid="live-subtitle-overlay"'));
-  assert.ok(!nullHtml.includes('SAMPLE SUBTITLE'));
+  assert.ok(!nullHtml.includes("SAMPLE SUBTITLE"));
 
   const blankHtml = renderToStaticMarkup(
     React.createElement(CropGuide916, {
       cropOffsetX: 0.5,
       showOverlay: true,
       showGuides: true,
-      activeSubtitleCard: { id: 'sub-empty', start_sec: 0, end_sec: 2, text: '   ', source: 'manual' },
-    })
+      activeSubtitleCard: {
+        id: "sub-empty",
+        start_sec: 0,
+        end_sec: 2,
+        text: "   ",
+        source: "manual",
+      },
+    }),
   );
   assert.ok(!blankHtml.includes('data-testid="live-subtitle-overlay"'));
 });
 
-test('phase 4c.3: MasterPlayer syncs active subtitle card at initial playback, segment-only, and explicit empty state', () => {
-  const MasterPlayer = loadJsxComponentForTest('../../src/app/components/review/MasterPlayer.jsx');
+test("phase 4c.3: MasterPlayer syncs active subtitle card at initial playback, segment-only, and explicit empty state", () => {
+  const MasterPlayer = loadJsxComponentForTest(
+    "../../src/app/components/review/MasterPlayer.jsx",
+  );
 
   // Card covering t=0 displays immediately at initial playhead without word-level timing
   const withCardAtZero = renderToStaticMarkup(
     React.createElement(MasterPlayer, {
-      src: 'vod-media://vod/vod_test',
+      src: "vod-media://vod/vod_test",
       trimStartSec: 0,
       trimEndSec: 15,
       cropOffsetX: 0.5,
       subtitleCards: [
-        { id: 'sub-0', start_sec: 0.0, end_sec: 3.0, text: 'kalimat pembuka rp', source: 'ai' },
+        {
+          id: "sub-0",
+          start_sec: 0.0,
+          end_sec: 3.0,
+          text: "kalimat pembuka rp",
+          source: "ai",
+        },
       ],
-    })
+    }),
   );
   assert.ok(withCardAtZero.includes('data-testid="live-subtitle-overlay"'));
-  assert.ok(withCardAtZero.includes('kalimat pembuka rp'));
+  assert.ok(withCardAtZero.includes("kalimat pembuka rp"));
 
   // Explicit empty subtitle_cards renders zero overlay subtitle elements
   const withEmptyArray = renderToStaticMarkup(
     React.createElement(MasterPlayer, {
-      src: 'vod-media://vod/vod_test',
+      src: "vod-media://vod/vod_test",
       trimStartSec: 0,
       trimEndSec: 15,
       cropOffsetX: 0.5,
       subtitleCards: [],
-    })
+    }),
   );
   assert.ok(!withEmptyArray.includes('data-testid="live-subtitle-overlay"'));
-  assert.ok(!withEmptyArray.includes('SAMPLE SUBTITLE'));
+  assert.ok(!withEmptyArray.includes("SAMPLE SUBTITLE"));
 });
 
-test('Block 1: default render engine is ffmpeg, QA gating fails closed, and safe output path checks hold', () => {
+test("Block 1: default render engine is ffmpeg, QA gating fails closed, and safe output path checks hold", () => {
   const {
     DEFAULT_RENDER_ENGINE,
     VALID_RENDER_ENGINES,
@@ -3049,80 +3961,103 @@ test('Block 1: default render engine is ffmpeg, QA gating fails closed, and safe
     buildRenderCompletionSummary,
     enrichRenderOutputsWithResults,
     canSaveApprovedRenderCopy,
-  } = require('../../electron/review_helpers');
+  } = require("../../electron/review_helpers");
 
-  assert.strictEqual(DEFAULT_RENDER_ENGINE, 'ffmpeg');
-  assert.deepStrictEqual(VALID_RENDER_ENGINES, ['ffmpeg', 'remotion']);
+  assert.strictEqual(DEFAULT_RENDER_ENGINE, "ffmpeg");
+  assert.deepStrictEqual(VALID_RENDER_ENGINES, ["ffmpeg", "remotion"]);
 
   // Path containment checks
-  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'side-render-paths-'));
-  const validPath = resolveSafeRenderOutputPath(tmpRoot, 'job_123', 'cand_1_vertical.mp4');
-  assert.strictEqual(validPath, path.resolve(tmpRoot, 'job_123', 'cand_1_vertical.mp4'));
-  assert.throws(() => resolveSafeRenderOutputPath(tmpRoot, '../evil', 'clip.mp4'), /Invalid job ID/);
-  assert.throws(() => resolveSafeRenderOutputPath(tmpRoot, 'job_123', '../evil.mp4'), /Invalid render output filename/);
-  assert.throws(() => resolveSafeRenderOutputPath(tmpRoot, 'job_123', 'sub/clip.mp4'), /Invalid render output filename/);
-  assert.throws(() => resolveSafeRenderOutputPath(tmpRoot, 'job_123', 'clip.txt'), /Invalid render output filename/);
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "side-render-paths-"));
+  const validPath = resolveSafeRenderOutputPath(
+    tmpRoot,
+    "job_123",
+    "cand_1_vertical.mp4",
+  );
+  assert.strictEqual(
+    validPath,
+    path.resolve(tmpRoot, "job_123", "cand_1_vertical.mp4"),
+  );
+  assert.throws(
+    () => resolveSafeRenderOutputPath(tmpRoot, "../evil", "clip.mp4"),
+    /Invalid job ID/,
+  );
+  assert.throws(
+    () => resolveSafeRenderOutputPath(tmpRoot, "job_123", "../evil.mp4"),
+    /Invalid render output filename/,
+  );
+  assert.throws(
+    () => resolveSafeRenderOutputPath(tmpRoot, "job_123", "sub/clip.mp4"),
+    /Invalid render output filename/,
+  );
+  assert.throws(
+    () => resolveSafeRenderOutputPath(tmpRoot, "job_123", "clip.txt"),
+    /Invalid render output filename/,
+  );
   fs.rmSync(tmpRoot, { recursive: true, force: true });
 
   // QA completion summary fails closed when any gate fails or payload is empty
   const emptySummary = buildRenderCompletionSummary({ renders: [] });
   assert.strictEqual(emptySummary.allPassed, false);
-  assert.strictEqual(emptySummary.status, 'QA_FAILED');
+  assert.strictEqual(emptySummary.status, "QA_FAILED");
 
   const mixedSummary = buildRenderCompletionSummary({
     renders: [
       {
-        candidate_id: 'cand_ok',
-        status: 'SUCCESS',
-        output_path: 'D:/out/renders/job_1/cand_ok_vertical.mp4',
-        encoder: 'h264_qsv',
-        engine: 'ffmpeg_ass',
+        candidate_id: "cand_ok",
+        status: "SUCCESS",
+        output_path: "D:/out/renders/job_1/cand_ok_vertical.mp4",
+        encoder: "h264_qsv",
+        engine: "ffmpeg_ass",
         qa_passed: true,
         qa_result: {
-          status: 'PASS',
+          status: "PASS",
           passed: true,
-          seven_gates: { gate_1_container_and_codec: { status: 'PASS', passed: true } },
+          seven_gates: {
+            gate_1_container_and_codec: { status: "PASS", passed: true },
+          },
         },
       },
       {
-        candidate_id: 'cand_bad',
-        status: 'SUCCESS',
-        output_path: 'D:/out/renders/job_1/cand_bad_vertical.mp4',
-        encoder: 'h264_qsv',
-        engine: 'ffmpeg_ass',
+        candidate_id: "cand_bad",
+        status: "SUCCESS",
+        output_path: "D:/out/renders/job_1/cand_bad_vertical.mp4",
+        encoder: "h264_qsv",
+        engine: "ffmpeg_ass",
         qa_passed: false,
         qa_result: {
-          status: 'FAIL',
+          status: "FAIL",
           passed: false,
           seven_gates: {
-            gate_1_container_and_codec: { status: 'PASS', passed: true },
-            gate_4_audio_compliance: { status: 'FAIL', passed: false },
+            gate_1_container_and_codec: { status: "PASS", passed: true },
+            gate_4_audio_compliance: { status: "FAIL", passed: false },
           },
         },
       },
     ],
   });
   assert.strictEqual(mixedSummary.allPassed, false);
-  assert.strictEqual(mixedSummary.status, 'QA_FAILED');
+  assert.strictEqual(mixedSummary.status, "QA_FAILED");
   assert.strictEqual(mixedSummary.passedCount, 1);
   assert.strictEqual(mixedSummary.failedCount, 1);
-  assert.deepStrictEqual(mixedSummary.renders[1].failed_gates, ['gate_4_audio_compliance (FAIL)']);
+  assert.deepStrictEqual(mixedSummary.renders[1].failed_gates, [
+    "gate_4_audio_compliance (FAIL)",
+  ]);
 
   // Enrich fail-closed when QA metadata is missing vs persisted
   const outputsWithoutDoc = enrichRenderOutputsWithResults(
-    [{ filename: 'cand_ok_vertical.mp4', filePath: 'x', sizeBytes: 100 }],
-    null
+    [{ filename: "cand_ok_vertical.mp4", filePath: "x", sizeBytes: 100 }],
+    null,
   );
   assert.strictEqual(outputsWithoutDoc[0].qa_passed, false);
-  assert.strictEqual(outputsWithoutDoc[0].qa_status, 'UNVERIFIED');
+  assert.strictEqual(outputsWithoutDoc[0].qa_status, "UNVERIFIED");
   assert.strictEqual(canSaveApprovedRenderCopy(outputsWithoutDoc[0]), false);
 
   const outputsWithDoc = enrichRenderOutputsWithResults(
     [
-      { filename: 'cand_ok_vertical.mp4', filePath: 'x', sizeBytes: 100 },
-      { filename: 'cand_bad_vertical.mp4', filePath: 'y', sizeBytes: 100 },
+      { filename: "cand_ok_vertical.mp4", filePath: "x", sizeBytes: 100 },
+      { filename: "cand_bad_vertical.mp4", filePath: "y", sizeBytes: 100 },
     ],
-    mixedSummary
+    mixedSummary,
   );
   assert.strictEqual(outputsWithDoc[0].qa_passed, true);
   assert.strictEqual(outputsWithDoc[0].approved_export_eligible, true);
@@ -3132,29 +4067,48 @@ test('Block 1: default render engine is ffmpeg, QA gating fails closed, and safe
   assert.strictEqual(canSaveApprovedRenderCopy(outputsWithDoc[1]), false);
 });
 
-test('Block 1: UI workspace defaults to ffmpeg, blocks false completion on QA failure, and preload exposes delivery IPC', () => {
-  const repoRoot = path.resolve(__dirname, '..', '..');
-  const workspaceAbs = path.join(repoRoot, 'src', 'app', 'views', 'HighlightReviewWorkspace.jsx');
-  const babel = require('@babel/core');
+test("Block 1: UI workspace defaults to ffmpeg, blocks false completion on QA failure, and preload exposes delivery IPC", () => {
+  const repoRoot = path.resolve(__dirname, "..", "..");
+  const workspaceAbs = path.join(
+    repoRoot,
+    "src",
+    "app",
+    "views",
+    "HighlightReviewWorkspace.jsx",
+  );
+  const babel = require("@babel/core");
   const compiled = babel.transformFileSync(workspaceAbs, {
     presets: [
-      ['@babel/preset-env', { targets: { node: 'current' }, modules: 'commonjs' }],
-      ['@babel/preset-react', { runtime: 'classic' }],
+      [
+        "@babel/preset-env",
+        { targets: { node: "current" }, modules: "commonjs" },
+      ],
+      ["@babel/preset-react", { runtime: "classic" }],
     ],
   });
   const mod = { exports: {} };
   const localRequire = (reqPath) => {
-    if (/\.(ttf|woff2?|otf)$/i.test(reqPath)) return `assets/fonts/${path.basename(reqPath)}`;
-    if (reqPath.startsWith('.')) {
+    if (/\.(ttf|woff2?|otf)$/i.test(reqPath))
+      return `assets/fonts/${path.basename(reqPath)}`;
+    if (reqPath.startsWith(".")) {
       const candidate = path.resolve(path.dirname(workspaceAbs), reqPath);
-      if (fs.existsSync(candidate + '.jsx')) {
-        return loadJsxComponentForTest(path.relative(__dirname, candidate + '.jsx'));
+      if (fs.existsSync(candidate + ".jsx")) {
+        return loadJsxComponentForTest(
+          path.relative(__dirname, candidate + ".jsx"),
+        );
       }
       return require(candidate);
     }
     return require(reqPath);
   };
-  const fn = new Function('exports', 'require', 'module', '__filename', '__dirname', compiled.code);
+  const fn = new Function(
+    "exports",
+    "require",
+    "module",
+    "__filename",
+    "__dirname",
+    compiled.code,
+  );
   fn(mod.exports, localRequire, mod, workspaceAbs, path.dirname(workspaceAbs));
 
   const {
@@ -3163,234 +4117,345 @@ test('Block 1: UI workspace defaults to ffmpeg, blocks false completion on QA fa
     default: HighlightReviewWorkspace,
   } = mod.exports;
 
-  assert.strictEqual(DEFAULT_UI_RENDER_ENGINE, 'ffmpeg');
-  assert.strictEqual(summarizeRenderPayload({ renders: [] }).status, 'QA_FAILED');
+  assert.strictEqual(DEFAULT_UI_RENDER_ENGINE, "ffmpeg");
+  assert.strictEqual(
+    summarizeRenderPayload({ renders: [] }).status,
+    "QA_FAILED",
+  );
 
   // Mount workspace UI and verify rendered engine selector defaults to ffmpeg
-  const { MemoryRouter } = require('react-router-dom');
+  const { MemoryRouter } = require("react-router-dom");
   const html = renderToStaticMarkup(
-    React.createElement(MemoryRouter, null, React.createElement(HighlightReviewWorkspace))
+    React.createElement(
+      MemoryRouter,
+      null,
+      React.createElement(HighlightReviewWorkspace),
+    ),
   );
   assert.ok(html.includes('aria-label="Render Engine"'));
-  assert.ok(html.includes('<option value="ffmpeg" selected="">FFmpeg QSV (Default)</option>'));
+  assert.ok(
+    html.includes(
+      '<option value="ffmpeg" selected="">FFmpeg QSV (Default)</option>',
+    ),
+  );
 
   const qaFail = summarizeRenderPayload({
     renders: [
       {
-        candidate_id: 'cand_1',
-        status: 'SUCCESS',
+        candidate_id: "cand_1",
+        status: "SUCCESS",
         qa_passed: false,
-        qa_result: { status: 'FAIL', seven_gates: { gate_6_subtitles: { status: 'FAIL', passed: false } } },
+        qa_result: {
+          status: "FAIL",
+          seven_gates: { gate_6_subtitles: { status: "FAIL", passed: false } },
+        },
       },
     ],
   });
   assert.strictEqual(qaFail.allPassed, false);
-  assert.strictEqual(qaFail.status, 'QA_FAILED');
-  assert.deepStrictEqual(qaFail.renders[0].failed_gates, ['gate_6_subtitles (FAIL)']);
+  assert.strictEqual(qaFail.status, "QA_FAILED");
+  assert.deepStrictEqual(qaFail.renders[0].failed_gates, [
+    "gate_6_subtitles (FAIL)",
+  ]);
 
   const qaPass = summarizeRenderPayload({
     renders: [
       {
-        candidate_id: 'cand_1',
-        status: 'SUCCESS',
+        candidate_id: "cand_1",
+        status: "SUCCESS",
         qa_passed: true,
-        qa_result: { status: 'PASS', seven_gates: { gate_6_subtitles: { status: 'PASS', passed: true } } },
+        qa_result: {
+          status: "PASS",
+          seven_gates: { gate_6_subtitles: { status: "PASS", passed: true } },
+        },
       },
     ],
   });
   assert.strictEqual(qaPass.allPassed, true);
-  assert.strictEqual(qaPass.status, 'COMPLETED');
+  assert.strictEqual(qaPass.status, "COMPLETED");
 
   // Verify preload and main expose minimal export delivery, BGM picker, & ffmpeg default cleanly
-  const preloadSrc = fs.readFileSync(path.join(repoRoot, 'electron', 'preload.js'), 'utf8');
-  assert.ok(preloadSrc.includes('revealRenderOutput:'));
-  assert.ok(preloadSrc.includes('saveRenderCopy:'));
-  assert.ok(preloadSrc.includes('selectBgmFile:'));
-  const mainSrc = fs.readFileSync(path.join(repoRoot, 'electron', 'main.js'), 'utf8');
-  const renderIpcSrc = fs.readFileSync(path.join(repoRoot, 'electron', 'ipc', 'renderIpc.js'), 'utf8');
-  assert.ok(renderIpcSrc.includes('engine = DEFAULT_RENDER_ENGINE'));
+  const preloadSrc = fs.readFileSync(
+    path.join(repoRoot, "electron", "preload.js"),
+    "utf8",
+  );
+  assert.ok(preloadSrc.includes("revealRenderOutput:"));
+  assert.ok(preloadSrc.includes("saveRenderCopy:"));
+  assert.ok(preloadSrc.includes("selectBgmFile:"));
+  const mainSrc = fs.readFileSync(
+    path.join(repoRoot, "electron", "main.js"),
+    "utf8",
+  );
+  const renderIpcSrc = fs.readFileSync(
+    path.join(repoRoot, "electron", "ipc", "renderIpc.js"),
+    "utf8",
+  );
+  assert.ok(renderIpcSrc.includes("engine = DEFAULT_RENDER_ENGINE"));
   assert.ok(renderIpcSrc.includes("ipcMain.handle('vod:reveal-render-output'"));
   assert.ok(renderIpcSrc.includes("ipcMain.handle('vod:save-render-copy'"));
   assert.ok(renderIpcSrc.includes("ipcMain.handle('vod:select-bgm-file'"));
   assert.ok(renderIpcSrc.includes("'--bgm'"));
-  assert.ok(mainSrc.includes('registerRenderIpc'));
+  assert.ok(mainSrc.includes("registerRenderIpc"));
   assert.ok(html.includes('aria-label="Select Background Music Audio"'));
 
-  const rh = require('../../electron/review_helpers');
-  assert.strictEqual(rh.validateBgmPathFormat('C:\\music\\lofi_track.mp3'), 'C:\\music\\lofi_track.mp3');
-  assert.throws(() => rh.validateBgmPathFormat('C:\\music\\bad.exe'), /Unsupported BGM audio format/);
-  assert.throws(() => rh.validateHandoffContract({
-    job_id: 'j1',
-    vod_id: 'v1',
-    source_path: 'vod.mp4',
-    bgm_path: 'bad.txt',
-    approved_candidates: [{ candidate_id: 'c1', trim_start_sec: 0, trim_end_sec: 5 }],
-  }), /Unsupported BGM audio format/);
+  const rh = require("../../electron/review_helpers");
+  assert.strictEqual(
+    rh.validateBgmPathFormat("C:\\music\\lofi_track.mp3"),
+    "C:\\music\\lofi_track.mp3",
+  );
+  assert.throws(
+    () => rh.validateBgmPathFormat("C:\\music\\bad.exe"),
+    /Unsupported BGM audio format/,
+  );
+  assert.throws(
+    () =>
+      rh.validateHandoffContract({
+        job_id: "j1",
+        vod_id: "v1",
+        source_path: "vod.mp4",
+        bgm_path: "bad.txt",
+        approved_candidates: [
+          { candidate_id: "c1", trim_start_sec: 0, trim_end_sec: 5 },
+        ],
+      }),
+    /Unsupported BGM audio format/,
+  );
 });
 
-test('Release blocker regression: buildRenderWorkerEnv injects PYTHONPATH without duplicates and Python orchestrator launches outside repo root', () => {
-  const { buildRenderWorkerEnv } = require('../../electron/review_helpers');
-  const { spawnSync } = require('child_process');
-  const repoRoot = path.resolve(__dirname, '..', '..');
+test("Release blocker regression: buildRenderWorkerEnv injects PYTHONPATH without duplicates and Python orchestrator launches outside repo root", () => {
+  const { buildRenderWorkerEnv } = require("../../electron/review_helpers");
+  const { spawnSync } = require("child_process");
+  const repoRoot = path.resolve(__dirname, "..", "..");
 
-  const envFresh = buildRenderWorkerEnv({ CUSTOM_FLAG: 'keep_me' }, repoRoot);
-  assert.strictEqual(envFresh.CUSTOM_FLAG, 'keep_me');
-  assert.strictEqual(envFresh.OMP_NUM_THREADS, '4');
-  assert.strictEqual(envFresh.MKL_NUM_THREADS, '4');
-  assert.strictEqual(envFresh.OPENBLAS_NUM_THREADS, '4');
-  assert.strictEqual(envFresh.PYTHONUNBUFFERED, '1');
+  const envFresh = buildRenderWorkerEnv({ CUSTOM_FLAG: "keep_me" }, repoRoot);
+  assert.strictEqual(envFresh.CUSTOM_FLAG, "keep_me");
+  assert.strictEqual(envFresh.OMP_NUM_THREADS, "4");
+  assert.strictEqual(envFresh.MKL_NUM_THREADS, "4");
+  assert.strictEqual(envFresh.OPENBLAS_NUM_THREADS, "4");
+  assert.strictEqual(envFresh.PYTHONUNBUFFERED, "1");
   assert.strictEqual(envFresh.PYTHONPATH, repoRoot);
 
-  const existingExtra = path.resolve(os.tmpdir(), 'extra_py_lib');
-  const envMerged = buildRenderWorkerEnv({ PYTHONPATH: existingExtra }, repoRoot);
-  assert.strictEqual(envMerged.PYTHONPATH, `${repoRoot}${path.delimiter}${existingExtra}`);
+  const existingExtra = path.resolve(os.tmpdir(), "extra_py_lib");
+  const envMerged = buildRenderWorkerEnv(
+    { PYTHONPATH: existingExtra },
+    repoRoot,
+  );
+  assert.strictEqual(
+    envMerged.PYTHONPATH,
+    `${repoRoot}${path.delimiter}${existingExtra}`,
+  );
 
-  const envNoDup = buildRenderWorkerEnv({ PYTHONPATH: `${repoRoot}${path.delimiter}${existingExtra}` }, repoRoot);
-  assert.strictEqual(envNoDup.PYTHONPATH, `${repoRoot}${path.delimiter}${existingExtra}`);
+  const envNoDup = buildRenderWorkerEnv(
+    { PYTHONPATH: `${repoRoot}${path.delimiter}${existingExtra}` },
+    repoRoot,
+  );
+  assert.strictEqual(
+    envNoDup.PYTHONPATH,
+    `${repoRoot}${path.delimiter}${existingExtra}`,
+  );
 
   // Spawn configured project Python with Electron-constructed env from os.tmpdir()
-  const venvPython = path.join(repoRoot, '.venv-intelligence', 'Scripts', 'python.exe');
-  const orchestratorScript = path.join(repoRoot, 'scripts', 'render_orchestrator.py');
-  assert.ok(fs.existsSync(venvPython), 'Configured .venv-intelligence Python must exist');
+  const venvPython = path.join(
+    repoRoot,
+    ".venv-intelligence",
+    "Scripts",
+    "python.exe",
+  );
+  const orchestratorScript = path.join(
+    repoRoot,
+    "scripts",
+    "render_orchestrator.py",
+  );
+  assert.ok(
+    fs.existsSync(venvPython),
+    "Configured .venv-intelligence Python must exist",
+  );
   const baseEnvCopy = { ...process.env };
   delete baseEnvCopy.PYTHONPATH;
   const workerEnv = buildRenderWorkerEnv(baseEnvCopy, repoRoot);
-  const res = spawnSync(venvPython, [orchestratorScript, '--help'], {
+  const res = spawnSync(venvPython, [orchestratorScript, "--help"], {
     cwd: os.tmpdir(),
     env: workerEnv,
-    encoding: 'utf8',
+    encoding: "utf8",
     timeout: 30000,
   });
-  assert.strictEqual(res.status, 0, `Expected exit 0, got ${res.status}: ${res.stderr}`);
-  assert.ok(!String(res.stderr || '').includes('ModuleNotFoundError'), res.stderr);
-  assert.ok(String(res.stdout || '').includes('--handoff'), 'Expected render_orchestrator CLI help output');
+  assert.strictEqual(
+    res.status,
+    0,
+    `Expected exit 0, got ${res.status}: ${res.stderr}`,
+  );
+  assert.ok(
+    !String(res.stderr || "").includes("ModuleNotFoundError"),
+    res.stderr,
+  );
+  assert.ok(
+    String(res.stdout || "").includes("--handoff"),
+    "Expected render_orchestrator CLI help output",
+  );
 
-  const mainSrc = fs.readFileSync(path.join(repoRoot, 'electron', 'main.js'), 'utf8');
-  assert.ok(mainSrc.includes('buildRenderWorkerEnv(process.env, REPO_ROOT)'));
+  const mainSrc = fs.readFileSync(
+    path.join(repoRoot, "electron", "main.js"),
+    "utf8",
+  );
+  assert.ok(mainSrc.includes("buildRenderWorkerEnv(process.env, REPO_ROOT)"));
 });
 
-test('Stage 4C.1 regression: createMediaProtocolHandler serves 200, 206 Partial Content, 416, 404, 500, and passes real Electron 45.4.1 protocol integration', async () => {
-  const { createMediaProtocolHandler } = require('../../electron/review_helpers');
-  const { spawnSync } = require('child_process');
-  const repoRoot = path.resolve(__dirname, '..', '..');
-  const fixtureMp4 = path.join(repoRoot, 'tests', 'fixtures', 'test_clip.mp4');
-  assert.ok(fs.existsSync(fixtureMp4), 'Expected tests/fixtures/test_clip.mp4 to exist');
+test("Stage 4C.1 regression: createMediaProtocolHandler serves 200, 206 Partial Content, 416, 404, 500, and passes real Electron 45.4.1 protocol integration", async () => {
+  const {
+    createMediaProtocolHandler,
+  } = require("../../electron/review_helpers");
+  const { spawnSync } = require("child_process");
+  const repoRoot = path.resolve(__dirname, "..", "..");
+  const fixtureMp4 = path.join(repoRoot, "tests", "fixtures", "test_clip.mp4");
+  assert.ok(
+    fs.existsSync(fixtureMp4),
+    "Expected tests/fixtures/test_clip.mp4 to exist",
+  );
   const fixtureBytes = fs.readFileSync(fixtureMp4);
   const totalSize = fixtureBytes.length;
 
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'side-proto-'));
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-proto-"));
   const loggedErrors = [];
   const handler = createMediaProtocolHandler({
     loadRegistry: () => ({
       version: 1,
-      vods: [{ id: 'vod_ok', storedPath: fixtureMp4 }],
+      vods: [{ id: "vod_ok", storedPath: fixtureMp4 }],
     }),
     mediaDir: tmpDir,
     onError: (err) => loggedErrors.push(err),
   });
 
   // 1. Unit checks against handler directly
-  const okRes = await handler({ url: 'vod-media://vod/vod_ok', headers: new Headers() });
+  const okRes = await handler({
+    url: "vod-media://vod/vod_ok",
+    headers: new Headers(),
+  });
   assert.strictEqual(okRes.status, 200);
-  assert.strictEqual(okRes.headers.get('accept-ranges'), 'bytes');
-  assert.strictEqual(okRes.headers.get('content-length'), String(totalSize));
-  assert.strictEqual(okRes.headers.get('content-type'), 'video/mp4');
+  assert.strictEqual(okRes.headers.get("accept-ranges"), "bytes");
+  assert.strictEqual(okRes.headers.get("content-length"), String(totalSize));
+  assert.strictEqual(okRes.headers.get("content-type"), "video/mp4");
   const okBody = Buffer.from(await okRes.arrayBuffer());
   assert.strictEqual(okBody.length, totalSize);
 
   const rangeRes = await handler({
-    url: 'vod-media://vod/vod_ok',
-    headers: new Headers({ Range: 'bytes=0-1023' }),
+    url: "vod-media://vod/vod_ok",
+    headers: new Headers({ Range: "bytes=0-1023" }),
   });
   assert.strictEqual(rangeRes.status, 206);
-  assert.strictEqual(rangeRes.headers.get('content-range'), `bytes 0-1023/${totalSize}`);
-  assert.strictEqual(rangeRes.headers.get('content-length'), '1024');
+  assert.strictEqual(
+    rangeRes.headers.get("content-range"),
+    `bytes 0-1023/${totalSize}`,
+  );
+  assert.strictEqual(rangeRes.headers.get("content-length"), "1024");
   const rangeBody = Buffer.from(await rangeRes.arrayBuffer());
   assert.strictEqual(rangeBody.length, 1024);
   assert.ok(rangeBody.equals(fixtureBytes.subarray(0, 1024)));
 
   const oobRes = await handler({
-    url: 'vod-media://vod/vod_ok',
-    headers: new Headers({ Range: `bytes=${totalSize + 500}-${totalSize + 1500}` }),
+    url: "vod-media://vod/vod_ok",
+    headers: new Headers({
+      Range: `bytes=${totalSize + 500}-${totalSize + 1500}`,
+    }),
   });
   assert.strictEqual(oobRes.status, 416);
-  assert.strictEqual(oobRes.headers.get('content-range'), `bytes */${totalSize}`);
+  assert.strictEqual(
+    oobRes.headers.get("content-range"),
+    `bytes */${totalSize}`,
+  );
 
-  const notFoundRes = await handler({ url: 'vod-media://vod/missing_vod', headers: new Headers() });
+  const notFoundRes = await handler({
+    url: "vod-media://vod/missing_vod",
+    headers: new Headers(),
+  });
   assert.strictEqual(notFoundRes.status, 404);
 
-  const traversalRes = await handler({ url: 'vod-media://media/../../package.json', headers: new Headers() });
+  const traversalRes = await handler({
+    url: "vod-media://media/../../package.json",
+    headers: new Headers(),
+  });
   assert.strictEqual(traversalRes.status, 404);
 
   const failingHandler = createMediaProtocolHandler({
     loadRegistry: () => {
-      throw new Error('corrupt registry');
+      throw new Error("corrupt registry");
     },
     mediaDir: tmpDir,
     onError: (err) => loggedErrors.push(err),
   });
-  const errRes = await failingHandler({ url: 'vod-media://vod/vod_ok', headers: new Headers() });
+  const errRes = await failingHandler({
+    url: "vod-media://vod/vod_ok",
+    headers: new Headers(),
+  });
   assert.strictEqual(errRes.status, 500);
   assert.strictEqual(loggedErrors.length, 1);
 
   // 2. Real Electron 45.4.1 protocol.handle + scheme privileges + video seek integration test
-  const electronExe = path.join(repoRoot, 'node_modules', 'electron', 'dist', 'electron.exe');
-  assert.ok(fs.existsSync(electronExe), 'Expected Electron 45.4.1 binary to exist');
-  const probeScript = path.join(tmpDir, 'electron_proto_probe.js');
+  const electronExe = path.join(
+    repoRoot,
+    "node_modules",
+    "electron",
+    "dist",
+    "electron.exe",
+  );
+  assert.ok(
+    fs.existsSync(electronExe),
+    "Expected Electron 45.4.1 binary to exist",
+  );
+  const probeScript = path.join(tmpDir, "electron_proto_probe.js");
   fs.writeFileSync(
     probeScript,
     [
       "const { app, BrowserWindow, protocol, net } = require('electron');",
-      'const { createMediaProtocolHandler } = require(process.env.SIDE_REVIEW_HELPERS);',
-      'protocol.registerSchemesAsPrivileged([{',
+      "const { createMediaProtocolHandler } = require(process.env.SIDE_REVIEW_HELPERS);",
+      "protocol.registerSchemesAsPrivileged([{",
       "  scheme: 'vod-media',",
-      '  privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true, bypassCSP: true },',
-      '}]);',
-      'app.whenReady().then(async () => {',
+      "  privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true, bypassCSP: true },",
+      "}]);",
+      "app.whenReady().then(async () => {",
       '  const reg = { version: 1, vods: [{ id: "vod_real", storedPath: process.env.SIDE_FIXTURE_MP4 }] };',
       "  protocol.handle('vod-media', createMediaProtocolHandler({ loadRegistry: () => reg, mediaDir: process.env.SIDE_MEDIA_DIR }));",
       '  const r200 = await net.fetch("vod-media://vod/vod_real");',
-      '  const b200 = Buffer.from(await r200.arrayBuffer());',
+      "  const b200 = Buffer.from(await r200.arrayBuffer());",
       '  const r206 = await net.fetch("vod-media://vod/vod_real", { headers: { Range: "bytes=0-1023" } });',
-      '  const b206 = Buffer.from(await r206.arrayBuffer());',
+      "  const b206 = Buffer.from(await r206.arrayBuffer());",
       '  const r416 = await net.fetch("vod-media://vod/vod_real", { headers: { Range: "bytes=9999999-10000999" } });',
       '  const rMiss = await net.fetch("vod-media://vod/unknown_id");',
       '  const rTrav1 = await net.fetch("vod-media://media/..%2F..%2Fpackage.json");',
       '  const rTrav2 = await net.fetch("vod-media://otherhost/package.json");',
-      '  const win = new BrowserWindow({ show: false, webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true } });',
+      "  const win = new BrowserWindow({ show: false, webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true } });",
       '  await win.loadURL("data:text/html," + encodeURIComponent("<!doctype html><html><body><video id=\\"v\\" preload=\\"metadata\\"></video></body></html>"));',
-      '  const videoSeek = await win.webContents.executeJavaScript(`new Promise((resolve, reject) => {',
+      "  const videoSeek = await win.webContents.executeJavaScript(`new Promise((resolve, reject) => {",
       '    const v = document.getElementById("v");',
       '    const timer = setTimeout(() => reject(new Error("video timeout")), 10000);',
       '    v.addEventListener("error", () => { clearTimeout(timer); reject(new Error("video error: " + (v.error && v.error.message))); });',
       '    v.addEventListener("loadedmetadata", () => {',
-      '      v.currentTime = Math.min(1.0, Math.max(0.1, v.duration / 2));',
-      '    });',
+      "      v.currentTime = Math.min(1.0, Math.max(0.1, v.duration / 2));",
+      "    });",
       '    v.addEventListener("seeked", () => {',
-      '      clearTimeout(timer);',
-      '      resolve({ duration: v.duration, currentTime: v.currentTime, seekableEnd: v.seekable.length ? v.seekable.end(0) : 0 });',
-      '    });',
+      "      clearTimeout(timer);",
+      "      resolve({ duration: v.duration, currentTime: v.currentTime, seekableEnd: v.seekable.length ? v.seekable.end(0) : 0 });",
+      "    });",
       '    v.src = "vod-media://vod/vod_real";',
-      '  })`);',
-      '  console.log(JSON.stringify({',
-      '    electronVersion: process.versions.electron,',
+      "  })`);",
+      "  console.log(JSON.stringify({",
+      "    electronVersion: process.versions.electron,",
       '    r200: { status: r200.status, acceptRanges: r200.headers.get("accept-ranges"), cl: r200.headers.get("content-length"), ct: r200.headers.get("content-type"), bodyLen: b200.length },',
       '    r206: { status: r206.status, cr: r206.headers.get("content-range"), cl: r206.headers.get("content-length"), bodyLen: b206.length },',
       '    r416: { status: r416.status, cr: r416.headers.get("content-range") },',
-      '    rMissStatus: rMiss.status,',
-      '    rTrav1Status: rTrav1.status,',
-      '    rTrav2Status: rTrav2.status,',
-      '    videoSeek,',
-      '  }));',
-      '  app.quit();',
-      '}).catch((err) => { console.error(err); process.exit(1); });',
-    ].join('\n'),
-    'utf8',
+      "    rMissStatus: rMiss.status,",
+      "    rTrav1Status: rTrav1.status,",
+      "    rTrav2Status: rTrav2.status,",
+      "    videoSeek,",
+      "  }));",
+      "  app.quit();",
+      "}).catch((err) => { console.error(err); process.exit(1); });",
+    ].join("\n"),
+    "utf8",
   );
 
   const probeEnv = {
     ...process.env,
-    SIDE_REVIEW_HELPERS: path.join(repoRoot, 'electron', 'review_helpers.js'),
+    SIDE_REVIEW_HELPERS: path.join(repoRoot, "electron", "review_helpers.js"),
     SIDE_FIXTURE_MP4: fixtureMp4,
     SIDE_MEDIA_DIR: tmpDir,
   };
@@ -3399,55 +4464,79 @@ test('Stage 4C.1 regression: createMediaProtocolHandler serves 200, 206 Partial 
   const eRes = spawnSync(electronExe, [probeScript], {
     cwd: repoRoot,
     env: probeEnv,
-    encoding: 'utf8',
+    encoding: "utf8",
     timeout: 30000,
   });
-  assert.strictEqual(eRes.status, 0, `Electron probe failed (${eRes.status}): ${eRes.stderr}`);
-  const lines = String(eRes.stdout || '').trim().split(/\r?\n/).filter(Boolean);
+  assert.strictEqual(
+    eRes.status,
+    0,
+    `Electron probe failed (${eRes.status}): ${eRes.stderr}`,
+  );
+  const lines = String(eRes.stdout || "")
+    .trim()
+    .split(/\r?\n/)
+    .filter(Boolean);
   const summary = JSON.parse(lines[lines.length - 1]);
-  assert.strictEqual(summary.electronVersion, '45.4.1');
+  assert.strictEqual(summary.electronVersion, "45.4.1");
   assert.strictEqual(summary.r200.status, 200);
-  assert.strictEqual(summary.r200.acceptRanges, 'bytes');
+  assert.strictEqual(summary.r200.acceptRanges, "bytes");
   assert.strictEqual(summary.r200.cl, String(totalSize));
   assert.strictEqual(summary.r200.bodyLen, totalSize);
   assert.strictEqual(summary.r206.status, 206);
   assert.strictEqual(summary.r206.cr, `bytes 0-1023/${totalSize}`);
-  assert.strictEqual(summary.r206.cl, '1024');
+  assert.strictEqual(summary.r206.cl, "1024");
   assert.strictEqual(summary.r206.bodyLen, 1024);
   assert.strictEqual(summary.r416.status, 416);
   assert.strictEqual(summary.r416.cr, `bytes */${totalSize}`);
   assert.strictEqual(summary.rMissStatus, 404);
   assert.strictEqual(summary.rTrav1Status, 404);
   assert.strictEqual(summary.rTrav2Status, 404);
-  assert.ok(summary.videoSeek.duration > 0, 'Expected finite video duration');
-  assert.ok(summary.videoSeek.seekableEnd > 0, 'Expected seekable media range');
-  assert.ok(summary.videoSeek.currentTime > 0, 'Expected video seek to advance currentTime');
+  assert.ok(summary.videoSeek.duration > 0, "Expected finite video duration");
+  assert.ok(summary.videoSeek.seekableEnd > 0, "Expected seekable media range");
+  assert.ok(
+    summary.videoSeek.currentTime > 0,
+    "Expected video seek to advance currentTime",
+  );
 
-  const mainSrc = fs.readFileSync(path.join(repoRoot, 'electron', 'main.js'), 'utf8');
-  assert.ok(mainSrc.includes("proto.handle("), 'Expected Electron 45+ protocol.handle usage in main.js');
-  assert.ok(!mainSrc.includes('registerFileProtocol'), 'Deprecated registerFileProtocol must not appear in main.js');
+  const mainSrc = fs.readFileSync(
+    path.join(repoRoot, "electron", "main.js"),
+    "utf8",
+  );
+  assert.ok(
+    mainSrc.includes("proto.handle("),
+    "Expected Electron 45+ protocol.handle usage in main.js",
+  );
+  assert.ok(
+    !mainSrc.includes("registerFileProtocol"),
+    "Deprecated registerFileProtocol must not appear in main.js",
+  );
 
-  const pkg = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
-  assert.strictEqual(pkg.allowScripts['electron@31.7.7'], undefined);
-  assert.strictEqual(pkg.allowScripts['electron@45.4.1'], true);
+  const pkg = JSON.parse(
+    fs.readFileSync(path.join(repoRoot, "package.json"), "utf8"),
+  );
+  assert.strictEqual(pkg.allowScripts["electron@31.7.7"], undefined);
+  assert.strictEqual(pkg.allowScripts["electron@45.4.1"], true);
 
-  const remotionCfg = fs.readFileSync(path.join(repoRoot, 'remotion.config.ts'), 'utf8');
-  assert.ok(remotionCfg.includes('REMOTION_BROWSER_EXECUTABLE'));
-  assert.ok(remotionCfg.includes('fs.existsSync'));
+  const remotionCfg = fs.readFileSync(
+    path.join(repoRoot, "remotion.config.ts"),
+    "utf8",
+  );
+  assert.ok(remotionCfg.includes("REMOTION_BROWSER_EXECUTABLE"));
+  assert.ok(remotionCfg.includes("fs.existsSync"));
 
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
-test('Stage 4D regression: Electron structured logger and hardened timeout/error-handling guards', () => {
-  const { createLogger } = require('../../electron/review_helpers');
-  const repoRoot = path.resolve(__dirname, '..', '..');
+test("Stage 4D regression: Electron structured logger and hardened timeout/error-handling guards", () => {
+  const { createLogger } = require("../../electron/review_helpers");
+  const repoRoot = path.resolve(__dirname, "..", "..");
 
   const records = [];
   const sink = {
-    debug: (m) => records.push(['debug', m]),
-    info: (m) => records.push(['info', m]),
-    warn: (m) => records.push(['warn', m]),
-    error: (m) => records.push(['error', m]),
+    debug: (m) => records.push(["debug", m]),
+    info: (m) => records.push(["info", m]),
+    warn: (m) => records.push(["warn", m]),
+    error: (m) => records.push(["error", m]),
   };
 
   const prevDebug = process.env.SIDE_DEBUG;
@@ -3455,20 +4544,20 @@ test('Stage 4D regression: Electron structured logger and hardened timeout/error
   try {
     delete process.env.SIDE_DEBUG;
     delete process.env.SIDE_LOG_LEVEL;
-    const log = createLogger('test-scope', sink);
-    log.debug('hidden_debug');
-    log.info('visible_info');
-    log.warn('visible_warn');
-    log.error('visible_error');
+    const log = createLogger("test-scope", sink);
+    log.debug("hidden_debug");
+    log.info("visible_info");
+    log.warn("visible_warn");
+    log.error("visible_error");
     assert.strictEqual(records.length, 3);
-    assert.ok(records[0][1].includes('[INFO] [test-scope] visible_info'));
-    assert.ok(records[1][1].includes('[WARN] [test-scope] visible_warn'));
-    assert.ok(records[2][1].includes('[ERROR] [test-scope] visible_error'));
+    assert.ok(records[0][1].includes("[INFO] [test-scope] visible_info"));
+    assert.ok(records[1][1].includes("[WARN] [test-scope] visible_warn"));
+    assert.ok(records[2][1].includes("[ERROR] [test-scope] visible_error"));
 
-    process.env.SIDE_DEBUG = '1';
-    log.debug('shown_debug');
+    process.env.SIDE_DEBUG = "1";
+    log.debug("shown_debug");
     assert.strictEqual(records.length, 4);
-    assert.ok(records[3][1].includes('[DEBUG] [test-scope] shown_debug'));
+    assert.ok(records[3][1].includes("[DEBUG] [test-scope] shown_debug"));
   } finally {
     if (prevDebug === undefined) delete process.env.SIDE_DEBUG;
     else process.env.SIDE_DEBUG = prevDebug;
@@ -3476,16 +4565,22 @@ test('Stage 4D regression: Electron structured logger and hardened timeout/error
     else process.env.SIDE_LOG_LEVEL = prevLevel;
   }
 
-  const mainSrc = fs.readFileSync(path.join(repoRoot, 'electron', 'main.js'), 'utf8');
-  const analysisIpcSrc = fs.readFileSync(path.join(repoRoot, 'electron', 'ipc', 'analysisIpc.js'), 'utf8');
-  assert.ok(mainSrc.includes('createLogger('));
-  assert.ok(mainSrc.includes('MAX_FFPROBE_STDIO_BYTES'));
-  assert.ok(mainSrc.includes('{ cause: err }'));
-  assert.ok(analysisIpcSrc.includes('clearTimeout(killTimer)'));
+  const mainSrc = fs.readFileSync(
+    path.join(repoRoot, "electron", "main.js"),
+    "utf8",
+  );
+  const analysisIpcSrc = fs.readFileSync(
+    path.join(repoRoot, "electron", "ipc", "analysisIpc.js"),
+    "utf8",
+  );
+  assert.ok(mainSrc.includes("createLogger("));
+  assert.ok(mainSrc.includes("MAX_FFPROBE_STDIO_BYTES"));
+  assert.ok(mainSrc.includes("{ cause: err }"));
+  assert.ok(analysisIpcSrc.includes("clearTimeout(killTimer)"));
 });
 
-test('Block 4E-4: process_registry enforces worker/renderer lifecycle, partial-failure resilience, and idempotency', () => {
-  const { createProcessRegistry } = require('../../electron/process_registry');
+test("Block 4E-4: process_registry enforces worker/renderer lifecycle, partial-failure resilience, and idempotency", () => {
+  const { createProcessRegistry } = require("../../electron/process_registry");
   const termCalls = [];
   const logErrors = [];
   const reg = createProcessRegistry({
@@ -3497,45 +4592,58 @@ test('Block 4E-4: process_registry enforces worker/renderer lifecycle, partial-f
       debug() {},
       info() {},
       warn() {},
-      error(msg) { logErrors.push(msg); },
+      error(msg) {
+        logErrors.push(msg);
+      },
     },
   });
 
   const w1 = { pid: 101, exitCode: null, killed: false, shouldThrow: true };
   const w2 = { pid: 102, exitCode: null, killed: false };
   const r1 = { pid: 201, exitCode: null, killed: false };
-  reg.registerWorker('job_v1_a', 'vod_1', w1);
-  reg.registerWorker('job_v2_a', 'vod_2', w2);
-  reg.registerRenderer('job_r1', r1);
+  reg.registerWorker("job_v1_a", "vod_1", w1);
+  reg.registerWorker("job_v2_a", "vod_2", w2);
+  reg.registerRenderer("job_r1", r1);
 
-  assert.strictEqual(reg.hasWorker('job_v1_a'), true);
-  assert.strictEqual(reg.getActiveJobIdForVod('vod_1'), 'job_v1_a');
-  assert.strictEqual(reg.hasRenderer('job_r1'), true);
-  assert.deepStrictEqual(reg.getCounts(), { workers: 2, vodMappings: 2, renderers: 1 });
+  assert.strictEqual(reg.hasWorker("job_v1_a"), true);
+  assert.strictEqual(reg.getActiveJobIdForVod("vod_1"), "job_v1_a");
+  assert.strictEqual(reg.hasRenderer("job_r1"), true);
+  assert.deepStrictEqual(reg.getCounts(), {
+    workers: 2,
+    vodMappings: 2,
+    renderers: 1,
+  });
 
   // Replacement on same vodId cleans prior job mapping cleanly
   const w3 = { pid: 103, exitCode: null, killed: false };
-  reg.registerWorker('job_v1_b', 'vod_1', w3);
-  assert.strictEqual(reg.hasWorker('job_v1_a'), false);
-  assert.strictEqual(reg.getActiveJobIdForVod('vod_1'), 'job_v1_b');
+  reg.registerWorker("job_v1_b", "vod_1", w3);
+  assert.strictEqual(reg.hasWorker("job_v1_a"), false);
+  assert.strictEqual(reg.getActiveJobIdForVod("vod_1"), "job_v1_b");
 
   // Re-add throwing worker to verify terminateAll continues cleanup despite errors
-  reg.registerWorker('job_v3_throw', 'vod_3', w1);
+  reg.registerWorker("job_v3_throw", "vod_3", w1);
   reg.terminateAll();
-  assert.deepStrictEqual(termCalls.sort((a, b) => a - b), [101, 102, 103, 201]);
-  assert.ok(logErrors.some((m) => m.includes('job_v3_throw')));
-  assert.deepStrictEqual(reg.getCounts(), { workers: 0, vodMappings: 0, renderers: 0 });
+  assert.deepStrictEqual(
+    termCalls.sort((a, b) => a - b),
+    [101, 102, 103, 201],
+  );
+  assert.ok(logErrors.some((m) => m.includes("job_v3_throw")));
+  assert.deepStrictEqual(reg.getCounts(), {
+    workers: 0,
+    vodMappings: 0,
+    renderers: 0,
+  });
 
   // Repeated terminateAll is safe and idempotent
   reg.terminateAll();
   assert.strictEqual(termCalls.length, 4);
 });
 
-test('Block 4E-4: main.js exports compatibility, 26-channel 1:1 IPC mapping, and app shutdown hooks', () => {
-  const Module = require('module');
-  const { EventEmitter } = require('events');
-  const repoRoot = path.resolve(__dirname, '..', '..');
-  const tmpUserData = fs.mkdtempSync(path.join(os.tmpdir(), 'side-main-di-'));
+test("Block 4E-4: main.js exports compatibility, 26-channel 1:1 IPC mapping, and app shutdown hooks", () => {
+  const Module = require("module");
+  const { EventEmitter } = require("events");
+  const repoRoot = path.resolve(__dirname, "..", "..");
+  const tmpUserData = fs.mkdtempSync(path.join(os.tmpdir(), "side-main-di-"));
 
   const registeredHandlers = new Map();
   const duplicateChannels = [];
@@ -3549,34 +4657,37 @@ test('Block 4E-4: main.js exports compatibility, 26-channel 1:1 IPC mapping, and
   const mockElectron = {
     app: {
       getPath: () => tmpUserData,
-      getVersion: () => '1.0.0-test',
+      getVersion: () => "1.0.0-test",
       whenReady: () => ({ then: () => {} }),
       on: (evt, fn) => appEvents.on(evt, fn),
       quit: () => {},
     },
     BrowserWindow: function MockWindow() {},
     ipcMain: mockIpcMain,
-    dialog: { showOpenDialog: async () => ({ canceled: true }), showSaveDialog: async () => ({ canceled: true }) },
+    dialog: {
+      showOpenDialog: async () => ({ canceled: true }),
+      showSaveDialog: async () => ({ canceled: true }),
+    },
     Menu: { buildFromTemplate: () => ({}), setApplicationMenu: () => {} },
     protocol: { registerSchemesAsPrivileged: () => {}, handle: () => true },
-    shell: { showItemInFolder: () => {}, openPath: async () => '' },
+    shell: { showItemInFolder: () => {}, openPath: async () => "" },
   };
 
-  const mainPath = require.resolve('../../electron/main');
+  const mainPath = require.resolve("../../electron/main");
   delete require.cache[mainPath];
   const origLoad = Module._load;
   Module._load = function (request, parent, isMain) {
-    if (request === 'electron') return mockElectron;
+    if (request === "electron") return mockElectron;
     return origLoad.call(this, request, parent, isMain);
   };
 
   let mainExports;
   try {
     mainExports = require(mainPath);
-    const { registerVodIpc } = require('../../electron/ipc/vodIpc');
-    const { registerAnalysisIpc } = require('../../electron/ipc/analysisIpc');
-    const { registerReviewIpc } = require('../../electron/ipc/reviewIpc');
-    const { registerRenderIpc } = require('../../electron/ipc/renderIpc');
+    const { registerVodIpc } = require("../../electron/ipc/vodIpc");
+    const { registerAnalysisIpc } = require("../../electron/ipc/analysisIpc");
+    const { registerReviewIpc } = require("../../electron/ipc/reviewIpc");
+    const { registerRenderIpc } = require("../../electron/ipc/renderIpc");
 
     const ctx = mainExports.createIpcContext({ ipcMain: mockIpcMain });
     registerVodIpc(ctx);
@@ -3585,27 +4696,49 @@ test('Block 4E-4: main.js exports compatibility, 26-channel 1:1 IPC mapping, and
     registerRenderIpc(ctx);
 
     for (const key of [
-      'assertSafeJobId', 'terminateProcessTree', 'terminateAllWorkers', '_activeWorkers',
-      'sendToRenderer', 'createIpcContext', 'JOB_ARTIFACT_FILES', 'BRAND_INVARIANTS',
-      'validateReviewState', 'validateHandoffContract', 'resolveMediaFile',
-      'registerMediaProtocol', 'MEDIA_DIR', 'DATA_DIR',
+      "assertSafeJobId",
+      "terminateProcessTree",
+      "terminateAllWorkers",
+      "_activeWorkers",
+      "sendToRenderer",
+      "createIpcContext",
+      "JOB_ARTIFACT_FILES",
+      "BRAND_INVARIANTS",
+      "validateReviewState",
+      "validateHandoffContract",
+      "resolveMediaFile",
+      "registerMediaProtocol",
+      "MEDIA_DIR",
+      "DATA_DIR",
     ]) {
       assert.ok(key in mainExports, `Missing main.js export: ${key}`);
     }
 
     // Verify 1:1 preload channel inventory
-    const preloadSrc = fs.readFileSync(path.join(repoRoot, 'electron', 'preload.js'), 'utf8');
-    const invokeMatches = [...preloadSrc.matchAll(/ipcRenderer\.invoke\('([^']+)'/g)].map((m) => m[1]);
-    assert.strictEqual(invokeMatches.length, 26, `Expected 26 preload channels, got ${invokeMatches.length}`);
+    const preloadSrc = fs.readFileSync(
+      path.join(repoRoot, "electron", "preload.js"),
+      "utf8",
+    );
+    const invokeMatches = [
+      ...preloadSrc.matchAll(/ipcRenderer\.invoke\('([^']+)'/g),
+    ].map((m) => m[1]);
+    assert.strictEqual(
+      invokeMatches.length,
+      26,
+      `Expected 26 preload channels, got ${invokeMatches.length}`,
+    );
     assert.deepStrictEqual(duplicateChannels, []);
     for (const ch of invokeMatches) {
-      assert.ok(registeredHandlers.has(ch), `Missing handler for preload channel: ${ch}`);
+      assert.ok(
+        registeredHandlers.has(ch),
+        `Missing handler for preload channel: ${ch}`,
+      );
     }
     assert.strictEqual(registeredHandlers.size, invokeMatches.length);
 
     // Verify shutdown hooks clear legacy _activeWorkers map
-    mainExports._activeWorkers.set('job_quit_test', { pid: 0 });
-    appEvents.emit('before-quit');
+    mainExports._activeWorkers.set("job_quit_test", { pid: 0 });
+    appEvents.emit("before-quit");
     assert.strictEqual(mainExports._activeWorkers.size, 0);
   } finally {
     Module._load = origLoad;
@@ -3614,10 +4747,175 @@ test('Block 4E-4: main.js exports compatibility, 26-channel 1:1 IPC mapping, and
   }
 });
 
-test('Block 4E-4: sendToRenderer guards destroyed/null windows and preserves unexpected errors', () => {
-  const Module = require('module');
+test("P0: analysis job discovery restores completed jobs and isolates corrupt or stale metadata", () => {
+  const { listAnalysisJobs } = require("../../electron/ipc/vodIpc");
+  const cacheDir = fs.mkdtempSync(
+    path.join(os.tmpdir(), "side-job-discovery-"),
+  );
+  const writeJobFile = (jobId, name, value) => {
+    const jobDir = path.join(cacheDir, jobId);
+    fs.mkdirSync(jobDir, { recursive: true });
+    fs.writeFileSync(path.join(jobDir, name), value, "utf8");
+  };
+
+  try {
+    writeJobFile(
+      "job_vod_a_old",
+      "checkpoint.json",
+      JSON.stringify({
+        job_id: "job_vod_a_old",
+        vod_id: "vod_a",
+        status: "COMPLETED",
+        updated_at: "2026-01-01T00:00:00.000Z",
+      }),
+    );
+    writeJobFile("job_vod_a_old", "candidate_highlights.json", "{}");
+    writeJobFile("job_vod_a_recover", "checkpoint.json", "{corrupt");
+    writeJobFile(
+      "job_vod_a_recover",
+      "worker_args.json",
+      JSON.stringify({
+        job_id: "job_vod_a_recover",
+        vod_id: "vod_a",
+      }),
+    );
+    writeJobFile(
+      "job_vod_a_missing_status",
+      "checkpoint.json",
+      JSON.stringify({
+        job_id: "job_vod_a_missing_status",
+        vod_id: "vod_a",
+      }),
+    );
+    writeJobFile(
+      "job_vod_a_missing_status",
+      "worker_args.json",
+      JSON.stringify({
+        job_id: "job_vod_a_missing_status",
+        vod_id: "vod_a",
+      }),
+    );
+    writeJobFile(
+      "job_vod_b_other",
+      "checkpoint.json",
+      JSON.stringify({
+        job_id: "job_vod_b_other",
+        vod_id: "vod_b",
+        status: "COMPLETED",
+      }),
+    );
+    writeJobFile(
+      "job_vod_a_stale",
+      "checkpoint.json",
+      JSON.stringify({
+        job_id: "job_vod_b_other",
+        vod_id: "vod_a",
+        status: "COMPLETED",
+      }),
+    );
+
+    const jobs = listAnalysisJobs({ fs, path, cacheDir, vodId: "vod_a" });
+    assert.deepStrictEqual(jobs.map((job) => job.jobId).sort(), [
+      "job_vod_a_missing_status",
+      "job_vod_a_old",
+      "job_vod_a_recover",
+    ]);
+    assert.deepStrictEqual(
+      jobs.find((job) => job.jobId === "job_vod_a_old"),
+      {
+        jobId: "job_vod_a_old",
+        status: "COMPLETED",
+        updatedAt: "2026-01-01T00:00:00.000Z",
+        hasCandidateResults: true,
+        needsRecovery: false,
+      },
+    );
+    assert.strictEqual(
+      jobs.find((job) => job.jobId === "job_vod_a_recover").status,
+      "UNKNOWN",
+    );
+    assert.strictEqual(
+      jobs.find((job) => job.jobId === "job_vod_a_recover").needsRecovery,
+      true,
+    );
+    assert.strictEqual(
+      jobs.find((job) => job.jobId === "job_vod_a_missing_status")
+        .needsRecovery,
+      true,
+    );
+    assert.deepStrictEqual(
+      listAnalysisJobs({ fs, path, cacheDir, vodId: "vod_b" }).map(
+        (job) => job.jobId,
+      ),
+      ["job_vod_b_other"],
+    );
+  } finally {
+    fs.rmSync(cacheDir, { recursive: true, force: true });
+  }
+});
+
+test("P1: trim boundaries stay within source, preserve minimum duration, and cap at 90 seconds", () => {
+  const { clampTrimRange } = require("../../src/app/utils/trimUtils");
+  assert.deepStrictEqual(
+    clampTrimRange({
+      trimStartSec: 20,
+      trimEndSec: 40,
+      totalDurationSec: 120,
+      edge: "start",
+      pointerSec: 60,
+    }),
+    { trimStartSec: 25, trimEndSec: 40 },
+    "the start handle cannot cross the end or reduce duration below 15 seconds",
+  );
+  assert.deepStrictEqual(
+    clampTrimRange({
+      trimStartSec: 20,
+      trimEndSec: 40,
+      totalDurationSec: 120,
+      edge: "end",
+      pointerSec: 0,
+    }),
+    { trimStartSec: 20, trimEndSec: 35 },
+    "the end handle cannot cross the start or reduce duration below 15 seconds",
+  );
+  assert.deepStrictEqual(
+    clampTrimRange({
+      trimStartSec: 0,
+      trimEndSec: 100,
+      totalDurationSec: 100,
+      edge: "end",
+      pointerSec: 100,
+    }),
+    { trimStartSec: 0, trimEndSec: 90 },
+    "the maximum clip duration is 90 seconds",
+  );
+  assert.deepStrictEqual(
+    clampTrimRange({ trimStartSec: 3, trimEndSec: 8, totalDurationSec: 20 }),
+    { trimStartSec: 3, trimEndSec: 18 },
+    "invalid loaded trims are expanded to the minimum where source bounds allow",
+  );
+  assert.deepStrictEqual(
+    clampTrimRange({
+      trimStartSec: 0,
+      trimEndSec: 8,
+      totalDurationSec: 10,
+      edge: "end",
+      pointerSec: 1,
+    }),
+    { trimStartSec: 0, trimEndSec: 10 },
+    "short sources are bounded by their full available duration",
+  );
+});
+
+test("Block 4E-4: sendToRenderer guards destroyed/null windows and preserves unexpected errors", () => {
+  const Module = require("module");
   const mockElectron = {
-    app: { getPath: () => os.tmpdir(), getVersion: () => '1.0.0', whenReady: () => ({ then: () => {} }), on: () => {} },
+    app: {
+      getPath: () => os.tmpdir(),
+      getVersion: () => "1.0.0",
+      whenReady: () => ({ then: () => {} }),
+      on: () => {},
+    },
     BrowserWindow: function MockWindow() {},
     ipcMain: { handle: () => {} },
     dialog: {},
@@ -3625,35 +4923,86 @@ test('Block 4E-4: sendToRenderer guards destroyed/null windows and preserves une
     protocol: { registerSchemesAsPrivileged: () => {}, handle: () => true },
     shell: {},
   };
-  const mainPath = require.resolve('../../electron/main');
+  const mainPath = require.resolve("../../electron/main");
   delete require.cache[mainPath];
   const origLoad = Module._load;
-  Module._load = (req, parent, isMain) => (req === 'electron' ? mockElectron : origLoad.call(this, req, parent, isMain));
+  Module._load = (req, parent, isMain) =>
+    req === "electron"
+      ? mockElectron
+      : origLoad.call(this, req, parent, isMain);
 
   try {
     const { sendToRenderer } = require(mainPath);
-    assert.strictEqual(sendToRenderer(null, 'vod:render-event', { ok: 1 }), false);
-    assert.strictEqual(sendToRenderer({ isDestroyed: () => true, webContents: { send: () => { throw new Error('must not run'); } } }, 'vod:render-event', {}), false);
-    assert.strictEqual(sendToRenderer({ isDestroyed: () => false }, 'vod:render-event', {}), false);
-    assert.strictEqual(sendToRenderer({ isDestroyed: () => false, webContents: { isDestroyed: () => true, send: () => { throw new Error('must not run'); } } }, 'vod:render-event', {}), false);
+    assert.strictEqual(
+      sendToRenderer(null, "vod:render-event", { ok: 1 }),
+      false,
+    );
+    assert.strictEqual(
+      sendToRenderer(
+        {
+          isDestroyed: () => true,
+          webContents: {
+            send: () => {
+              throw new Error("must not run");
+            },
+          },
+        },
+        "vod:render-event",
+        {},
+      ),
+      false,
+    );
+    assert.strictEqual(
+      sendToRenderer({ isDestroyed: () => false }, "vod:render-event", {}),
+      false,
+    );
+    assert.strictEqual(
+      sendToRenderer(
+        {
+          isDestroyed: () => false,
+          webContents: {
+            isDestroyed: () => true,
+            send: () => {
+              throw new Error("must not run");
+            },
+          },
+        },
+        "vod:render-event",
+        {},
+      ),
+      false,
+    );
 
     const delivered = [];
     const ok = sendToRenderer(
       {
         isDestroyed: () => false,
-        webContents: { isDestroyed: () => false, send: (ch, payload) => delivered.push([ch, payload]) },
+        webContents: {
+          isDestroyed: () => false,
+          send: (ch, payload) => delivered.push([ch, payload]),
+        },
       },
-      'vod:analysis-event',
-      { event: 'progress', percent: 50 },
+      "vod:analysis-event",
+      { event: "progress", percent: 50 },
     );
     assert.strictEqual(ok, true);
-    assert.deepStrictEqual(delivered, [['vod:analysis-event', { event: 'progress', percent: 50 }]]);
+    assert.deepStrictEqual(delivered, [
+      ["vod:analysis-event", { event: "progress", percent: 50 }],
+    ]);
 
     // Expected TOCTOU destroyed race returns false safely
     assert.strictEqual(
       sendToRenderer(
-        { isDestroyed: () => false, webContents: { isDestroyed: () => false, send: () => { throw new Error('Object has been destroyed'); } } },
-        'vod:render-event',
+        {
+          isDestroyed: () => false,
+          webContents: {
+            isDestroyed: () => false,
+            send: () => {
+              throw new Error("Object has been destroyed");
+            },
+          },
+        },
+        "vod:render-event",
         {},
       ),
       false,
@@ -3661,11 +5010,20 @@ test('Block 4E-4: sendToRenderer guards destroyed/null windows and preserves une
 
     // Unexpected errors are NOT swallowed
     assert.throws(
-      () => sendToRenderer(
-        { isDestroyed: () => false, webContents: { isDestroyed: () => false, send: () => { throw new TypeError('Cannot clone payload'); } } },
-        'vod:render-event',
-        {},
-      ),
+      () =>
+        sendToRenderer(
+          {
+            isDestroyed: () => false,
+            webContents: {
+              isDestroyed: () => false,
+              send: () => {
+                throw new TypeError("Cannot clone payload");
+              },
+            },
+          },
+          "vod:render-event",
+          {},
+        ),
       /Cannot clone payload/,
     );
   } finally {
@@ -3674,24 +5032,30 @@ test('Block 4E-4: sendToRenderer guards destroyed/null windows and preserves une
   }
 });
 
-test('Block 4E-4: direct analysisIpc and renderIpc handlers enforce compatibility, stdout flushing, logging, and QA gates', async () => {
-  const { EventEmitter } = require('events');
-  const { createProcessRegistry } = require('../../electron/process_registry');
-  const { registerAnalysisIpc } = require('../../electron/ipc/analysisIpc');
-  const { registerRenderIpc, readRenderResultsDoc, writeRenderResultsDoc } = require('../../electron/ipc/renderIpc');
-  const rh = require('../../electron/review_helpers');
+test("Block 4E-4: direct analysisIpc and renderIpc handlers enforce compatibility, stdout flushing, logging, and QA gates", async () => {
+  const { EventEmitter } = require("events");
+  const { createProcessRegistry } = require("../../electron/process_registry");
+  const { registerAnalysisIpc } = require("../../electron/ipc/analysisIpc");
+  const {
+    registerRenderIpc,
+    readRenderResultsDoc,
+    writeRenderResultsDoc,
+  } = require("../../electron/ipc/renderIpc");
+  const rh = require("../../electron/review_helpers");
 
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'side-ipc-di-'));
-  const cacheDir = path.join(tmpDir, 'cache');
-  const rendersDir = path.join(tmpDir, 'renders');
-  const repoRoot = path.resolve(__dirname, '..', '..');
-  const vodFile = path.join(tmpDir, 'vod.mp4');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-ipc-di-"));
+  const cacheDir = path.join(tmpDir, "cache");
+  const rendersDir = path.join(tmpDir, "renders");
+  const repoRoot = path.resolve(__dirname, "..", "..");
+  const vodFile = path.join(tmpDir, "vod.mp4");
   fs.mkdirSync(cacheDir, { recursive: true });
   fs.mkdirSync(rendersDir, { recursive: true });
-  fs.writeFileSync(vodFile, 'fake-vod');
+  fs.writeFileSync(vodFile, "fake-vod");
 
   const killedPids = [];
-  const reg = createProcessRegistry({ terminateTreeFn: (p) => killedPids.push(p.pid) });
+  const reg = createProcessRegistry({
+    terminateTreeFn: (p) => killedPids.push(p.pid),
+  });
   const handlers = new Map();
   const sentEvents = [];
   const logRecords = [];
@@ -3704,15 +5068,23 @@ test('Block 4E-4: direct analysisIpc and renderIpc handlers enforce compatibilit
     proc.killed = false;
     proc.stdout = new EventEmitter();
     proc.stderr = new EventEmitter();
-    proc.stdin = { written: [], write(chunk) { this.written.push(chunk); } };
+    proc.stdin = {
+      written: [],
+      write(chunk) {
+        this.written.push(chunk);
+      },
+    };
     return proc;
   }
 
   let nextPid = 500;
   const ctx = {
     ipcMain: { handle: (ch, fn) => handlers.set(ch, fn) },
-    dialog: { showOpenDialog: async () => ({ canceled: true }), showSaveDialog: async () => ({ canceled: true }) },
-    shell: { showItemInFolder: () => {}, openPath: async () => '' },
+    dialog: {
+      showOpenDialog: async () => ({ canceled: true }),
+      showSaveDialog: async () => ({ canceled: true }),
+    },
+    shell: { showItemInFolder: () => {}, openPath: async () => "" },
     spawn: (cmd, args, opts) => {
       const p = makeFakeProc(nextPid++);
       spawned.push({ cmd, args, opts, proc: p });
@@ -3723,16 +5095,17 @@ test('Block 4E-4: direct analysisIpc and renderIpc handlers enforce compatibilit
       ANALYSIS_CACHE_DIR: cacheDir,
       RENDERS_DIR: rendersDir,
       REPO_ROOT: repoRoot,
-      SIDE_CACHE_MODEL_DIR: path.join(tmpDir, 'models'),
-      VENV_INTEL_PYTHON: 'python.exe',
-      ANALYSIS_WORKER: 'analysis_worker.py',
-      RENDER_ORCHESTRATOR: 'render_orchestrator.py',
+      SIDE_CACHE_MODEL_DIR: path.join(tmpDir, "models"),
+      VENV_INTEL_PYTHON: "python.exe",
+      ANALYSIS_WORKER: "analysis_worker.py",
+      RENDER_ORCHESTRATOR: "render_orchestrator.py",
     },
     helpers: {
       assertSafeJobId: (j) => {
-        if (typeof j !== 'string' || !/^job_[a-zA-Z0-9_-]+$/.test(j)) throw new Error(`Invalid job ID: ${j}`);
+        if (typeof j !== "string" || !/^job_[a-zA-Z0-9_-]+$/.test(j))
+          throw new Error(`Invalid job ID: ${j}`);
       },
-      buildWorkerEnv: () => rh.buildRenderWorkerEnv({ CUSTOM: '1' }, repoRoot),
+      buildWorkerEnv: () => rh.buildRenderWorkerEnv({ CUSTOM: "1" }, repoRoot),
       ffprobeExec: async () => ({ streams: [] }),
       ...rh,
     },
@@ -3740,9 +5113,15 @@ test('Block 4E-4: direct analysisIpc and renderIpc handlers enforce compatibilit
     getMainWindow: () => null,
     log: {
       debug() {},
-      info(m) { logRecords.push(['info', m]); },
-      warn(m) { logRecords.push(['warn', m]); },
-      error(m) { logRecords.push(['error', m]); },
+      info(m) {
+        logRecords.push(["info", m]);
+      },
+      warn(m) {
+        logRecords.push(["warn", m]);
+      },
+      error(m) {
+        logRecords.push(["error", m]);
+      },
     },
   };
 
@@ -3751,176 +5130,313 @@ test('Block 4E-4: direct analysisIpc and renderIpc handlers enforce compatibilit
 
   try {
     // 1. vod:get-active-analysis inactive contract
-    const getActive = handlers.get('vod:get-active-analysis');
-    assert.deepStrictEqual(await getActive(null, { vodId: 'vod_none' }), {
-      isAnalyzing: false, active: false, jobId: null, vodId: null,
+    const getActive = handlers.get("vod:get-active-analysis");
+    assert.deepStrictEqual(await getActive(null, { vodId: "vod_none" }), {
+      isAnalyzing: false,
+      active: false,
+      jobId: null,
+      vodId: null,
     });
 
     // 2. vod:start-analysis + active contract + env + unterminated final stdout flush on close
-    const startAnalysis = handlers.get('vod:start-analysis');
-    const started = await startAnalysis(null, { vodId: 'vod_1', vodPath: vodFile, durationSec: 20 });
+    const startAnalysis = handlers.get("vod:start-analysis");
+    const started = await startAnalysis(null, {
+      vodId: "vod_1",
+      vodPath: vodFile,
+      durationSec: 20,
+    });
     assert.strictEqual(spawned[0].opts.env.PYTHONPATH, repoRoot);
 
-    const activeByVod = await getActive(null, { vodId: 'vod_1' });
-    assert.deepStrictEqual(activeByVod, { isAnalyzing: true, active: true, jobId: started.jobId, vodId: 'vod_1' });
+    const activeByVod = await getActive(null, { vodId: "vod_1" });
+    assert.deepStrictEqual(activeByVod, {
+      isAnalyzing: true,
+      active: true,
+      jobId: started.jobId,
+      vodId: "vod_1",
+    });
     const activeByJob = await getActive(null, { jobId: started.jobId });
-    assert.deepStrictEqual(activeByJob, { isAnalyzing: true, active: true, jobId: started.jobId, vodId: null });
+    assert.deepStrictEqual(activeByJob, {
+      isAnalyzing: true,
+      active: true,
+      jobId: started.jobId,
+      vodId: null,
+    });
 
     // Emit final unterminated stdout JSON line before close
-    spawned[0].proc.stdout.emit('data', Buffer.from('{"event":"complete","data":{"ok":true}}'));
+    spawned[0].proc.stdout.emit(
+      "data",
+      Buffer.from('{"event":"complete","data":{"ok":true}}'),
+    );
     spawned[0].proc.exitCode = 0;
-    spawned[0].proc.emit('close', 0);
-    assert.ok(sentEvents.some(([ch, ev]) => ch === 'vod:analysis-event' && ev.event === 'complete' && ev.data.ok === true));
+    spawned[0].proc.emit("close", 0);
+    assert.ok(
+      sentEvents.some(
+        ([ch, ev]) =>
+          ch === "vod:analysis-event" &&
+          ev.event === "complete" &&
+          ev.data.ok === true,
+      ),
+    );
     assert.strictEqual(reg.hasWorker(started.jobId), false);
 
     // 3. vod:cancel-analysis live worker stdin + registry cleanup on PAUSED checkpoint
-    const started2 = await startAnalysis(null, { vodId: 'vod_2', vodPath: vodFile, durationSec: 20 });
-    const cancelRes = await handlers.get('vod:cancel-analysis')(null, { jobId: started2.jobId });
-    assert.strictEqual(cancelRes.status, 'cancel_requested');
+    const started2 = await startAnalysis(null, {
+      vodId: "vod_2",
+      vodPath: vodFile,
+      durationSec: 20,
+    });
+    const cancelRes = await handlers.get("vod:cancel-analysis")(null, {
+      jobId: started2.jobId,
+    });
+    assert.strictEqual(cancelRes.status, "cancel_requested");
     assert.ok(spawned[1].proc.stdin.written[0].includes('"cancel"'));
     spawned[1].proc.exitCode = 0;
-    spawned[1].proc.emit('close', 0);
+    spawned[1].proc.emit("close", 0);
+
+    for (const status of ["COMPLETED_EMPTY", "PARTIAL"]) {
+      const terminalJobId = `job_terminal_${status.toLowerCase()}`;
+      const terminalDir = path.join(cacheDir, terminalJobId);
+      fs.mkdirSync(terminalDir, { recursive: true });
+      const checkpointPath = path.join(terminalDir, "checkpoint.json");
+      fs.writeFileSync(
+        checkpointPath,
+        JSON.stringify({ job_id: terminalJobId, vod_id: "vod_2", status }),
+        "utf8",
+      );
+      const result = await handlers.get("vod:cancel-analysis")(null, {
+        jobId: terminalJobId,
+      });
+      assert.strictEqual(result.status, status);
+      assert.match(result.error, /already terminal/);
+      assert.strictEqual(
+        JSON.parse(fs.readFileSync(checkpointPath, "utf8")).status,
+        status,
+      );
+    }
 
     // 4. vod:start-render + stderr structured logger + unterminated completed JSON + atomic results + save copy protection
-    const jobRender = 'job_render_test';
+    const jobRender = "job_render_test";
     const jobCacheDir = path.join(cacheDir, jobRender);
     fs.mkdirSync(jobCacheDir, { recursive: true });
-    fs.writeFileSync(path.join(jobCacheDir, 'render_handoff.json'), JSON.stringify({
-      job_id: jobRender,
-      vod_id: 'vod_1',
-      source_path: vodFile,
-      approved_candidates: [{ candidate_id: 'c1', trim_start_sec: 0, trim_end_sec: 16 }],
-    }));
+    fs.writeFileSync(
+      path.join(jobCacheDir, "render_handoff.json"),
+      JSON.stringify({
+        job_id: jobRender,
+        vod_id: "vod_1",
+        source_path: vodFile,
+        approved_candidates: [
+          { candidate_id: "c1", trim_start_sec: 0, trim_end_sec: 16 },
+        ],
+      }),
+    );
 
-    const rStart = await handlers.get('vod:start-render')(null, { jobId: jobRender, engine: 'ffmpeg' });
+    const rStart = await handlers.get("vod:start-render")(null, {
+      jobId: jobRender,
+      engine: "ffmpeg",
+    });
     assert.strictEqual(rStart.ok, true);
     assert.strictEqual(reg.hasRenderer(jobRender), true);
     assert.strictEqual(spawned[2].opts.env.PYTHONPATH, repoRoot);
 
-    spawned[2].proc.stderr.emit('data', Buffer.from('non-fatal encoder diagnostic'));
-    assert.ok(logRecords.some(([lvl, msg]) => lvl === 'error' && msg.includes(`[renderer:${jobRender}] non-fatal encoder diagnostic`)));
+    spawned[2].proc.stderr.emit(
+      "data",
+      Buffer.from("non-fatal encoder diagnostic"),
+    );
+    assert.ok(
+      logRecords.some(
+        ([lvl, msg]) =>
+          lvl === "error" &&
+          msg.includes(`[renderer:${jobRender}] non-fatal encoder diagnostic`),
+      ),
+    );
 
     // Unterminated trailing completed JSON flushed on close writes render_results.json before render_finished
-    const mp4Name = 'c1.mp4';
+    const mp4Name = "c1.mp4";
     const mp4Path = path.join(rendersDir, jobRender, mp4Name);
-    fs.writeFileSync(mp4Path, 'mp4-data');
-    spawned[2].proc.stdout.emit('data', Buffer.from(JSON.stringify({
-      event: 'completed',
-      renders: [{ output_path: mp4Path, candidate_id: 'c1', status: 'SUCCESS', qa_passed: true, qa_status: 'PASS' }],
-    })));
+    fs.writeFileSync(mp4Path, "mp4-data");
+    spawned[2].proc.stdout.emit(
+      "data",
+      Buffer.from(
+        JSON.stringify({
+          event: "completed",
+          renders: [
+            {
+              output_path: mp4Path,
+              candidate_id: "c1",
+              status: "SUCCESS",
+              qa_passed: true,
+              qa_status: "PASS",
+            },
+          ],
+        }),
+      ),
+    );
     spawned[2].proc.exitCode = 0;
-    spawned[2].proc.emit('close', 0);
+    spawned[2].proc.emit("close", 0);
 
     assert.strictEqual(reg.hasRenderer(jobRender), false);
     const savedDoc = readRenderResultsDoc(path.join(rendersDir, jobRender));
     assert.strictEqual(savedDoc.last_run.allPassed, true);
     assert.strictEqual(savedDoc.renders[0].filename, mp4Name);
 
-    const finishEv = sentEvents.find(([ch, ev]) => ch === 'vod:render-event' && ev.event === 'render_finished');
+    const finishEv = sentEvents.find(
+      ([ch, ev]) => ch === "vod:render-event" && ev.event === "render_finished",
+    );
     assert.ok(finishEv && finishEv[1].allPassed === true);
 
     // saveRenderCopy succeeds when approved and rejects unapproved outputs
-    const destCopy = path.join(tmpDir, 'approved_copy.mp4');
-    const copyRes = await handlers.get('vod:save-render-copy')(null, {
-      jobId: jobRender, filename: mp4Name, destinationPath: destCopy,
+    const destCopy = path.join(tmpDir, "approved_copy.mp4");
+    const copyRes = await handlers.get("vod:save-render-copy")(null, {
+      jobId: jobRender,
+      filename: mp4Name,
+      destinationPath: destCopy,
     });
     assert.strictEqual(copyRes.qa_passed, true);
     assert.ok(fs.existsSync(destCopy));
 
-    const badMp4 = 'unverified.mp4';
-    fs.writeFileSync(path.join(rendersDir, jobRender, badMp4), 'bad-mp4');
+    const badMp4 = "unverified.mp4";
+    fs.writeFileSync(path.join(rendersDir, jobRender, badMp4), "bad-mp4");
     await assert.rejects(
-      () => handlers.get('vod:save-render-copy')(null, {
-        jobId: jobRender, filename: badMp4, destinationPath: path.join(tmpDir, 'blocked.mp4'),
-      }),
+      () =>
+        handlers.get("vod:save-render-copy")(null, {
+          jobId: jobRender,
+          filename: badMp4,
+          destinationPath: path.join(tmpDir, "blocked.mp4"),
+        }),
       /not QA-approved/,
     );
 
     // 5. vod:cancel-render terminates active renderer and clears registry
-    await handlers.get('vod:start-render')(null, { jobId: jobRender, engine: 'ffmpeg' });
+    await handlers.get("vod:start-render")(null, {
+      jobId: jobRender,
+      engine: "ffmpeg",
+    });
     assert.strictEqual(reg.hasRenderer(jobRender), true);
-    const cancelRenderRes = await handlers.get('vod:cancel-render')(null, { jobId: jobRender });
+    const cancelRenderRes = await handlers.get("vod:cancel-render")(null, {
+      jobId: jobRender,
+    });
     assert.deepStrictEqual(cancelRenderRes, { ok: true });
     assert.strictEqual(reg.hasRenderer(jobRender), false);
     assert.ok(killedPids.includes(spawned[3].proc.pid));
 
     // 6. writeRenderResultsDoc atomic write failure preservation & corrupt doc fallback
     const badDir = path.join(rendersDir, jobRender);
-    fs.writeFileSync(path.join(badDir, 'render_results.json'), '{broken-json');
+    fs.writeFileSync(path.join(badDir, "render_results.json"), "{broken-json");
     assert.strictEqual(readRenderResultsDoc(badDir), null);
-    writeRenderResultsDoc(badDir, jobRender, rh.buildRenderCompletionSummary({
-      renders: [{ output_path: mp4Path, candidate_id: 'c1', status: 'SUCCESS', qa_passed: true }],
-    }));
-    const validRawBeforeFail = fs.readFileSync(path.join(badDir, 'render_results.json'), 'utf8');
+    writeRenderResultsDoc(
+      badDir,
+      jobRender,
+      rh.buildRenderCompletionSummary({
+        renders: [
+          {
+            output_path: mp4Path,
+            candidate_id: "c1",
+            status: "SUCCESS",
+            qa_passed: true,
+          },
+        ],
+      }),
+    );
+    const validRawBeforeFail = fs.readFileSync(
+      path.join(badDir, "render_results.json"),
+      "utf8",
+    );
     assert.strictEqual(readRenderResultsDoc(badDir).job_id, jobRender);
 
     const failingFs = {
       existsSync: (p) => fs.existsSync(p),
       readFileSync: (p, enc) => fs.readFileSync(p, enc),
       writeFileSync: (p, data, enc) => fs.writeFileSync(p, data, enc),
-      renameSync: () => { throw new Error('EPERM simulated atomic rename failure'); },
+      renameSync: () => {
+        throw new Error("EPERM simulated atomic rename failure");
+      },
     };
     assert.throws(
-      () => writeRenderResultsDoc(
-        badDir,
-        jobRender,
-        rh.buildRenderCompletionSummary({ renders: [{ output_path: mp4Path, status: 'FAILED', qa_passed: false }] }),
-        failingFs,
-      ),
+      () =>
+        writeRenderResultsDoc(
+          badDir,
+          jobRender,
+          rh.buildRenderCompletionSummary({
+            renders: [
+              { output_path: mp4Path, status: "FAILED", qa_passed: false },
+            ],
+          }),
+          failingFs,
+        ),
       /EPERM simulated atomic rename failure/,
     );
-    assert.strictEqual(fs.readFileSync(path.join(badDir, 'render_results.json'), 'utf8'), validRawBeforeFail);
+    assert.strictEqual(
+      fs.readFileSync(path.join(badDir, "render_results.json"), "utf8"),
+      validRawBeforeFail,
+    );
   } finally {
     reg.terminateAll();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
 
-test('Block 4E-5: shared/subtitleUtils preserves 24 exports, shim identity, extractAcousticEvents, and Node/DOM independence', () => {
-  const repoRoot = path.resolve(__dirname, '..', '..');
-  const sharedPath = path.join(repoRoot, 'shared', 'subtitleUtils.js');
-  const shimPath = path.join(repoRoot, 'src', 'app', 'utils', 'subtitleUtils.js');
+test("Block 4E-5: shared/subtitleUtils preserves 24 exports, shim identity, extractAcousticEvents, and Node/DOM independence", () => {
+  const repoRoot = path.resolve(__dirname, "..", "..");
+  const sharedPath = path.join(repoRoot, "shared", "subtitleUtils.js");
+  const shimPath = path.join(
+    repoRoot,
+    "src",
+    "app",
+    "utils",
+    "subtitleUtils.js",
+  );
 
   const sharedMod = require(sharedPath);
   const shimMod = require(shimPath);
 
   const expectedExports = [
-    'MIN_CARD_DURATION_SEC',
-    'MIN_INTERSECTION_SEC',
-    'MIN_WORDS_PER_CARD',
-    'MAX_WORDS_PER_CARD',
-    'MAX_RECOMMENDED_CHARS',
-    'cloneSubtitleCards',
-    'extractSpeechSegments',
-    'extractAcousticEvents',
-    'buildSubtitleCardsFromSpeech',
-    'validateSubtitleCard',
-    'validateSubtitleCards',
-    'createManualSubtitleCard',
-    'insertSubtitleCardSorted',
-    'updateSubtitleCard',
-    'splitSubtitleCard',
-    'mergeSubtitleCards',
-    'deleteSubtitleCard',
-    'resetSubtitleCardToAi',
-    'findActiveSubtitleSync',
-    'nudgeSubtitleCardTiming',
-    'resolveSplitTargetSec',
-    'suggestManualCardBounds',
-    'getSubtitleCardWarnings',
-    'projectSubtitleCardsForHandoff',
+    "MIN_CARD_DURATION_SEC",
+    "MIN_INTERSECTION_SEC",
+    "MIN_WORDS_PER_CARD",
+    "MAX_WORDS_PER_CARD",
+    "MAX_RECOMMENDED_CHARS",
+    "cloneSubtitleCards",
+    "extractSpeechSegments",
+    "extractAcousticEvents",
+    "buildSubtitleCardsFromSpeech",
+    "validateSubtitleCard",
+    "validateSubtitleCards",
+    "createManualSubtitleCard",
+    "insertSubtitleCardSorted",
+    "updateSubtitleCard",
+    "splitSubtitleCard",
+    "mergeSubtitleCards",
+    "deleteSubtitleCard",
+    "resetSubtitleCardToAi",
+    "findActiveSubtitleSync",
+    "nudgeSubtitleCardTiming",
+    "resolveSplitTargetSec",
+    "suggestManualCardBounds",
+    "getSubtitleCardWarnings",
+    "projectSubtitleCardsForHandoff",
   ];
 
   assert.strictEqual(Object.keys(sharedMod).length, 24);
-  assert.deepStrictEqual(Object.keys(sharedMod).sort(), [...expectedExports].sort());
-  assert.strictEqual(shimMod, sharedMod, 'Compatibility shim must return exact same module object');
+  assert.deepStrictEqual(
+    Object.keys(sharedMod).sort(),
+    [...expectedExports].sort(),
+  );
+  assert.strictEqual(
+    shimMod,
+    sharedMod,
+    "Compatibility shim must return exact same module object",
+  );
   for (const key of expectedExports) {
-    assert.strictEqual(shimMod[key], sharedMod[key], `Shim export mismatch for ${key}`);
+    assert.strictEqual(
+      shimMod[key],
+      sharedMod[key],
+      `Shim export mismatch for ${key}`,
+    );
   }
 
   // Verify shared/subtitleUtils.js loads cleanly in isolated VM with zero browser/DOM/React/Electron globals
-  const vm = require('vm');
-  const sharedSrc = fs.readFileSync(sharedPath, 'utf8');
+  const vm = require("vm");
+  const sharedSrc = fs.readFileSync(sharedPath, "utf8");
   const sandbox = { module: { exports: {} }, exports: {} };
   vm.runInNewContext(sharedSrc, sandbox);
   assert.strictEqual(Object.keys(sandbox.module.exports).length, 24);
@@ -3928,10 +5444,10 @@ test('Block 4E-5: shared/subtitleUtils preserves 24 exports, shim identity, extr
   // Direct extractAcousticEvents coverage (top-level, nested intervals, combined, empty/invalid inputs)
   assert.deepStrictEqual(sharedMod.extractAcousticEvents(null), []);
   assert.deepStrictEqual(sharedMod.extractAcousticEvents({}), []);
-  assert.deepStrictEqual(sharedMod.extractAcousticEvents('not-an-object'), []);
-  const topEv = { type: 'siren', start_sec: 1.0, end_sec: 3.0 };
-  const ivEv1 = { type: 'gunshot', start_sec: 12.0, end_sec: 12.4 };
-  const ivEv2 = { type: 'scream', start_sec: 18.0, end_sec: 19.2 };
+  assert.deepStrictEqual(sharedMod.extractAcousticEvents("not-an-object"), []);
+  const topEv = { type: "siren", start_sec: 1.0, end_sec: 3.0 };
+  const ivEv1 = { type: "gunshot", start_sec: 12.0, end_sec: 12.4 };
+  const ivEv2 = { type: "scream", start_sec: 18.0, end_sec: 19.2 };
   assert.deepStrictEqual(
     sharedMod.extractAcousticEvents({
       acoustic_events: [topEv],
@@ -3946,46 +5462,105 @@ test('Block 4E-5: shared/subtitleUtils preserves 24 exports, shim identity, extr
   );
 
   // Verify electron/review_helpers.js imports directly from ../shared/subtitleUtils rather than src/app/
-  const reviewHelpersSrc = fs.readFileSync(path.join(repoRoot, 'electron', 'review_helpers.js'), 'utf8');
+  const reviewHelpersSrc = fs.readFileSync(
+    path.join(repoRoot, "electron", "review_helpers.js"),
+    "utf8",
+  );
   assert.ok(reviewHelpersSrc.includes("require('../shared/subtitleUtils')"));
-  assert.ok(!reviewHelpersSrc.includes('src/app/utils/subtitleUtils'));
+  assert.ok(!reviewHelpersSrc.includes("src/app/utils/subtitleUtils"));
 
   // Functional check through both sharedMod and shimMod
-  assert.strictEqual(sharedMod.validateSubtitleCards([{ id: 's1', start_sec: 1, end_sec: 2, text: 'GAS', source: 'manual' }]), true);
-  assert.strictEqual(shimMod.findActiveSubtitleSync([{ id: 's1', start_sec: 1, end_sec: 2, text: 'GAS', source: 'manual' }], 1.5).activeCardId, 's1');
+  assert.strictEqual(
+    sharedMod.validateSubtitleCards([
+      { id: "s1", start_sec: 1, end_sec: 2, text: "GAS", source: "manual" },
+    ]),
+    true,
+  );
+  assert.strictEqual(
+    shimMod.findActiveSubtitleSync(
+      [{ id: "s1", start_sec: 1, end_sec: 2, text: "GAS", source: "manual" }],
+      1.5,
+    ).activeCardId,
+    "s1",
+  );
 });
 
 // ---- Block 4E-6: Type-Safe Electron IPC Client & Runtime Contract Validation ----
 
-test('Block 4E-6: electron-api.d.ts, preload.js, and electronClient cover all 30 properties with zero raw UI calls', () => {
-  const repoRoot = path.resolve(__dirname, '..', '..');
-  const preloadSrc = fs.readFileSync(path.join(repoRoot, 'electron', 'preload.js'), 'utf8');
-  const dtsSrc = fs.readFileSync(path.join(repoRoot, 'src', 'types', 'electron-api.d.ts'), 'utf8');
-  const client = require(path.join(repoRoot, 'src', 'app', 'utils', 'electronClient'));
+test("Block 4E-6: electron-api.d.ts, preload.js, and electronClient cover all 30 properties with zero raw UI calls", () => {
+  const repoRoot = path.resolve(__dirname, "..", "..");
+  const preloadSrc = fs.readFileSync(
+    path.join(repoRoot, "electron", "preload.js"),
+    "utf8",
+  );
+  const dtsSrc = fs.readFileSync(
+    path.join(repoRoot, "src", "types", "electron-api.d.ts"),
+    "utf8",
+  );
+  const client = require(
+    path.join(repoRoot, "src", "app", "utils", "electronClient"),
+  );
 
   const expectedPreloadProps = [
-    'openFileDialog', 'probeVideo', 'importVod', 'listVods', 'deleteVodRecord', 'getThumbnailData', 'getAppInfo',
-    'startAnalysis', 'cancelAnalysis', 'pauseAnalysis', 'getActiveAnalysis',
-    'getTriageLedger', 'getDetailedEvidence', 'getVisualEvidence', 'getCandidateHighlights', 'getAnalysisStatus',
-    'getReviewState', 'saveReviewState', 'exportRendererHandoff', 'getRendererHandoff', 'getVideoUrl',
-    'selectBgmFile', 'startRender', 'cancelRender', 'getRenderOutputs', 'revealRenderOutput', 'saveRenderCopy',
-    'onRenderEvent', 'onAnalysisEvent', 'onMenuImportVod',
+    "openFileDialog",
+    "probeVideo",
+    "importVod",
+    "listVods",
+    "deleteVodRecord",
+    "getThumbnailData",
+    "getAppInfo",
+    "startAnalysis",
+    "cancelAnalysis",
+    "pauseAnalysis",
+    "getActiveAnalysis",
+    "getTriageLedger",
+    "getDetailedEvidence",
+    "getVisualEvidence",
+    "getCandidateHighlights",
+    "getAnalysisStatus",
+    "getReviewState",
+    "saveReviewState",
+    "exportRendererHandoff",
+    "getRendererHandoff",
+    "getVideoUrl",
+    "selectBgmFile",
+    "startRender",
+    "cancelRender",
+    "getRenderOutputs",
+    "revealRenderOutput",
+    "saveRenderCopy",
+    "onRenderEvent",
+    "onAnalysisEvent",
+    "onMenuImportVod",
   ];
   assert.strictEqual(expectedPreloadProps.length, 30);
 
   // Extract exposed keys from contextBridge.exposeInMainWorld('electronAPI', { ... })
-  const bridgeBlockMatch = preloadSrc.match(/exposeInMainWorld\('electronAPI',\s*\{([\s\S]*?)\n\}\);/);
-  assert.ok(bridgeBlockMatch, 'Expected electronAPI bridge block in preload.js');
+  const bridgeBlockMatch = preloadSrc.match(
+    /exposeInMainWorld\('electronAPI',\s*\{([\s\S]*?)\n\}\);/,
+  );
+  assert.ok(
+    bridgeBlockMatch,
+    "Expected electronAPI bridge block in preload.js",
+  );
   const preloadKeys = [];
   for (const line of bridgeBlockMatch[1].split(/\r?\n/)) {
     const m = line.match(/^\s{2}([a-zA-Z0-9_]+):/);
     if (m) preloadKeys.push(m[1]);
   }
-  assert.deepStrictEqual([...preloadKeys].sort(), [...expectedPreloadProps].sort());
+  assert.deepStrictEqual(
+    [...preloadKeys].sort(),
+    [...expectedPreloadProps].sort(),
+  );
 
   // Extract interface ElectronAPI methods from electron-api.d.ts
-  const dtsBlockMatch = dtsSrc.match(/export interface ElectronAPI \{([\s\S]*?)\n\}/);
-  assert.ok(dtsBlockMatch, 'Expected export interface ElectronAPI in electron-api.d.ts');
+  const dtsBlockMatch = dtsSrc.match(
+    /export interface ElectronAPI \{([\s\S]*?)\n\}/,
+  );
+  assert.ok(
+    dtsBlockMatch,
+    "Expected export interface ElectronAPI in electron-api.d.ts",
+  );
   const dtsKeys = [];
   for (const line of dtsBlockMatch[1].split(/\r?\n/)) {
     const trimmed = line.trim();
@@ -3996,91 +5571,151 @@ test('Block 4E-6: electron-api.d.ts, preload.js, and electronClient cover all 30
 
   // Verify electronClient exposes all 30 methods plus contract utilities
   for (const prop of expectedPreloadProps) {
-    assert.strictEqual(typeof client[prop], 'function', `electronClient missing ${prop}`);
+    assert.strictEqual(
+      typeof client[prop],
+      "function",
+      `electronClient missing ${prop}`,
+    );
   }
-  assert.strictEqual(typeof client.createElectronClient, 'function');
-  assert.strictEqual(typeof client.ElectronIpcError, 'function');
-  assert.strictEqual(typeof client.wrapIpcError, 'function');
-  assert.strictEqual(typeof client.isBridgeAvailable, 'function');
+  assert.strictEqual(typeof client.createElectronClient, "function");
+  assert.strictEqual(typeof client.ElectronIpcError, "function");
+  assert.strictEqual(typeof client.wrapIpcError, "function");
+  assert.strictEqual(typeof client.isBridgeAvailable, "function");
 
   // Verify zero remaining raw window.electronAPI calls in migrated src/app/ consumers
   const scanDirs = [
-    path.join(repoRoot, 'src', 'app', 'App.jsx'),
-    path.join(repoRoot, 'src', 'app', 'views'),
-    path.join(repoRoot, 'src', 'app', 'components'),
+    path.join(repoRoot, "src", "app", "App.jsx"),
+    path.join(repoRoot, "src", "app", "views"),
+    path.join(repoRoot, "src", "app", "components"),
   ];
   for (const target of scanDirs) {
     const stat = fs.statSync(target);
     const files = stat.isDirectory()
-      ? fs.readdirSync(target, { recursive: true }).map((f) => path.join(target, f)).filter((p) => /\.[jt]sx?$/.test(p) && fs.statSync(p).isFile())
+      ? fs
+          .readdirSync(target, { recursive: true })
+          .map((f) => path.join(target, f))
+          .filter((p) => /\.[jt]sx?$/.test(p) && fs.statSync(p).isFile())
       : [target];
     for (const fp of files) {
-      const text = fs.readFileSync(fp, 'utf8');
-      assert.ok(!text.includes('electronAPI'), `Unexpected raw electronAPI reference in ${path.relative(repoRoot, fp)}`);
+      const text = fs.readFileSync(fp, "utf8");
+      assert.ok(
+        !text.includes("electronAPI"),
+        `Unexpected raw electronAPI reference in ${path.relative(repoRoot, fp)}`,
+      );
     }
   }
 });
 
-test('Block 4E-6: electronClient validates runtime contracts, fallbacks, fail-closed actions, and nested boundaries', async () => {
-  const { createElectronClient, ERROR_CODES } = require('../../src/app/utils/electronClient');
+test("Block 4E-6: electronClient validates runtime contracts, fallbacks, fail-closed actions, and nested boundaries", async () => {
+  const {
+    createElectronClient,
+    ERROR_CODES,
+  } = require("../../src/app/utils/electronClient");
 
   // 1. Bridge absent: approved read fallbacks succeed, mutating/dialog/probe calls fail closed
   const noBridge = createElectronClient({ getBridge: () => undefined });
   assert.strictEqual(noBridge.isBridgeAvailable(), false);
   assert.deepStrictEqual(await noBridge.listVods(), []);
-  assert.deepStrictEqual(await noBridge.getRenderOutputs('job_1'), []);
-  assert.deepStrictEqual(await noBridge.getActiveAnalysis({ vodId: 'v1' }), {
-    isAnalyzing: false, active: false, jobId: null, vodId: null,
+  assert.deepStrictEqual(await noBridge.getRenderOutputs("job_1"), []);
+  assert.deepStrictEqual(await noBridge.getActiveAnalysis({ vodId: "v1" }), {
+    isAnalyzing: false,
+    active: false,
+    jobId: null,
+    vodId: null,
   });
   assert.deepStrictEqual(await noBridge.getAppInfo(), {
-    version: 'dev', dataDir: '--', mediaDir: '--', ffprobeAvailable: false,
+    version: "dev",
+    dataDir: "--",
+    mediaDir: "--",
+    ffprobeAvailable: false,
   });
-  assert.strictEqual(await noBridge.getThumbnailData('v1'), null);
-  assert.strictEqual(await noBridge.getTriageLedger('job_1'), null);
-  assert.strictEqual(await noBridge.getAnalysisStatus('job_1'), null);
-  assert.strictEqual(await noBridge.getRendererHandoff('job_1'), null);
-  assert.deepStrictEqual(await noBridge.getReviewState('job_1'), {
-    version: 1, job_id: 'job_1', updated_at: null, candidates: {},
+  assert.strictEqual(await noBridge.getThumbnailData("v1"), null);
+  assert.strictEqual(await noBridge.getTriageLedger("job_1"), null);
+  assert.strictEqual(await noBridge.getAnalysisStatus("job_1"), null);
+  assert.strictEqual(await noBridge.getRendererHandoff("job_1"), null);
+  assert.deepStrictEqual(await noBridge.getReviewState("job_1"), {
+    version: 1,
+    job_id: "job_1",
+    updated_at: null,
+    candidates: {},
   });
-  assert.strictEqual(noBridge.getVideoUrl('vod a/b'), 'vod-media://vod/vod%20a%2Fb');
-  assert.throws(() => noBridge.getVideoUrl('   '), (err) => err.code === ERROR_CODES.INVALID_ARGUMENT);
+  assert.strictEqual(
+    noBridge.getVideoUrl("vod a/b"),
+    "vod-media://vod/vod%20a%2Fb",
+  );
+  assert.throws(
+    () => noBridge.getVideoUrl("   "),
+    (err) => err.code === ERROR_CODES.INVALID_ARGUMENT,
+  );
 
   for (const call of [
     () => noBridge.openFileDialog(),
-    () => noBridge.probeVideo('a.mp4'),
-    () => noBridge.importVod('a.mp4'),
-    () => noBridge.deleteVodRecord('v1'),
-    () => noBridge.startAnalysis({ vodId: 'v1', vodPath: 'a.mp4' }),
-    () => noBridge.cancelAnalysis('job_1'),
-    () => noBridge.pauseAnalysis('job_1'),
-    () => noBridge.saveReviewState('job_1', { version: 1, job_id: 'job_1', candidates: {} }),
-    () => noBridge.exportRendererHandoff('job_1', {}),
+    () => noBridge.probeVideo("a.mp4"),
+    () => noBridge.importVod("a.mp4"),
+    () => noBridge.deleteVodRecord("v1"),
+    () => noBridge.startAnalysis({ vodId: "v1", vodPath: "a.mp4" }),
+    () => noBridge.cancelAnalysis("job_1"),
+    () => noBridge.pauseAnalysis("job_1"),
+    () =>
+      noBridge.saveReviewState("job_1", {
+        version: 1,
+        job_id: "job_1",
+        candidates: {},
+      }),
+    () => noBridge.exportRendererHandoff("job_1", {}),
     () => noBridge.selectBgmFile(),
-    () => noBridge.startRender({ jobId: 'job_1' }),
-    () => noBridge.cancelRender('job_1'),
-    () => noBridge.revealRenderOutput({ jobId: 'job_1' }),
-    () => noBridge.saveRenderCopy({ jobId: 'job_1', filename: 'a.mp4' }),
+    () => noBridge.startRender({ jobId: "job_1" }),
+    () => noBridge.cancelRender("job_1"),
+    () => noBridge.revealRenderOutput({ jobId: "job_1" }),
+    () => noBridge.saveRenderCopy({ jobId: "job_1", filename: "a.mp4" }),
   ]) {
-    await assert.rejects(call, (err) => err.code === ERROR_CODES.BRIDGE_UNAVAILABLE);
+    await assert.rejects(
+      call,
+      (err) => err.code === ERROR_CODES.BRIDGE_UNAVAILABLE,
+    );
   }
 
   // Missing method on existing bridge -> METHOD_UNAVAILABLE for mutating
   const emptyBridge = createElectronClient({ getBridge: () => ({}) });
   assert.strictEqual(emptyBridge.isBridgeAvailable(), true);
-  await assert.rejects(() => emptyBridge.importVod('a.mp4'), (err) => err.code === ERROR_CODES.METHOD_UNAVAILABLE);
+  await assert.rejects(
+    () => emptyBridge.importVod("a.mp4"),
+    (err) => err.code === ERROR_CODES.METHOD_UNAVAILABLE,
+  );
   assert.deepStrictEqual(await emptyBridge.listVods(), []);
 
   // 2. Active bridge responses, strict schemas, legacy compatibility, cancellations, and rejections
   const validProbe = {
-    duration: 120.5, width: 1920, height: 1080, fps: 60, videoCodec: 'h264',
-    audioCodec: null, audioChannels: null, audioSampleRate: Number.NaN, fileSize: 1024, formatName: null,
+    duration: 120.5,
+    width: 1920,
+    height: 1080,
+    fps: 60,
+    videoCodec: "h264",
+    audioCodec: null,
+    audioChannels: null,
+    audioSampleRate: Number.NaN,
+    fileSize: 1024,
+    formatName: null,
   };
   const validOutput = {
-    filename: 'c1.mp4', filePath: 'D:/out/c1.mp4', sizeBytes: 5000, createdAt: '2026-11-27T00:00:00Z',
-    candidate_id: 'c1', status: 'SUCCESS', encoder: 'h264_qsv', engine: 'ffmpeg',
-    bgm_applied: false, qa_passed: true, qa_status: 'PASS', failed_gates: [],
-    seven_gates: { gate_1_container_and_codec: { status: 'PASS', passed: true }, gate_7_duration: { status: 'PASS', passed: true, mode: 'production' } },
-    approved_export_eligible: true, extraFutureField: 42,
+    filename: "c1.mp4",
+    filePath: "D:/out/c1.mp4",
+    sizeBytes: 5000,
+    createdAt: "2026-11-27T00:00:00Z",
+    candidate_id: "c1",
+    status: "SUCCESS",
+    encoder: "h264_qsv",
+    engine: "ffmpeg",
+    bgm_applied: false,
+    qa_passed: true,
+    qa_status: "PASS",
+    failed_gates: [],
+    seven_gates: {
+      gate_1_container_and_codec: { status: "PASS", passed: true },
+      gate_7_duration: { status: "PASS", passed: true, mode: "production" },
+    },
+    approved_export_eligible: true,
+    extraFutureField: 42,
   };
 
   let mockHandlers = {};
@@ -4090,138 +5725,350 @@ test('Block 4E-6: electronClient validates runtime contracts, fallbacks, fail-cl
   mockHandlers.listVods = async () => [];
   assert.deepStrictEqual(await client.listVods(), []);
   mockHandlers.listVods = async () => [
-    { id: 'v_legacy', originalName: 'old.mp4', hasThumbnail: false, meta: null, legacyTag: 'ok' },
-    { id: 'v_partial', originalName: 'part.mp4', hasThumbnail: true, meta: { fileSize: 999 } },
+    {
+      id: "v_legacy",
+      originalName: "old.mp4",
+      hasThumbnail: false,
+      meta: null,
+      legacyTag: "ok",
+    },
+    {
+      id: "v_partial",
+      originalName: "part.mp4",
+      hasThumbnail: true,
+      meta: { fileSize: 999 },
+      analysisJobs: [
+        {
+          jobId: "job_v_partial_1",
+          status: "COMPLETED",
+          updatedAt: null,
+          hasCandidateResults: true,
+          needsRecovery: false,
+        },
+      ],
+    },
   ];
   assert.strictEqual((await client.listVods()).length, 2);
-  for (const bad of [null, {}, [{ id: '', originalName: 'x', hasThumbnail: false }], [{ id: 'v1', originalName: 'x' }], [{ id: 'v1', originalName: 'x', hasThumbnail: true, meta: { duration: Infinity } }]]) {
+  assert.strictEqual(
+    (await client.listVods())[1].analysisJobs[0].jobId,
+    "job_v_partial_1",
+  );
+  for (const bad of [
+    null,
+    {},
+    [{ id: "", originalName: "x", hasThumbnail: false }],
+    [{ id: "v1", originalName: "x" }],
+    [
+      {
+        id: "v1",
+        originalName: "x",
+        hasThumbnail: true,
+        meta: { duration: Infinity },
+      },
+    ],
+    [
+      {
+        id: "v1",
+        originalName: "x",
+        hasThumbnail: true,
+        analysisJobs: [
+          {
+            jobId: "../job",
+            status: "COMPLETED",
+            updatedAt: null,
+            hasCandidateResults: true,
+            needsRecovery: false,
+          },
+        ],
+      },
+    ],
+  ]) {
     mockHandlers.listVods = async () => bad;
-    await assert.rejects(() => client.listVods(), (err) => err.code === ERROR_CODES.MALFORMED_RESPONSE);
+    await assert.rejects(
+      () => client.listVods(),
+      (err) => err.code === ERROR_CODES.MALFORMED_RESPONSE,
+    );
   }
   // Backend rejection is NOT hidden into []
-  mockHandlers.listVods = async () => { throw new Error('disk read failure'); };
-  await assert.rejects(() => client.listVods(), (err) => err.code === ERROR_CODES.IPC_REJECTED && err.message === 'disk read failure');
+  mockHandlers.listVods = async () => {
+    throw new Error("disk read failure");
+  };
+  await assert.rejects(
+    () => client.listVods(),
+    (err) =>
+      err.code === ERROR_CODES.IPC_REJECTED &&
+      err.message === "disk read failure",
+  );
 
   // getRenderOutputs valid & malformed
   mockHandlers.getRenderOutputs = async () => [validOutput];
-  assert.strictEqual((await client.getRenderOutputs('job_1')).length, 1);
-  for (const bad of [null, {}, [{}], [{ ...validOutput, sizeBytes: -1 }], [{ ...validOutput, failed_gates: [123] }], [{ ...validOutput, seven_gates: [] }]]) {
+  assert.strictEqual((await client.getRenderOutputs("job_1")).length, 1);
+  for (const bad of [
+    null,
+    {},
+    [{}],
+    [{ ...validOutput, sizeBytes: -1 }],
+    [{ ...validOutput, failed_gates: [123] }],
+    [{ ...validOutput, seven_gates: [] }],
+  ]) {
     mockHandlers.getRenderOutputs = async () => bad;
-    await assert.rejects(() => client.getRenderOutputs('job_1'), (err) => err.code === ERROR_CODES.MALFORMED_RESPONSE);
+    await assert.rejects(
+      () => client.getRenderOutputs("job_1"),
+      (err) => err.code === ERROR_CODES.MALFORMED_RESPONSE,
+    );
   }
-  mockHandlers.getRenderOutputs = async () => { throw new Error('scan failed'); };
-  await assert.rejects(() => client.getRenderOutputs('job_1'), (err) => err.code === ERROR_CODES.IPC_REJECTED);
+  mockHandlers.getRenderOutputs = async () => {
+    throw new Error("scan failed");
+  };
+  await assert.rejects(
+    () => client.getRenderOutputs("job_1"),
+    (err) => err.code === ERROR_CODES.IPC_REJECTED,
+  );
 
   // probeVideo valid (silent + NaN audioSampleRate quirk) & malformed
   mockHandlers.probeVideo = async () => validProbe;
-  assert.strictEqual((await client.probeVideo('x.mp4')).width, 1920);
+  assert.strictEqual((await client.probeVideo("x.mp4")).width, 1920);
   mockHandlers.probeVideo = async () => ({ duration: 10 });
-  await assert.rejects(() => client.probeVideo('x.mp4'), (err) => err.code === ERROR_CODES.MALFORMED_RESPONSE);
+  await assert.rejects(
+    () => client.probeVideo("x.mp4"),
+    (err) => err.code === ERROR_CODES.MALFORMED_RESPONSE,
+  );
 
   // importVod duplicate=false requires full meta, duplicate=true tolerates legacy meta
-  mockHandlers.importVod = async () => ({ duplicate: false, vod: { id: 'v1', originalName: 'a.mp4', storedPath: 'D:/a.mp4', status: 'imported', meta: validProbe } });
-  assert.strictEqual((await client.importVod('a.mp4')).duplicate, false);
-  mockHandlers.importVod = async () => ({ duplicate: true, vod: { id: 'v_dup', originalName: 'old.mp4', meta: { fileSize: 500 } } });
-  assert.strictEqual((await client.importVod('a.mp4')).duplicate, true);
-  mockHandlers.importVod = async () => ({ duplicate: false, vod: { id: 'v1', originalName: 'a.mp4', storedPath: 'D:/a.mp4', status: 'imported', meta: { fileSize: 500 } } });
-  await assert.rejects(() => client.importVod('a.mp4'), (err) => err.code === ERROR_CODES.MALFORMED_RESPONSE);
+  mockHandlers.importVod = async () => ({
+    duplicate: false,
+    vod: {
+      id: "v1",
+      originalName: "a.mp4",
+      storedPath: "D:/a.mp4",
+      status: "imported",
+      meta: validProbe,
+    },
+  });
+  assert.strictEqual((await client.importVod("a.mp4")).duplicate, false);
+  mockHandlers.importVod = async () => ({
+    duplicate: true,
+    vod: { id: "v_dup", originalName: "old.mp4", meta: { fileSize: 500 } },
+  });
+  assert.strictEqual((await client.importVod("a.mp4")).duplicate, true);
+  mockHandlers.importVod = async () => ({
+    duplicate: false,
+    vod: {
+      id: "v1",
+      originalName: "a.mp4",
+      storedPath: "D:/a.mp4",
+      status: "imported",
+      meta: { fileSize: 500 },
+    },
+  });
+  await assert.rejects(
+    () => client.importVod("a.mp4"),
+    (err) => err.code === ERROR_CODES.MALFORMED_RESPONSE,
+  );
 
   // getActiveAnalysis strict parity
-  mockHandlers.getActiveAnalysis = async () => ({ isAnalyzing: true, active: true, jobId: 'job_1', vodId: null });
-  assert.strictEqual((await client.getActiveAnalysis({ jobId: 'job_1' })).active, true);
+  mockHandlers.getActiveAnalysis = async () => ({
+    isAnalyzing: true,
+    active: true,
+    jobId: "job_1",
+    vodId: null,
+  });
+  assert.strictEqual(
+    (await client.getActiveAnalysis({ jobId: "job_1" })).active,
+    true,
+  );
   for (const bad of [
-    { isAnalyzing: true, jobId: 'job_1', vodId: null },
-    { active: true, jobId: 'job_1', vodId: null },
-    { isAnalyzing: true, active: false, jobId: 'job_1', vodId: null },
+    { isAnalyzing: true, jobId: "job_1", vodId: null },
+    { active: true, jobId: "job_1", vodId: null },
+    { isAnalyzing: true, active: false, jobId: "job_1", vodId: null },
     { isAnalyzing: true, active: true, jobId: null, vodId: null },
     { isAnalyzing: false, active: false },
   ]) {
     mockHandlers.getActiveAnalysis = async () => bad;
-    await assert.rejects(() => client.getActiveAnalysis(), (err) => err.code === ERROR_CODES.MALFORMED_RESPONSE);
+    await assert.rejects(
+      () => client.getActiveAnalysis(),
+      (err) => err.code === ERROR_CODES.MALFORMED_RESPONSE,
+    );
   }
 
   // getAnalysisStatus completed_chunk_indices
   for (const okCp of [
     null,
-    { job_id: 'j1', vod_id: 'v1', status: 'RUNNING' },
-    { job_id: 'j1', vod_id: 'v1', status: 'RUNNING', completed_chunk_indices: [] },
-    { job_id: 'j1', vod_id: 'v1', status: 'COMPLETED', completed_chunk_indices: [0, 1] },
+    { job_id: "j1", vod_id: "v1", status: "RUNNING" },
+    {
+      job_id: "j1",
+      vod_id: "v1",
+      status: "RUNNING",
+      completed_chunk_indices: [],
+    },
+    {
+      job_id: "j1",
+      vod_id: "v1",
+      status: "COMPLETED",
+      completed_chunk_indices: [0, 1],
+    },
   ]) {
     mockHandlers.getAnalysisStatus = async () => okCp;
-    await client.getAnalysisStatus('j1');
+    await client.getAnalysisStatus("j1");
   }
-  for (const badIdx of [null, [-1], [1.5], ['0'], {}]) {
-    mockHandlers.getAnalysisStatus = async () => ({ job_id: 'j1', vod_id: 'v1', status: 'RUNNING', completed_chunk_indices: badIdx });
-    await assert.rejects(() => client.getAnalysisStatus('j1'), (err) => err.code === ERROR_CODES.MALFORMED_RESPONSE);
+  for (const badIdx of [null, [-1], [1.5], ["0"], {}]) {
+    mockHandlers.getAnalysisStatus = async () => ({
+      job_id: "j1",
+      vod_id: "v1",
+      status: "RUNNING",
+      completed_chunk_indices: badIdx,
+    });
+    await assert.rejects(
+      () => client.getAnalysisStatus("j1"),
+      (err) => err.code === ERROR_CODES.MALFORMED_RESPONSE,
+    );
   }
 
   // getReviewState exact nullable + opaque inner card rules + non-mutation
   const validReview = {
     version: 1,
-    job_id: 'job_1',
+    job_id: "job_1",
     updated_at: null,
     candidates: {
       c_empty: {},
-      c_nulls: { status: null, trim_start_sec: null, trim_end_sec: null, crop_offset_x: null, notes: null },
+      c_nulls: {
+        status: null,
+        trim_start_sec: null,
+        trim_end_sec: null,
+        crop_offset_x: null,
+        notes: null,
+      },
       c_custom: {
-        status: 'APPROVED',
+        status: "APPROVED",
         trim_start_sec: 1,
         trim_end_sec: 10,
         crop_offset_x: 0.5,
-        notes: 'nice chase',
+        notes: "nice chase",
         futureField: { nested: true },
-        subtitle_cards: [{ id: 's1', text: 'HALO', start_sec: 2.0, end_sec: 4.0, legacyVersion: 1 }],
+        subtitle_cards: [
+          {
+            id: "s1",
+            text: "HALO",
+            start_sec: 2.0,
+            end_sec: 4.0,
+            legacyVersion: 1,
+          },
+        ],
       },
       c_cleared: { subtitle_cards: [] },
     },
   };
   const snapshotBefore = JSON.stringify(validReview);
   mockHandlers.getReviewState = async () => validReview;
-  assert.strictEqual((await client.getReviewState('job_1')).job_id, 'job_1');
+  assert.strictEqual((await client.getReviewState("job_1")).job_id, "job_1");
   assert.strictEqual(JSON.stringify(validReview), snapshotBefore);
 
   for (const badCand of [
-    'not-obj',
-    { status: '' },
+    "not-obj",
+    { status: "" },
     { status: 0 },
     { status: false },
-    { status: 'MAYBE' },
+    { status: "MAYBE" },
     { trim_start_sec: Number.NaN },
     { trim_start_sec: -1 },
     { trim_start_sec: 10, trim_end_sec: 5 },
     { crop_offset_x: 1.5 },
     { notes: 123 },
     { subtitle_cards: null },
-    { subtitle_cards: 'bad' },
+    { subtitle_cards: "bad" },
     { subtitle_cards: [null] },
   ]) {
-    mockHandlers.getReviewState = async () => ({ version: 1, job_id: 'job_1', candidates: { c1: badCand } });
-    await assert.rejects(() => client.getReviewState('job_1'), (err) => err.code === ERROR_CODES.MALFORMED_RESPONSE);
+    mockHandlers.getReviewState = async () => ({
+      version: 1,
+      job_id: "job_1",
+      candidates: { c1: badCand },
+    });
+    await assert.rejects(
+      () => client.getReviewState("job_1"),
+      (err) => err.code === ERROR_CODES.MALFORMED_RESPONSE,
+    );
   }
 
   // getRendererHandoff nested crop_9_16 & subtitle_cards
   mockHandlers.getRendererHandoff = async () => ({
-    job_id: 'job_1',
+    job_id: "job_1",
     approved_candidates: [
-      { candidate_id: 'c1', trim_start_sec: 1, trim_end_sec: 20, crop_9_16: null },
       {
-        candidate_id: 'c2',
+        candidate_id: "c1",
+        trim_start_sec: 1,
+        trim_end_sec: 20,
+        crop_9_16: null,
+      },
+      {
+        candidate_id: "c2",
         trim_start_sec: 25,
         trim_end_sec: 45,
-        crop_9_16: { x_offset_pct: 0.5, top_band_px: 460, center_band_px: 1000, bottom_band_px: 460 },
-        subtitle_cards: [{ id: 's1', text: 'GAS', startFrame: 0, endFrame: 60, source: 'manual', words: [] }],
+        crop_9_16: {
+          x_offset_pct: 0.5,
+          top_band_px: 460,
+          center_band_px: 1000,
+          bottom_band_px: 460,
+        },
+        subtitle_cards: [
+          {
+            id: "s1",
+            text: "GAS",
+            startFrame: 0,
+            endFrame: 60,
+            source: "manual",
+            words: [],
+          },
+        ],
       },
     ],
   });
-  assert.strictEqual((await client.getRendererHandoff('job_1')).approved_candidates.length, 2);
+  assert.strictEqual(
+    (await client.getRendererHandoff("job_1")).approved_candidates.length,
+    2,
+  );
   for (const badHandoff of [
-    { job_id: 'job_1', approved_candidates: [] },
-    { job_id: 'job_1', approved_candidates: [{ candidate_id: 'c1', trim_start_sec: 1, trim_end_sec: 10, crop_9_16: { top_band_px: 300 } }] },
-    { job_id: 'job_1', approved_candidates: [{ candidate_id: 'c1', trim_start_sec: 1, trim_end_sec: 10, subtitle_cards: null }] },
-    { job_id: 'job_1', approved_candidates: [{ candidate_id: 'c1', trim_start_sec: 1, trim_end_sec: 10, subtitle_cards: [{ id: 's1', text: 'x', startFrame: 10, endFrame: 10 }] }] },
+    { job_id: "job_1", approved_candidates: [] },
+    {
+      job_id: "job_1",
+      approved_candidates: [
+        {
+          candidate_id: "c1",
+          trim_start_sec: 1,
+          trim_end_sec: 10,
+          crop_9_16: { top_band_px: 300 },
+        },
+      ],
+    },
+    {
+      job_id: "job_1",
+      approved_candidates: [
+        {
+          candidate_id: "c1",
+          trim_start_sec: 1,
+          trim_end_sec: 10,
+          subtitle_cards: null,
+        },
+      ],
+    },
+    {
+      job_id: "job_1",
+      approved_candidates: [
+        {
+          candidate_id: "c1",
+          trim_start_sec: 1,
+          trim_end_sec: 10,
+          subtitle_cards: [
+            { id: "s1", text: "x", startFrame: 10, endFrame: 10 },
+          ],
+        },
+      ],
+    },
   ]) {
     mockHandlers.getRendererHandoff = async () => badHandoff;
-    await assert.rejects(() => client.getRendererHandoff('job_1'), (err) => err.code === ERROR_CODES.MALFORMED_RESPONSE);
+    await assert.rejects(
+      () => client.getRendererHandoff("job_1"),
+      (err) => err.code === ERROR_CODES.MALFORMED_RESPONSE,
+    );
   }
 
   // Cancellations, business refusals, and QA fail-closed response checks
@@ -4229,78 +6076,139 @@ test('Block 4E-6: electronClient validates runtime contracts, fallbacks, fail-cl
   assert.strictEqual(await client.openFileDialog(), null);
   mockHandlers.selectBgmFile = async () => ({ canceled: true });
   assert.deepStrictEqual(await client.selectBgmFile(), { canceled: true });
-  mockHandlers.cancelAnalysis = async () => ({ ok: false, jobId: 'job_1', status: 'COMPLETED', error: 'Already completed' });
-  assert.strictEqual((await client.cancelAnalysis('job_1')).ok, false);
+  mockHandlers.cancelAnalysis = async () => ({
+    ok: false,
+    jobId: "job_1",
+    status: "COMPLETED",
+    error: "Already completed",
+  });
+  assert.strictEqual((await client.cancelAnalysis("job_1")).ok, false);
   mockHandlers.saveRenderCopy = async () => ({ ok: false, canceled: true });
-  assert.deepStrictEqual(await client.saveRenderCopy({ jobId: 'job_1', filename: 'a.mp4' }), { ok: false, canceled: true });
-  mockHandlers.saveRenderCopy = async () => ({ ok: true, destinationPath: 'D:/x.mp4', filename: 'x.mp4', qa_passed: false });
-  await assert.rejects(() => client.saveRenderCopy({ jobId: 'job_1', filename: 'x.mp4' }), (err) => err.code === ERROR_CODES.MALFORMED_RESPONSE);
+  assert.deepStrictEqual(
+    await client.saveRenderCopy({ jobId: "job_1", filename: "a.mp4" }),
+    { ok: false, canceled: true },
+  );
+  mockHandlers.saveRenderCopy = async () => ({
+    ok: true,
+    destinationPath: "D:/x.mp4",
+    filename: "x.mp4",
+    qa_passed: false,
+  });
+  await assert.rejects(
+    () => client.saveRenderCopy({ jobId: "job_1", filename: "x.mp4" }),
+    (err) => err.code === ERROR_CODES.MALFORMED_RESPONSE,
+  );
 });
 
-test('Block 4E-6: wrapIpcError preserves exact .cause and never throws on adversarial rejection values', async () => {
-  const { createElectronClient, wrapIpcError, ElectronIpcError, ERROR_CODES } = require('../../src/app/utils/electronClient');
+test("Block 4E-6: wrapIpcError preserves exact .cause and never throws on adversarial rejection values", async () => {
+  const {
+    createElectronClient,
+    wrapIpcError,
+    ElectronIpcError,
+    ERROR_CODES,
+  } = require("../../src/app/utils/electronClient");
 
-  const existing = new ElectronIpcError(ERROR_CODES.MALFORMED_RESPONSE, 'probeVideo', 'keep me');
-  assert.strictEqual(wrapIpcError('probeVideo', existing), existing);
+  const existing = new ElectronIpcError(
+    ERROR_CODES.MALFORMED_RESPONSE,
+    "probeVideo",
+    "keep me",
+  );
+  assert.strictEqual(wrapIpcError("probeVideo", existing), existing);
 
-  const circular = { name: 'circ' };
+  const circular = { name: "circ" };
   circular.self = circular;
   const throwingGetters = {
-    get message() { throw new Error('getter boom'); },
-    get error() { throw new Error('error getter boom'); },
-    toJSON() { throw new Error('toJSON boom'); },
-    [Symbol.toPrimitive]() { throw new Error('toPrimitive boom'); },
-    get [Symbol.toStringTag]() { throw new Error('toStringTag boom'); },
+    get message() {
+      throw new Error("getter boom");
+    },
+    get error() {
+      throw new Error("error getter boom");
+    },
+    toJSON() {
+      throw new Error("toJSON boom");
+    },
+    [Symbol.toPrimitive]() {
+      throw new Error("toPrimitive boom");
+    },
+    get [Symbol.toStringTag]() {
+      throw new Error("toStringTag boom");
+    },
   };
   const revoked = Proxy.revocable({ a: 1 }, {});
   revoked.revoke();
-  const hostileInstanceof = new Proxy({}, {
-    getPrototypeOf() { throw new Error('getPrototypeOf trap boom'); },
-  });
+  const hostileInstanceof = new Proxy(
+    {},
+    {
+      getPrototypeOf() {
+        throw new Error("getPrototypeOf trap boom");
+      },
+    },
+  );
   Object.defineProperty(throwingGetters, Symbol.hasInstance, {
-    value() { throw new Error('hasInstance boom'); },
+    value() {
+      throw new Error("hasInstance boom");
+    },
   });
 
   const hostileCases = [
-    new Error('backend boom'),
-    'string rejection',
-    '   ',
+    new Error("backend boom"),
+    "string rejection",
+    "   ",
     null,
     undefined,
-    { message: 'obj msg' },
-    { error: 'obj err' },
+    { message: "obj msg" },
+    { error: "obj err" },
     { id: 1, big: BigInt(42) },
     circular,
     throwingGetters,
     revoked.proxy,
     hostileInstanceof,
-    Symbol('sym_err'),
+    Symbol("sym_err"),
   ];
 
   for (const val of hostileCases) {
-    const wrapped = wrapIpcError('importVod', val);
+    const wrapped = wrapIpcError("importVod", val);
     assert.ok(wrapped instanceof ElectronIpcError);
     assert.strictEqual(wrapped.code, ERROR_CODES.IPC_REJECTED);
-    assert.strictEqual(wrapped.method, 'importVod');
+    assert.strictEqual(wrapped.method, "importVod");
     assert.strictEqual(wrapped.cause, val);
-    assert.strictEqual(typeof wrapped.message, 'string');
+    assert.strictEqual(typeof wrapped.message, "string");
     assert.ok(wrapped.message.length > 0);
 
-    const client = createElectronClient({ getBridge: () => ({ importVod: async () => { throw val; } }) });
+    const client = createElectronClient({
+      getBridge: () => ({
+        importVod: async () => {
+          throw val;
+        },
+      }),
+    });
     await assert.rejects(
-      () => client.importVod('a.mp4'),
-      (err) => err instanceof ElectronIpcError && err.code === ERROR_CODES.IPC_REJECTED && err.cause === val
+      () => client.importVod("a.mp4"),
+      (err) =>
+        err instanceof ElectronIpcError &&
+        err.code === ERROR_CODES.IPC_REJECTED &&
+        err.cause === val,
     );
   }
 });
 
-test('Block 4E-6: subscription lifecycle covers all 3 channels, malformed unsub, throwing cleanup, and reporting failures', () => {
-  const { createElectronClient, ERROR_CODES } = require('../../src/app/utils/electronClient');
+test("Block 4E-6: subscription lifecycle covers all 3 channels, malformed unsub, throwing cleanup, and reporting failures", () => {
+  const {
+    createElectronClient,
+    ERROR_CODES,
+  } = require("../../src/app/utils/electronClient");
 
   // 1. Bridge absent -> no listener registered, idempotent cleanup, metadata false/null
   const noBridge = createElectronClient({ getBridge: () => undefined });
-  for (const subMethod of ['onAnalysisEvent', 'onRenderEvent', 'onMenuImportVod']) {
-    assert.throws(() => noBridge[subMethod]('not-a-fn'), (err) => err.code === ERROR_CODES.INVALID_ARGUMENT);
+  for (const subMethod of [
+    "onAnalysisEvent",
+    "onRenderEvent",
+    "onMenuImportVod",
+  ]) {
+    assert.throws(
+      () => noBridge[subMethod]("not-a-fn"),
+      (err) => err.code === ERROR_CODES.INVALID_ARGUMENT,
+    );
     const unsub = noBridge[subMethod](() => {});
     assert.strictEqual(unsub.hasUnsubscribeHandle, false);
     assert.strictEqual(unsub.physicalRemovalSucceeded, false);
@@ -4312,9 +6220,12 @@ test('Block 4E-6: subscription lifecycle covers all 3 channels, malformed unsub,
 
   // 2. Normal 3-channel lifecycle preserving payload args & <= 1 physical listener across cycles
   for (const [subMethod, sampleArgs] of [
-    ['onAnalysisEvent', [{ event: 'progress', data: { job_id: 'j1', percent: 50 } }]],
-    ['onRenderEvent', [{ event: 'progress', candidate_id: 'c1', percent: 80 }]],
-    ['onMenuImportVod', [{ senderId: 1 }]],
+    [
+      "onAnalysisEvent",
+      [{ event: "progress", data: { job_id: "j1", percent: 50 } }],
+    ],
+    ["onRenderEvent", [{ event: "progress", candidate_id: "c1", percent: 80 }]],
+    ["onMenuImportVod", [{ senderId: 1 }]],
   ]) {
     let listeners = [];
     let unsubCalls = 0;
@@ -4352,16 +6263,20 @@ test('Block 4E-6: subscription lifecycle covers all 3 channels, malformed unsub,
     getBridge: () => ({
       onAnalysisEvent: (fn) => {
         leakedListener = fn;
-        throw new Error('attach fail');
+        throw new Error("attach fail");
       },
     }),
   });
   assert.throws(
-    () => throwingRegClient.onAnalysisEvent(() => { postThrowFired = true; }),
-    (err) => err.code === ERROR_CODES.IPC_REJECTED && err.message === 'attach fail'
+    () =>
+      throwingRegClient.onAnalysisEvent(() => {
+        postThrowFired = true;
+      }),
+    (err) =>
+      err.code === ERROR_CODES.IPC_REJECTED && err.message === "attach fail",
   );
-  assert.strictEqual(typeof leakedListener, 'function');
-  leakedListener({ event: 'progress' });
+  assert.strictEqual(typeof leakedListener, "function");
+  leakedListener({ event: "progress" });
   assert.strictEqual(postThrowFired, false);
 
   // 4. Malformed non-function unsubscribe -> reported violation, inert after cleanup, physicalRemovalSucceeded=false
@@ -4377,16 +6292,21 @@ test('Block 4E-6: subscription lifecycle covers all 3 channels, malformed unsub,
     }),
     onContractViolation: (err) => violations.push(err),
   });
-  const badHandle = badUnsubClient.onRenderEvent(() => { cbCount++; });
+  const badHandle = badUnsubClient.onRenderEvent(() => {
+    cbCount++;
+  });
   assert.strictEqual(badHandle.hasUnsubscribeHandle, false);
   assert.strictEqual(badHandle.physicalRemovalSucceeded, false);
-  assert.strictEqual(badHandle.contractViolation.code, ERROR_CODES.MALFORMED_RESPONSE);
+  assert.strictEqual(
+    badHandle.contractViolation.code,
+    ERROR_CODES.MALFORMED_RESPONSE,
+  );
   assert.strictEqual(violations.length, 1);
-  dangling({ event: 'progress' });
+  dangling({ event: "progress" });
   assert.strictEqual(cbCount, 1);
   badHandle();
   badHandle();
-  dangling({ event: 'completed' });
+  dangling({ event: "completed" });
   assert.strictEqual(cbCount, 1);
   assert.strictEqual(badHandle.physicalRemovalSucceeded, false);
 
@@ -4395,7 +6315,9 @@ test('Block 4E-6: subscription lifecycle covers all 3 channels, malformed unsub,
   let throwCbCount = 0;
   let dangling2 = null;
   const origConsoleError = console.error;
-  console.error = () => { throw new Error('console sink broken'); };
+  console.error = () => {
+    throw new Error("console sink broken");
+  };
   try {
     const throwingUnsubClient = createElectronClient({
       getBridge: () => ({
@@ -4403,20 +6325,24 @@ test('Block 4E-6: subscription lifecycle covers all 3 channels, malformed unsub,
           dangling2 = fn;
           return () => {
             unsubInvokeCount++;
-            throw new Error('unsub crash');
+            throw new Error("unsub crash");
           };
         },
       }),
-      onContractViolation: () => { throw new Error('reporter crash'); },
+      onContractViolation: () => {
+        throw new Error("reporter crash");
+      },
     });
-    const h = throwingUnsubClient.onMenuImportVod(() => { throwCbCount++; });
+    const h = throwingUnsubClient.onMenuImportVod(() => {
+      throwCbCount++;
+    });
     assert.strictEqual(h.hasUnsubscribeHandle, true);
     h();
     h();
     assert.strictEqual(unsubInvokeCount, 1);
     assert.strictEqual(h.physicalRemovalSucceeded, false);
     assert.strictEqual(h.contractViolation.code, ERROR_CODES.IPC_REJECTED);
-    assert.strictEqual(h.reportingError.message, 'reporter crash');
+    assert.strictEqual(h.reportingError.message, "reporter crash");
     dangling2({});
     assert.strictEqual(throwCbCount, 0);
   } finally {
@@ -4424,24 +6350,45 @@ test('Block 4E-6: subscription lifecycle covers all 3 channels, malformed unsub,
   }
 });
 
-test('Block 4E-6: migrated JSX views load cleanly via Babel without bridge and Library catches thumbnail errors', async () => {
-  const { MemoryRouter } = require('react-router-dom');
-  const AppComp = loadJsxComponentForTest('../../src/app/App.jsx');
-  assert.strictEqual(typeof AppComp, 'function', 'App.jsx must compile cleanly and export component function');
+test("Block 4E-6: migrated JSX views load cleanly via Babel without bridge and Library catches thumbnail errors", async () => {
+  const { MemoryRouter } = require("react-router-dom");
+  const AppComp = loadJsxComponentForTest("../../src/app/App.jsx");
+  assert.strictEqual(
+    typeof AppComp,
+    "function",
+    "App.jsx must compile cleanly and export component function",
+  );
   for (const viewRel of [
-    '../../src/app/views/Dashboard.jsx',
-    '../../src/app/views/ImportVod.jsx',
-    '../../src/app/views/Library.jsx',
-    '../../src/app/views/Settings.jsx',
+    "../../src/app/views/Dashboard.jsx",
+    "../../src/app/views/ImportVod.jsx",
+    "../../src/app/views/Library.jsx",
+    "../../src/app/views/Settings.jsx",
   ]) {
     const Comp = loadJsxComponentForTest(viewRel);
-    const html = renderToStaticMarkup(React.createElement(MemoryRouter, null, React.createElement(Comp)));
-    assert.ok(typeof html === 'string' && html.length > 0, `Expected markup for ${viewRel}`);
+    const html = renderToStaticMarkup(
+      React.createElement(MemoryRouter, null, React.createElement(Comp)),
+    );
+    assert.ok(
+      typeof html === "string" && html.length > 0,
+      `Expected markup for ${viewRel}`,
+    );
   }
-  const librarySrc = fs.readFileSync(path.join(__dirname, '../../src/app/views/Library.jsx'), 'utf8');
-  assert.ok(librarySrc.includes('.catch('), 'Library.jsx must explicitly catch thumbnail IPC rejections');
-  const appSrc = fs.readFileSync(path.join(__dirname, '../../src/app/App.jsx'), 'utf8');
-  assert.ok(appSrc.includes('return onMenuImportVod('), 'App.jsx must return unsubscribe cleanup directly');
+  const librarySrc = fs.readFileSync(
+    path.join(__dirname, "../../src/app/views/Library.jsx"),
+    "utf8",
+  );
+  assert.ok(
+    librarySrc.includes(".catch("),
+    "Library.jsx must explicitly catch thumbnail IPC rejections",
+  );
+  const appSrc = fs.readFileSync(
+    path.join(__dirname, "../../src/app/App.jsx"),
+    "utf8",
+  );
+  assert.ok(
+    appSrc.includes("return onMenuImportVod("),
+    "App.jsx must return unsubscribe cleanup directly",
+  );
 });
 
 // Summary runner

@@ -1,30 +1,40 @@
-import React, { useState, useEffect, useCallback } from 'react';
-import { useNavigate } from 'react-router-dom';
-import { RefreshCw, Trash2, AlertCircle, Film } from 'lucide-react';
-import MediaPlaceholder from '../components/MediaPlaceholder';
-import StatusBadge from '../components/StatusBadge';
-import { listVods, getThumbnailData, deleteVodRecord } from '../utils/electronClient';
+import React, { useState, useEffect, useCallback } from "react";
+import { useNavigate } from "react-router-dom";
+import { RefreshCw, Trash2, AlertCircle, Film } from "lucide-react";
+import MediaPlaceholder from "../components/MediaPlaceholder";
+import StatusBadge from "../components/StatusBadge";
+import {
+  listVods,
+  getThumbnailData,
+  deleteVodRecord,
+} from "../utils/electronClient";
 
 function fmt(seconds) {
-  if (seconds == null) return '--:--';
+  if (seconds == null) return "--:--";
   const h = Math.floor(seconds / 3600);
   const m = Math.floor((seconds % 3600) / 60);
   const s = Math.floor(seconds % 60);
   return h > 0
-    ? `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
-    : `${m}:${String(s).padStart(2, '0')}`;
+    ? `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`
+    : `${m}:${String(s).padStart(2, "0")}`;
 }
 
 function fmtSize(bytes) {
-  if (bytes == null) return '--';
+  if (bytes == null) return "--";
   if (bytes >= 1073741824) return `${(bytes / 1073741824).toFixed(1)} GB`;
   if (bytes >= 1048576) return `${(bytes / 1048576).toFixed(0)} MB`;
   return `${(bytes / 1024).toFixed(0)} KB`;
 }
 
 function fmtDate(iso) {
-  if (!iso) return '--';
-  return new Date(iso).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+  if (!iso) return "--";
+  return new Date(iso).toLocaleDateString(undefined, {
+    year: "numeric",
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
 }
 
 function VodCard({ vod, onDelete }) {
@@ -48,7 +58,12 @@ function VodCard({ vod, onDelete }) {
   }, [vod.id, vod.hasThumbnail]);
 
   async function handleDelete() {
-    if (!window.confirm(`Remove "${vod.originalName}" from the library? The stored copy will be deleted.`)) return;
+    if (
+      !window.confirm(
+        `Remove "${vod.originalName}" from the library? The stored copy will be deleted.`,
+      )
+    )
+      return;
     setDeleting(true);
     try {
       await deleteVodRecord(vod.id);
@@ -62,28 +77,85 @@ function VodCard({ vod, onDelete }) {
   return (
     <article style={styles.card} aria-label={vod.originalName}>
       <div style={styles.cardThumb}>
-        {thumb
-          ? <img src={thumb} alt={`Thumbnail for ${vod.originalName}`} style={styles.thumbImg} width="160" height="90" />
-          : <MediaPlaceholder size={160} />
-        }
+        {thumb ? (
+          <img
+            src={thumb}
+            alt={`Thumbnail for ${vod.originalName}`}
+            style={styles.thumbImg}
+            width="160"
+            height="90"
+          />
+        ) : (
+          <MediaPlaceholder size={160} />
+        )}
       </div>
       <div style={styles.cardBody}>
-        <p style={styles.cardName} title={vod.originalName}>{vod.originalName}</p>
+        <p style={styles.cardName} title={vod.originalName}>
+          {vod.originalName}
+        </p>
         <dl style={styles.meta}>
           <MetaRow label="Duration" value={fmt(vod.meta?.duration)} />
-          <MetaRow label="Resolution" value={vod.meta?.width && vod.meta?.height ? `${vod.meta.width}x${vod.meta.height}` : '--'} />
-          <MetaRow label="Frame rate" value={vod.meta?.fps ? `${vod.meta.fps} fps` : '--'} />
-          <MetaRow label="Codec" value={vod.meta?.videoCodec || '--'} />
-          <MetaRow label="Audio" value={vod.meta?.audioCodec ? `${vod.meta.audioCodec}${vod.meta.audioChannels ? ` (${vod.meta.audioChannels}ch)` : ''}` : 'None'} />
+          <MetaRow
+            label="Resolution"
+            value={
+              vod.meta?.width && vod.meta?.height
+                ? `${vod.meta.width}x${vod.meta.height}`
+                : "--"
+            }
+          />
+          <MetaRow
+            label="Frame rate"
+            value={vod.meta?.fps ? `${vod.meta.fps} fps` : "--"}
+          />
+          <MetaRow label="Codec" value={vod.meta?.videoCodec || "--"} />
+          <MetaRow
+            label="Audio"
+            value={
+              vod.meta?.audioCodec
+                ? `${vod.meta.audioCodec}${vod.meta.audioChannels ? ` (${vod.meta.audioChannels}ch)` : ""}`
+                : "None"
+            }
+          />
           <MetaRow label="File size" value={fmtSize(vod.meta?.fileSize)} />
           <MetaRow label="Imported" value={fmtDate(vod.importedAt)} />
         </dl>
+        {vod.analysisJobs?.length > 0 && (
+          <div
+            style={styles.jobs}
+            aria-label={`Analysis jobs for ${vod.originalName}`}
+          >
+            <p style={styles.jobsHeading}>Analysis jobs</p>
+            {vod.analysisJobs.map((job) => (
+              <button
+                key={job.jobId}
+                style={styles.jobBtn}
+                onClick={() =>
+                  navigate(
+                    `/review?vodId=${encodeURIComponent(vod.id)}&jobId=${encodeURIComponent(job.jobId)}`,
+                  )
+                }
+                aria-label={`Open ${job.status} analysis job for ${vod.originalName}${job.needsRecovery ? ", recovery needed" : ""}`}
+              >
+                <span>
+                  {job.status}
+                  {job.needsRecovery ? " · Recovery needed" : ""}
+                </span>
+                <span style={styles.jobMeta}>
+                  {job.updatedAt ? fmtDate(job.updatedAt) : "Date unavailable"}
+                  {job.hasCandidateResults ? "" : " · Results unavailable"}
+                </span>
+              </button>
+            ))}
+          </div>
+        )}
         <div style={styles.cardFooter}>
           <StatusBadge status={vod.status} />
           <div style={styles.footerActions}>
             <button
               style={styles.reviewBtn}
-              onClick={() => navigate(`/review?vodId=${encodeURIComponent(vod.id)}`)}
+              onClick={() =>
+                navigate(`/review?vodId=${encodeURIComponent(vod.id)}`)
+              }
               aria-label={`Review highlights for ${vod.originalName}`}
             >
               <Film size={13} aria-hidden="true" />
@@ -96,7 +168,7 @@ function VodCard({ vod, onDelete }) {
               aria-label={`Remove ${vod.originalName}`}
             >
               <Trash2 size={13} aria-hidden="true" />
-              {deleting ? 'Removing...' : 'Remove'}
+              {deleting ? "Removing..." : "Remove"}
             </button>
           </div>
         </div>
@@ -122,10 +194,15 @@ export default function Library() {
     setError(null);
     listVods()
       .then(setVods)
-      .catch((e) => { setError(e.message); setVods([]); });
+      .catch((e) => {
+        setError(e.message);
+        setVods([]);
+      });
   }, []);
 
-  useEffect(() => { load(); }, [load]);
+  useEffect(() => {
+    load();
+  }, [load]);
 
   function handleDelete(id) {
     setVods((prev) => prev.filter((v) => v.id !== id));
@@ -135,7 +212,11 @@ export default function Library() {
     <div style={styles.page}>
       <header style={styles.header}>
         <h1 style={styles.h1}>VOD Library</h1>
-        <button style={styles.refreshBtn} onClick={load} aria-label="Refresh library">
+        <button
+          style={styles.refreshBtn}
+          onClick={load}
+          aria-label="Refresh library"
+        >
           <RefreshCw size={14} aria-hidden="true" />
           Refresh
         </button>
@@ -148,9 +229,7 @@ export default function Library() {
         </div>
       )}
 
-      {vods === null && (
-        <p style={styles.loading}>Loading library...</p>
-      )}
+      {vods === null && <p style={styles.loading}>Loading library...</p>}
 
       {vods !== null && vods.length === 0 && !error && (
         <div style={styles.empty}>
@@ -173,49 +252,169 @@ export default function Library() {
 }
 
 const styles = {
-  page: { padding: '28px 32px', display: 'flex', flexDirection: 'column', gap: 20 },
-  header: { display: 'flex', alignItems: 'center', justifyContent: 'space-between' },
-  h1: { fontSize: 20, fontWeight: 600, color: '#e5e5e5', letterSpacing: '-0.01em' },
+  page: {
+    padding: "28px 32px",
+    display: "flex",
+    flexDirection: "column",
+    gap: 20,
+  },
+  header: {
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "space-between",
+  },
+  h1: {
+    fontSize: 20,
+    fontWeight: 600,
+    color: "#e5e5e5",
+    letterSpacing: "-0.01em",
+  },
   refreshBtn: {
-    display: 'flex', alignItems: 'center', gap: 6,
-    background: 'transparent', border: '1px solid #2a2a2a', color: '#888',
-    borderRadius: 6, padding: '6px 12px', fontSize: 12, cursor: 'pointer',
+    display: "flex",
+    alignItems: "center",
+    gap: 6,
+    background: "transparent",
+    border: "1px solid #2a2a2a",
+    color: "#888",
+    borderRadius: 6,
+    padding: "6px 12px",
+    fontSize: 12,
+    cursor: "pointer",
   },
   errorBanner: {
-    display: 'flex', alignItems: 'center', gap: 8,
-    background: '#450a0a', color: '#f87171', border: '1px solid #7f1d1d',
-    borderRadius: 6, padding: '10px 14px', fontSize: 13,
+    display: "flex",
+    alignItems: "center",
+    gap: 8,
+    background: "#450a0a",
+    color: "#f87171",
+    border: "1px solid #7f1d1d",
+    borderRadius: 6,
+    padding: "10px 14px",
+    fontSize: 13,
   },
-  loading: { fontSize: 13, color: '#555', padding: '20px 0' },
-  empty: { display: 'flex', flexDirection: 'column', gap: 6, padding: '40px 0', alignItems: 'center' },
-  emptyHeading: { fontSize: 15, color: '#666', fontWeight: 500 },
-  emptyText: { fontSize: 13, color: '#444' },
-  grid: { listStyle: 'none', display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(280px, 1fr))', gap: 16 },
+  loading: { fontSize: 13, color: "#555", padding: "20px 0" },
+  empty: {
+    display: "flex",
+    flexDirection: "column",
+    gap: 6,
+    padding: "40px 0",
+    alignItems: "center",
+  },
+  emptyHeading: { fontSize: 15, color: "#666", fontWeight: 500 },
+  emptyText: { fontSize: 13, color: "#444" },
+  grid: {
+    listStyle: "none",
+    display: "grid",
+    gridTemplateColumns: "repeat(auto-fill, minmax(280px, 1fr))",
+    gap: 16,
+  },
   card: {
-    background: '#111', border: '1px solid #1f1f1f', borderRadius: 8,
-    overflow: 'hidden', display: 'flex', flexDirection: 'column',
+    background: "#111",
+    border: "1px solid #1f1f1f",
+    borderRadius: 8,
+    overflow: "hidden",
+    display: "flex",
+    flexDirection: "column",
   },
-  cardThumb: { background: '#0d0d0d', display: 'flex', justifyContent: 'center', alignItems: 'center', padding: 0 },
-  thumbImg: { width: '100%', height: 'auto', display: 'block', objectFit: 'cover', aspectRatio: '16/9' },
-  cardBody: { padding: '12px 14px', display: 'flex', flexDirection: 'column', gap: 10, flex: 1 },
+  cardThumb: {
+    background: "#0d0d0d",
+    display: "flex",
+    justifyContent: "center",
+    alignItems: "center",
+    padding: 0,
+  },
+  thumbImg: {
+    width: "100%",
+    height: "auto",
+    display: "block",
+    objectFit: "cover",
+    aspectRatio: "16/9",
+  },
+  cardBody: {
+    padding: "12px 14px",
+    display: "flex",
+    flexDirection: "column",
+    gap: 10,
+    flex: 1,
+  },
   cardName: {
-    fontSize: 13, fontWeight: 600, color: '#e5e5e5',
-    overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
+    fontSize: 13,
+    fontWeight: 600,
+    color: "#e5e5e5",
+    overflow: "hidden",
+    textOverflow: "ellipsis",
+    whiteSpace: "nowrap",
   },
-  meta: { display: 'flex', flexDirection: 'column', gap: 4 },
-  metaRow: { display: 'flex', justifyContent: 'space-between', gap: 8 },
-  metaLabel: { fontSize: 11, color: '#555', flexShrink: 0 },
-  metaValue: { fontSize: 11, color: '#888', textAlign: 'right', fontVariantNumeric: 'tabular-nums', wordBreak: 'break-word' },
-  cardFooter: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginTop: 'auto' },
-  footerActions: { display: 'flex', alignItems: 'center', gap: 6 },
+  meta: { display: "flex", flexDirection: "column", gap: 4 },
+  metaRow: { display: "flex", justifyContent: "space-between", gap: 8 },
+  metaLabel: { fontSize: 11, color: "#555", flexShrink: 0 },
+  metaValue: {
+    fontSize: 11,
+    color: "#888",
+    textAlign: "right",
+    fontVariantNumeric: "tabular-nums",
+    wordBreak: "break-word",
+  },
+  jobs: {
+    display: "flex",
+    flexDirection: "column",
+    gap: 4,
+    maxHeight: 128,
+    overflowY: "auto",
+  },
+  jobsHeading: { fontSize: 11, color: "#999", fontWeight: 600 },
+  jobBtn: {
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+    background: "#171717",
+    border: "1px solid #303030",
+    color: "#ddd",
+    borderRadius: 4,
+    minHeight: 32,
+    padding: "5px 8px",
+    fontSize: 11,
+    cursor: "pointer",
+    textAlign: "left",
+  },
+  jobMeta: {
+    color: "#999",
+    textAlign: "right",
+    overflow: "hidden",
+    textOverflow: "ellipsis",
+    whiteSpace: "nowrap",
+  },
+  cardFooter: {
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "space-between",
+    marginTop: "auto",
+  },
+  footerActions: { display: "flex", alignItems: "center", gap: 6 },
   reviewBtn: {
-    display: 'flex', alignItems: 'center', gap: 5,
-    background: '#0284c7', border: '1px solid #38bdf8', color: '#ffffff',
-    borderRadius: 4, padding: '4px 8px', fontSize: 11, cursor: 'pointer', fontWeight: 600,
+    display: "flex",
+    alignItems: "center",
+    gap: 5,
+    background: "#0284c7",
+    border: "1px solid #38bdf8",
+    color: "#ffffff",
+    borderRadius: 4,
+    padding: "4px 8px",
+    fontSize: 11,
+    cursor: "pointer",
+    fontWeight: 600,
   },
   deleteBtn: {
-    display: 'flex', alignItems: 'center', gap: 5,
-    background: 'transparent', border: '1px solid #2a2a2a', color: '#666',
-    borderRadius: 4, padding: '4px 8px', fontSize: 11, cursor: 'pointer',
+    display: "flex",
+    alignItems: "center",
+    gap: 5,
+    background: "transparent",
+    border: "1px solid #2a2a2a",
+    color: "#666",
+    borderRadius: 4,
+    padding: "4px 8px",
+    fontSize: 11,
+    cursor: "pointer",
   },
 };
