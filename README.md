@@ -1,6 +1,6 @@
 # SIDE AI Video Editor
 
-Private local Windows desktop editor for turning long-form GTA V Roleplay (FiveM) stream VODs into `@side.ox` vertical (9:16) TikTok/Shorts deliverables.
+Local Windows desktop editor for turning long-form GTA V Roleplay (FiveM) stream VODs into `@side.ox` vertical (9:16) TikTok/Shorts deliverables.
 
 For authoritative requirements and governance, see [PRD.md](PRD.md) and [AGENTS.md](AGENTS.md).
 
@@ -131,3 +131,9 @@ Latest verified test baselines:
   - BGM sidechain mixing verified on synthetic audio and a 12s WAV track mixed with real dialogue; spot-check with user-selected licensed music awaits manual desktop acceptance.
 - **Deferred Post-MVP (`PRD.md` Section 6.3 / `AGENTS.md` Section 5):** Multi-hour `2.0x` real-time analysis benchmark (Phase 4D), double-blind Top-5 editorial accuracy evaluation (Phase 4D), optional facecam inset, and Remotion `1.0x` speed parity (`0.0686x` measured).
 - **Non-Goals (Not Implemented):** Cloud processing, external media downloads/scrapers, TikTok analytics ingestion, autonomous BGM selection, or adaptive creator learning.
+
+---
+
+## License
+
+This project is licensed under the MIT License. See [LICENSE](LICENSE) for details.
