@@ -60,7 +60,7 @@ The editing process follows a strict 6-stage linear pipeline:
 - **Audio Processing:**
   - Silence detection for dead-air pruning.
   - Energy and peak detection for shouting, screaming, and high-intensity reactions.
-  - Voice activity detection (VAD) and local transcription for speech analysis.
+  - Voice activity detection (VAD) and transcription for speech analysis (local CPU path, or the remote GPU worker per Section 3.3.1).
   - Laughter and commotion pattern detection.
 - **Video Processing:**
   - Scene cut detection and camera switch identification.
@@ -76,9 +76,18 @@ The software must run reliably on the actual target development machine:
 - **Storage:** Local NVMe SSD.
 - **Resource Constraints:**
   - Background workers must limit thread usage to a maximum of 4 worker threads, reserving cores for Windows UI responsiveness on the 2P+4E core topology.
-  - No CUDA, NVIDIA GPU, or discrete VRAM is available. All AI models must run on CPU or DirectML/OpenVINO without requiring NVIDIA hardware.
+  - No CUDA, NVIDIA GPU, or discrete VRAM is available on the target machine. The desktop app and Plane 2 must run without NVIDIA hardware. Plane 1 GPU models run only on the remote worker (Section 3.3.1).
   - Peak system RAM usage for processing should remain under 12 GB.
   - Local disk scratch space must not exceed 25 GB during active sessions.
+
+### 3.3.1 Plane 1 Remote GPU Worker (Approved Exception)
+- **Scope:** Only Plane 1 analysis may run on a user-operated remote GPU worker (Google Colab Tesla T4; Kaggle 2xT4 as fallback). Rendering, QA, review, and export remain local.
+- **Models:** Whisper large-v3-turbo and Qwen2.5-VL-7B-Instruct 4-bit. These require GPU and are not feasible on the target CPU.
+- **Data flow:** VOD audio and frame slices are placed only in the user's own Google Drive. The desktop app performs no network calls in production (`electron/main.js` loads `dist/renderer/index.html`; the `localhost:3131` dev server is active only when `SIDE_DEV=1`). The worker is operated manually and its results are imported as files.
+- **Output contract:** Versioned JSON, validated locally on import. Worker output is untrusted input (AGENTS.md Section 7). Candidates always enter as `PENDING`; the worker never sets approval state.
+- **Provenance:** Each result records model names, quantization, and the commit hash of the worker script.
+- **Failure behavior:** No result means no candidates. No silent fallback to a different pipeline.
+- **Approval:** Approved by repository owner Ardiansyah Sulistyo, 2026-12-04, per PRD Section 7.
 
 ### 3.4 Candidate Highlight Generation
 - Transparent scoring formulas combining audio, motion, and HUD signals.
@@ -125,7 +134,7 @@ Rendered outputs must pass 7 automated checks before final export:
 ## 4. Explicit Non-Goals (Out of Scope for MVP)
 
 The following items are strictly out of scope for the MVP:
-- **Cloud Processing and Cloud Rendering:** Everything runs locally. No remote GPU or cloud render farms.
+- **Cloud Rendering and Cloud Processing of Plane 2:** Rendering, QA, and review run locally. Sole exception: Plane 1 analysis on the remote worker (Section 3.3.1).
 - **Automatic Publishing:** No automated uploading or posting to TikTok, YouTube Shorts, or Instagram Reels. The user handles publishing manually.
 - **Multi-Streamer or Multi-Game Support:** Built and tuned strictly for GTA V RP gameplay. Other games or general vlogs are not supported.
 - **Real-Time Stream Monitoring:** The editor operates on completed VOD files, not live stream feeds or real-time RTMP ingest.
@@ -230,6 +239,6 @@ A feature or milestone is complete only when all of the following distinct tiers
 To prevent accidental data loss or unauthorized operations, the agent or software must request explicit human user approval before performing:
 1. **Destructive File Operations:** Deleting raw VOD files, clearing output directories, or wiping caches.
 2. **External Network Operations:** Any HTTP request to external APIs, platforms, or scrapers.
-3. **Cloud Service Usage:** Any invocation of paid or external cloud endpoints.
+3. **Cloud Service Usage:** Any invocation of paid or external cloud endpoints. Dispatching a VOD to the Plane 1 remote worker is a user-initiated, recorded action (Section 3.3.1).
 4. **Modifying Frozen Reference Data:** Any modification to files in `data/reference-library/` or frozen Phase 1 / Phase 2A calibrations.
 5. **Git Branch or History Alterations:** Pushing to remote repositories, rebasing, or modifying Git commit history.

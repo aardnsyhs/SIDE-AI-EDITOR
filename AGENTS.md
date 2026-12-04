@@ -6,11 +6,11 @@ This document governs the behavior, boundaries, and execution rules for all AI a
 
 ## 1. Project Purpose & Product Vision
 
-SIDE AI Video Editor is a specialized local desktop application for editing GTA V Roleplay (FiveM) long-form stream recordings (VODs) into branded, publication-ready vertical videos (TikTok / Shorts / Reels) for the [@side.ox](https://www.tiktok.com/@side.ox) brand.
+SIDE AI Video Editor is a local desktop application (Plane 1 analysis may use the approved remote GPU worker, PRD Section 3.3.1) for editing GTA V Roleplay (FiveM) long-form stream recordings (VODs) into branded, publication-ready vertical videos (TikTok / Shorts / Reels) for the [@side.ox](https://www.tiktok.com/@side.ox) brand.
 
 The core product workflow:
 1. User selects a local GTA V RP VOD recording.
-2. AI-assisted analysis inspects the footage within bounded hardware limits to discover and rank candidate roleplay moments (dialogue density, pacing, chases, comedic timing, dramatic story arcs).
+2. AI-assisted analysis inspects the footage on the local machine or on the approved remote GPU worker to discover and rank candidate roleplay moments (dialogue density, pacing, chases, comedic timing, dramatic story arcs).
 3. Human user reviews, adjusts, and approves proposed clips through a dedicated UI.
 4. Deterministic rendering pipeline applies brand-calibrated typography, 3-band layout, audio normalization, and Intel QSV hardware encoding to produce 9:16 vertical video.
 5. Automated quality assurance validates audio, layout, typography, and container compliance before final export.
@@ -40,6 +40,7 @@ The repository enforces a strict two-plane architecture:
 - Suggests candidate slice boundaries, captions, and narrative tags.
 - Output is strictly advisory. Recommendations require user confirmation before timeline assembly.
 - Implemented in Python (`scripts/intelligence/`).
+- May execute on the approved remote GPU worker (PRD Section 3.3.1). Remote output is untrusted input under Section 7.
 
 ### Plane 2: Editing, Mastering & Rendering Plane (Deterministic / Engine)
 - Consumes user-approved timeline decisions and generates final audiovisual deliverables.
@@ -187,7 +188,7 @@ Deferred Scope (Post-MVP Deferrals, Not Required for Development Freeze):
 - Optional bottom-band facecam inset (`PRD.md` Section 3.6; blurred background mirroring is the frozen MVP layout).
 - Remotion `1.0x` throughput remediation (`PRD.md` Section 6.3.2; Remotion remains available as a secondary option while FFmpeg fused QSV + ASS is the accepted production default).
 - Phase 2B (External Media Acquisition) and Phase 2C (Empirical Benchmarking).
-- Explicit Non-Goals: cloud processing, auto-publishing, multi-game support, live RTMP monitoring, adaptive creator-reference learning.
+- Explicit Non-Goals: cloud rendering, cloud QA, auto-publishing (Plane 1 remote analysis excepted, PRD Section 3.3.1), multi-game support, live RTMP monitoring, adaptive creator-reference learning.
 
 External reference acquisition is a supporting research subsystem, not a blocking prerequisite for the core editor MVP. Agents must focus on the primary product goal: local VOD editing.
 
@@ -246,9 +247,9 @@ The authoritative development machine profile is:
 - **OS:** Windows 11.
 - **Hardware Acceleration:** Intel Quick Sync Video (QSV) via `h264_qsv` (Intel Media SDK / oneVPL via FFmpeg). CPU `libx264` fallback.
 - **Hardware Constraints:**
-  - No CUDA, NVIDIA GPU, or discrete VRAM is available. Do not write code or tests requiring CUDA or NVENC.
+  - No CUDA, NVIDIA GPU, or discrete VRAM is available on the target machine. Do not write app or Plane 2 code or tests requiring CUDA or NVENC. Remote worker scripts are exempt.
   - Background worker concurrency must not exceed 4 threads to keep the system and UI responsive on the 2P+4E architecture.
-  - Video and audio models must run on CPU or DirectML/OpenVINO with quantized or lightweight architectures.
+  - Models run inside the desktop app must run on CPU or DirectML/OpenVINO with quantized or lightweight architectures. Models on the remote worker are governed by PRD Section 3.3.1.
 
 ### Dependency Rules
 - No global package installations (`pip install` without active virtual environment).
@@ -269,6 +270,7 @@ External data entering the repository (metadata, crawlers, public URLs, third-pa
 1. **Untrusted Input Rule:** No candidate record, crawler payload, or external JSON may establish trusted status (such as official server verification or transport verification) through self-supplied strings or boolean flags.
 2. **Attributable Provenance Rule:** Verification states can only be asserted by authenticated internal adapters, local registries, or cryptographic signatures passed directly by the internal runtime.
 3. **Fail-Closed Default:** If provenance is missing, unverified, or unrecognized, the system must assign `UNKNOWN` or fallback states. It must never award favorable scores or access permissions by default.
+4. **Remote Worker Output Rule:** Results from the Plane 1 remote worker are external data. Import must validate schema and version, and must not accept self-asserted approval or trust flags.
 
 ---
 

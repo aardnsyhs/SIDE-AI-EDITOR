@@ -10,8 +10,9 @@ For authoritative requirements and governance, see [PRD.md](PRD.md) and [AGENTS.
 
 SIDE separates probabilistic highlight discovery from deterministic mastering and rendering:
 
-1. **Plane 1: Offline Editing Intelligence (`scripts/intelligence/`)**
+1. **Plane 1: Editing Intelligence (local CPU via `scripts/intelligence/`, or approved remote GPU worker)**
    - Coarse audio triage (Silero VAD ONNX), speech recovery (`Faster-Whisper`, `local_files_only=True`), acoustic detection (YAMNet TFLite), visual motion/scene sampling (`cv2`, `scenedetect`), and offline Windows 11 WinRT HUD OCR ([config/hud_ocr.json](config/hud_ocr.json)).
+   - GPU models (Whisper large-v3-turbo, Qwen2.5-VL-7B-Instruct 4-bit) run on a user-operated remote Colab T4 worker; results are imported as files. The desktop app itself makes no network calls in production. See [PRD.md](PRD.md) Section 3.3.1.
    - Candidate windows and scoring breakdowns are strictly advisory and require human review before rendering.
 2. **Plane 2: Deterministic Rendering & QA (`scripts/render_orchestrator.py`, `scripts/audio_master.py`, `scripts/qa_validate.py`)**
    - Default production renderer runs a single-pass FFmpeg `libass` + Intel Quick Sync Video (`h264_qsv`) pipeline with explicit CPU `libx264` fallback.
@@ -130,7 +131,7 @@ Latest verified test baselines:
   - `HUD_CHAT_LOG` and `HUD_MONEY_TRANSFER` verified on real gameplay (`subslice_180s.mp4`); `HUD_KILL_FEED` and `HUD_POLICE_DISPATCH` verified via synthetic fixtures only.
   - BGM sidechain mixing verified on synthetic audio and a 12s WAV track mixed with real dialogue; spot-check with user-selected licensed music awaits manual desktop acceptance.
 - **Deferred Post-MVP (`PRD.md` Section 6.3 / `AGENTS.md` Section 5):** Multi-hour `2.0x` real-time analysis benchmark (Phase 4D), double-blind Top-5 editorial accuracy evaluation (Phase 4D), optional facecam inset, and Remotion `1.0x` speed parity (`0.0686x` measured).
-- **Non-Goals (Not Implemented):** Cloud processing, external media downloads/scrapers, TikTok analytics ingestion, autonomous BGM selection, or adaptive creator learning.
+- **Non-Goals (Not Implemented):** Cloud rendering/QA/publishing (Plane 1 remote analysis excepted, see PRD Section 3.3.1), external media downloads/scrapers, TikTok analytics ingestion, autonomous BGM selection, or adaptive creator learning.
 
 ---
 
