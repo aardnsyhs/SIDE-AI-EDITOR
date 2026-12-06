@@ -497,12 +497,32 @@ async function runSmokeAndAcceptance(win) {
       `Original: ${origM1?.start_sec}s - ${origM1?.end_sec}s (User trim: 1.0s - 31.0s)`,
     );
 
-    // 19. Export Renderer Handoff Contract (30.0s trim + projected subtitle_cards for Gate 6 & Gate 7)
+    // 19. Export Renderer Handoff Contract (30.0s trim + licensed BGM + projected subtitle_cards for Gate 6 & Gate 7)
+    const bgmTrackPath = path.join(repoRoot, 'assets', 'music', 'tense', 'dark-true-crime-tension-theme-6ce14600.mp3');
+    const bgmExists = fs.existsSync(bgmTrackPath) && fs.statSync(bgmTrackPath).isFile();
+    const bgmProbeRes = bgmExists
+      ? spawnSync('ffprobe', ['-v', 'error', '-select_streams', 'a', '-show_entries', 'stream=codec_type', '-of', 'json', bgmTrackPath], {
+        encoding: 'utf8',
+        shell: false,
+      })
+      : null;
+    let bgmHasAudio = false;
+    if (bgmProbeRes && bgmProbeRes.status === 0) {
+      try {
+        const parsed = JSON.parse(bgmProbeRes.stdout || '{}');
+        bgmHasAudio = Array.isArray(parsed.streams) && parsed.streams.some((s) => s.codec_type === 'audio');
+      } catch {
+        bgmHasAudio = false;
+      }
+    }
+    logStep('Licensed BGM track exists and contains audio stream', bgmExists && bgmHasAudio, `Path: ${bgmTrackPath}`);
+
     const handoffPayload = {
       job_id: smokeJobId,
       vod_id: importedRecord.id,
       source_path: importedRecord.storedPath,
       source_duration_sec: importedRecord.meta?.duration || 32.0,
+      bgm_path: bgmTrackPath,
       approved_candidates: [
         {
           candidate_id: 'moment_pursuit_01',
@@ -604,6 +624,11 @@ async function runSmokeAndAcceptance(win) {
       'render_results.json candidate QA record passed all 7 gates',
       finalVerdict.passed === true,
       `qa_status=${finalVerdict.qaRecord?.qa_status}, failed_gates=${JSON.stringify(finalVerdict.qaRecord?.failed_gates)}`,
+    );
+    logStep(
+      'render_results.json candidate QA record applied licensed BGM',
+      finalVerdict.qaRecord?.bgm_applied === true,
+      `bgm_applied=${finalVerdict.qaRecord?.bgm_applied}`,
     );
 
     const firstOutput = renderedFiles.find((r) => r && r.candidate_id === 'moment_pursuit_01') || renderedFiles[0];
