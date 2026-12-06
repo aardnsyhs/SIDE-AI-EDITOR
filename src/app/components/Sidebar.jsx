@@ -1,7 +1,7 @@
 import React from 'react';
 import { NavLink } from 'react-router-dom';
 import { LayoutDashboard, Library, Upload, Settings, Film } from 'lucide-react';
-import { colors } from '../theme';
+import { colors, radii, typography } from '../theme';
 
 const NAV_ITEMS = [
   { to: '/', icon: LayoutDashboard, label: 'Dashboard', end: true },
@@ -45,34 +45,34 @@ export default function Sidebar() {
 
 const styles = {
   sidebar: {
-    width: 200,
-    minWidth: 200,
-    background: colors.hex_111111,
-    borderRight: `1px solid ${colors.hex_1f1f1f}`,
+    width: 184,
+    minWidth: 184,
+    background: colors.background,
+    borderRight: `1px solid ${colors.border}`,
     display: 'flex',
     flexDirection: 'column',
-    padding: '0',
+    padding: 0,
     flexShrink: 0,
   },
   brand: {
-    padding: '20px 16px 16px',
-    borderBottom: `1px solid ${colors.hex_1f1f1f}`,
-    marginBottom: 8,
+    padding: '18px 16px 14px',
+    borderBottom: `1px solid ${colors.border}`,
+    marginBottom: 10,
   },
   brandMark: {
     display: 'block',
-    fontSize: 13,
-    fontWeight: 700,
+    fontSize: typography.sizes.base,
+    fontWeight: typography.weights.bold,
     letterSpacing: '0.08em',
-    color: colors.white,
-    fontFamily: 'monospace',
+    color: colors.text,
+    fontFamily: typography.monoFamily,
   },
   brandSub: {
     display: 'block',
-    fontSize: 11,
-    color: colors.hex_555,
+    fontSize: typography.sizes.xs,
+    color: colors.textMuted,
     marginTop: 2,
-    letterSpacing: '0.03em',
+    letterSpacing: '0.02em',
   },
   nav: {
     listStyle: 'none',
@@ -84,28 +84,29 @@ const styles = {
     alignItems: 'center',
     gap: 10,
     padding: '8px 10px',
-    borderRadius: 6,
-    fontSize: 13,
-    color: colors.hex_888,
+    borderRadius: radii.md,
+    fontSize: typography.sizes.base,
+    fontWeight: typography.weights.medium,
+    color: colors.textMuted,
     textDecoration: 'none',
     marginBottom: 2,
-    transition: 'background 0.1s, color 0.1s',
+    transition: 'background 0.12s, color 0.12s',
   },
   linkActive: {
-    background: colors.hex_1a2a3a,
-    color: colors.hex_60a5fa,
+    background: colors.accentSurface,
+    color: colors.accent,
   },
   icon: {
     flexShrink: 0,
   },
   footer: {
     padding: '12px 16px',
-    borderTop: `1px solid ${colors.hex_1a1a1a}`,
+    borderTop: `1px solid ${colors.border}`,
   },
   footerText: {
-    fontSize: 10,
-    color: colors.hex_333,
-    fontFamily: 'monospace',
-    letterSpacing: '0.05em',
+    fontSize: typography.sizes.xs,
+    color: colors.textSubtle,
+    fontFamily: typography.monoFamily,
+    letterSpacing: '0.03em',
   },
 };

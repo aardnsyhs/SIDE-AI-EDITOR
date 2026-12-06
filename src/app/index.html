@@ -5,15 +5,24 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>SIDE AI Video Editor</title>
   <style>
+    :root {
+      --bg: #0e0e10;
+      --surface: #161618;
+      --text: #f4f4f5;
+      --border: #26262b;
+      --border-strong: #34343b;
+      --accent: #38bdf8;
+    }
     *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
-    html, body, #root { height: 100%; background: #0a0a0a; color: #e5e5e5; font-family: 'Inter', system-ui, -apple-system, sans-serif; }
-    :focus-visible { outline: 2px solid #3b82f6; outline-offset: 2px; }
+    html, body, #root { height: 100%; background: var(--bg); color: var(--text); font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; }
+    :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
     button, a, [role="button"] { cursor: pointer; }
+    button:not(:disabled):hover { filter: brightness(1.08); }
     button:disabled { cursor: not-allowed; opacity: 0.5; }
     ::-webkit-scrollbar { width: 6px; height: 6px; }
-    ::-webkit-scrollbar-track { background: #111; }
-    ::-webkit-scrollbar-thumb { background: #333; border-radius: 3px; }
-    ::-webkit-scrollbar-thumb:hover { background: #444; }
+    ::-webkit-scrollbar-track { background: var(--surface); }
+    ::-webkit-scrollbar-thumb { background: var(--border); border-radius: 3px; }
+    ::-webkit-scrollbar-thumb:hover { background: var(--border-strong); }
     @keyframes spin { to { transform: rotate(360deg); } }
   </style>
 </head>

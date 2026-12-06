@@ -8,14 +8,14 @@ export default function MediaPlaceholder({ size = 120 }) {
       style={{ ...styles.box, width: size, height: Math.round(size * 0.56) }}
       aria-hidden="true"
     >
-      <Video size={Math.round(size * 0.22)} color={colors.hex_2a2a2a} />
+      <Video size={Math.round(size * 0.22)} color={colors.border} />
     </div>
   );
 }
 
 const styles = {
   box: {
-    background: colors.hex_161616,
+    background: colors.surface,
     display: 'flex',
     alignItems: 'center',
     justifyContent: 'center',

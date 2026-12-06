@@ -1,13 +1,13 @@
-import React from 'react';
-import { colors, radii, spacing } from '../theme';
+import { colors, radii, shadows, spacing } from '../theme';
 
 export default function Card({ children, style, as: Component = 'div', ...rest }) {
   return (
     <Component
       style={{
-        background: colors.hex_111,
-        border: `1px solid ${colors.hex_1f1f1f}`,
+        background: colors.surface,
+        border: `1px solid ${colors.border}`,
         borderRadius: radii.lg,
+        boxShadow: shadows.card,
         padding: spacing.lg,
         ...style,
       }}

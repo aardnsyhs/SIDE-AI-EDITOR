@@ -1,29 +1,28 @@
-import React from 'react';
 import { colors, radii, typography } from '../theme';
 
 const VARIANT_STYLES = {
   primary: {
-    background: colors.hex_1d4ed8,
-    color: colors.hex_fff,
-    border: 'none',
-    fontWeight: typography.weights.medium,
+    background: colors.accentHover,
+    color: colors.white,
+    border: `1px solid ${colors.accentHover}`,
+    fontWeight: typography.weights.semibold,
   },
   accent: {
-    background: colors.hex_0284c7,
-    color: colors.white,
+    background: colors.accentSurface,
+    color: colors.accentSoft,
     border: `1px solid ${colors.accent}`,
     fontWeight: typography.weights.semibold,
   },
   secondary: {
-    background: 'transparent',
-    color: colors.hex_888,
-    border: `1px solid ${colors.hex_2a2a2a}`,
+    background: colors.surfaceRaised,
+    color: colors.textSecondary,
+    border: `1px solid ${colors.border}`,
     fontWeight: typography.weights.medium,
   },
   danger: {
-    background: 'transparent',
-    color: colors.hex_888,
-    border: `1px solid ${colors.hex_2a2a2a}`,
+    background: colors.dangerSurface,
+    color: colors.dangerSoft,
+    border: `1px solid ${colors.dangerStrong}`,
     fontWeight: typography.weights.medium,
   },
   ghost: {
@@ -35,7 +34,7 @@ const VARIANT_STYLES = {
 };
 
 const SIZE_STYLES = {
-  sm: { padding: '4px 10px', fontSize: typography.sizes.xs, borderRadius: radii.sm },
+  sm: { padding: '5px 10px', fontSize: typography.sizes.sm, borderRadius: radii.md },
   md: { padding: '8px 16px', fontSize: typography.sizes.base, borderRadius: radii.md },
 };
 

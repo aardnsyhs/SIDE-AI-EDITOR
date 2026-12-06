@@ -3,7 +3,7 @@ import { Upload, FileVideo, CheckCircle, XCircle, AlertTriangle } from 'lucide-r
 import { openFileDialog, probeVideo, importVod } from '../utils/electronClient';
 import Card from '../components/Card';
 import AppButton from '../components/AppButton';
-import { colors } from '../theme';
+import { colors, radii, spacing, typography } from '../theme';
 
 function fmtSize(bytes) {
   if (bytes == null) return '--';
@@ -87,6 +87,7 @@ export default function ImportVod() {
     <div style={styles.page}>
       <header style={styles.header}>
         <h1 style={styles.h1}>Import VOD</h1>
+        <p style={styles.subtitle}>Add a local GTA V RP stream recording to your workspace library</p>
       </header>
 
       {/* Idle / file picker */}
@@ -117,7 +118,7 @@ export default function ImportVod() {
       {isReady && selectedFile && probedMeta && (
         <Card style={styles.infoCard}>
           <div style={styles.infoHeader}>
-            <FileVideo size={18} color={colors.hex_60a5fa} aria-hidden="true" />
+            <FileVideo size={18} color={colors.accentSoft} aria-hidden="true" />
             <span style={styles.infoFileName}>{selectedFile.fileName}</span>
           </div>
           <dl style={styles.metaGrid}>
@@ -151,7 +152,7 @@ export default function ImportVod() {
       {/* Success */}
       {phase === 'done' && importedVod && (
         <Card style={styles.resultCard}>
-          <CheckCircle size={28} color={colors.hex_4ade80} aria-hidden="true" />
+          <CheckCircle size={28} color={colors.successSoft} aria-hidden="true" />
           <div>
             <p style={styles.resultTitle}>Import complete</p>
             <p style={styles.resultSub}>{importedVod.originalName} is now in your library.</p>
@@ -162,8 +163,8 @@ export default function ImportVod() {
 
       {/* Duplicate */}
       {phase === 'duplicate' && importedVod && (
-        <Card style={{ ...styles.resultCard, borderColor: colors.hex_854d0e }}>
-          <AlertTriangle size={28} color={colors.hex_facc15} aria-hidden="true" />
+        <Card style={{ ...styles.resultCard, borderColor: colors.warningSurface }}>
+          <AlertTriangle size={28} color={colors.warningSoft} aria-hidden="true" />
           <div>
             <p style={styles.resultTitle}>Already imported</p>
             <p style={styles.resultSub}>This file is already in the library as "{importedVod.originalName}".</p>
@@ -174,8 +175,8 @@ export default function ImportVod() {
 
       {/* Error */}
       {phase === 'error' && (
-        <Card style={{ ...styles.resultCard, borderColor: colors.hex_7f1d1d, background: colors.hex_0d0505 }}>
-          <XCircle size={28} color={colors.hex_f87171} aria-hidden="true" />
+        <Card style={{ ...styles.resultCard, borderColor: colors.dangerStrong, background: colors.dangerSurface }}>
+          <XCircle size={28} color={colors.dangerSoft} aria-hidden="true" />
           <div>
             <p style={styles.resultTitle}>Import failed</p>
             <p style={styles.resultSub}>{errorMsg}</p>
@@ -209,58 +210,59 @@ function StatusCard({ title, subtitle, busy }) {
 }
 
 const styles = {
-  page: { padding: '28px 32px', display: 'flex', flexDirection: 'column', gap: 20, maxWidth: 640 },
+  page: { padding: '36px 40px', display: 'flex', flexDirection: 'column', gap: spacing.xl, maxWidth: 720 },
   header: {},
-  h1: { fontSize: 22, fontWeight: 600, color: colors.text, letterSpacing: '-0.015em' },
+  h1: { fontSize: typography.sizes.xxl, fontWeight: typography.weights.semibold, color: colors.text, letterSpacing: '-0.02em', lineHeight: typography.lineHeights.tight, margin: 0 },
+  subtitle: { fontSize: typography.sizes.base, color: colors.textMuted, margin: '4px 0 0', lineHeight: typography.lineHeights.normal },
 
   dropZone: {
-    border: `2px dashed ${colors.border}`, borderRadius: 10, padding: '48px 32px',
-    display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 12,
+    border: `1.5px dashed ${colors.borderStrong}`, borderRadius: radii.xl, padding: '56px 32px',
+    display: 'flex', flexDirection: 'column', alignItems: 'center', gap: spacing.md,
     background: colors.surface,
   },
-  dropLabel: { fontSize: 15, color: colors.text, fontWeight: 500 },
-  dropSub: { fontSize: 12, color: colors.textMuted, textAlign: 'center', maxWidth: 380 },
+  dropLabel: { fontSize: typography.sizes.lg, color: colors.text, fontWeight: typography.weights.semibold, margin: 0 },
+  dropSub: { fontSize: typography.sizes.base, color: colors.textMuted, textAlign: 'center', maxWidth: 420, lineHeight: typography.lineHeights.normal, margin: 0 },
   selectBtn: {
-    display: 'flex', alignItems: 'center', gap: 8,
-    background: colors.hex_1d4ed8, color: colors.hex_fff, border: 'none',
-    borderRadius: 6, padding: '9px 20px', fontSize: 13, fontWeight: 500, cursor: 'pointer', marginTop: 4,
+    display: 'flex', alignItems: 'center', gap: spacing.sm,
+    background: colors.accentHover, color: colors.white, border: `1px solid ${colors.accentHover}`,
+    borderRadius: radii.md, padding: '9px 20px', fontSize: typography.sizes.base, fontWeight: typography.weights.semibold, cursor: 'pointer', marginTop: spacing.xs,
   },
 
   infoCard: {
-    background: colors.hex_111, border: `1px solid ${colors.hex_1f1f1f}`, borderRadius: 8, padding: '20px 24px',
-    display: 'flex', flexDirection: 'column', gap: 16,
+    background: colors.surface, border: `1px solid ${colors.border}`, borderRadius: radii.lg, padding: '20px 24px',
+    display: 'flex', flexDirection: 'column', gap: spacing.lg,
   },
   infoHeader: { display: 'flex', alignItems: 'center', gap: 10 },
-  infoFileName: { fontSize: 14, fontWeight: 600, color: colors.hex_e5e5e5, wordBreak: 'break-all' },
-  metaGrid: { display: 'grid', gridTemplateColumns: 'auto 1fr', rowGap: 6, columnGap: 20 },
-  metaLabel: { fontSize: 12, color: colors.hex_555 },
-  metaValue: { fontSize: 12, color: colors.hex_aaa, fontVariantNumeric: 'tabular-nums' },
+  infoFileName: { fontSize: typography.sizes.md, fontWeight: typography.weights.semibold, color: colors.text, wordBreak: 'break-all' },
+  metaGrid: { display: 'grid', gridTemplateColumns: 'auto 1fr', rowGap: 8, columnGap: 24 },
+  metaLabel: { fontSize: typography.sizes.sm, color: colors.textMuted },
+  metaValue: { fontSize: typography.sizes.sm, color: colors.text, fontVariantNumeric: 'tabular-nums' },
   actions: { display: 'flex', gap: 10, justifyContent: 'flex-end', paddingTop: 4 },
   cancelBtn: {
-    background: 'transparent', border: `1px solid ${colors.hex_2a2a2a}`, color: colors.hex_888,
-    borderRadius: 6, padding: '8px 16px', fontSize: 13, cursor: 'pointer',
+    background: colors.surfaceRaised, border: `1px solid ${colors.border}`, color: colors.textSecondary,
+    borderRadius: radii.md, padding: '8px 16px', fontSize: typography.sizes.base, cursor: 'pointer',
   },
   importBtn: {
-    background: colors.hex_1d4ed8, color: colors.hex_fff, border: 'none',
-    borderRadius: 6, padding: '8px 16px', fontSize: 13, fontWeight: 500, cursor: 'pointer',
+    background: colors.accentHover, color: colors.white, border: `1px solid ${colors.accentHover}`,
+    borderRadius: radii.md, padding: '8px 16px', fontSize: typography.sizes.base, fontWeight: typography.weights.semibold, cursor: 'pointer',
   },
 
   resultCard: {
-    display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: 12,
-    background: colors.hex_0d1a0d, border: `1px solid ${colors.hex_14532d}`, borderRadius: 8, padding: '24px',
+    display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: spacing.md,
+    background: colors.successSurface, border: `1px solid ${colors.successStrong}`, borderRadius: radii.lg, padding: '24px',
   },
-  resultTitle: { fontSize: 15, fontWeight: 600, color: colors.hex_e5e5e5 },
-  resultSub: { fontSize: 13, color: colors.hex_888, marginTop: 2 },
+  resultTitle: { fontSize: typography.sizes.lg, fontWeight: typography.weights.semibold, color: colors.text },
+  resultSub: { fontSize: typography.sizes.base, color: colors.textMuted, marginTop: 2, lineHeight: typography.lineHeights.normal },
 
   statusCard: {
     display: 'flex', alignItems: 'center', gap: 14,
-    background: colors.hex_111, border: `1px solid ${colors.hex_1f1f1f}`, borderRadius: 8, padding: '20px 24px',
+    background: colors.surface, border: `1px solid ${colors.border}`, borderRadius: 8, padding: '20px 24px',
   },
-  statusTitle: { fontSize: 14, fontWeight: 600, color: colors.hex_e5e5e5 },
-  statusSub: { fontSize: 12, color: colors.hex_666, marginTop: 3 },
+  statusTitle: { fontSize: 14, fontWeight: 600, color: colors.text },
+  statusSub: { fontSize: 12, color: colors.textSubtle, marginTop: 3 },
   spinner: {
-    width: 20, height: 20, border: `2px solid ${colors.hex_222}`,
-    borderTopColor: colors.hex_3b82f6, borderRadius: '50%',
+    width: 20, height: 20, border: `2px solid ${colors.border}`,
+    borderTopColor: colors.accentHover, borderRadius: '50%',
     animation: 'spin 0.8s linear infinite', flexShrink: 0,
   },
 };

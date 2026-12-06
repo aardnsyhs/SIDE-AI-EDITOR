@@ -360,7 +360,7 @@ const styles = {
   playerContainer: {
     display: 'flex',
     flexDirection: 'column',
-    background: colors.hex_09090b,
+    background: colors.background,
     border: `1px solid ${colors.border}`,
     borderRadius: 8,
     overflow: 'hidden',
@@ -381,7 +381,7 @@ const styles = {
     objectFit: 'contain',
   },
   noSource: {
-    color: colors.hex_71717a,
+    color: colors.textSubtle,
     fontSize: 14,
   },
   errorOverlay: {
@@ -406,7 +406,7 @@ const styles = {
     alignItems: 'center',
     justifyContent: 'space-between',
     padding: '8px 12px',
-    background: colors.hex_121214,
+    background: colors.surface,
     borderTop: `1px solid ${colors.border}`,
     flexWrap: 'wrap',
     gap: 10,
@@ -423,19 +423,19 @@ const styles = {
     width: 32,
     height: 32,
     borderRadius: 4,
-    background: colors.hex_1c1c1f,
+    background: colors.surfaceRaised,
     border: `1px solid ${colors.border}`,
-    color: colors.hex_e4e4e7,
+    color: colors.text,
     cursor: 'pointer',
     transition: 'background 0.15s',
   },
   playBtn: {
-    background: colors.hex_0284c7,
+    background: colors.accentHover,
     color: colors.white,
     border: `1px solid ${colors.accent}`,
   },
   activeToggle: {
-    background: colors.hex_075985,
+    background: colors.accentHover,
     color: colors.accent,
     borderColor: colors.accent,
   },
@@ -478,7 +478,7 @@ const styles = {
     border: `1px solid ${colors.border}`,
   },
   rateBtn: {
-    background: colors.hex_1c1c1f,
+    background: colors.surfaceRaised,
     border: 'none',
     borderRight: `1px solid ${colors.border}`,
     color: colors.textMuted,
@@ -487,7 +487,7 @@ const styles = {
     cursor: 'pointer',
   },
   activeRateBtn: {
-    background: colors.hex_0284c7,
+    background: colors.accentHover,
     color: colors.white,
     fontWeight: 600,
   },

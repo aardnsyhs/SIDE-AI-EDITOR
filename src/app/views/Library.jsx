@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback } from "react";
 import { useNavigate } from "react-router-dom";
-import { RefreshCw, Trash2, AlertCircle, Film } from "lucide-react";
+import { RefreshCw, Trash2, AlertCircle, Film, Upload } from "lucide-react";
 import MediaPlaceholder from "../components/MediaPlaceholder";
 import StatusBadge from "../components/StatusBadge";
 import Card from "../components/Card";
@@ -11,7 +11,7 @@ import {
   getThumbnailData,
   deleteVodRecord,
 } from "../utils/electronClient";
-import { colors } from '../theme';
+import { colors, radii, shadows, spacing, typography } from '../theme';
 
 function fmt(seconds) {
   if (seconds == null) return "--:--";
@@ -44,6 +44,7 @@ function fmtDate(iso) {
 function VodCard({ vod, onDelete }) {
   const [thumb, setThumb] = useState(null);
   const [deleting, setDeleting] = useState(false);
+  const [hovered, setHovered] = useState(false);
   const navigate = useNavigate();
 
   useEffect(() => {
@@ -79,7 +80,16 @@ function VodCard({ vod, onDelete }) {
   }
 
   return (
-    <Card as="article" style={styles.card} aria-label={vod.originalName}>
+    <Card
+      as="article"
+      style={{
+        ...styles.card,
+        ...(hovered ? styles.cardHover : {}),
+      }}
+      onMouseEnter={() => setHovered(true)}
+      onMouseLeave={() => setHovered(false)}
+      aria-label={vod.originalName}
+    >
       <div style={styles.cardThumb}>
         {thumb ? (
           <img
@@ -156,7 +166,7 @@ function VodCard({ vod, onDelete }) {
           <StatusBadge status={vod.status} />
           <div style={styles.footerActions}>
             <AppButton
-              variant="accent"
+              variant="primary"
               size="sm"
               style={styles.reviewBtn}
               onClick={() =>
@@ -197,6 +207,7 @@ function MetaRow({ label, value }) {
 export default function Library() {
   const [vods, setVods] = useState(null);
   const [error, setError] = useState(null);
+  const navigate = useNavigate();
 
   const load = useCallback(() => {
     setError(null);
@@ -219,17 +230,30 @@ export default function Library() {
   return (
     <div style={styles.page}>
       <header style={styles.header}>
-        <h1 style={styles.h1}>VOD Library</h1>
-        <AppButton
-          variant="secondary"
-          size="sm"
-          style={styles.refreshBtn}
-          onClick={load}
-          aria-label="Refresh library"
-        >
-          <RefreshCw size={14} aria-hidden="true" />
-          Refresh
-        </AppButton>
+        <div>
+          <h1 style={styles.h1}>VOD Library</h1>
+          <p style={styles.subtitle}>Manage imported GTA V RP recordings and analysis jobs</p>
+        </div>
+        <div style={styles.headerActions}>
+          <AppButton
+            variant="ghost"
+            size="sm"
+            style={styles.refreshBtn}
+            onClick={load}
+            aria-label="Refresh library"
+          >
+            <RefreshCw size={14} aria-hidden="true" />
+            Refresh
+          </AppButton>
+          <AppButton
+            variant="primary"
+            size="sm"
+            onClick={() => navigate("/import")}
+          >
+            <Upload size={14} aria-hidden="true" />
+            Import VOD
+          </AppButton>
+        </div>
       </header>
 
       {error && (
@@ -248,6 +272,12 @@ export default function Library() {
             title="No VODs in library"
             description="Use Import VOD to add footage."
             style={styles.empty}
+            action={
+              <AppButton variant="primary" onClick={() => navigate("/import")}>
+                <Upload size={14} aria-hidden="true" />
+                Import VOD
+              </AppButton>
+            }
           />
         </Card>
       )}
@@ -267,29 +297,44 @@ export default function Library() {
 
 const styles = {
   page: {
-    padding: "28px 32px",
+    padding: "36px 40px",
     display: "flex",
     flexDirection: "column",
-    gap: 20,
+    gap: spacing.xl,
+    maxWidth: 1120,
   },
   header: {
     display: "flex",
     alignItems: "center",
     justifyContent: "space-between",
+    gap: spacing.lg,
+  },
+  headerActions: {
+    display: "flex",
+    alignItems: "center",
+    gap: spacing.sm,
   },
   h1: {
-    fontSize: 22,
-    fontWeight: 600,
+    fontSize: typography.sizes.xxl,
+    fontWeight: typography.weights.semibold,
     color: colors.text,
-    letterSpacing: "-0.015em",
+    letterSpacing: "-0.02em",
+    lineHeight: typography.lineHeights.tight,
+    margin: 0,
+  },
+  subtitle: {
+    fontSize: typography.sizes.base,
+    color: colors.textMuted,
+    margin: "4px 0 0",
+    lineHeight: typography.lineHeights.normal,
   },
   refreshBtn: {
     display: "flex",
     alignItems: "center",
     gap: 6,
     background: "transparent",
-    border: `1px solid ${colors.hex_2a2a2a}`,
-    color: colors.hex_888,
+    border: `1px solid ${colors.border}`,
+    color: colors.textMuted,
     borderRadius: 6,
     padding: "6px 12px",
     fontSize: 12,
@@ -299,30 +344,29 @@ const styles = {
     display: "flex",
     alignItems: "center",
     gap: 8,
-    background: colors.hex_450a0a,
-    color: colors.hex_f87171,
-    border: `1px solid ${colors.hex_7f1d1d}`,
+    background: colors.dangerSurface,
+    color: colors.dangerSoft,
+    border: `1px solid ${colors.dangerStrong}`,
     borderRadius: 6,
     padding: "10px 14px",
     fontSize: 13,
   },
-  loading: { fontSize: 13, color: colors.hex_555, padding: "20px 0" },
+  loading: { fontSize: 13, color: colors.textSubtle, padding: "20px 0" },
   emptyCard: {
     background: colors.surface,
     border: `1px solid ${colors.border}`,
-    borderRadius: 10,
-    padding: "36px 24px",
+    borderRadius: radii.xl,
+    padding: "32px 28px",
   },
   empty: {
     display: "flex",
     flexDirection: "column",
-    gap: 8,
-    padding: 0,
-    alignItems: "center",
-    textAlign: "center",
+    gap: 10,
+    padding: "8px 0",
+    alignItems: "flex-start",
   },
-  emptyHeading: { fontSize: 15, color: colors.hex_666, fontWeight: 500 },
-  emptyText: { fontSize: 13, color: colors.hex_444 },
+  emptyHeading: { fontSize: 15, color: colors.textSubtle, fontWeight: 500 },
+  emptyText: { fontSize: 13, color: colors.textSubtle },
   grid: {
     listStyle: "none",
     display: "grid",
@@ -332,14 +376,19 @@ const styles = {
   card: {
     background: colors.surface,
     border: `1px solid ${colors.border}`,
-    borderRadius: 8,
+    borderRadius: radii.lg,
     padding: 0,
     overflow: "hidden",
     display: "flex",
     flexDirection: "column",
+    transition: "border-color 0.15s, box-shadow 0.15s",
+  },
+  cardHover: {
+    borderColor: colors.borderStrong,
+    boxShadow: shadows.md,
   },
   cardThumb: {
-    background: colors.hex_0d0d0d,
+    background: colors.background,
     display: "flex",
     justifyContent: "center",
     alignItems: "center",
@@ -362,7 +411,7 @@ const styles = {
   cardName: {
     fontSize: 13,
     fontWeight: 600,
-    color: colors.hex_e5e5e5,
+    color: colors.text,
     overflow: "hidden",
     textOverflow: "ellipsis",
     whiteSpace: "nowrap",
@@ -372,7 +421,7 @@ const styles = {
   metaLabel: { fontSize: 11, color: colors.textMuted, flexShrink: 0 },
   metaValue: {
     fontSize: 11,
-    color: colors.hex_e4e4e7,
+    color: colors.text,
     textAlign: "right",
     fontVariantNumeric: "tabular-nums",
     wordBreak: "break-word",
@@ -384,15 +433,15 @@ const styles = {
     maxHeight: 128,
     overflowY: "auto",
   },
-  jobsHeading: { fontSize: 11, color: colors.hex_999, fontWeight: 600 },
+  jobsHeading: { fontSize: 11, color: colors.textMuted, fontWeight: 600 },
   jobBtn: {
     display: "flex",
     alignItems: "center",
     justifyContent: "space-between",
     gap: 8,
-    background: colors.hex_171717,
-    border: `1px solid ${colors.hex_303030}`,
-    color: colors.hex_ddd,
+    background: colors.surface,
+    border: `1px solid ${colors.border}`,
+    color: colors.text,
     borderRadius: 4,
     minHeight: 32,
     padding: "5px 8px",
@@ -401,7 +450,7 @@ const styles = {
     textAlign: "left",
   },
   jobMeta: {
-    color: colors.hex_999,
+    color: colors.textMuted,
     textAlign: "right",
     overflow: "hidden",
     textOverflow: "ellipsis",
@@ -418,7 +467,7 @@ const styles = {
     display: "flex",
     alignItems: "center",
     gap: 5,
-    background: colors.hex_0284c7,
+    background: colors.accentHover,
     border: `1px solid ${colors.accent}`,
     color: colors.white,
     borderRadius: 4,
@@ -432,8 +481,8 @@ const styles = {
     alignItems: "center",
     gap: 5,
     background: "transparent",
-    border: `1px solid ${colors.hex_2a2a2a}`,
-    color: colors.hex_666,
+    border: `1px solid ${colors.border}`,
+    color: colors.textSubtle,
     borderRadius: 4,
     padding: "4px 8px",
     fontSize: 11,

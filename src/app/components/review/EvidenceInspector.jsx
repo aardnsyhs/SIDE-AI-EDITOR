@@ -309,12 +309,12 @@ const styles = {
     borderRadius: 8,
   },
   emptyText: {
-    color: colors.hex_71717a,
+    color: colors.textSubtle,
     fontSize: 12,
   },
   header: {
     padding: '12px 14px',
-    background: colors.hex_161618,
+    background: colors.surface,
     borderBottom: `1px solid ${colors.border}`,
     display: 'flex',
     flexDirection: 'column',
@@ -334,10 +334,10 @@ const styles = {
     fontSize: 10,
     fontFamily: 'monospace',
     color: colors.accent,
-    background: colors.hex_0c4a6e,
+    background: colors.accentSurface,
     padding: '2px 6px',
     borderRadius: 4,
-    border: `1px solid ${colors.hex_0284c7}`,
+    border: `1px solid ${colors.accentHover}`,
   },
   timeInfo: {
     display: 'flex',
@@ -348,12 +348,12 @@ const styles = {
     fontFamily: 'monospace',
   },
   clockIcon: {
-    color: colors.hex_71717a,
+    color: colors.textSubtle,
   },
   navTabs: {
     display: 'flex',
     borderBottom: `1px solid ${colors.border}`,
-    background: colors.hex_141416,
+    background: colors.surface,
   },
   tabBtn: {
     flex: 1,
@@ -414,11 +414,11 @@ const styles = {
   },
   confidenceMini: {
     fontSize: 10,
-    color: colors.hex_71717a,
+    color: colors.textSubtle,
   },
   speechText: {
     fontSize: 12,
-    color: colors.hex_e4e4e7,
+    color: colors.text,
     lineHeight: 1.4,
   },
   acousticItem: {
@@ -432,7 +432,7 @@ const styles = {
     fontSize: 10,
     fontFamily: 'monospace',
     color: colors.success,
-    background: colors.hex_052e16,
+    background: colors.successSurface,
     padding: '1px 4px',
     borderRadius: 3,
   },
@@ -453,7 +453,7 @@ const styles = {
   },
   muted: {
     fontSize: 11,
-    color: colors.hex_71717a,
+    color: colors.textSubtle,
     fontStyle: 'italic',
   },
   metaBlock: {
@@ -517,7 +517,7 @@ const styles = {
   notesLabel: {
     fontSize: 11,
     fontWeight: 600,
-    color: colors.hex_e4e4e7,
+    color: colors.text,
     marginBottom: 4,
     display: 'block',
   },

@@ -7,7 +7,7 @@ import {
   Download,
   Film,
 } from 'lucide-react';
-import { colors } from '../../theme';
+import { colors, shadows } from '../../theme';
 
 export default function ExportHandoffModal({
   isOpen,
@@ -196,7 +196,7 @@ const styles = {
   modalCard: {
     width: '90%',
     maxWidth: 540,
-    background: colors.hex_161618,
+    background: colors.surface,
     border: `1px solid ${colors.border}`,
     borderRadius: 8,
     boxShadow: '0 8px 30px rgba(0,0,0,0.8)',
@@ -259,7 +259,7 @@ const styles = {
   },
   statLabel: {
     fontSize: 10,
-    color: colors.hex_71717a,
+    color: colors.textSubtle,
   },
   statValue: {
     fontSize: 13,
@@ -275,7 +275,7 @@ const styles = {
   previewHeading: {
     fontSize: 11,
     fontWeight: 700,
-    color: colors.hex_e4e4e7,
+    color: colors.text,
     margin: 0,
   },
   candidatesUl: {
@@ -290,7 +290,7 @@ const styles = {
     display: 'flex',
     alignItems: 'center',
     gap: 6,
-    background: colors.hex_1c1c1f,
+    background: colors.surfaceRaised,
     padding: '4px 8px',
     borderRadius: 4,
     fontSize: 11,
@@ -306,7 +306,7 @@ const styles = {
     flex: 1,
   },
   candCrop: {
-    color: colors.hex_71717a,
+    color: colors.textSubtle,
     fontSize: 10,
   },
   checklist: {
@@ -329,7 +329,7 @@ const styles = {
     display: 'flex',
     alignItems: 'center',
     gap: 6,
-    background: 'rgba(239, 68, 68, 0.15)',
+    background: colors.dangerSurface,
     border: `1px solid ${colors.danger}`,
     color: colors.danger,
     padding: '8px 10px',
@@ -357,7 +357,7 @@ const styles = {
   pathCode: {
     fontSize: 11,
     fontFamily: 'monospace',
-    background: colors.hex_09090b,
+    background: colors.background,
     border: `1px solid ${colors.border}`,
     color: colors.success,
     padding: '4px 8px',
@@ -367,7 +367,7 @@ const styles = {
   },
   infoNote: {
     fontSize: 11,
-    color: colors.hex_71717a,
+    color: colors.textSubtle,
   },
   footer: {
     padding: '12px 18px',
@@ -379,7 +379,7 @@ const styles = {
   },
   cancelBtn: {
     background: colors.border,
-    border: `1px solid ${colors.hex_3f3f46}`,
+    border: `1px solid ${colors.borderStrong}`,
     color: colors.text,
     padding: '6px 12px',
     borderRadius: 4,
@@ -390,7 +390,7 @@ const styles = {
     display: 'flex',
     alignItems: 'center',
     gap: 6,
-    background: colors.hex_0284c7,
+    background: colors.accentHover,
     border: `1px solid ${colors.accent}`,
     color: colors.white,
     padding: '6px 12px',

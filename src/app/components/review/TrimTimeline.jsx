@@ -355,7 +355,7 @@ export default function TrimTimeline({
 
 const styles = {
   container: {
-    background: colors.hex_161618,
+    background: colors.surface,
     border: `1px solid ${colors.border}`,
     borderRadius: 8,
     padding: "12px 16px",
@@ -383,7 +383,7 @@ const styles = {
   timecode: {
     fontSize: 12,
     fontFamily: "monospace",
-    color: colors.hex_e4e4e7,
+    color: colors.text,
     background: colors.border,
     padding: "2px 6px",
     borderRadius: 4,
@@ -392,7 +392,7 @@ const styles = {
     fontSize: 12,
     fontFamily: "monospace",
     color: colors.accent,
-    background: colors.hex_0c4a6e,
+    background: colors.accentSurface,
     padding: "2px 6px",
     borderRadius: 4,
     fontWeight: 600,
@@ -419,7 +419,7 @@ const styles = {
     alignItems: "center",
     gap: 4,
     background: colors.border,
-    border: `1px solid ${colors.hex_3f3f46}`,
+    border: `1px solid ${colors.borderStrong}`,
     color: colors.text,
     padding: "4px 8px",
     borderRadius: 4,
@@ -430,8 +430,8 @@ const styles = {
   timelineTrack: {
     position: "relative",
     height: 38,
-    background: colors.hex_09090b,
-    border: `1px solid ${colors.hex_3f3f46}`,
+    background: colors.background,
+    border: `1px solid ${colors.borderStrong}`,
     borderRadius: 6,
     cursor: "pointer",
     overflow: "hidden",
@@ -441,8 +441,8 @@ const styles = {
     top: 6,
     bottom: 6,
     background: "rgba(59, 130, 246, 0.25)",
-    borderLeft: `1px dashed ${colors.hex_60a5fa}`,
-    borderRight: `1px dashed ${colors.hex_60a5fa}`,
+    borderLeft: `1px dashed ${colors.accentSoft}`,
+    borderRight: `1px dashed ${colors.accentSoft}`,
     borderRadius: 2,
     pointerEvents: "none",
   },
@@ -490,8 +490,8 @@ const styles = {
     top: 0,
     bottom: 0,
     width: 2,
-    background: colors.hex_f43f5e,
-    boxShadow: `0 0 4px ${colors.hex_f43f5e}`,
+    background: colors.dangerStrong,
+    boxShadow: `0 0 4px ${colors.dangerStrong}`,
     pointerEvents: "none",
     zIndex: 5,
   },
@@ -502,7 +502,7 @@ const styles = {
   },
   muted: {
     fontSize: 10,
-    color: colors.hex_71717a,
+    color: colors.textSubtle,
     fontFamily: "monospace",
   },
 };

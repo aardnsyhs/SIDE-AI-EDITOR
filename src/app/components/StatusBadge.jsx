@@ -2,9 +2,9 @@ import React from 'react';
 import { colors } from '../theme';
 
 const BADGE = {
-  imported: { label: 'Imported', bg: colors.hex_14532d, color: colors.hex_4ade80 },
-  error: { label: 'Error', bg: colors.hex_450a0a, color: colors.hex_f87171 },
-  pending: { label: 'Pending', bg: colors.hex_1c1917, color: colors.hex_a8a29e },
+  imported: { label: 'Imported', bg: colors.successSurface, color: colors.successSoft },
+  error: { label: 'Error', bg: colors.dangerSurface, color: colors.dangerSoft },
+  pending: { label: 'Pending', bg: colors.surfaceRaised, color: colors.textMuted },
 };
 
 export default function StatusBadge({ status }) {

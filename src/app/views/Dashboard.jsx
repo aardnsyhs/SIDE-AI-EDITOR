@@ -8,7 +8,7 @@ import AppButton from '../components/AppButton';
 import SectionHeader from '../components/SectionHeader';
 import EmptyState from '../components/EmptyState';
 import { listVods } from '../utils/electronClient';
-import { colors } from '../theme';
+import { colors, radii, spacing, typography } from '../theme';
 
 function fmt(seconds) {
   if (seconds == null) return '--:--';
@@ -88,7 +88,7 @@ export default function Dashboard() {
               icon={Film}
               title="No VODs imported yet"
               description="Import a local GTA V RP recording to detect highlight moments, edit subtitles, and render 9:16 clips."
-              style={{ padding: 0 }}
+              style={{ padding: '12px 4px' }}
               action={(
                 <div style={styles.emptyActions}>
                   <AppButton variant="primary" onClick={() => navigate('/import')}>
@@ -143,42 +143,31 @@ function Stat({ label, value }) {
 }
 
 const styles = {
-  page: { padding: '28px 32px', display: 'flex', flexDirection: 'column', gap: 28, maxWidth: 960 },
-  header: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 16 },
-  h1: { fontSize: 22, fontWeight: 600, color: colors.text, letterSpacing: '-0.015em', margin: 0 },
-  subtitle: { fontSize: 13, color: colors.textMuted, margin: '4px 0 0' },
-  h2: { fontSize: 13, fontWeight: 600, color: colors.textMuted, textTransform: 'uppercase', letterSpacing: '0.06em', marginBottom: 12 },
-  statsRow: { display: 'flex', gap: 16 },
+  page: { padding: '36px 40px', display: 'flex', flexDirection: 'column', gap: spacing.xl, maxWidth: 960 },
+  header: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: spacing.lg },
+  h1: { fontSize: typography.sizes.xxl, fontWeight: typography.weights.semibold, color: colors.text, letterSpacing: '-0.02em', lineHeight: typography.lineHeights.tight, margin: 0 },
+  subtitle: { fontSize: typography.sizes.base, color: colors.textMuted, margin: '4px 0 0', lineHeight: typography.lineHeights.normal },
+  statsRow: { display: 'flex', gap: spacing.lg },
   stat: {
-    flex: 1, background: colors.surface, border: `1px solid ${colors.border}`, borderRadius: 8,
-    padding: '18px 20px', display: 'flex', flexDirection: 'column', gap: 6,
+    flex: 1, background: colors.surface, border: `1px solid ${colors.border}`, borderRadius: radii.lg,
+    padding: '16px 20px', display: 'flex', flexDirection: 'column', gap: spacing.xs, boxShadow: 'none',
   },
-  statValue: { fontSize: 24, fontWeight: 700, color: colors.text, fontVariantNumeric: 'tabular-nums' },
-  statLabel: { fontSize: 12, color: colors.textMuted },
+  statValue: { fontSize: typography.sizes.xxl, fontWeight: typography.weights.semibold, color: colors.text, fontVariantNumeric: 'tabular-nums', letterSpacing: '-0.02em' },
+  statLabel: { fontSize: typography.sizes.sm, color: colors.textMuted },
   section: {},
-  muted: { fontSize: 13, color: colors.textMuted },
+  muted: { fontSize: typography.sizes.base, color: colors.textMuted },
   emptyCard: {
-    background: colors.surface, border: `1px solid ${colors.border}`, borderRadius: 10, padding: '28px 24px',
+    background: colors.surface, border: `1px solid ${colors.border}`, borderRadius: radii.xl, padding: '28px 28px',
   },
-  emptyActions: { display: 'flex', alignItems: 'center', gap: 10, marginTop: 6 },
-  empty: { display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: 12, padding: '20px 0' },
-  emptyText: { fontSize: 13, color: colors.textMuted },
-  ctaBtn: {
-    background: colors.hex_1d4ed8, color: colors.hex_fff, border: 'none', borderRadius: 6,
-    padding: '8px 16px', fontSize: 13, fontWeight: 500, cursor: 'pointer',
-  },
-  recentList: { listStyle: 'none', display: 'flex', flexDirection: 'column', gap: 8 },
+  emptyActions: { display: 'flex', alignItems: 'center', gap: spacing.md, marginTop: spacing.xs },
+  recentList: { listStyle: 'none', display: 'flex', flexDirection: 'column', gap: spacing.sm },
   recentItem: {
-    display: 'flex', alignItems: 'center', gap: 12,
-    background: colors.surface, border: `1px solid ${colors.border}`, borderRadius: 8, padding: '12px 16px',
+    display: 'flex', alignItems: 'center', gap: spacing.md,
+    background: colors.surface, border: `1px solid ${colors.border}`, borderRadius: radii.lg, padding: '12px 16px',
   },
   recentMeta: { flex: 1, display: 'flex', flexDirection: 'column', gap: 3, minWidth: 0 },
-  recentName: { fontSize: 13, color: colors.text, fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
-  recentSub: { fontSize: 12, color: colors.textMuted, fontVariantNumeric: 'tabular-nums' },
-  recentDate: { fontSize: 11, color: colors.hex_71717a, flexShrink: 0 },
-  reviewBtn: {
-    background: colors.hex_0284c7, border: `1px solid ${colors.accent}`, color: colors.white,
-    borderRadius: 4, padding: '4px 8px', fontSize: 11, cursor: 'pointer', fontWeight: 600,
-  },
-  errMsg: { fontSize: 13, color: colors.hex_f87171, background: colors.hex_450a0a, borderRadius: 6, padding: '10px 14px' },
+  recentName: { fontSize: typography.sizes.md, color: colors.text, fontWeight: typography.weights.medium, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+  recentSub: { fontSize: typography.sizes.sm, color: colors.textMuted, fontVariantNumeric: 'tabular-nums' },
+  recentDate: { fontSize: typography.sizes.xs, color: colors.textSubtle, flexShrink: 0 },
+  errMsg: { fontSize: typography.sizes.base, color: colors.dangerSoft, background: colors.dangerSurface, border: `1px solid ${colors.dangerStrong}`, borderRadius: radii.md, padding: '10px 14px' },
 };

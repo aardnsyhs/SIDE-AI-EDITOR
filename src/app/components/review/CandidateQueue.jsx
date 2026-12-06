@@ -261,7 +261,7 @@ const styles = {
     display: 'flex',
     flexDirection: 'column',
     gap: 10,
-    background: colors.hex_161618,
+    background: colors.surface,
   },
   titleRow: {
     display: 'flex',
@@ -278,10 +278,10 @@ const styles = {
     fontSize: 11,
     fontFamily: 'monospace',
     color: colors.accent,
-    background: colors.hex_082f49,
+    background: colors.accentSurface,
     padding: '2px 6px',
     borderRadius: 4,
-    border: `1px solid ${colors.hex_0284c7}`,
+    border: `1px solid ${colors.accentHover}`,
   },
   tabsRow: {
     display: 'flex',
@@ -302,7 +302,7 @@ const styles = {
     textAlign: 'center',
   },
   activeTabBtn: {
-    background: colors.hex_0284c7,
+    background: colors.accentHover,
     color: colors.white,
   },
   subFilterRow: {
@@ -311,10 +311,10 @@ const styles = {
   },
   selectInput: {
     flex: 1,
-    background: colors.hex_1c1c1f,
+    background: colors.surfaceRaised,
     border: `1px solid ${colors.border}`,
     borderRadius: 4,
-    color: colors.hex_e4e4e7,
+    color: colors.text,
     fontSize: 11,
     padding: '4px 6px',
     outline: 'none',
@@ -332,7 +332,7 @@ const styles = {
     textAlign: 'center',
   },
   emptyText: {
-    color: colors.hex_71717a,
+    color: colors.textSubtle,
     fontSize: 12,
   },
   card: {
@@ -348,7 +348,7 @@ const styles = {
   },
   selectedCard: {
     borderColor: colors.accent,
-    background: colors.hex_13212e,
+    background: colors.surfaceTint,
     boxShadow: '0 0 8px rgba(56, 189, 248, 0.25)',
   },
   approvedCard: {
@@ -382,8 +382,8 @@ const styles = {
     fontFamily: 'monospace',
     fontWeight: 700,
     color: colors.success,
-    background: colors.hex_052e16,
-    border: `1px solid ${colors.hex_14532d}`,
+    background: colors.successSurface,
+    border: `1px solid ${colors.successSurface}`,
     padding: '1px 5px',
     borderRadius: 3,
   },
@@ -401,7 +401,7 @@ const styles = {
     fontFamily: 'monospace',
   },
   timeIcon: {
-    color: colors.hex_71717a,
+    color: colors.textSubtle,
   },
   durationBadge: {
     fontSize: 11,
@@ -414,7 +414,7 @@ const styles = {
   speechSnippet: {
     fontSize: 11,
     fontStyle: 'italic',
-    color: colors.hex_d4d4d8,
+    color: colors.textSecondary,
     margin: '2px 0',
     whiteSpace: 'nowrap',
     overflow: 'hidden',
@@ -450,22 +450,22 @@ const styles = {
     border: '1px solid transparent',
   },
   approveBtn: {
-    background: colors.hex_1c1c1f,
+    background: colors.surfaceRaised,
     color: colors.textMuted,
     borderColor: colors.border,
   },
   approvedBtnActive: {
-    background: colors.hex_15803d,
+    background: colors.successStrong,
     color: colors.white,
     borderColor: colors.success,
   },
   rejectBtn: {
-    background: colors.hex_1c1c1f,
+    background: colors.surfaceRaised,
     color: colors.textMuted,
     borderColor: colors.border,
   },
   rejectedBtnActive: {
-    background: colors.hex_b91c1c,
+    background: colors.dangerStrong,
     color: colors.white,
     borderColor: colors.danger,
   },

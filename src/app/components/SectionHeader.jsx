@@ -1,4 +1,3 @@
-import React from 'react';
 import { colors, typography } from '../theme';
 
 export default function SectionHeader({ title, action = null, id, style }) {
@@ -18,7 +17,7 @@ export default function SectionHeader({ title, action = null, id, style }) {
         style={{
           fontSize: typography.sizes.xs,
           fontWeight: typography.weights.semibold,
-          color: colors.hex_888,
+          color: colors.textMuted,
           textTransform: 'uppercase',
           letterSpacing: '0.06em',
           margin: 0,
