@@ -1,13 +1,11 @@
 import React, { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Film, Upload } from 'lucide-react';
+import { Film, Upload, Play, ArrowRight, Check } from 'lucide-react';
 import MediaPlaceholder from '../components/MediaPlaceholder';
 import StatusBadge from '../components/StatusBadge';
-import Card from '../components/Card';
 import AppButton from '../components/AppButton';
-import SectionHeader from '../components/SectionHeader';
 import EmptyState from '../components/EmptyState';
-import { listVods } from '../utils/electronClient';
+import { listVods, getThumbnailData, getAppInfo } from '../utils/electronClient';
 import { colors, radii, spacing, typography } from '../theme';
 
 function fmt(seconds) {
@@ -32,8 +30,59 @@ function fmtDate(iso) {
   return new Date(iso).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
 }
 
+function VodThumbCard({ vod, onOpen }) {
+  const [thumb, setThumb] = useState(null);
+
+  useEffect(() => {
+    if (!vod.hasThumbnail) return undefined;
+    let active = true;
+    getThumbnailData(vod.id)
+      .then((data) => {
+        if (active && data) setThumb(data);
+      })
+      .catch(() => {
+        if (active) setThumb(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, [vod.id, vod.hasThumbnail]);
+
+  return (
+    <button
+      type="button"
+      style={styles.vodCard}
+      onClick={() => onOpen(vod.id)}
+      aria-label={`Review highlights for ${vod.originalName}`}
+    >
+      <div style={styles.vodThumbWrap}>
+        {thumb ? (
+          <img src={thumb} alt={vod.originalName} style={styles.vodThumbImg} />
+        ) : (
+          <MediaPlaceholder size={280} />
+        )}
+        <span style={styles.vodDurBadge}>{fmt(vod.meta?.duration)}</span>
+      </div>
+      <div style={styles.vodBody}>
+        <b style={styles.vodTitle} title={vod.originalName}>{vod.originalName}</b>
+        <small style={styles.vodMeta}>
+          {vod.meta?.width || '--'}x{vod.meta?.height || '--'} &middot; {vod.meta?.fps || '--'} fps &middot; {fmtSize(vod.meta?.fileSize)}
+        </small>
+        <div style={styles.vodFoot}>
+          <StatusBadge status={vod.status} />
+          <span style={styles.vodJobs}>
+            {vod.analysisJobs?.length || 0} job{(vod.analysisJobs?.length || 0) === 1 ? '' : 's'}
+          </span>
+        </div>
+      </div>
+    </button>
+  );
+}
+
 export default function Dashboard() {
   const [vods, setVods] = useState(null);
+  const [heroThumb, setHeroThumb] = useState(null);
+  const [appInfo, setAppInfo] = useState(null);
   const [error, setError] = useState(null);
   const navigate = useNavigate();
 
@@ -49,125 +98,735 @@ export default function Dashboard() {
           setVods([]);
         }
       });
+    getAppInfo()
+      .then((info) => {
+        if (active) setAppInfo(info);
+      })
+      .catch(() => {});
     return () => {
       active = false;
     };
   }, []);
 
+  const recentVods = vods ? vods.slice(-6).reverse() : [];
+  const heroVod = recentVods.length > 0 ? recentVods[0] : null;
+
+  useEffect(() => {
+    if (!heroVod?.hasThumbnail) {
+      setHeroThumb(null);
+      return undefined;
+    }
+    let active = true;
+    getThumbnailData(heroVod.id)
+      .then((data) => {
+        if (active && data) setHeroThumb(data);
+      })
+      .catch(() => {
+        if (active) setHeroThumb(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, [heroVod?.id, heroVod?.hasThumbnail]);
+
   const totalDuration = vods ? vods.reduce((a, v) => a + (v.meta?.duration || 0), 0) : 0;
+  const totalJobs = vods ? vods.reduce((a, v) => a + (v.analysisJobs?.length || 0), 0) : 0;
 
   return (
     <div style={styles.page}>
-      <header style={styles.header}>
-        <div>
-          <h1 style={styles.h1}>Dashboard</h1>
-          <p style={styles.subtitle}>Local GTA V RP vertical video studio</p>
-        </div>
-        {vods !== null && vods.length > 0 && (
-          <AppButton variant="primary" size="sm" onClick={() => navigate('/import')}>
-            <Upload size={20} aria-hidden="true" />
-            Import VOD
-          </AppButton>
-        )}
-      </header>
+      <div style={styles.inner}>
+        {/* Header */}
+        <header style={styles.header}>
+          <div>
+            <h1 style={styles.h1}>Dashboard</h1>
+            <p style={styles.subtitle}>Local GTA V RP vertical video studio</p>
+          </div>
+          <div style={styles.headerActions}>
+            <AppButton variant="ghost" onClick={() => navigate('/settings')}>
+              Check Tools &amp; Storage
+            </AppButton>
+            <AppButton variant="primary" onClick={() => navigate('/import')}>
+              <Upload size={20} aria-hidden="true" />
+              Import VOD
+            </AppButton>
+          </div>
+        </header>
 
-      <section style={styles.statsRow} aria-label="Library summary">
-        <Stat label="VODs imported" value={vods ? vods.length : '--'} />
-        <Stat label="Total footage" value={vods ? fmt(totalDuration) : '--'} />
-        <Stat label="Status" value={error ? 'Error' : 'Ready'} />
-      </section>
+        {/* Stats Row: single hairline-separated row of 44px numbers */}
+        <section style={styles.statsRow} aria-label="Library summary">
+          <StatCell label="VODs imported" value={vods ? vods.length : '--'} first />
+          <StatCell label="Total footage" value={vods ? fmt(totalDuration) : '--'} />
+          <StatCell label="Analysis jobs" value={vods ? totalJobs : '--'} />
+          <StatCell label="Status" value={error ? 'Error' : 'Ready'} />
+        </section>
 
-      {error && <p style={styles.errMsg}>Could not load library: {error}</p>}
+        {error && <p style={styles.errMsg}>Could not load library: {error}</p>}
 
-      <section style={styles.section}>
-        <SectionHeader title="Recent imports" />
-        {vods === null && <p style={styles.muted}>Loading...</p>}
-        {vods !== null && vods.length === 0 && (
-          <Card style={styles.emptyCard}>
-            <EmptyState
-              icon={Film}
-              title="No VODs imported yet"
-              description="Import a local GTA V RP recording to detect highlight moments, edit subtitles, and render 9:16 clips."
-              style={{ padding: '12px 4px' }}
-              action={(
-                <div style={styles.emptyActions}>
-                  <AppButton variant="primary" onClick={() => navigate('/import')}>
-                    <Upload size={20} aria-hidden="true" />
-                    Import your first VOD
-                  </AppButton>
-                  <AppButton variant="secondary" onClick={() => navigate('/settings')}>
-                    Check Tools &amp; Storage
-                  </AppButton>
-                </div>
+        {/* Hero Section */}
+        {vods !== null && heroVod ? (
+          <section style={styles.heroCard} aria-label="Lanjutkan review">
+            <div style={styles.heroThumb}>
+              {heroThumb ? (
+                <img src={heroThumb} alt={heroVod.originalName} style={styles.heroThumbImg} />
+              ) : (
+                <MediaPlaceholder size={380} />
               )}
-            />
-          </Card>
-        )}
-        {vods !== null && vods.length > 0 && (
-          <ul style={styles.recentList} role="list">
-            {vods.slice(-5).reverse().map((v) => (
-              <Card key={v.id} as="li" style={styles.recentItem}>
-                <MediaPlaceholder size={56} />
-                <div style={styles.recentMeta}>
-                  <span style={styles.recentName}>{v.originalName}</span>
-                  <span style={styles.recentSub}>
-                    {fmt(v.meta?.duration)} &middot; {v.meta?.width}x{v.meta?.height} &middot; {fmtSize(v.meta?.fileSize)}
-                  </span>
-                </div>
-                <StatusBadge status={v.status} />
-                <AppButton
-                  variant="accent"
-                  size="sm"
-                  onClick={() => navigate(`/review?vodId=${encodeURIComponent(v.id)}`)}
-                  aria-label={`Review highlights for ${v.originalName}`}
-                >
+              {heroVod.meta?.height && (
+                <span style={styles.heroRes}>
+                  {heroVod.meta.height}p{heroVod.meta?.fps ? Math.round(heroVod.meta.fps) : ''}
+                </span>
+              )}
+              <span style={styles.heroDur}>{fmt(heroVod.meta?.duration)}</span>
+            </div>
+            <div style={styles.heroBody}>
+              <div style={styles.chipRow}>
+                <span style={{ ...styles.chip, ...styles.chipLight }}>LANJUTKAN REVIEW</span>
+                <span style={styles.chip}>{heroVod.meta?.videoCodec || 'H264'}</span>
+                <span style={styles.chip}>{fmtSize(heroVod.meta?.fileSize)}</span>
+              </div>
+              <h2 style={styles.heroTitle}>{heroVod.originalName}</h2>
+              <p style={styles.heroDesc}>
+                Review detected moments, adjust 9:16 crop and trim boundaries, edit subtitles, and render QA-verified vertical clips.
+              </p>
+              <div style={styles.pipe}>
+                <span style={styles.pipeStep}>
+                  <span style={styles.pipeDotDone}><Check size={12} aria-hidden="true" /></span>
+                  Import
+                </span>
+                <span style={styles.pipeLineDone} />
+                <span style={styles.pipeStep}>
+                  <span style={styles.pipeDotDone}><Check size={12} aria-hidden="true" /></span>
+                  Plane 1
+                </span>
+                <span style={styles.pipeLineDone} />
+                <span style={styles.pipeStep}>
+                  <span style={styles.pipeDotNow}>3</span>
                   Review
+                </span>
+                <span style={styles.pipeLine} />
+                <span style={{ ...styles.pipeStep, color: colors.textSubtle }}>
+                  <span style={styles.pipeDotTodo}>4</span>
+                  Render
+                </span>
+              </div>
+              <div style={styles.heroActions}>
+                <AppButton
+                  variant="primary"
+                  onClick={() => navigate(`/review?vodId=${encodeURIComponent(heroVod.id)}`)}
+                >
+                  <Play size={20} aria-hidden="true" />
+                  Lanjut Review
                 </AppButton>
-                <span style={styles.recentDate}>{fmtDate(v.importedAt)}</span>
-              </Card>
-            ))}
-          </ul>
+                <AppButton variant="secondary" onClick={() => navigate('/library')}>
+                  Buka di Library
+                </AppButton>
+              </div>
+            </div>
+          </section>
+        ) : (
+          vods !== null && (
+            <section style={styles.emptyHero} aria-label="Get started">
+              <EmptyState
+                icon={Film}
+                title="No VODs imported yet"
+                description="Import a local GTA V RP recording to detect highlight moments, edit subtitles, and render 9:16 clips."
+                style={{ padding: 0 }}
+                action={(
+                  <div style={styles.heroActions}>
+                    <AppButton variant="primary" onClick={() => navigate('/import')}>
+                      <Upload size={20} aria-hidden="true" />
+                      Import your first VOD
+                    </AppButton>
+                    <AppButton variant="secondary" onClick={() => navigate('/settings')}>
+                      Check Tools &amp; Storage
+                    </AppButton>
+                  </div>
+                )}
+              />
+            </section>
+          )
         )}
-      </section>
+
+        {/* Recent VODs 6-card grid */}
+        <section aria-label="VOD Terbaru">
+          <div style={styles.sectionHead}>
+            <h3 style={styles.sectionTitle}>VOD Terbaru</h3>
+            <button
+              type="button"
+              style={styles.sectionLink}
+              onClick={() => navigate('/library')}
+            >
+              <span>Lihat semua</span>
+              <ArrowRight size={16} aria-hidden="true" />
+            </button>
+          </div>
+          {vods === null && <p style={styles.muted}>Loading...</p>}
+          {vods !== null && recentVods.length === 0 && (
+            <div style={styles.emptyGridNote}>
+              <span style={styles.muted}>Imported recordings will appear here as quick-launch cards.</span>
+            </div>
+          )}
+          {vods !== null && recentVods.length > 0 && (
+            <div style={styles.vodGrid}>
+              {recentVods.map((v) => (
+                <VodThumbCard
+                  key={v.id}
+                  vod={v}
+                  onOpen={(id) => navigate(`/review?vodId=${encodeURIComponent(id)}`)}
+                />
+              ))}
+            </div>
+          )}
+        </section>
+
+        {/* Lower 2-column panels */}
+        <div style={styles.grid2}>
+          <section style={styles.panel} aria-label="Antrian Tape">
+            <div style={styles.sectionHead}>
+              <h3 style={styles.panelTitle}>Antrian Tape</h3>
+              <span style={styles.badge}>LOCAL STUDIO</span>
+            </div>
+            {recentVods.length === 0 ? (
+              <p style={styles.panelNote}>
+                Belum ada antrian render. Import VOD dan approve minimal satu kandidat untuk mulai render MP4 9:16.
+              </p>
+            ) : (
+              <div>
+                {recentVods.slice(0, 4).map((v) => (
+                  <div key={v.id} style={styles.tapeRow}>
+                    <div style={styles.tapeIcon}>
+                      <Film size={16} color={colors.textMuted} aria-hidden="true" />
+                    </div>
+                    <div style={styles.tapeMeta}>
+                      <b style={styles.tapeName}>{v.originalName}</b>
+                      <small style={styles.tapeSub}>
+                        {fmtDate(v.importedAt)} &middot; {fmt(v.meta?.duration)}
+                      </small>
+                    </div>
+                    <StatusBadge status={v.status} />
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+
+          <section style={styles.panel} aria-label="Aktivitas Terakhir">
+            <div style={styles.sectionHead}>
+              <h3 style={styles.panelTitle}>Aktivitas Terakhir</h3>
+            </div>
+            <div style={styles.actList}>
+              <div style={styles.actRow}>
+                <span style={{ ...styles.actDot, background: vods?.length ? colors.statusDotReady : colors.textMuted }} />
+                <div style={styles.actText}>
+                  <b>Library terhubung</b>
+                  <span>{vods ? `${vods.length} VOD terdaftar di workspace lokal` : 'Memuat registry...'}</span>
+                </div>
+              </div>
+              <div style={styles.actRow}>
+                <span style={{ ...styles.actDot, background: appInfo?.ffprobeAvailable ? colors.statusDotReady : colors.textMuted }} />
+                <div style={styles.actText}>
+                  <b>Pipeline media siap</b>
+                  <span>FFmpeg QSV + 7-gate QA validator aktif</span>
+                </div>
+              </div>
+            </div>
+            <div style={styles.toolRow}>
+              <div style={styles.toolCard}>
+                <b>
+                  <span style={{ ...styles.actDot, background: appInfo?.ffprobeAvailable ? colors.statusDotReady : colors.textMuted }} />
+                  FFprobe
+                </b>
+                <small>{appInfo == null ? 'Checking...' : appInfo.ffprobeAvailable ? 'Siap' : 'Missing'}</small>
+              </div>
+              <div style={styles.toolCard}>
+                <b>
+                  <span style={{ ...styles.actDot, background: colors.statusDotReady }} />
+                  FFmpeg QSV
+                </b>
+                <small>h264_qsv</small>
+              </div>
+              <div style={styles.toolCard}>
+                <b>
+                  <span style={{ ...styles.actDot, background: colors.statusDotReady }} />
+                  Whisper
+                </b>
+                <small>Offline local</small>
+              </div>
+            </div>
+          </section>
+        </div>
+      </div>
     </div>
   );
 }
 
-function Stat({ label, value }) {
+function StatCell({ label, value, first = false }) {
   return (
-    <Card style={styles.stat}>
-      <span style={styles.statValue}>{value}</span>
+    <div style={{ ...styles.statCell, ...(first ? styles.statCellFirst : {}) }}>
+      <b style={styles.statValue}>{value}</b>
       <span style={styles.statLabel}>{label}</span>
-    </Card>
+    </div>
   );
 }
 
 const styles = {
-  page: { padding: '36px 40px', display: 'flex', flexDirection: 'column', gap: spacing.xl, maxWidth: 960 },
-  header: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: spacing.lg },
-  h1: { fontSize: typography.sizes.xxl, fontWeight: typography.weights.semibold, color: colors.text, letterSpacing: '-0.02em', lineHeight: typography.lineHeights.tight, margin: 0 },
-  subtitle: { fontSize: typography.sizes.base, color: colors.textMuted, margin: '4px 0 0', lineHeight: typography.lineHeights.normal },
-  statsRow: { display: 'flex', gap: spacing.lg },
-  stat: {
-    flex: 1, background: colors.surface, border: `1px solid ${colors.border}`, borderRadius: radii.lg,
-    padding: '16px 20px', display: 'flex', flexDirection: 'column', gap: spacing.xs, boxShadow: 'none',
+  page: {
+    flex: 1,
+    minWidth: 0,
+    background: colors.background,
   },
-  statValue: { fontSize: typography.sizes.xxl, fontWeight: typography.weights.semibold, color: colors.text, fontVariantNumeric: 'tabular-nums', letterSpacing: '-0.02em' },
-  statLabel: { fontSize: typography.sizes.sm, color: colors.textMuted },
-  section: {},
-  muted: { fontSize: typography.sizes.base, color: colors.textMuted },
-  emptyCard: {
-    background: colors.surface, border: `1px solid ${colors.border}`, borderRadius: radii.xl, padding: '28px 28px',
+  inner: {
+    maxWidth: 1180,
+    width: '100%',
+    margin: '0 auto',
+    padding: '32px 32px 36px',
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 28,
   },
-  emptyActions: { display: 'flex', alignItems: 'center', gap: spacing.md, marginTop: spacing.xs },
-  recentList: { listStyle: 'none', display: 'flex', flexDirection: 'column', gap: spacing.sm },
-  recentItem: {
-    display: 'flex', alignItems: 'center', gap: spacing.md,
-    background: colors.surface, border: `1px solid ${colors.border}`, borderRadius: radii.lg, padding: '12px 16px',
+  header: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    gap: spacing.md,
+    alignItems: 'flex-end',
+    justifyContent: 'space-between',
   },
-  recentMeta: { flex: 1, display: 'flex', flexDirection: 'column', gap: 3, minWidth: 0 },
-  recentName: { fontSize: typography.sizes.md, color: colors.text, fontWeight: typography.weights.medium, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
-  recentSub: { fontSize: typography.sizes.sm, color: colors.textMuted, fontVariantNumeric: 'tabular-nums' },
-  recentDate: { fontSize: typography.sizes.xs, color: colors.textSubtle, flexShrink: 0 },
-  errMsg: { fontSize: typography.sizes.base, color: colors.dangerSoft, background: colors.dangerSurface, border: `1px solid ${colors.dangerStrong}`, borderRadius: radii.md, padding: '10px 14px' },
+  headerActions: {
+    display: 'flex',
+    gap: 10,
+    flexWrap: 'wrap',
+  },
+  h1: {
+    fontSize: 32,
+    fontWeight: 800,
+    color: colors.text,
+    letterSpacing: '-0.03em',
+    lineHeight: 1.05,
+    margin: 0,
+  },
+  subtitle: {
+    fontSize: typography.sizes.base,
+    color: colors.textMuted,
+    margin: '8px 0 0',
+    lineHeight: typography.lineHeights.normal,
+  },
+  statsRow: {
+    display: 'grid',
+    gridTemplateColumns: 'repeat(4, minmax(0, 1fr))',
+    borderTop: `1px solid ${colors.borderStrong}`,
+    borderBottom: `1px solid ${colors.borderStrong}`,
+    padding: '24px 0',
+  },
+  statCell: {
+    padding: '0 24px',
+    borderLeft: `1px solid ${colors.border}`,
+    minWidth: 0,
+  },
+  statCellFirst: {
+    paddingLeft: 0,
+    borderLeft: 0,
+  },
+  statValue: {
+    fontSize: 44,
+    fontWeight: 800,
+    letterSpacing: '-0.04em',
+    lineHeight: 1,
+    display: 'block',
+    color: colors.text,
+    fontVariantNumeric: 'tabular-nums',
+  },
+  statLabel: {
+    fontSize: 13,
+    color: colors.textMuted,
+    fontWeight: 600,
+    display: 'block',
+    marginTop: 8,
+  },
+  errMsg: {
+    fontSize: typography.sizes.base,
+    color: colors.text,
+    background: colors.surfaceRaised,
+    border: `1px solid ${colors.borderStrong}`,
+    borderRadius: radii.lg,
+    padding: '10px 14px',
+  },
+  heroCard: {
+    display: 'grid',
+    gridTemplateColumns: '380px minmax(0, 1fr)',
+    borderRadius: radii.xl,
+    overflow: 'hidden',
+    border: `1px solid ${colors.borderStrong}`,
+    background: colors.surface,
+  },
+  heroThumb: {
+    position: 'relative',
+    minHeight: 250,
+    background: colors.background,
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    overflow: 'hidden',
+  },
+  heroThumbImg: {
+    position: 'absolute',
+    inset: 0,
+    width: '100%',
+    height: '100%',
+    objectFit: 'cover',
+  },
+  heroRes: {
+    position: 'absolute',
+    left: 14,
+    top: 14,
+    background: 'rgba(0, 0, 0, 0.75)',
+    padding: '4px 9px',
+    borderRadius: radii.md,
+    fontSize: 11,
+    fontWeight: 700,
+    color: colors.text,
+    zIndex: 2,
+  },
+  heroDur: {
+    position: 'absolute',
+    left: 14,
+    bottom: 14,
+    background: 'rgba(0, 0, 0, 0.75)',
+    padding: '5px 10px',
+    borderRadius: radii.md,
+    fontSize: 12,
+    fontWeight: 700,
+    fontFamily: typography.monoFamily,
+    color: colors.text,
+    zIndex: 2,
+  },
+  heroBody: {
+    padding: 28,
+    minWidth: 0,
+  },
+  chipRow: {
+    display: 'flex',
+    gap: 8,
+    flexWrap: 'wrap',
+    marginBottom: 12,
+  },
+  chip: {
+    fontSize: 11,
+    fontWeight: 700,
+    padding: '4px 10px',
+    borderRadius: radii.pill,
+    background: colors.surfaceTint,
+    color: colors.textMuted,
+    border: `1px solid ${colors.border}`,
+  },
+  chipLight: {
+    background: colors.surfaceRaised,
+    borderColor: colors.borderStrong,
+    color: colors.text,
+  },
+  heroTitle: {
+    fontSize: 22,
+    fontWeight: 800,
+    letterSpacing: '-0.02em',
+    margin: '0 0 8px',
+    color: colors.text,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
+  heroDesc: {
+    color: colors.textMuted,
+    fontSize: typography.sizes.base,
+    lineHeight: 1.6,
+    margin: '0 0 20px',
+    maxWidth: '58ch',
+  },
+  pipe: {
+    display: 'flex',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    marginBottom: 20,
+  },
+  pipeStep: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: 8,
+    fontSize: 12.5,
+    fontWeight: 700,
+    color: colors.text,
+  },
+  pipeDotDone: {
+    width: 22,
+    height: 22,
+    borderRadius: '50%',
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    background: colors.textSecondary,
+    color: colors.accentInk,
+  },
+  pipeDotNow: {
+    width: 22,
+    height: 22,
+    borderRadius: '50%',
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    fontSize: 11,
+    background: colors.white,
+    color: colors.accentInk,
+  },
+  pipeDotTodo: {
+    width: 22,
+    height: 22,
+    borderRadius: '50%',
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    fontSize: 11,
+    background: colors.surfaceTint,
+    color: colors.textSubtle,
+  },
+  pipeLine: {
+    width: 28,
+    height: 2,
+    background: colors.surfaceTint,
+    margin: '0 10px',
+  },
+  pipeLineDone: {
+    width: 28,
+    height: 2,
+    background: colors.textSecondary,
+    margin: '0 10px',
+  },
+  heroActions: {
+    display: 'flex',
+    gap: 10,
+    flexWrap: 'wrap',
+  },
+  emptyHero: {
+    background: colors.surface,
+    border: `1px solid ${colors.borderStrong}`,
+    borderRadius: radii.lg,
+    padding: '28px 28px',
+  },
+  sectionHead: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 16,
+  },
+  sectionTitle: {
+    margin: 0,
+    fontSize: 17,
+    fontWeight: 800,
+    color: colors.text,
+  },
+  sectionLink: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 6,
+    fontSize: 13,
+    fontWeight: 700,
+    color: colors.text,
+    background: 'transparent',
+    border: 'none',
+    padding: 0,
+    cursor: 'pointer',
+  },
+  muted: {
+    fontSize: typography.sizes.base,
+    color: colors.textMuted,
+  },
+  emptyGridNote: {
+    background: colors.surface,
+    border: `1px solid ${colors.border}`,
+    borderRadius: radii.lg,
+    padding: '18px 20px',
+  },
+  vodGrid: {
+    display: 'grid',
+    gridTemplateColumns: 'repeat(3, minmax(0, 1fr))',
+    gap: 16,
+  },
+  vodCard: {
+    background: colors.surface,
+    border: `1px solid ${colors.border}`,
+    borderRadius: radii.lg,
+    overflow: 'hidden',
+    textAlign: 'left',
+    padding: 0,
+    color: colors.text,
+    width: '100%',
+    cursor: 'pointer',
+  },
+  vodThumbWrap: {
+    position: 'relative',
+    aspectRatio: '16 / 9',
+    background: colors.background,
+    overflow: 'hidden',
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  vodThumbImg: {
+    position: 'absolute',
+    inset: 0,
+    width: '100%',
+    height: '100%',
+    objectFit: 'cover',
+  },
+  vodDurBadge: {
+    position: 'absolute',
+    right: 8,
+    bottom: 8,
+    background: 'rgba(0, 0, 0, 0.78)',
+    fontSize: 11,
+    fontWeight: 700,
+    fontFamily: typography.monoFamily,
+    padding: '3px 7px',
+    borderRadius: radii.sm,
+    color: colors.text,
+  },
+  vodBody: {
+    padding: 14,
+  },
+  vodTitle: {
+    fontSize: 13.5,
+    display: 'block',
+    whiteSpace: 'nowrap',
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    color: colors.text,
+  },
+  vodMeta: {
+    color: colors.textMuted,
+    fontSize: 11.5,
+    fontWeight: 600,
+    display: 'block',
+    marginTop: 5,
+  },
+  vodFoot: {
+    marginTop: 10,
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  vodJobs: {
+    fontSize: 12,
+    fontWeight: 700,
+    color: colors.textMuted,
+  },
+  grid2: {
+    display: 'grid',
+    gridTemplateColumns: '1.4fr 1fr',
+    gap: 20,
+  },
+  panel: {
+    background: colors.surface,
+    border: `1px solid ${colors.border}`,
+    borderRadius: radii.lg,
+    padding: 20,
+    minWidth: 0,
+  },
+  panelTitle: {
+    margin: 0,
+    fontSize: 15,
+    fontWeight: 800,
+    color: colors.text,
+  },
+  panelNote: {
+    fontSize: 13,
+    color: colors.textMuted,
+    lineHeight: 1.55,
+    margin: 0,
+  },
+  badge: {
+    fontSize: 10.5,
+    fontWeight: 800,
+    padding: '4px 9px',
+    borderRadius: radii.pill,
+    background: colors.surfaceTint,
+    color: colors.textMuted,
+  },
+  tapeRow: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: 12,
+    padding: '12px 0',
+    borderBottom: `1px solid ${colors.border}`,
+  },
+  tapeIcon: {
+    width: 36,
+    height: 36,
+    borderRadius: radii.md,
+    background: colors.surfaceRaised,
+    border: `1px solid ${colors.border}`,
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    flexShrink: 0,
+  },
+  tapeMeta: {
+    flex: 1,
+    minWidth: 0,
+  },
+  tapeName: {
+    fontSize: 13,
+    display: 'block',
+    color: colors.text,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
+  tapeSub: {
+    fontSize: 11.5,
+    color: colors.textMuted,
+    fontWeight: 600,
+  },
+  actList: {
+    display: 'flex',
+    flexDirection: 'column',
+  },
+  actRow: {
+    display: 'flex',
+    gap: 12,
+    alignItems: 'center',
+    padding: '12px 0',
+    borderBottom: `1px solid ${colors.border}`,
+    fontSize: 13,
+  },
+  actDot: {
+    width: 7,
+    height: 7,
+    borderRadius: '50%',
+    display: 'inline-block',
+    flexShrink: 0,
+  },
+  actText: {
+    flex: 1,
+    minWidth: 0,
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 2,
+    fontSize: 13,
+    color: colors.text,
+  },
+  toolRow: {
+    display: 'grid',
+    gridTemplateColumns: 'repeat(3, minmax(0, 1fr))',
+    gap: 12,
+    marginTop: 14,
+  },
+  toolCard: {
+    background: colors.surfaceRaised,
+    border: `1px solid ${colors.border}`,
+    borderRadius: radii.md,
+    padding: 12,
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 4,
+    fontSize: 12,
+    color: colors.text,
+  },
 };

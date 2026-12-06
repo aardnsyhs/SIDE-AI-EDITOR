@@ -37,12 +37,15 @@ const styles = {
   shell: {
     display: 'flex',
     height: '100vh',
+    maxWidth: '100vw',
     overflow: 'hidden',
     background: colors.background,
   },
   main: {
     flex: 1,
-    overflow: 'auto',
+    minWidth: 0,
+    overflowY: 'auto',
+    overflowX: 'hidden',
     display: 'flex',
     flexDirection: 'column',
   },

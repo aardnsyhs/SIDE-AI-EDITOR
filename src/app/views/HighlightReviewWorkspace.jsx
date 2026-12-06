@@ -28,6 +28,11 @@ import {
   Maximize,
   Minimize,
   X,
+  Captions,
+  MessagesSquare,
+  AudioWaveform,
+  StickyNote,
+  PanelLeftOpen,
 } from "lucide-react";
 import MasterPlayer from "../components/review/MasterPlayer";
 import TrimTimeline from "../components/review/TrimTimeline";
@@ -436,15 +441,20 @@ export default function HighlightReviewWorkspace() {
   const [exportNotice, setExportNotice] = useState(null);
   const renderSummaryRef = useRef(null);
   const [focusPreview, setFocusPreview] = useState(false);
+  const [candCollapsed, setCandCollapsed] = useState(false);
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [activeInspectorTab, setActiveInspectorTab] = useState("SUBTITLES");
 
   useEffect(() => {
-    if (!focusPreview) return undefined;
+    if (!focusPreview && !drawerOpen) return undefined;
     const onKeyDown = (e) => {
-      if (e.key === "Escape") setFocusPreview(false);
+      if (e.key !== "Escape") return;
+      if (focusPreview) setFocusPreview(false);
+      else if (drawerOpen) setDrawerOpen(false);
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [focusPreview]);
+  }, [focusPreview, drawerOpen]);
 
   // Subscribe to analysis progress and lifecycle events from main process
   useEffect(() => {
@@ -1241,7 +1251,7 @@ export default function HighlightReviewWorkspace() {
             >
               <Sparkles size={16} aria-hidden="true" />
               <span>
-                {candidates.length > 0 ? "Re-analyze VOD" : "Run AI Analysis"}
+                {candidates.length > 0 ? "Re-analyze" : "Analyze"}
               </span>
             </button>
           )}
@@ -1274,7 +1284,7 @@ export default function HighlightReviewWorkspace() {
             aria-label="Export Handoff Contract for Rendering"
           >
             <Download size={16} aria-hidden="true" />
-            <span>Export Handoff ({approvedCount})</span>
+            <span>Export ({approvedCount})</span>
           </button>
 
           <select
@@ -1304,7 +1314,7 @@ export default function HighlightReviewWorkspace() {
           >
             <Music size={16} aria-hidden="true" />
             <span>
-              {selectedBgm ? `BGM: ${selectedBgm.filename}` : "Select BGM"}
+              {selectedBgm ? `BGM: ${selectedBgm.filename}` : "BGM"}
             </span>
           </AppButton>
           {selectedBgm && (
@@ -1492,7 +1502,7 @@ export default function HighlightReviewWorkspace() {
             aria-hidden="true"
             style={{ color: colors.success }}
           />
-          <span>
+          <span style={styles.bannerText}>
             {(() => {
               const firstFile = renderOutputs.find((r) => typeof r?.filePath === "string" && r.filePath)?.filePath;
               const sepIdx = firstFile ? Math.max(firstFile.lastIndexOf("/"), firstFile.lastIndexOf("\\")) : -1;
@@ -1649,28 +1659,46 @@ export default function HighlightReviewWorkspace() {
         </div>
       )}
 
-      {/* Main Workspace 3-Column Layout (Pattern B hides side panels in focus mode) */}
+      {/* Workspace Upper Zone: Collapsible Candidates | Preview Hero | Icon Rail + Overlay Drawer */}
       <div
         style={{
           ...styles.mainGrid,
-          ...(focusPreview ? { gridTemplateColumns: "1fr" } : {}),
+          gridTemplateColumns: focusPreview
+            ? "minmax(0, 1fr)"
+            : candCollapsed
+              ? "minmax(0, 1fr) 54px"
+              : "296px minmax(0, 1fr) 54px",
         }}
       >
-        {!focusPreview && (
+        {!focusPreview && candCollapsed && (
+          <button
+            type="button"
+            style={styles.candReopenBtn}
+            onClick={() => setCandCollapsed(false)}
+            title="Tampilkan panel kandidat"
+            aria-label="Tampilkan panel kandidat"
+          >
+            <PanelLeftOpen size={16} aria-hidden="true" />
+            <span>Kandidat</span>
+          </button>
+        )}
+
+        {!focusPreview && !candCollapsed && (
           <section style={styles.leftCol} aria-label="Highlight candidates">
             <CandidateQueue
               candidates={candidates}
               selectedCandidateId={selectedCandidateId}
               onSelectCandidate={handleSelectCandidate}
               onUpdateStatus={handleUpdateStatus}
+              onCollapse={() => setCandCollapsed(true)}
             />
           </section>
         )}
 
-        {/* Center Column: Master Player + 9:16 Crop Guide + Trim Timeline */}
+        {/* Center Stage: 9:16 Preview Hero */}
         <section
           style={styles.centerCol}
-          aria-label="Master player and trim controls"
+          aria-label="Master player"
         >
           {focusPreview && (
             <div style={styles.focusChip} role="status">
@@ -1691,23 +1719,68 @@ export default function HighlightReviewWorkspace() {
             onTimeUpdate={setCurrentPlaySec}
             seekTargetSec={seekTargetSec}
           />
-
-          <TrimTimeline
-            currentSec={currentPlaySec}
-            totalDurationSec={selectedVod?.meta?.duration || 100}
-            originalStartSec={selectedCandidate?.original_start_sec || 0}
-            originalEndSec={selectedCandidate?.original_end_sec || 30}
-            trimStartSec={selectedCandidate?.trim_start_sec || 0}
-            trimEndSec={selectedCandidate?.trim_end_sec || 30}
-            onTrimChange={handleTrimChange}
-            onSeek={handleSeek}
-            onResetTrim={handleResetTrim}
-          />
         </section>
 
+        {/* Right 54px Icon Rail (Inspector drawer is CLOSED by default) */}
         {!focusPreview && (
-          <section
-            style={styles.rightCol}
+          <nav style={styles.iconRail} aria-label="Inspector">
+            {[
+              { id: "SUBTITLES", icon: Captions, label: "Subtitles" },
+              { id: "DIALOGUE", icon: MessagesSquare, label: "Dialogue" },
+              { id: "ACOUSTIC", icon: AudioWaveform, label: "Acoustic" },
+              { id: "SYNTHESIS", icon: Layers, label: "Synthesis" },
+              { id: "NOTES", icon: StickyNote, label: "Notes" },
+            ].map(({ id, icon: RailIcon, label }) => {
+              const active = drawerOpen && activeInspectorTab === id;
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  style={{
+                    ...styles.railBtn,
+                    ...(active ? styles.railBtnActive : {}),
+                  }}
+                  onClick={() => {
+                    if (drawerOpen && activeInspectorTab === id) {
+                      setDrawerOpen(false);
+                    } else {
+                      setActiveInspectorTab(id);
+                      setDrawerOpen(true);
+                    }
+                  }}
+                  title={label}
+                  aria-label={`Toggle ${label} inspector`}
+                  aria-pressed={active}
+                >
+                  <RailIcon size={20} aria-hidden="true" />
+                </button>
+              );
+            })}
+            <span style={styles.railLabel}>INSPECTOR</span>
+            <span style={{ flex: 1 }} />
+            {drawerOpen && (
+              <button
+                type="button"
+                style={styles.railBtn}
+                onClick={() => setDrawerOpen(false)}
+                title="Tutup drawer"
+                aria-label="Tutup drawer inspector"
+              >
+                <X size={16} aria-hidden="true" />
+              </button>
+            )}
+          </nav>
+        )}
+
+        {/* Overlay Inspector Drawer (392px, closed by default) */}
+        {!focusPreview && (
+          <aside
+            style={{
+              ...styles.inspectorDrawer,
+              transform: drawerOpen ? "none" : "translateX(calc(100% + 54px))",
+              pointerEvents: drawerOpen ? "auto" : "none",
+            }}
+            aria-hidden={!drawerOpen}
             aria-label="Evidence and subtitle editor"
           >
             <EvidenceInspector
@@ -1719,10 +1792,30 @@ export default function HighlightReviewWorkspace() {
               onUpdateSubtitleCards={handleUpdateSubtitleCards}
               subtitleSaveState={subtitleSaveState}
               registerDraftFlush={registerDraftFlush}
+              activeTab={activeInspectorTab}
+              onTabChange={setActiveInspectorTab}
+              onClose={() => setDrawerOpen(false)}
             />
-          </section>
+          </aside>
         )}
       </div>
+
+      {/* Full-Width Bottom Timeline Dock */}
+      <section style={styles.timelineDock} aria-label="Timeline dock">
+        <TrimTimeline
+          currentSec={currentPlaySec}
+          totalDurationSec={selectedVod?.meta?.duration || 100}
+          originalStartSec={selectedCandidate?.original_start_sec || 0}
+          originalEndSec={selectedCandidate?.original_end_sec || 30}
+          trimStartSec={selectedCandidate?.trim_start_sec || 0}
+          trimEndSec={selectedCandidate?.trim_end_sec || 30}
+          onTrimChange={handleTrimChange}
+          onSeek={handleSeek}
+          onResetTrim={handleResetTrim}
+          candidateLabel={selectedCandidate?.scenario || "Timeline"}
+          bgmApplied={Boolean(selectedBgm)}
+        />
+      </section>
 
       {/* Export Handoff Modal */}
       <ExportHandoffModal
@@ -1742,28 +1835,36 @@ const styles = {
   workspace: {
     display: "flex",
     flexDirection: "column",
-    height: "100vh",
+    minHeight: "100%",
+    width: "100%",
+    maxWidth: "100%",
+    minWidth: 0,
     background: colors.background,
     color: colors.text,
-    overflow: "hidden",
+    overflowX: "hidden",
+    overflowY: "auto",
   },
   header: {
+    height: 52,
     display: "flex",
     justifyContent: "space-between",
     alignItems: "center",
-    flexWrap: "wrap",
-    gap: 10,
-    padding: "10px 16px",
+    flexWrap: "nowrap",
+    gap: 5,
+    padding: "0 10px 0 12px",
     background: colors.surface,
     borderBottom: `1px solid ${colors.border}`,
     flexShrink: 0,
+    minWidth: 0,
+    maxWidth: "100%",
+    overflowX: "auto",
+    overflowY: "hidden",
   },
   headerLeft: {
     display: "flex",
     alignItems: "center",
-    gap: 10,
-    minWidth: 0,
-    flexShrink: 1,
+    gap: 8,
+    flexShrink: 0,
   },
   h1: {
     fontSize: 14,
@@ -1780,16 +1881,16 @@ const styles = {
     color: colors.text,
     fontSize: typography.sizes.sm,
     padding: "5px 10px",
-    maxWidth: 165,
+    maxWidth: 112,
   },
   headerRight: {
     display: "flex",
     alignItems: "center",
-    flexWrap: "wrap",
+    flexWrap: "nowrap",
     justifyContent: "flex-end",
-    gap: 6,
+    gap: 5,
     minWidth: 0,
-    flexShrink: 1,
+    flexShrink: 0,
   },
   runAnalysisBtn: {
     display: "flex",
@@ -1930,12 +2031,21 @@ const styles = {
   renderSuccessBanner: {
     display: "flex",
     alignItems: "center",
-    gap: 6,
+    gap: 8,
     background: colors.successSurface,
-    borderBottom: `1px solid ${colors.success}`,
+    borderBottom: `1px solid ${colors.borderStrong}`,
     color: colors.successSoft,
-    padding: "6px 18px",
-    fontSize: 11,
+    padding: "8px 18px",
+    fontSize: 12,
+    minWidth: 0,
+    maxWidth: "100%",
+    overflow: "hidden",
+  },
+  bannerText: {
+    minWidth: 0,
+    overflow: "hidden",
+    textOverflow: "ellipsis",
+    whiteSpace: "nowrap",
   },
   renderQaFailedBanner: {
     display: "flex",
@@ -2019,9 +2129,11 @@ const styles = {
     gap: 10,
     background: colors.surfaceSlate,
     border: `1px solid ${colors.borderStrong}`,
-    borderRadius: 4,
-    padding: "5px 10px",
-    flexWrap: "wrap",
+    borderRadius: 6,
+    padding: "6px 12px",
+    flexWrap: "nowrap",
+    minWidth: 0,
+    overflow: "hidden",
   },
   renderOutputMeta: {
     display: "flex",
@@ -2067,6 +2179,8 @@ const styles = {
     display: "flex",
     alignItems: "center",
     gap: 6,
+    flexShrink: 0,
+    whiteSpace: "nowrap",
   },
   outputActionBtn: {
     display: "inline-flex",
@@ -2239,26 +2353,100 @@ const styles = {
     fontSize: 11,
   },
   mainGrid: {
-    flex: 1,
+    position: "relative",
+    flex: "1 0 auto",
+    minHeight: 540,
+    minWidth: 0,
+    maxWidth: "100%",
     display: "grid",
-    gridTemplateColumns: "296px 1fr clamp(330px, 28vw, 390px)",
-    gap: 14,
-    padding: 14,
+    gridTemplateColumns: "296px minmax(0, 1fr) 54px",
     overflow: "hidden",
+  },
+  candReopenBtn: {
+    position: "absolute",
+    left: 16,
+    top: 16,
+    zIndex: 15,
+    display: "inline-flex",
+    alignItems: "center",
+    gap: 6,
+    padding: "6px 12px",
+    borderRadius: radii.md,
+    border: `1px solid ${colors.borderStrong}`,
+    background: colors.surfaceRaised,
+    color: colors.text,
+    fontSize: 12,
+    fontWeight: 700,
+    cursor: "pointer",
   },
   leftCol: {
     height: "100%",
+    minWidth: 0,
     overflow: "hidden",
   },
   centerCol: {
     display: "flex",
     flexDirection: "column",
-    gap: 10,
-    height: "100%",
-    overflowY: "auto",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 14,
+    padding: "20px 24px",
+    minWidth: 0,
+    background: colors.background,
   },
-  rightCol: {
+  iconRail: {
+    width: 54,
+    background: colors.background,
+    borderLeft: `1px solid ${colors.border}`,
+    display: "flex",
+    flexDirection: "column",
+    alignItems: "center",
+    padding: "16px 0",
+    gap: 6,
+    zIndex: 5,
+  },
+  railBtn: {
+    width: 40,
+    height: 40,
+    borderRadius: 10,
+    border: "1px solid transparent",
+    background: "transparent",
+    color: colors.textSubtle,
+    display: "inline-flex",
+    alignItems: "center",
+    justifyContent: "center",
+    cursor: "pointer",
+  },
+  railBtnActive: {
+    background: colors.accent,
+    color: colors.accentInk,
+  },
+  railLabel: {
+    fontSize: 9,
+    fontWeight: 700,
+    letterSpacing: "0.08em",
+    color: colors.textSubtle,
+    writingMode: "vertical-rl",
+    marginTop: 10,
+  },
+  inspectorDrawer: {
+    position: "absolute",
+    top: 0,
+    right: 54,
+    width: 392,
+    maxWidth: "calc(100% - 54px)",
     height: "100%",
+    background: colors.surface,
+    borderLeft: `1px solid ${colors.borderStrong}`,
+    boxShadow: "-24px 0 50px rgba(0,0,0,0.55)",
+    transition: "transform 0.25s ease",
+    zIndex: 20,
     overflow: "hidden",
+  },
+  timelineDock: {
+    width: "100%",
+    maxWidth: "100%",
+    minWidth: 0,
+    flexShrink: 0,
   },
 };

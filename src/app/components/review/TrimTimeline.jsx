@@ -25,6 +25,8 @@ export default function TrimTimeline({
   onTrimChange,
   onSeek,
   onResetTrim,
+  candidateLabel = "Timeline",
+  bgmApplied = false,
 }) {
   const trackRef = useRef(null);
   const dragRef = useRef(null);
@@ -349,19 +351,72 @@ export default function TrimTimeline({
         <span style={styles.muted}>Context Zoom Window</span>
         <span style={styles.muted}>{fmtTime(viewEnd)}</span>
       </div>
+
+      {/* Timecode Ruler & Multi-Track Lanes (V1 / A1 / BGM) */}
+      <div style={styles.ruler} aria-hidden="true">
+        {[0, 0.25, 0.5, 0.75, 1].map((frac) => (
+          <span key={frac}>{fmtTime(viewStart + frac * (viewEnd - viewStart))}</span>
+        ))}
+      </div>
+      <div style={styles.trackRow}>
+        <div style={styles.trackLabel}>V1</div>
+        <div style={styles.trackLane}>
+          <div
+            style={{
+              ...styles.clipBlock,
+              ...styles.clipVideo,
+              left: `${trimStartPct}%`,
+              width: `${Math.max(2, trimEndPct - trimStartPct)}%`,
+            }}
+          >
+            {candidateLabel} &middot; 9:16 crop &middot; {fmtTime(trimStartSec)}-{fmtTime(trimEndSec)}
+          </div>
+        </div>
+      </div>
+      <div style={styles.trackRow}>
+        <div style={styles.trackLabel}>A1</div>
+        <div style={styles.trackLane}>
+          <div
+            style={{
+              ...styles.clipBlock,
+              ...styles.clipAudio,
+              left: `${trimStartPct}%`,
+              width: `${Math.max(2, trimEndPct - trimStartPct)}%`,
+            }}
+          >
+            Game audio &middot; dialogue + waveform
+          </div>
+        </div>
+      </div>
+      <div style={styles.trackRow}>
+        <div style={styles.trackLabel}>BGM</div>
+        <div style={styles.trackLane}>
+          <div
+            style={{
+              ...styles.clipBlock,
+              ...styles.clipBgm,
+              left: `${trimStartPct}%`,
+              width: `${Math.max(2, trimEndPct - trimStartPct)}%`,
+            }}
+          >
+            {bgmApplied ? "BGM ducked mix" : "Optional BGM track (none selected)"}
+          </div>
+        </div>
+      </div>
     </div>
   );
 }
 
 const styles = {
   container: {
-    background: colors.surface,
-    border: `1px solid ${colors.border}`,
-    borderRadius: 8,
-    padding: "12px 16px",
+    background: colors.background,
+    borderTop: `1px solid ${colors.borderStrong}`,
+    padding: "16px 24px 20px",
     display: "flex",
     flexDirection: "column",
     gap: 10,
+    width: "100%",
+    minWidth: 0,
   },
   headerRow: {
     display: "flex",
@@ -429,30 +484,30 @@ const styles = {
   },
   timelineTrack: {
     position: "relative",
-    height: 38,
-    background: colors.background,
+    height: 64,
+    background: colors.surface,
     border: `1px solid ${colors.borderStrong}`,
-    borderRadius: 6,
+    borderRadius: 8,
     cursor: "pointer",
     overflow: "hidden",
   },
   originalAiZone: {
     position: "absolute",
-    top: 6,
-    bottom: 6,
-    background: "rgba(59, 130, 246, 0.25)",
-    borderLeft: `1px dashed ${colors.accentSoft}`,
-    borderRight: `1px dashed ${colors.accentSoft}`,
+    top: 8,
+    bottom: 8,
+    background: "rgba(255, 255, 255, 0.12)",
+    borderLeft: `1px dashed ${colors.textMuted}`,
+    borderRight: `1px dashed ${colors.textMuted}`,
     borderRadius: 2,
     pointerEvents: "none",
   },
   activeTrimZone: {
     position: "absolute",
-    top: 4,
-    bottom: 4,
-    background: "rgba(14, 165, 233, 0.55)",
+    top: 6,
+    bottom: 6,
+    background: "rgba(255, 255, 255, 0.28)",
     border: `1px solid ${colors.accent}`,
-    borderRadius: 3,
+    borderRadius: 4,
     pointerEvents: "none",
   },
   handle: {
@@ -490,8 +545,7 @@ const styles = {
     top: 0,
     bottom: 0,
     width: 2,
-    background: colors.dangerStrong,
-    boxShadow: `0 0 4px ${colors.dangerStrong}`,
+    background: colors.white,
     pointerEvents: "none",
     zIndex: 5,
   },
@@ -504,5 +558,65 @@ const styles = {
     fontSize: 10,
     color: colors.textSubtle,
     fontFamily: "monospace",
+  },
+  ruler: {
+    display: "flex",
+    justifyContent: "space-between",
+    fontSize: 10.5,
+    color: colors.textSubtle,
+    fontFamily: "monospace",
+    padding: "2px 2px 0",
+  },
+  trackRow: {
+    display: "grid",
+    gridTemplateColumns: "44px minmax(0, 1fr)",
+    gap: 12,
+    alignItems: "center",
+  },
+  trackLabel: {
+    fontSize: 11,
+    fontWeight: 800,
+    color: colors.textMuted,
+    textAlign: "center",
+    background: colors.surfaceTint,
+    borderRadius: 6,
+    padding: "7px 0",
+  },
+  trackLane: {
+    background: colors.surface,
+    border: `1px solid ${colors.border}`,
+    borderRadius: 8,
+    height: 54,
+    position: "relative",
+    overflow: "hidden",
+  },
+  clipBlock: {
+    position: "absolute",
+    top: 4,
+    bottom: 4,
+    borderRadius: 6,
+    fontSize: 11,
+    fontWeight: 700,
+    padding: "6px 10px",
+    whiteSpace: "nowrap",
+    overflow: "hidden",
+    textOverflow: "ellipsis",
+    display: "flex",
+    alignItems: "center",
+  },
+  clipVideo: {
+    background: "rgba(255, 255, 255, 0.26)",
+    border: `1px solid ${colors.accent}`,
+    color: colors.white,
+  },
+  clipAudio: {
+    background: "rgba(255, 255, 255, 0.16)",
+    border: `1px solid ${colors.borderStrong}`,
+    color: colors.textSecondary,
+  },
+  clipBgm: {
+    background: "rgba(255, 255, 255, 0.10)",
+    border: `1px solid ${colors.border}`,
+    color: colors.textMuted,
   },
 };

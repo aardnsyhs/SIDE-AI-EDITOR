@@ -7,6 +7,7 @@ import {
   StickyNote,
   ShieldCheck,
   Clock,
+  X,
 } from 'lucide-react';
 import SubtitleEditorPanel from './SubtitleEditorPanel';
 import { colors } from '../../theme';
@@ -28,8 +29,16 @@ export default function EvidenceInspector({
   onUpdateSubtitleCards,
   subtitleSaveState = { status: 'IDLE', error: null },
   registerDraftFlush,
+  activeTab: controlledTab = null,
+  onTabChange = null,
+  onClose = null,
 }) {
-  const [activeTab, setActiveTab] = useState('SUBTITLES');
+  const [internalTab, setInternalTab] = useState('SUBTITLES');
+  const activeTab = controlledTab || internalTab;
+  const setActiveTab = (tab) => {
+    setInternalTab(tab);
+    if (onTabChange) onTabChange(tab);
+  };
 
   if (!candidate) {
     return (
@@ -49,7 +58,20 @@ export default function EvidenceInspector({
       <div style={styles.header}>
         <div style={styles.scenarioRow}>
           <span style={styles.scenarioLabel}>{candidate.scenario}</span>
-          <span style={styles.concordanceBadge}>{candidate.concordance}</span>
+          <div style={styles.headerRight}>
+            <span style={styles.concordanceBadge}>{candidate.concordance}</span>
+            {onClose && (
+              <button
+                type="button"
+                style={styles.closeBtn}
+                onClick={onClose}
+                title="Tutup inspector"
+                aria-label="Tutup inspector"
+              >
+                <X size={16} aria-hidden="true" />
+              </button>
+            )}
+          </div>
         </div>
         <div style={styles.timeInfo}>
           <Clock size={16} aria-hidden="true" style={styles.clockIcon} />
@@ -324,6 +346,24 @@ const styles = {
     display: 'flex',
     justifyContent: 'space-between',
     alignItems: 'center',
+    gap: 8,
+  },
+  headerRight: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: 8,
+  },
+  closeBtn: {
+    width: 28,
+    height: 28,
+    borderRadius: 6,
+    border: `1px solid ${colors.border}`,
+    background: colors.surfaceRaised,
+    color: colors.textMuted,
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    cursor: 'pointer',
   },
   scenarioLabel: {
     fontSize: 13,

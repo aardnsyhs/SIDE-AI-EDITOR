@@ -9,6 +9,7 @@ import {
   Swords,
   Users,
   Flame,
+  PanelLeftClose,
 } from 'lucide-react';
 import { colors } from '../../theme';
 
@@ -42,6 +43,7 @@ export default function CandidateQueue({
   selectedCandidateId = null,
   onSelectCandidate,
   onUpdateStatus,
+  onCollapse = null,
 }) {
   const [scenarioFilter, setScenarioFilter] = useState('ALL');
   const [statusFilter, setStatusFilter] = useState('ALL');
@@ -76,9 +78,22 @@ export default function CandidateQueue({
       <div style={styles.header}>
         <div style={styles.titleRow}>
           <h2 style={styles.title}>Candidate Moments</h2>
-          <span style={styles.statsBadge}>
-            {approvedCount} Approved / {candidates.length} Total
-          </span>
+          <div style={styles.titleRight}>
+            <span style={styles.statsBadge}>
+              {approvedCount} Approved / {candidates.length}
+            </span>
+            {onCollapse && (
+              <button
+                type="button"
+                style={styles.collapseBtn}
+                onClick={onCollapse}
+                title="Collapse panel kandidat"
+                aria-label="Collapse panel kandidat"
+              >
+                <PanelLeftClose size={16} aria-hidden="true" />
+              </button>
+            )}
+          </div>
         </div>
 
         {/* Status Filter Tabs */}
@@ -250,9 +265,9 @@ const styles = {
     display: 'flex',
     flexDirection: 'column',
     background: colors.surface,
-    border: `1px solid ${colors.border}`,
-    borderRadius: 8,
+    borderRight: `1px solid ${colors.borderStrong}`,
     height: '100%',
+    minWidth: 0,
     overflow: 'hidden',
   },
   header: {
@@ -267,6 +282,26 @@ const styles = {
     display: 'flex',
     justifyContent: 'space-between',
     alignItems: 'center',
+    gap: 8,
+  },
+  titleRight: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: 6,
+    flexShrink: 0,
+  },
+  collapseBtn: {
+    width: 30,
+    height: 30,
+    borderRadius: 6,
+    border: `1px solid ${colors.border}`,
+    background: colors.surfaceRaised,
+    color: colors.textMuted,
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    cursor: 'pointer',
+    flexShrink: 0,
   },
   title: {
     fontSize: 14,
