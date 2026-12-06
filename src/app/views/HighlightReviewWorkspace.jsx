@@ -30,6 +30,7 @@ import TrimTimeline from "../components/review/TrimTimeline";
 import CandidateQueue from "../components/review/CandidateQueue";
 import EvidenceInspector from "../components/review/EvidenceInspector";
 import ExportHandoffModal from "../components/review/ExportHandoffModal";
+import AppButton from "../components/AppButton";
 import { synthesizeCandidates } from "../utils/candidateSynthesizer";
 import { projectSubtitleCardsForHandoff } from "../utils/subtitleUtils";
 import {
@@ -61,6 +62,7 @@ import {
   onRenderEvent,
   getVideoUrl,
 } from "../utils/electronClient";
+import { colors } from '../theme';
 
 export const DEFAULT_UI_RENDER_ENGINE = "ffmpeg";
 
@@ -265,9 +267,19 @@ export default function HighlightReviewWorkspace() {
           !jobs.some((job) => job.jobId === requestedJobId) &&
           !activeJobMatchesVod
         ) {
-          throw new Error(
-            `Analysis job ${requestedJobId} is not associated with VOD ${selectedVod.id}`,
+          const [probeLedger, probeVisual, probeDetailed] = await Promise.all([
+            getTriageLedger(requestedJobId).catch(() => null),
+            getVisualEvidence(requestedJobId).catch(() => null),
+            getDetailedEvidence(requestedJobId).catch(() => null),
+          ]);
+          const provenanceMatch = [probeLedger, probeVisual, probeDetailed].some(
+            (doc) => doc && doc.vod_id === selectedVod.id,
           );
+          if (!provenanceMatch) {
+            throw new Error(
+              `Analysis job ${requestedJobId} is not associated with VOD ${selectedVod.id}`,
+            );
+          }
         }
         if (!targetJobId) {
           setTriageLedger(null);
@@ -1110,7 +1122,7 @@ export default function HighlightReviewWorkspace() {
       {/* Workspace Top Header Bar */}
       <header style={styles.header}>
         <div style={styles.headerLeft}>
-          <Film size={18} aria-hidden="true" style={{ color: "#38bdf8" }} />
+          <Film size={18} aria-hidden="true" style={{ color: colors.accent }} />
           <h1 style={styles.h1}>Highlight Review Workspace</h1>
 
           {/* VOD Selector Dropdown */}
@@ -1263,8 +1275,9 @@ export default function HighlightReviewWorkspace() {
             <option value="remotion">Remotion</option>
           </select>
 
-          <button
-            type="button"
+          <AppButton
+            variant="secondary"
+            size="sm"
             onClick={handleSelectBgm}
             disabled={isRendering}
             style={styles.bgmSelectBtn}
@@ -1279,7 +1292,7 @@ export default function HighlightReviewWorkspace() {
             <span>
               {selectedBgm ? `BGM: ${selectedBgm.filename}` : "Select BGM"}
             </span>
-          </button>
+          </AppButton>
           {selectedBgm && (
             <button
               type="button"
@@ -1293,7 +1306,9 @@ export default function HighlightReviewWorkspace() {
             </button>
           )}
 
-          <button
+          <AppButton
+            variant="primary"
+            size="sm"
             style={{
               ...styles.renderBtn,
               ...(approvedCount === 0 || isRendering
@@ -1313,7 +1328,7 @@ export default function HighlightReviewWorkspace() {
             <span>
               {isRendering ? "Rendering..." : `Render MP4 (${approvedCount})`}
             </span>
-          </button>
+          </AppButton>
         </div>
       </header>
 
@@ -1352,7 +1367,7 @@ export default function HighlightReviewWorkspace() {
                   ...styles.progressBarFill,
                   width: `${analysisPercent}%`,
                   background:
-                    analysisStatus === "PAUSED" ? "#eab308" : "#38bdf8",
+                    analysisStatus === "PAUSED" ? colors.hex_eab308 : colors.accent,
                 }}
               />
             </div>
@@ -1423,7 +1438,7 @@ export default function HighlightReviewWorkspace() {
                 style={{
                   ...styles.progressBarFill,
                   width: `${renderPercent}%`,
-                  background: "#22c55e",
+                  background: colors.success,
                 }}
               />
             </div>
@@ -1444,12 +1459,17 @@ export default function HighlightReviewWorkspace() {
           <CheckCircle2
             size={14}
             aria-hidden="true"
-            style={{ color: "#22c55e" }}
+            style={{ color: colors.success }}
           />
           <span>
-            {renderSummary
-              ? `Render completed: ${renderSummary.passedCount}/${renderSummary.totalCount} MP4(s) passed 7-gate QA (out/renders/${activeJobId}).`
-              : `Render completed: ${renderOutputs.length} vertical MP4(s) in out/renders/${activeJobId}.`}
+            {(() => {
+              const firstFile = renderOutputs.find((r) => typeof r?.filePath === "string" && r.filePath)?.filePath;
+              const sepIdx = firstFile ? Math.max(firstFile.lastIndexOf("/"), firstFile.lastIndexOf("\\")) : -1;
+              const outputDir = sepIdx > 0 ? firstFile.slice(0, sepIdx) : `renders/${activeJobId}`;
+              return renderSummary
+                ? `Render completed: ${renderSummary.passedCount}/${renderSummary.totalCount} MP4(s) passed 7-gate QA (${outputDir}).`
+                : `Render completed: ${renderOutputs.length} vertical MP4(s) in ${outputDir}.`;
+            })()}
           </span>
         </div>
       )}
@@ -1459,7 +1479,7 @@ export default function HighlightReviewWorkspace() {
           <ShieldAlert
             size={14}
             aria-hidden="true"
-            style={{ color: "#f59e0b" }}
+            style={{ color: colors.warning }}
           />
           <span>
             QA validation failed
@@ -1477,7 +1497,7 @@ export default function HighlightReviewWorkspace() {
           <CheckCircle2
             size={14}
             aria-hidden="true"
-            style={{ color: "#22c55e" }}
+            style={{ color: colors.success }}
           />
           <span>{exportNotice}</span>
         </div>
@@ -1516,13 +1536,13 @@ export default function HighlightReviewWorkspace() {
                       <ShieldCheck
                         size={14}
                         aria-hidden="true"
-                        style={{ color: "#22c55e", flexShrink: 0 }}
+                        style={{ color: colors.success, flexShrink: 0 }}
                       />
                     ) : (
                       <ShieldAlert
                         size={14}
                         aria-hidden="true"
-                        style={{ color: "#ef4444", flexShrink: 0 }}
+                        style={{ color: colors.danger, flexShrink: 0 }}
                       />
                     )}
                     <span style={styles.renderOutputFilename}>
@@ -1680,52 +1700,62 @@ const styles = {
     display: "flex",
     flexDirection: "column",
     height: "100vh",
-    background: "#0a0a0c",
-    color: "#e4e4e7",
+    background: colors.hex_0a0a0c,
+    color: colors.hex_e4e4e7,
     overflow: "hidden",
   },
   header: {
     display: "flex",
     justifyContent: "space-between",
     alignItems: "center",
-    padding: "10px 18px",
-    background: "#121214",
-    borderBottom: "1px solid #27272a",
+    flexWrap: "wrap",
+    gap: 8,
+    padding: "10px 14px",
+    background: colors.hex_121214,
+    borderBottom: `1px solid ${colors.border}`,
     flexShrink: 0,
   },
   headerLeft: {
     display: "flex",
     alignItems: "center",
-    gap: 12,
+    gap: 10,
+    minWidth: 0,
+    flexShrink: 1,
   },
   h1: {
-    fontSize: 15,
+    fontSize: 14,
     fontWeight: 700,
-    color: "#ffffff",
+    color: colors.white,
     margin: 0,
     letterSpacing: "0.02em",
+    whiteSpace: "nowrap",
   },
   vodSelect: {
-    background: "#1c1c1f",
-    border: "1px solid #27272a",
+    background: colors.hex_1c1c1f,
+    border: `1px solid ${colors.border}`,
     borderRadius: 4,
-    color: "#e4e4e7",
+    color: colors.hex_e4e4e7,
     fontSize: 12,
     padding: "4px 8px",
     outline: "none",
+    maxWidth: 165,
   },
   headerRight: {
     display: "flex",
     alignItems: "center",
-    gap: 8,
+    flexWrap: "wrap",
+    justifyContent: "flex-end",
+    gap: 6,
+    minWidth: 0,
+    flexShrink: 1,
   },
   runAnalysisBtn: {
     display: "flex",
     alignItems: "center",
     gap: 5,
-    background: "#15803d",
-    border: "1px solid #22c55e",
-    color: "#ffffff",
+    background: colors.hex_15803d,
+    border: `1px solid ${colors.success}`,
+    color: colors.white,
     padding: "6px 12px",
     borderRadius: 4,
     fontSize: 12,
@@ -1736,9 +1766,9 @@ const styles = {
     display: "flex",
     alignItems: "center",
     gap: 5,
-    background: "#b91c1c",
-    border: "1px solid #ef4444",
-    color: "#ffffff",
+    background: colors.hex_b91c1c,
+    border: `1px solid ${colors.danger}`,
+    color: colors.white,
     padding: "6px 12px",
     borderRadius: 4,
     fontSize: 12,
@@ -1749,9 +1779,9 @@ const styles = {
     display: "flex",
     alignItems: "center",
     gap: 6,
-    background: "#78350f",
-    border: "1px solid #f59e0b",
-    color: "#fef3c7",
+    background: colors.hex_78350f,
+    border: `1px solid ${colors.warning}`,
+    color: colors.hex_fef3c7,
     padding: "6px 12px",
     borderRadius: 4,
     fontSize: 12,
@@ -1762,9 +1792,9 @@ const styles = {
     display: "flex",
     alignItems: "center",
     gap: 6,
-    background: "#064e3b",
-    border: "1px solid #10b981",
-    color: "#ecfdf5",
+    background: colors.hex_064e3b,
+    border: `1px solid ${colors.hex_10b981}`,
+    color: colors.hex_ecfdf5,
     padding: "6px 12px",
     borderRadius: 4,
     fontSize: 12,
@@ -1775,9 +1805,9 @@ const styles = {
     display: "flex",
     alignItems: "center",
     gap: 4,
-    background: "#1c1c1f",
-    border: "1px solid #27272a",
-    color: "#a1a1aa",
+    background: colors.hex_1c1c1f,
+    border: `1px solid ${colors.border}`,
+    color: colors.textMuted,
     padding: "6px 10px",
     borderRadius: 4,
     fontSize: 12,
@@ -1787,9 +1817,9 @@ const styles = {
     display: "flex",
     alignItems: "center",
     gap: 6,
-    background: "#0284c7",
-    border: "1px solid #38bdf8",
-    color: "#ffffff",
+    background: colors.hex_0284c7,
+    border: `1px solid ${colors.accent}`,
+    color: colors.white,
     padding: "6px 12px",
     borderRadius: 4,
     fontSize: 12,
@@ -1800,16 +1830,16 @@ const styles = {
   exportBtnDisabled: {
     opacity: 0.5,
     cursor: "not-allowed",
-    background: "#27272a",
-    border: "1px solid #3f3f46",
+    background: colors.border,
+    border: `1px solid ${colors.hex_3f3f46}`,
   },
   renderBtn: {
     display: "flex",
     alignItems: "center",
     gap: 6,
-    background: "#16a34a",
-    border: "1px solid #22c55e",
-    color: "#ffffff",
+    background: colors.hex_16a34a,
+    border: `1px solid ${colors.success}`,
+    color: colors.white,
     padding: "6px 12px",
     borderRadius: 4,
     fontSize: 12,
@@ -1821,18 +1851,18 @@ const styles = {
     display: "flex",
     alignItems: "center",
     justifyContent: "space-between",
-    background: "#042f2e",
-    borderBottom: "1px solid #14b8a6",
+    background: colors.hex_042f2e,
+    borderBottom: `1px solid ${colors.hex_14b8a6}`,
     padding: "8px 18px",
-    color: "#ccfbf1",
+    color: colors.hex_ccfbf1,
     flexShrink: 0,
   },
   renderStageBadge: {
     fontSize: 10,
     fontWeight: 700,
     fontFamily: "monospace",
-    color: "#4ade80",
-    background: "#14532d",
+    color: colors.hex_4ade80,
+    background: colors.hex_14532d,
     padding: "1px 6px",
     borderRadius: 3,
   },
@@ -1841,8 +1871,8 @@ const styles = {
     alignItems: "center",
     gap: 6,
     background: "rgba(34, 197, 94, 0.15)",
-    borderBottom: "1px solid #22c55e",
-    color: "#4ade80",
+    borderBottom: `1px solid ${colors.success}`,
+    color: colors.hex_4ade80,
     padding: "6px 18px",
     fontSize: 11,
   },
@@ -1851,16 +1881,16 @@ const styles = {
     alignItems: "center",
     gap: 6,
     background: "rgba(245, 158, 11, 0.16)",
-    borderBottom: "1px solid #f59e0b",
-    color: "#fbbf24",
+    borderBottom: `1px solid ${colors.warning}`,
+    color: colors.hex_fbbf24,
     padding: "7px 18px",
     fontSize: 11,
     fontWeight: 600,
   },
   engineSelect: {
-    background: "#161b26",
-    border: "1px solid #2e384b",
-    color: "#e2e8f0",
+    background: colors.hex_161b26,
+    border: `1px solid ${colors.hex_2e384b}`,
+    color: colors.hex_e2e8f0,
     borderRadius: 4,
     padding: "5px 8px",
     fontSize: 11,
@@ -1871,9 +1901,9 @@ const styles = {
     display: "inline-flex",
     alignItems: "center",
     gap: 5,
-    background: "#161b26",
-    border: "1px solid #2e384b",
-    color: "#cbd5e1",
+    background: colors.hex_161b26,
+    border: `1px solid ${colors.hex_2e384b}`,
+    color: colors.hex_cbd5e1,
     borderRadius: 4,
     padding: "5px 9px",
     fontSize: 11,
@@ -1885,9 +1915,9 @@ const styles = {
     whiteSpace: "nowrap",
   },
   bgmClearBtn: {
-    background: "#1e293b",
-    border: "1px solid #334155",
-    color: "#cbd5e1",
+    background: colors.hex_1e293b,
+    border: `1px solid ${colors.hex_334155}`,
+    color: colors.hex_cbd5e1,
     borderRadius: 4,
     padding: "4px 7px",
     fontSize: 12,
@@ -1895,8 +1925,8 @@ const styles = {
     cursor: "pointer",
   },
   renderOutputsBar: {
-    background: "#101521",
-    borderBottom: "1px solid #232b3b",
+    background: colors.hex_101521,
+    borderBottom: `1px solid ${colors.hex_232b3b}`,
     padding: "8px 18px",
     display: "flex",
     flexDirection: "column",
@@ -1912,7 +1942,7 @@ const styles = {
   renderOutputsTitle: {
     fontSize: 11,
     fontWeight: 700,
-    color: "#cbd5e1",
+    color: colors.hex_cbd5e1,
     textTransform: "uppercase",
     letterSpacing: "0.04em",
   },
@@ -1926,8 +1956,8 @@ const styles = {
     alignItems: "center",
     justifyContent: "space-between",
     gap: 10,
-    background: "#161d2d",
-    border: "1px solid #263147",
+    background: colors.hex_161d2d,
+    border: `1px solid ${colors.hex_263147}`,
     borderRadius: 4,
     padding: "5px 10px",
     flexWrap: "wrap",
@@ -1938,17 +1968,17 @@ const styles = {
     gap: 8,
     flexWrap: "wrap",
     fontSize: 11,
-    color: "#e2e8f0",
+    color: colors.hex_e2e8f0,
   },
   renderOutputFilename: {
     fontFamily: "monospace",
     fontWeight: 600,
-    color: "#f8fafc",
+    color: colors.hex_f8fafc,
   },
   qaPassBadge: {
     fontSize: 10,
     fontWeight: 700,
-    color: "#4ade80",
+    color: colors.hex_4ade80,
     background: "rgba(34, 197, 94, 0.16)",
     border: "1px solid rgba(34, 197, 94, 0.4)",
     padding: "1px 6px",
@@ -1957,7 +1987,7 @@ const styles = {
   qaFailBadge: {
     fontSize: 10,
     fontWeight: 700,
-    color: "#fca5a5",
+    color: colors.hex_fca5a5,
     background: "rgba(239, 68, 68, 0.16)",
     border: "1px solid rgba(239, 68, 68, 0.45)",
     padding: "1px 6px",
@@ -1965,12 +1995,12 @@ const styles = {
   },
   metaTag: {
     fontSize: 10,
-    color: "#94a3b8",
+    color: colors.hex_94a3b8,
     fontFamily: "monospace",
   },
   failedGatesText: {
     fontSize: 11,
-    color: "#fbbf24",
+    color: colors.hex_fbbf24,
   },
   renderOutputActions: {
     display: "flex",
@@ -1981,9 +2011,9 @@ const styles = {
     display: "inline-flex",
     alignItems: "center",
     gap: 5,
-    background: "#1e293b",
-    border: "1px solid #334155",
-    color: "#e2e8f0",
+    background: colors.hex_1e293b,
+    border: `1px solid ${colors.hex_334155}`,
+    color: colors.hex_e2e8f0,
     padding: "4px 9px",
     borderRadius: 4,
     fontSize: 11,
@@ -1994,9 +2024,9 @@ const styles = {
     display: "inline-flex",
     alignItems: "center",
     gap: 5,
-    background: "#15803d",
-    border: "1px solid #22c55e",
-    color: "#ffffff",
+    background: colors.hex_15803d,
+    border: `1px solid ${colors.success}`,
+    color: colors.white,
     padding: "4px 9px",
     borderRadius: 4,
     fontSize: 11,
@@ -2004,9 +2034,9 @@ const styles = {
     cursor: "pointer",
   },
   saveCopyBtnDisabled: {
-    background: "#1f2937",
-    borderColor: "#374151",
-    color: "#6b7280",
+    background: colors.hex_1f2937,
+    borderColor: colors.hex_374151,
+    color: colors.hex_6b7280,
     cursor: "not-allowed",
   },
   errorAlert: {
@@ -2014,8 +2044,8 @@ const styles = {
     alignItems: "center",
     gap: 6,
     background: "rgba(239, 68, 68, 0.15)",
-    borderBottom: "1px solid #ef4444",
-    color: "#ef4444",
+    borderBottom: `1px solid ${colors.danger}`,
+    color: colors.danger,
     padding: "8px 18px",
     fontSize: 12,
   },
@@ -2024,8 +2054,8 @@ const styles = {
     alignItems: "center",
     justifyContent: "space-between",
     gap: 16,
-    background: "#082f49",
-    borderBottom: "1px solid #0284c7",
+    background: colors.hex_082f49,
+    borderBottom: `1px solid ${colors.hex_0284c7}`,
     padding: "8px 18px",
   },
   analysisPausedBanner: {
@@ -2033,21 +2063,21 @@ const styles = {
     alignItems: "center",
     justifyContent: "space-between",
     gap: 16,
-    background: "#422006",
-    borderBottom: "1px solid #eab308",
+    background: colors.hex_422006,
+    borderBottom: `1px solid ${colors.hex_eab308}`,
     padding: "8px 18px",
   },
   analysisResultNotice: {
-    background: "#14251b",
-    borderBottom: "1px solid #34734a",
-    color: "#c4f1d0",
+    background: colors.hex_14251b,
+    borderBottom: `1px solid ${colors.hex_34734a}`,
+    color: colors.hex_c4f1d0,
     padding: "9px 18px",
     fontSize: 12,
   },
   analysisPartialNotice: {
-    background: "#321818",
-    borderBottom: "1px solid #8b3a3a",
-    color: "#ffd0d0",
+    background: colors.hex_321818,
+    borderBottom: `1px solid ${colors.hex_8b3a3a}`,
+    color: colors.hex_ffd0d0,
     padding: "9px 18px",
     fontSize: 12,
   },
@@ -2066,8 +2096,8 @@ const styles = {
     fontSize: 10,
     fontWeight: 700,
     fontFamily: "monospace",
-    color: "#38bdf8",
-    background: "#0c4a6e",
+    color: colors.accent,
+    background: colors.hex_0c4a6e,
     padding: "1px 6px",
     borderRadius: 3,
   },
@@ -2075,8 +2105,8 @@ const styles = {
     fontSize: 10,
     fontWeight: 700,
     fontFamily: "monospace",
-    color: "#facc15",
-    background: "#713f12",
+    color: colors.hex_facc15,
+    background: colors.hex_713f12,
     padding: "1px 6px",
     borderRadius: 3,
   },
@@ -2084,11 +2114,11 @@ const styles = {
     fontSize: 11,
     fontWeight: 700,
     fontFamily: "monospace",
-    color: "#ffffff",
+    color: colors.white,
   },
   bannerMsg: {
     fontSize: 11,
-    color: "#bae6fd",
+    color: colors.hex_bae6fd,
   },
   progressBarBg: {
     height: 4,
@@ -2098,16 +2128,16 @@ const styles = {
   },
   progressBarFill: {
     height: "100%",
-    background: "#38bdf8",
+    background: colors.accent,
     transition: "width 0.2s",
   },
   bannerPauseBtn: {
     display: "flex",
     alignItems: "center",
     gap: 4,
-    background: "#78350f",
-    border: "1px solid #f59e0b",
-    color: "#fde68a",
+    background: colors.hex_78350f,
+    border: `1px solid ${colors.warning}`,
+    color: colors.hex_fde68a,
     padding: "4px 8px",
     borderRadius: 4,
     fontSize: 11,
@@ -2117,9 +2147,9 @@ const styles = {
     display: "flex",
     alignItems: "center",
     gap: 4,
-    background: "#064e3b",
-    border: "1px solid #10b981",
-    color: "#a7f3d0",
+    background: colors.hex_064e3b,
+    border: `1px solid ${colors.hex_10b981}`,
+    color: colors.hex_a7f3d0,
     padding: "4px 8px",
     borderRadius: 4,
     fontSize: 11,
@@ -2129,9 +2159,9 @@ const styles = {
     display: "flex",
     alignItems: "center",
     gap: 4,
-    background: "#7f1d1d",
-    border: "1px solid #ef4444",
-    color: "#fca5a5",
+    background: colors.hex_7f1d1d,
+    border: `1px solid ${colors.danger}`,
+    color: colors.hex_fca5a5,
     padding: "4px 8px",
     borderRadius: 4,
     fontSize: 11,
@@ -2142,8 +2172,8 @@ const styles = {
     alignItems: "center",
     gap: 6,
     background: "rgba(245, 158, 11, 0.15)",
-    borderBottom: "1px solid #f59e0b",
-    color: "#f59e0b",
+    borderBottom: `1px solid ${colors.warning}`,
+    color: colors.warning,
     padding: "6px 18px",
     fontSize: 11,
   },

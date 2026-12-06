@@ -1,6 +1,9 @@
 import React, { useState, useEffect } from 'react';
 import { Upload, FileVideo, CheckCircle, XCircle, AlertTriangle } from 'lucide-react';
 import { openFileDialog, probeVideo, importVod } from '../utils/electronClient';
+import Card from '../components/Card';
+import AppButton from '../components/AppButton';
+import { colors } from '../theme';
 
 function fmtSize(bytes) {
   if (bytes == null) return '--';
@@ -89,10 +92,11 @@ export default function ImportVod() {
       {/* Idle / file picker */}
       {(phase === 'idle' || phase === 'selecting') && (
         <div style={styles.dropZone}>
-          <FileVideo size={36} color="#2a2a2a" aria-hidden="true" />
+          <FileVideo size={36} color={colors.textMuted} aria-hidden="true" />
           <p style={styles.dropLabel}>Select a local video file to import</p>
           <p style={styles.dropSub}>MP4, MKV, MOV, AVI, WebM, TS and other FFmpeg-readable formats</p>
-          <button
+          <AppButton
+            variant="primary"
             style={styles.selectBtn}
             onClick={handleSelectFile}
             disabled={phase === 'selecting'}
@@ -100,7 +104,7 @@ export default function ImportVod() {
           >
             <Upload size={14} aria-hidden="true" />
             {phase === 'selecting' ? 'Opening...' : 'Choose File'}
-          </button>
+          </AppButton>
         </div>
       )}
 
@@ -111,9 +115,9 @@ export default function ImportVod() {
 
       {/* Ready to import - show file info + confirm */}
       {isReady && selectedFile && probedMeta && (
-        <div style={styles.infoCard}>
+        <Card style={styles.infoCard}>
           <div style={styles.infoHeader}>
-            <FileVideo size={18} color="#60a5fa" aria-hidden="true" />
+            <FileVideo size={18} color={colors.hex_60a5fa} aria-hidden="true" />
             <span style={styles.infoFileName}>{selectedFile.fileName}</span>
           </div>
           <dl style={styles.metaGrid}>
@@ -131,12 +135,12 @@ export default function ImportVod() {
             )}
           </dl>
           <div style={styles.actions}>
-            <button style={styles.cancelBtn} onClick={reset}>Cancel</button>
-            <button style={styles.importBtn} onClick={handleImport}>
+            <AppButton variant="secondary" style={styles.cancelBtn} onClick={reset}>Cancel</AppButton>
+            <AppButton variant="primary" style={styles.importBtn} onClick={handleImport}>
               Import to Library
-            </button>
+            </AppButton>
           </div>
-        </div>
+        </Card>
       )}
 
       {/* Importing */}
@@ -146,38 +150,38 @@ export default function ImportVod() {
 
       {/* Success */}
       {phase === 'done' && importedVod && (
-        <div style={styles.resultCard}>
-          <CheckCircle size={28} color="#4ade80" aria-hidden="true" />
+        <Card style={styles.resultCard}>
+          <CheckCircle size={28} color={colors.hex_4ade80} aria-hidden="true" />
           <div>
             <p style={styles.resultTitle}>Import complete</p>
             <p style={styles.resultSub}>{importedVod.originalName} is now in your library.</p>
           </div>
-          <button style={styles.importBtn} onClick={reset}>Import another</button>
-        </div>
+          <AppButton variant="primary" style={styles.importBtn} onClick={reset}>Import another</AppButton>
+        </Card>
       )}
 
       {/* Duplicate */}
       {phase === 'duplicate' && importedVod && (
-        <div style={{ ...styles.resultCard, borderColor: '#854d0e' }}>
-          <AlertTriangle size={28} color="#facc15" aria-hidden="true" />
+        <Card style={{ ...styles.resultCard, borderColor: colors.hex_854d0e }}>
+          <AlertTriangle size={28} color={colors.hex_facc15} aria-hidden="true" />
           <div>
             <p style={styles.resultTitle}>Already imported</p>
             <p style={styles.resultSub}>This file is already in the library as "{importedVod.originalName}".</p>
           </div>
-          <button style={styles.importBtn} onClick={reset}>OK</button>
-        </div>
+          <AppButton variant="primary" style={styles.importBtn} onClick={reset}>OK</AppButton>
+        </Card>
       )}
 
       {/* Error */}
       {phase === 'error' && (
-        <div style={{ ...styles.resultCard, borderColor: '#7f1d1d', background: '#0d0505' }}>
-          <XCircle size={28} color="#f87171" aria-hidden="true" />
+        <Card style={{ ...styles.resultCard, borderColor: colors.hex_7f1d1d, background: colors.hex_0d0505 }}>
+          <XCircle size={28} color={colors.hex_f87171} aria-hidden="true" />
           <div>
             <p style={styles.resultTitle}>Import failed</p>
             <p style={styles.resultSub}>{errorMsg}</p>
           </div>
-          <button style={styles.cancelBtn} onClick={reset}>Dismiss</button>
-        </div>
+          <AppButton variant="secondary" style={styles.cancelBtn} onClick={reset}>Dismiss</AppButton>
+        </Card>
       )}
     </div>
   );
@@ -207,56 +211,56 @@ function StatusCard({ title, subtitle, busy }) {
 const styles = {
   page: { padding: '28px 32px', display: 'flex', flexDirection: 'column', gap: 20, maxWidth: 640 },
   header: {},
-  h1: { fontSize: 20, fontWeight: 600, color: '#e5e5e5', letterSpacing: '-0.01em' },
+  h1: { fontSize: 22, fontWeight: 600, color: colors.text, letterSpacing: '-0.015em' },
 
   dropZone: {
-    border: '2px dashed #222', borderRadius: 10, padding: '48px 32px',
+    border: `2px dashed ${colors.border}`, borderRadius: 10, padding: '48px 32px',
     display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 12,
-    background: '#0d0d0d',
+    background: colors.surface,
   },
-  dropLabel: { fontSize: 15, color: '#888', fontWeight: 500 },
-  dropSub: { fontSize: 12, color: '#444', textAlign: 'center', maxWidth: 360 },
+  dropLabel: { fontSize: 15, color: colors.text, fontWeight: 500 },
+  dropSub: { fontSize: 12, color: colors.textMuted, textAlign: 'center', maxWidth: 380 },
   selectBtn: {
     display: 'flex', alignItems: 'center', gap: 8,
-    background: '#1d4ed8', color: '#fff', border: 'none',
+    background: colors.hex_1d4ed8, color: colors.hex_fff, border: 'none',
     borderRadius: 6, padding: '9px 20px', fontSize: 13, fontWeight: 500, cursor: 'pointer', marginTop: 4,
   },
 
   infoCard: {
-    background: '#111', border: '1px solid #1f1f1f', borderRadius: 8, padding: '20px 24px',
+    background: colors.hex_111, border: `1px solid ${colors.hex_1f1f1f}`, borderRadius: 8, padding: '20px 24px',
     display: 'flex', flexDirection: 'column', gap: 16,
   },
   infoHeader: { display: 'flex', alignItems: 'center', gap: 10 },
-  infoFileName: { fontSize: 14, fontWeight: 600, color: '#e5e5e5', wordBreak: 'break-all' },
+  infoFileName: { fontSize: 14, fontWeight: 600, color: colors.hex_e5e5e5, wordBreak: 'break-all' },
   metaGrid: { display: 'grid', gridTemplateColumns: 'auto 1fr', rowGap: 6, columnGap: 20 },
-  metaLabel: { fontSize: 12, color: '#555' },
-  metaValue: { fontSize: 12, color: '#aaa', fontVariantNumeric: 'tabular-nums' },
+  metaLabel: { fontSize: 12, color: colors.hex_555 },
+  metaValue: { fontSize: 12, color: colors.hex_aaa, fontVariantNumeric: 'tabular-nums' },
   actions: { display: 'flex', gap: 10, justifyContent: 'flex-end', paddingTop: 4 },
   cancelBtn: {
-    background: 'transparent', border: '1px solid #2a2a2a', color: '#888',
+    background: 'transparent', border: `1px solid ${colors.hex_2a2a2a}`, color: colors.hex_888,
     borderRadius: 6, padding: '8px 16px', fontSize: 13, cursor: 'pointer',
   },
   importBtn: {
-    background: '#1d4ed8', color: '#fff', border: 'none',
+    background: colors.hex_1d4ed8, color: colors.hex_fff, border: 'none',
     borderRadius: 6, padding: '8px 16px', fontSize: 13, fontWeight: 500, cursor: 'pointer',
   },
 
   resultCard: {
     display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: 12,
-    background: '#0d1a0d', border: '1px solid #14532d', borderRadius: 8, padding: '24px',
+    background: colors.hex_0d1a0d, border: `1px solid ${colors.hex_14532d}`, borderRadius: 8, padding: '24px',
   },
-  resultTitle: { fontSize: 15, fontWeight: 600, color: '#e5e5e5' },
-  resultSub: { fontSize: 13, color: '#888', marginTop: 2 },
+  resultTitle: { fontSize: 15, fontWeight: 600, color: colors.hex_e5e5e5 },
+  resultSub: { fontSize: 13, color: colors.hex_888, marginTop: 2 },
 
   statusCard: {
     display: 'flex', alignItems: 'center', gap: 14,
-    background: '#111', border: '1px solid #1f1f1f', borderRadius: 8, padding: '20px 24px',
+    background: colors.hex_111, border: `1px solid ${colors.hex_1f1f1f}`, borderRadius: 8, padding: '20px 24px',
   },
-  statusTitle: { fontSize: 14, fontWeight: 600, color: '#e5e5e5' },
-  statusSub: { fontSize: 12, color: '#666', marginTop: 3 },
+  statusTitle: { fontSize: 14, fontWeight: 600, color: colors.hex_e5e5e5 },
+  statusSub: { fontSize: 12, color: colors.hex_666, marginTop: 3 },
   spinner: {
-    width: 20, height: 20, border: '2px solid #222',
-    borderTopColor: '#3b82f6', borderRadius: '50%',
+    width: 20, height: 20, border: `2px solid ${colors.hex_222}`,
+    borderTopColor: colors.hex_3b82f6, borderRadius: '50%',
     animation: 'spin 0.8s linear infinite', flexShrink: 0,
   },
 };

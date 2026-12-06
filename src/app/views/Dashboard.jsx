@@ -1,8 +1,14 @@
 import React, { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { Film, Upload } from 'lucide-react';
 import MediaPlaceholder from '../components/MediaPlaceholder';
 import StatusBadge from '../components/StatusBadge';
+import Card from '../components/Card';
+import AppButton from '../components/AppButton';
+import SectionHeader from '../components/SectionHeader';
+import EmptyState from '../components/EmptyState';
 import { listVods } from '../utils/electronClient';
+import { colors } from '../theme';
 
 function fmt(seconds) {
   if (seconds == null) return '--:--';
@@ -53,32 +59,54 @@ export default function Dashboard() {
   return (
     <div style={styles.page}>
       <header style={styles.header}>
-        <h1 style={styles.h1}>Dashboard</h1>
+        <div>
+          <h1 style={styles.h1}>Dashboard</h1>
+          <p style={styles.subtitle}>Local GTA V RP vertical video studio</p>
+        </div>
+        {vods !== null && vods.length > 0 && (
+          <AppButton variant="primary" size="sm" onClick={() => navigate('/import')}>
+            <Upload size={13} aria-hidden="true" />
+            Import VOD
+          </AppButton>
+        )}
       </header>
 
       <section style={styles.statsRow} aria-label="Library summary">
         <Stat label="VODs imported" value={vods ? vods.length : '--'} />
         <Stat label="Total footage" value={vods ? fmt(totalDuration) : '--'} />
-        <Stat label="Phase" value="3A" />
+        <Stat label="Status" value={error ? 'Error' : 'Ready'} />
       </section>
 
       {error && <p style={styles.errMsg}>Could not load library: {error}</p>}
 
       <section style={styles.section}>
-        <h2 style={styles.h2}>Recent imports</h2>
+        <SectionHeader title="Recent imports" />
         {vods === null && <p style={styles.muted}>Loading...</p>}
         {vods !== null && vods.length === 0 && (
-          <div style={styles.empty}>
-            <p style={styles.emptyText}>No VODs imported yet.</p>
-            <button style={styles.ctaBtn} onClick={() => navigate('/import')}>
-              Import your first VOD
-            </button>
-          </div>
+          <Card style={styles.emptyCard}>
+            <EmptyState
+              icon={Film}
+              title="No VODs imported yet"
+              description="Import a local GTA V RP recording to detect highlight moments, edit subtitles, and render 9:16 clips."
+              style={{ padding: 0 }}
+              action={(
+                <div style={styles.emptyActions}>
+                  <AppButton variant="primary" onClick={() => navigate('/import')}>
+                    <Upload size={14} aria-hidden="true" />
+                    Import your first VOD
+                  </AppButton>
+                  <AppButton variant="secondary" onClick={() => navigate('/settings')}>
+                    Check Tools &amp; Storage
+                  </AppButton>
+                </div>
+              )}
+            />
+          </Card>
         )}
         {vods !== null && vods.length > 0 && (
           <ul style={styles.recentList} role="list">
             {vods.slice(-5).reverse().map((v) => (
-              <li key={v.id} style={styles.recentItem}>
+              <Card key={v.id} as="li" style={styles.recentItem}>
                 <MediaPlaceholder size={56} />
                 <div style={styles.recentMeta}>
                   <span style={styles.recentName}>{v.originalName}</span>
@@ -87,15 +115,16 @@ export default function Dashboard() {
                   </span>
                 </div>
                 <StatusBadge status={v.status} />
-                <button
-                  style={styles.reviewBtn}
+                <AppButton
+                  variant="accent"
+                  size="sm"
                   onClick={() => navigate(`/review?vodId=${encodeURIComponent(v.id)}`)}
                   aria-label={`Review highlights for ${v.originalName}`}
                 >
                   Review
-                </button>
+                </AppButton>
                 <span style={styles.recentDate}>{fmtDate(v.importedAt)}</span>
-              </li>
+              </Card>
             ))}
           </ul>
         )}
@@ -106,45 +135,50 @@ export default function Dashboard() {
 
 function Stat({ label, value }) {
   return (
-    <div style={styles.stat}>
+    <Card style={styles.stat}>
       <span style={styles.statValue}>{value}</span>
       <span style={styles.statLabel}>{label}</span>
-    </div>
+    </Card>
   );
 }
 
 const styles = {
-  page: { padding: '28px 32px', display: 'flex', flexDirection: 'column', gap: 28 },
-  header: {},
-  h1: { fontSize: 20, fontWeight: 600, color: '#e5e5e5', letterSpacing: '-0.01em' },
-  h2: { fontSize: 13, fontWeight: 600, color: '#888', textTransform: 'uppercase', letterSpacing: '0.06em', marginBottom: 12 },
+  page: { padding: '28px 32px', display: 'flex', flexDirection: 'column', gap: 28, maxWidth: 960 },
+  header: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 16 },
+  h1: { fontSize: 22, fontWeight: 600, color: colors.text, letterSpacing: '-0.015em', margin: 0 },
+  subtitle: { fontSize: 13, color: colors.textMuted, margin: '4px 0 0' },
+  h2: { fontSize: 13, fontWeight: 600, color: colors.textMuted, textTransform: 'uppercase', letterSpacing: '0.06em', marginBottom: 12 },
   statsRow: { display: 'flex', gap: 16 },
   stat: {
-    flex: 1, background: '#111', border: '1px solid #1f1f1f', borderRadius: 8,
-    padding: '16px 20px', display: 'flex', flexDirection: 'column', gap: 4,
+    flex: 1, background: colors.surface, border: `1px solid ${colors.border}`, borderRadius: 8,
+    padding: '18px 20px', display: 'flex', flexDirection: 'column', gap: 6,
   },
-  statValue: { fontSize: 24, fontWeight: 700, color: '#e5e5e5', fontVariantNumeric: 'tabular-nums' },
-  statLabel: { fontSize: 12, color: '#555' },
+  statValue: { fontSize: 24, fontWeight: 700, color: colors.text, fontVariantNumeric: 'tabular-nums' },
+  statLabel: { fontSize: 12, color: colors.textMuted },
   section: {},
-  muted: { fontSize: 13, color: '#555' },
+  muted: { fontSize: 13, color: colors.textMuted },
+  emptyCard: {
+    background: colors.surface, border: `1px solid ${colors.border}`, borderRadius: 10, padding: '28px 24px',
+  },
+  emptyActions: { display: 'flex', alignItems: 'center', gap: 10, marginTop: 6 },
   empty: { display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: 12, padding: '20px 0' },
-  emptyText: { fontSize: 13, color: '#555' },
+  emptyText: { fontSize: 13, color: colors.textMuted },
   ctaBtn: {
-    background: '#1d4ed8', color: '#fff', border: 'none', borderRadius: 6,
+    background: colors.hex_1d4ed8, color: colors.hex_fff, border: 'none', borderRadius: 6,
     padding: '8px 16px', fontSize: 13, fontWeight: 500, cursor: 'pointer',
   },
   recentList: { listStyle: 'none', display: 'flex', flexDirection: 'column', gap: 8 },
   recentItem: {
     display: 'flex', alignItems: 'center', gap: 12,
-    background: '#111', border: '1px solid #1f1f1f', borderRadius: 6, padding: '10px 14px',
+    background: colors.surface, border: `1px solid ${colors.border}`, borderRadius: 8, padding: '12px 16px',
   },
-  recentMeta: { flex: 1, display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0 },
-  recentName: { fontSize: 13, color: '#e5e5e5', fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
-  recentSub: { fontSize: 11, color: '#555', fontVariantNumeric: 'tabular-nums' },
-  recentDate: { fontSize: 11, color: '#444', flexShrink: 0 },
+  recentMeta: { flex: 1, display: 'flex', flexDirection: 'column', gap: 3, minWidth: 0 },
+  recentName: { fontSize: 13, color: colors.text, fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+  recentSub: { fontSize: 12, color: colors.textMuted, fontVariantNumeric: 'tabular-nums' },
+  recentDate: { fontSize: 11, color: colors.hex_71717a, flexShrink: 0 },
   reviewBtn: {
-    background: '#0284c7', border: '1px solid #38bdf8', color: '#ffffff',
+    background: colors.hex_0284c7, border: `1px solid ${colors.accent}`, color: colors.white,
     borderRadius: 4, padding: '4px 8px', fontSize: 11, cursor: 'pointer', fontWeight: 600,
   },
-  errMsg: { fontSize: 13, color: '#f87171', background: '#450a0a', borderRadius: 6, padding: '10px 14px' },
+  errMsg: { fontSize: 13, color: colors.hex_f87171, background: colors.hex_450a0a, borderRadius: 6, padding: '10px 14px' },
 };

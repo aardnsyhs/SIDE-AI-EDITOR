@@ -1,6 +1,7 @@
 import React from 'react';
 import { NavLink } from 'react-router-dom';
 import { LayoutDashboard, Library, Upload, Settings, Film } from 'lucide-react';
+import { colors } from '../theme';
 
 const NAV_ITEMS = [
   { to: '/', icon: LayoutDashboard, label: 'Dashboard', end: true },
@@ -36,7 +37,7 @@ export default function Sidebar() {
         ))}
       </ul>
       <div style={styles.footer}>
-        <span style={styles.footerText}>Phase 3A</span>
+        <span style={styles.footerText}>Desktop Studio</span>
       </div>
     </nav>
   );
@@ -46,8 +47,8 @@ const styles = {
   sidebar: {
     width: 200,
     minWidth: 200,
-    background: '#111111',
-    borderRight: '1px solid #1f1f1f',
+    background: colors.hex_111111,
+    borderRight: `1px solid ${colors.hex_1f1f1f}`,
     display: 'flex',
     flexDirection: 'column',
     padding: '0',
@@ -55,7 +56,7 @@ const styles = {
   },
   brand: {
     padding: '20px 16px 16px',
-    borderBottom: '1px solid #1f1f1f',
+    borderBottom: `1px solid ${colors.hex_1f1f1f}`,
     marginBottom: 8,
   },
   brandMark: {
@@ -63,13 +64,13 @@ const styles = {
     fontSize: 13,
     fontWeight: 700,
     letterSpacing: '0.08em',
-    color: '#ffffff',
+    color: colors.white,
     fontFamily: 'monospace',
   },
   brandSub: {
     display: 'block',
     fontSize: 11,
-    color: '#555',
+    color: colors.hex_555,
     marginTop: 2,
     letterSpacing: '0.03em',
   },
@@ -85,25 +86,25 @@ const styles = {
     padding: '8px 10px',
     borderRadius: 6,
     fontSize: 13,
-    color: '#888',
+    color: colors.hex_888,
     textDecoration: 'none',
     marginBottom: 2,
     transition: 'background 0.1s, color 0.1s',
   },
   linkActive: {
-    background: '#1a2a3a',
-    color: '#60a5fa',
+    background: colors.hex_1a2a3a,
+    color: colors.hex_60a5fa,
   },
   icon: {
     flexShrink: 0,
   },
   footer: {
     padding: '12px 16px',
-    borderTop: '1px solid #1a1a1a',
+    borderTop: `1px solid ${colors.hex_1a1a1a}`,
   },
   footerText: {
     fontSize: 10,
-    color: '#333',
+    color: colors.hex_333,
     fontFamily: 'monospace',
     letterSpacing: '0.05em',
   },

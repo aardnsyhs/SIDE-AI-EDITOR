@@ -5,6 +5,7 @@ import {
   MAX_CLIP_SEC,
   MIN_CLIP_SEC,
 } from "../../utils/trimUtils";
+import { colors } from '../../theme';
 
 function fmtTime(sec) {
   if (sec == null || isNaN(sec)) return "00:00.00";
@@ -32,23 +33,23 @@ export default function TrimTimeline({
   const maxDuration = Math.min(MAX_CLIP_SEC, Math.max(0, totalDurationSec));
 
   // Platform duration classification badge
-  let badgeColor = "#ef4444"; // Red
+  let badgeColor = colors.danger; // Red
   let badgeText =
     totalDurationSec < MIN_CLIP_SEC
       ? `Source shorter than ${MIN_CLIP_SEC}s minimum`
       : `Out of Bounds (<${MIN_CLIP_SEC}s or >${MAX_CLIP_SEC}s)`;
   if (duration >= 20.0 && duration <= 60.0) {
-    badgeColor = "#22c55e"; // Green
+    badgeColor = colors.success; // Green
     badgeText = "Optimal TikTok / Shorts (20s - 60s)";
   } else if (duration > 60.0 && duration <= 90.0) {
-    badgeColor = "#f59e0b"; // Amber
+    badgeColor = colors.warning; // Amber
     badgeText = "Acceptable Long-Form (60s - 90s)";
   } else if (
     totalDurationSec >= MIN_CLIP_SEC &&
     duration >= MIN_CLIP_SEC &&
     duration < 20.0
   ) {
-    badgeColor = "#f59e0b";
+    badgeColor = colors.warning;
     badgeText = "Short Clip (10s - 20s)";
   }
 
@@ -354,8 +355,8 @@ export default function TrimTimeline({
 
 const styles = {
   container: {
-    background: "#161618",
-    border: "1px solid #27272a",
+    background: colors.hex_161618,
+    border: `1px solid ${colors.border}`,
     borderRadius: 8,
     padding: "12px 16px",
     display: "flex",
@@ -376,22 +377,22 @@ const styles = {
   },
   label: {
     fontSize: 11,
-    color: "#a1a1aa",
+    color: colors.textMuted,
     fontFamily: "sans-serif",
   },
   timecode: {
     fontSize: 12,
     fontFamily: "monospace",
-    color: "#e4e4e7",
-    background: "#27272a",
+    color: colors.hex_e4e4e7,
+    background: colors.border,
     padding: "2px 6px",
     borderRadius: 4,
   },
   playheadTimecode: {
     fontSize: 12,
     fontFamily: "monospace",
-    color: "#38bdf8",
-    background: "#0c4a6e",
+    color: colors.accent,
+    background: colors.hex_0c4a6e,
     padding: "2px 6px",
     borderRadius: 4,
     fontWeight: 600,
@@ -406,7 +407,7 @@ const styles = {
     padding: "3px 8px",
     borderRadius: 4,
     border: "1px solid",
-    background: "#18181b",
+    background: colors.surfaceRaised,
   },
   buttonGroup: {
     display: "flex",
@@ -417,9 +418,9 @@ const styles = {
     display: "flex",
     alignItems: "center",
     gap: 4,
-    background: "#27272a",
-    border: "1px solid #3f3f46",
-    color: "#f4f4f5",
+    background: colors.border,
+    border: `1px solid ${colors.hex_3f3f46}`,
+    color: colors.text,
     padding: "4px 8px",
     borderRadius: 4,
     fontSize: 11,
@@ -429,8 +430,8 @@ const styles = {
   timelineTrack: {
     position: "relative",
     height: 38,
-    background: "#09090b",
-    border: "1px solid #3f3f46",
+    background: colors.hex_09090b,
+    border: `1px solid ${colors.hex_3f3f46}`,
     borderRadius: 6,
     cursor: "pointer",
     overflow: "hidden",
@@ -440,8 +441,8 @@ const styles = {
     top: 6,
     bottom: 6,
     background: "rgba(59, 130, 246, 0.25)",
-    borderLeft: "1px dashed #60a5fa",
-    borderRight: "1px dashed #60a5fa",
+    borderLeft: `1px dashed ${colors.hex_60a5fa}`,
+    borderRight: `1px dashed ${colors.hex_60a5fa}`,
     borderRadius: 2,
     pointerEvents: "none",
   },
@@ -450,7 +451,7 @@ const styles = {
     top: 4,
     bottom: 4,
     background: "rgba(14, 165, 233, 0.55)",
-    border: "1px solid #38bdf8",
+    border: `1px solid ${colors.accent}`,
     borderRadius: 3,
     pointerEvents: "none",
   },
@@ -459,8 +460,8 @@ const styles = {
     top: 0,
     bottom: 0,
     width: 14,
-    background: "#38bdf8",
-    color: "#000000",
+    background: colors.accent,
+    color: colors.black,
     display: "flex",
     alignItems: "center",
     justifyContent: "center",
@@ -489,8 +490,8 @@ const styles = {
     top: 0,
     bottom: 0,
     width: 2,
-    background: "#f43f5e",
-    boxShadow: "0 0 4px #f43f5e",
+    background: colors.hex_f43f5e,
+    boxShadow: `0 0 4px ${colors.hex_f43f5e}`,
     pointerEvents: "none",
     zIndex: 5,
   },
@@ -501,7 +502,7 @@ const styles = {
   },
   muted: {
     fontSize: 10,
-    color: "#71717a",
+    color: colors.hex_71717a,
     fontFamily: "monospace",
   },
 };

@@ -3,11 +3,15 @@ import { useNavigate } from "react-router-dom";
 import { RefreshCw, Trash2, AlertCircle, Film } from "lucide-react";
 import MediaPlaceholder from "../components/MediaPlaceholder";
 import StatusBadge from "../components/StatusBadge";
+import Card from "../components/Card";
+import AppButton from "../components/AppButton";
+import EmptyState from "../components/EmptyState";
 import {
   listVods,
   getThumbnailData,
   deleteVodRecord,
 } from "../utils/electronClient";
+import { colors } from '../theme';
 
 function fmt(seconds) {
   if (seconds == null) return "--:--";
@@ -75,7 +79,7 @@ function VodCard({ vod, onDelete }) {
   }
 
   return (
-    <article style={styles.card} aria-label={vod.originalName}>
+    <Card as="article" style={styles.card} aria-label={vod.originalName}>
       <div style={styles.cardThumb}>
         {thumb ? (
           <img
@@ -151,7 +155,9 @@ function VodCard({ vod, onDelete }) {
         <div style={styles.cardFooter}>
           <StatusBadge status={vod.status} />
           <div style={styles.footerActions}>
-            <button
+            <AppButton
+              variant="accent"
+              size="sm"
               style={styles.reviewBtn}
               onClick={() =>
                 navigate(`/review?vodId=${encodeURIComponent(vod.id)}`)
@@ -160,8 +166,10 @@ function VodCard({ vod, onDelete }) {
             >
               <Film size={13} aria-hidden="true" />
               Review
-            </button>
-            <button
+            </AppButton>
+            <AppButton
+              variant="danger"
+              size="sm"
               style={styles.deleteBtn}
               onClick={handleDelete}
               disabled={deleting}
@@ -169,11 +177,11 @@ function VodCard({ vod, onDelete }) {
             >
               <Trash2 size={13} aria-hidden="true" />
               {deleting ? "Removing..." : "Remove"}
-            </button>
+            </AppButton>
           </div>
         </div>
       </div>
-    </article>
+    </Card>
   );
 }
 
@@ -212,14 +220,16 @@ export default function Library() {
     <div style={styles.page}>
       <header style={styles.header}>
         <h1 style={styles.h1}>VOD Library</h1>
-        <button
+        <AppButton
+          variant="secondary"
+          size="sm"
           style={styles.refreshBtn}
           onClick={load}
           aria-label="Refresh library"
         >
           <RefreshCw size={14} aria-hidden="true" />
           Refresh
-        </button>
+        </AppButton>
       </header>
 
       {error && (
@@ -232,10 +242,14 @@ export default function Library() {
       {vods === null && <p style={styles.loading}>Loading library...</p>}
 
       {vods !== null && vods.length === 0 && !error && (
-        <div style={styles.empty}>
-          <p style={styles.emptyHeading}>No VODs in library</p>
-          <p style={styles.emptyText}>Use Import VOD to add footage.</p>
-        </div>
+        <Card style={styles.emptyCard}>
+          <EmptyState
+            icon={Film}
+            title="No VODs in library"
+            description="Use Import VOD to add footage."
+            style={styles.empty}
+          />
+        </Card>
       )}
 
       {vods !== null && vods.length > 0 && (
@@ -264,18 +278,18 @@ const styles = {
     justifyContent: "space-between",
   },
   h1: {
-    fontSize: 20,
+    fontSize: 22,
     fontWeight: 600,
-    color: "#e5e5e5",
-    letterSpacing: "-0.01em",
+    color: colors.text,
+    letterSpacing: "-0.015em",
   },
   refreshBtn: {
     display: "flex",
     alignItems: "center",
     gap: 6,
     background: "transparent",
-    border: "1px solid #2a2a2a",
-    color: "#888",
+    border: `1px solid ${colors.hex_2a2a2a}`,
+    color: colors.hex_888,
     borderRadius: 6,
     padding: "6px 12px",
     fontSize: 12,
@@ -285,23 +299,30 @@ const styles = {
     display: "flex",
     alignItems: "center",
     gap: 8,
-    background: "#450a0a",
-    color: "#f87171",
-    border: "1px solid #7f1d1d",
+    background: colors.hex_450a0a,
+    color: colors.hex_f87171,
+    border: `1px solid ${colors.hex_7f1d1d}`,
     borderRadius: 6,
     padding: "10px 14px",
     fontSize: 13,
   },
-  loading: { fontSize: 13, color: "#555", padding: "20px 0" },
+  loading: { fontSize: 13, color: colors.hex_555, padding: "20px 0" },
+  emptyCard: {
+    background: colors.surface,
+    border: `1px solid ${colors.border}`,
+    borderRadius: 10,
+    padding: "36px 24px",
+  },
   empty: {
     display: "flex",
     flexDirection: "column",
-    gap: 6,
-    padding: "40px 0",
+    gap: 8,
+    padding: 0,
     alignItems: "center",
+    textAlign: "center",
   },
-  emptyHeading: { fontSize: 15, color: "#666", fontWeight: 500 },
-  emptyText: { fontSize: 13, color: "#444" },
+  emptyHeading: { fontSize: 15, color: colors.hex_666, fontWeight: 500 },
+  emptyText: { fontSize: 13, color: colors.hex_444 },
   grid: {
     listStyle: "none",
     display: "grid",
@@ -309,15 +330,16 @@ const styles = {
     gap: 16,
   },
   card: {
-    background: "#111",
-    border: "1px solid #1f1f1f",
+    background: colors.surface,
+    border: `1px solid ${colors.border}`,
     borderRadius: 8,
+    padding: 0,
     overflow: "hidden",
     display: "flex",
     flexDirection: "column",
   },
   cardThumb: {
-    background: "#0d0d0d",
+    background: colors.hex_0d0d0d,
     display: "flex",
     justifyContent: "center",
     alignItems: "center",
@@ -331,7 +353,7 @@ const styles = {
     aspectRatio: "16/9",
   },
   cardBody: {
-    padding: "12px 14px",
+    padding: "14px 16px",
     display: "flex",
     flexDirection: "column",
     gap: 10,
@@ -340,17 +362,17 @@ const styles = {
   cardName: {
     fontSize: 13,
     fontWeight: 600,
-    color: "#e5e5e5",
+    color: colors.hex_e5e5e5,
     overflow: "hidden",
     textOverflow: "ellipsis",
     whiteSpace: "nowrap",
   },
   meta: { display: "flex", flexDirection: "column", gap: 4 },
   metaRow: { display: "flex", justifyContent: "space-between", gap: 8 },
-  metaLabel: { fontSize: 11, color: "#555", flexShrink: 0 },
+  metaLabel: { fontSize: 11, color: colors.textMuted, flexShrink: 0 },
   metaValue: {
     fontSize: 11,
-    color: "#888",
+    color: colors.hex_e4e4e7,
     textAlign: "right",
     fontVariantNumeric: "tabular-nums",
     wordBreak: "break-word",
@@ -362,15 +384,15 @@ const styles = {
     maxHeight: 128,
     overflowY: "auto",
   },
-  jobsHeading: { fontSize: 11, color: "#999", fontWeight: 600 },
+  jobsHeading: { fontSize: 11, color: colors.hex_999, fontWeight: 600 },
   jobBtn: {
     display: "flex",
     alignItems: "center",
     justifyContent: "space-between",
     gap: 8,
-    background: "#171717",
-    border: "1px solid #303030",
-    color: "#ddd",
+    background: colors.hex_171717,
+    border: `1px solid ${colors.hex_303030}`,
+    color: colors.hex_ddd,
     borderRadius: 4,
     minHeight: 32,
     padding: "5px 8px",
@@ -379,7 +401,7 @@ const styles = {
     textAlign: "left",
   },
   jobMeta: {
-    color: "#999",
+    color: colors.hex_999,
     textAlign: "right",
     overflow: "hidden",
     textOverflow: "ellipsis",
@@ -396,9 +418,9 @@ const styles = {
     display: "flex",
     alignItems: "center",
     gap: 5,
-    background: "#0284c7",
-    border: "1px solid #38bdf8",
-    color: "#ffffff",
+    background: colors.hex_0284c7,
+    border: `1px solid ${colors.accent}`,
+    color: colors.white,
     borderRadius: 4,
     padding: "4px 8px",
     fontSize: 11,
@@ -410,8 +432,8 @@ const styles = {
     alignItems: "center",
     gap: 5,
     background: "transparent",
-    border: "1px solid #2a2a2a",
-    color: "#666",
+    border: `1px solid ${colors.hex_2a2a2a}`,
+    color: colors.hex_666,
     borderRadius: 4,
     padding: "4px 8px",
     fontSize: 11,

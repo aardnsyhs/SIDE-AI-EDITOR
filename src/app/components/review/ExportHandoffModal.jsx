@@ -7,6 +7,7 @@ import {
   Download,
   Film,
 } from 'lucide-react';
+import { colors } from '../../theme';
 
 export default function ExportHandoffModal({
   isOpen,
@@ -47,7 +48,7 @@ export default function ExportHandoffModal({
         {/* Modal Header */}
         <div style={styles.header}>
           <div style={styles.titleGroup}>
-            <FileCheck size={18} aria-hidden="true" style={{ color: '#38bdf8' }} />
+            <FileCheck size={18} aria-hidden="true" style={{ color: colors.accent }} />
             <h3 id="modal-title" style={styles.title}>Export Renderer Handoff Contract</h3>
           </div>
           <button style={styles.closeBtn} onClick={onClose} aria-label="Close export dialog">
@@ -59,7 +60,7 @@ export default function ExportHandoffModal({
         <div style={styles.body}>
           {exportResult ? (
             <div style={styles.successState}>
-              <CheckCircle2 size={36} aria-hidden="true" style={{ color: '#22c55e' }} />
+              <CheckCircle2 size={36} aria-hidden="true" style={{ color: colors.success }} />
               <h4 style={styles.successHeading}>Handoff Contract Exported</h4>
               <p style={styles.successText}>
                 {exportResult.candidateCount || approvedCandidates.length} approved moments exported to:
@@ -98,7 +99,7 @@ export default function ExportHandoffModal({
                 <ul style={styles.candidatesUl} role="list">
                   {approvedCandidates.map((c, idx) => (
                     <li key={c.id || idx} style={styles.candidateRow}>
-                      <Film size={12} aria-hidden="true" style={{ color: '#38bdf8' }} />
+                      <Film size={12} aria-hidden="true" style={{ color: colors.accent }} />
                       <span style={styles.candScenario}>{c.scenario}</span>
                       <span style={styles.candTimes}>
                         {c.trim_start_sec.toFixed(1)}s &rarr; {c.trim_end_sec.toFixed(1)}s ({Math.max(0, c.trim_end_sec - c.trim_start_sec).toFixed(1)}s)
@@ -114,15 +115,15 @@ export default function ExportHandoffModal({
               {/* Invariants Checklist */}
               <div style={styles.checklist}>
                 <div style={styles.checkItem}>
-                  <CheckCircle2 size={13} aria-hidden="true" style={{ color: '#22c55e' }} />
+                  <CheckCircle2 size={13} aria-hidden="true" style={{ color: colors.success }} />
                   <span>3-Band Layout: Top 460px, Center 1000px, Bottom 460px</span>
                 </div>
                 <div style={styles.checkItem}>
-                  <CheckCircle2 size={13} aria-hidden="true" style={{ color: '#22c55e' }} />
+                  <CheckCircle2 size={13} aria-hidden="true" style={{ color: colors.success }} />
                   <span>Brand Watermark: Montserrat Bold 38px at Y=428</span>
                 </div>
                 <div style={styles.checkItem}>
-                  <CheckCircle2 size={13} aria-hidden="true" style={{ color: '#22c55e' }} />
+                  <CheckCircle2 size={13} aria-hidden="true" style={{ color: colors.success }} />
                   <span>Brand Subtitles: Bungee Regular 54px at Y=1562</span>
                 </div>
               </div>
@@ -195,8 +196,8 @@ const styles = {
   modalCard: {
     width: '90%',
     maxWidth: 540,
-    background: '#161618',
-    border: '1px solid #27272a',
+    background: colors.hex_161618,
+    border: `1px solid ${colors.border}`,
     borderRadius: 8,
     boxShadow: '0 8px 30px rgba(0,0,0,0.8)',
     display: 'flex',
@@ -205,11 +206,11 @@ const styles = {
   },
   header: {
     padding: '14px 18px',
-    borderBottom: '1px solid #27272a',
+    borderBottom: `1px solid ${colors.border}`,
     display: 'flex',
     justifyContent: 'space-between',
     alignItems: 'center',
-    background: '#18181b',
+    background: colors.surfaceRaised,
   },
   titleGroup: {
     display: 'flex',
@@ -219,13 +220,13 @@ const styles = {
   title: {
     fontSize: 14,
     fontWeight: 700,
-    color: '#f4f4f5',
+    color: colors.text,
     margin: 0,
   },
   closeBtn: {
     background: 'transparent',
     border: 'none',
-    color: '#a1a1aa',
+    color: colors.textMuted,
     cursor: 'pointer',
     padding: 4,
   },
@@ -239,17 +240,17 @@ const styles = {
   },
   description: {
     fontSize: 12,
-    color: '#a1a1aa',
+    color: colors.textMuted,
     lineHeight: 1.4,
   },
   statsGrid: {
     display: 'grid',
     gridTemplateColumns: 'repeat(3, 1fr)',
     gap: 8,
-    background: '#111113',
+    background: colors.surface,
     padding: '10px 12px',
     borderRadius: 6,
-    border: '1px solid #27272a',
+    border: `1px solid ${colors.border}`,
   },
   statItem: {
     display: 'flex',
@@ -258,12 +259,12 @@ const styles = {
   },
   statLabel: {
     fontSize: 10,
-    color: '#71717a',
+    color: colors.hex_71717a,
   },
   statValue: {
     fontSize: 13,
     fontWeight: 700,
-    color: '#38bdf8',
+    color: colors.accent,
     fontFamily: 'monospace',
   },
   previewList: {
@@ -274,7 +275,7 @@ const styles = {
   previewHeading: {
     fontSize: 11,
     fontWeight: 700,
-    color: '#e4e4e7',
+    color: colors.hex_e4e4e7,
     margin: 0,
   },
   candidatesUl: {
@@ -289,23 +290,23 @@ const styles = {
     display: 'flex',
     alignItems: 'center',
     gap: 6,
-    background: '#1c1c1f',
+    background: colors.hex_1c1c1f,
     padding: '4px 8px',
     borderRadius: 4,
     fontSize: 11,
   },
   candScenario: {
     fontWeight: 600,
-    color: '#f4f4f5',
+    color: colors.text,
     minWidth: 100,
   },
   candTimes: {
-    color: '#a1a1aa',
+    color: colors.textMuted,
     fontFamily: 'monospace',
     flex: 1,
   },
   candCrop: {
-    color: '#71717a',
+    color: colors.hex_71717a,
     fontSize: 10,
   },
   checklist: {
@@ -313,24 +314,24 @@ const styles = {
     flexDirection: 'column',
     gap: 4,
     padding: '8px 10px',
-    background: '#111113',
+    background: colors.surface,
     borderRadius: 6,
-    border: '1px solid #27272a',
+    border: `1px solid ${colors.border}`,
   },
   checkItem: {
     display: 'flex',
     alignItems: 'center',
     gap: 6,
     fontSize: 11,
-    color: '#a1a1aa',
+    color: colors.textMuted,
   },
   errorBanner: {
     display: 'flex',
     alignItems: 'center',
     gap: 6,
     background: 'rgba(239, 68, 68, 0.15)',
-    border: '1px solid #ef4444',
-    color: '#ef4444',
+    border: `1px solid ${colors.danger}`,
+    color: colors.danger,
     padding: '8px 10px',
     borderRadius: 6,
     fontSize: 12,
@@ -346,19 +347,19 @@ const styles = {
   successHeading: {
     fontSize: 15,
     fontWeight: 700,
-    color: '#f4f4f5',
+    color: colors.text,
     margin: 0,
   },
   successText: {
     fontSize: 12,
-    color: '#a1a1aa',
+    color: colors.textMuted,
   },
   pathCode: {
     fontSize: 11,
     fontFamily: 'monospace',
-    background: '#09090b',
-    border: '1px solid #27272a',
-    color: '#22c55e',
+    background: colors.hex_09090b,
+    border: `1px solid ${colors.border}`,
+    color: colors.success,
     padding: '4px 8px',
     borderRadius: 4,
     maxWidth: '100%',
@@ -366,20 +367,20 @@ const styles = {
   },
   infoNote: {
     fontSize: 11,
-    color: '#71717a',
+    color: colors.hex_71717a,
   },
   footer: {
     padding: '12px 18px',
-    borderTop: '1px solid #27272a',
+    borderTop: `1px solid ${colors.border}`,
     display: 'flex',
     justifyContent: 'flex-end',
     gap: 8,
-    background: '#18181b',
+    background: colors.surfaceRaised,
   },
   cancelBtn: {
-    background: '#27272a',
-    border: '1px solid #3f3f46',
-    color: '#f4f4f5',
+    background: colors.border,
+    border: `1px solid ${colors.hex_3f3f46}`,
+    color: colors.text,
     padding: '6px 12px',
     borderRadius: 4,
     fontSize: 12,
@@ -389,9 +390,9 @@ const styles = {
     display: 'flex',
     alignItems: 'center',
     gap: 6,
-    background: '#0284c7',
-    border: '1px solid #38bdf8',
-    color: '#ffffff',
+    background: colors.hex_0284c7,
+    border: `1px solid ${colors.accent}`,
+    color: colors.white,
     padding: '6px 12px',
     borderRadius: 4,
     fontSize: 12,

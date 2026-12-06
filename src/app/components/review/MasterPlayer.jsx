@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import CropGuide916 from './CropGuide916';
 import { findActiveSubtitleSync } from '../../utils/subtitleUtils';
+import { colors } from '../../theme';
 
 export default function MasterPlayer({
   src,
@@ -359,8 +360,8 @@ const styles = {
   playerContainer: {
     display: 'flex',
     flexDirection: 'column',
-    background: '#09090b',
-    border: '1px solid #27272a',
+    background: colors.hex_09090b,
+    border: `1px solid ${colors.border}`,
     borderRadius: 8,
     overflow: 'hidden',
   },
@@ -368,7 +369,7 @@ const styles = {
     position: 'relative',
     width: '100%',
     aspectRatio: '16 / 9',
-    background: '#000000',
+    background: colors.black,
     display: 'flex',
     alignItems: 'center',
     justifyContent: 'center',
@@ -380,7 +381,7 @@ const styles = {
     objectFit: 'contain',
   },
   noSource: {
-    color: '#71717a',
+    color: colors.hex_71717a,
     fontSize: 14,
   },
   errorOverlay: {
@@ -396,7 +397,7 @@ const styles = {
     zIndex: 10,
   },
   errorText: {
-    color: '#ef4444',
+    color: colors.danger,
     fontSize: 14,
     fontWeight: 600,
   },
@@ -405,8 +406,8 @@ const styles = {
     alignItems: 'center',
     justifyContent: 'space-between',
     padding: '8px 12px',
-    background: '#121214',
-    borderTop: '1px solid #27272a',
+    background: colors.hex_121214,
+    borderTop: `1px solid ${colors.border}`,
     flexWrap: 'wrap',
     gap: 10,
   },
@@ -422,21 +423,21 @@ const styles = {
     width: 32,
     height: 32,
     borderRadius: 4,
-    background: '#1c1c1f',
-    border: '1px solid #27272a',
-    color: '#e4e4e7',
+    background: colors.hex_1c1c1f,
+    border: `1px solid ${colors.border}`,
+    color: colors.hex_e4e4e7,
     cursor: 'pointer',
     transition: 'background 0.15s',
   },
   playBtn: {
-    background: '#0284c7',
-    color: '#ffffff',
-    border: '1px solid #38bdf8',
+    background: colors.hex_0284c7,
+    color: colors.white,
+    border: `1px solid ${colors.accent}`,
   },
   activeToggle: {
-    background: '#075985',
-    color: '#38bdf8',
-    borderColor: '#38bdf8',
+    background: colors.hex_075985,
+    color: colors.accent,
+    borderColor: colors.accent,
   },
   btnText: {
     fontSize: 11,
@@ -448,21 +449,21 @@ const styles = {
     gap: 8,
   },
   mutedIcon: {
-    color: '#a1a1aa',
+    color: colors.textMuted,
   },
   sliderLabel: {
     fontSize: 12,
-    color: '#a1a1aa',
+    color: colors.textMuted,
   },
   rangeInput: {
     width: 100,
     cursor: 'pointer',
-    accentColor: '#38bdf8',
+    accentColor: colors.accent,
   },
   sliderValue: {
     fontSize: 12,
     fontFamily: 'monospace',
-    color: '#38bdf8',
+    color: colors.accent,
     minWidth: 32,
   },
   auxGroup: {
@@ -474,20 +475,20 @@ const styles = {
     display: 'flex',
     borderRadius: 4,
     overflow: 'hidden',
-    border: '1px solid #27272a',
+    border: `1px solid ${colors.border}`,
   },
   rateBtn: {
-    background: '#1c1c1f',
+    background: colors.hex_1c1c1f,
     border: 'none',
-    borderRight: '1px solid #27272a',
-    color: '#a1a1aa',
+    borderRight: `1px solid ${colors.border}`,
+    color: colors.textMuted,
     padding: '4px 6px',
     fontSize: 11,
     cursor: 'pointer',
   },
   activeRateBtn: {
-    background: '#0284c7',
-    color: '#ffffff',
+    background: colors.hex_0284c7,
+    color: colors.white,
     fontWeight: 600,
   },
 };

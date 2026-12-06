@@ -9,6 +9,7 @@ import {
   Clock,
 } from 'lucide-react';
 import SubtitleEditorPanel from './SubtitleEditorPanel';
+import { colors } from '../../theme';
 
 function fmtTime(sec) {
   if (sec == null || isNaN(sec)) return '00:00.0';
@@ -253,7 +254,7 @@ export default function EvidenceInspector({
 
             <div style={styles.provenanceBlock}>
               <div style={styles.provHeader}>
-                <ShieldCheck size={14} aria-hidden="true" style={{ color: '#22c55e' }} />
+                <ShieldCheck size={14} aria-hidden="true" style={{ color: colors.success }} />
                 <h4 style={styles.provHeading}>Trust & Provenance</h4>
               </div>
               <p style={styles.provText}>
@@ -291,8 +292,8 @@ const styles = {
   container: {
     display: 'flex',
     flexDirection: 'column',
-    background: '#111113',
-    border: '1px solid #27272a',
+    background: colors.surface,
+    border: `1px solid ${colors.border}`,
     borderRadius: 8,
     height: '100%',
     overflow: 'hidden',
@@ -303,18 +304,18 @@ const styles = {
     justifyContent: 'center',
     padding: 32,
     height: '100%',
-    background: '#111113',
-    border: '1px solid #27272a',
+    background: colors.surface,
+    border: `1px solid ${colors.border}`,
     borderRadius: 8,
   },
   emptyText: {
-    color: '#71717a',
+    color: colors.hex_71717a,
     fontSize: 12,
   },
   header: {
     padding: '12px 14px',
-    background: '#161618',
-    borderBottom: '1px solid #27272a',
+    background: colors.hex_161618,
+    borderBottom: `1px solid ${colors.border}`,
     display: 'flex',
     flexDirection: 'column',
     gap: 6,
@@ -327,32 +328,32 @@ const styles = {
   scenarioLabel: {
     fontSize: 13,
     fontWeight: 700,
-    color: '#f4f4f5',
+    color: colors.text,
   },
   concordanceBadge: {
     fontSize: 10,
     fontFamily: 'monospace',
-    color: '#38bdf8',
-    background: '#0c4a6e',
+    color: colors.accent,
+    background: colors.hex_0c4a6e,
     padding: '2px 6px',
     borderRadius: 4,
-    border: '1px solid #0284c7',
+    border: `1px solid ${colors.hex_0284c7}`,
   },
   timeInfo: {
     display: 'flex',
     alignItems: 'center',
     gap: 4,
     fontSize: 11,
-    color: '#a1a1aa',
+    color: colors.textMuted,
     fontFamily: 'monospace',
   },
   clockIcon: {
-    color: '#71717a',
+    color: colors.hex_71717a,
   },
   navTabs: {
     display: 'flex',
-    borderBottom: '1px solid #27272a',
-    background: '#141416',
+    borderBottom: `1px solid ${colors.border}`,
+    background: colors.hex_141416,
   },
   tabBtn: {
     flex: 1,
@@ -364,7 +365,7 @@ const styles = {
     background: 'transparent',
     border: 'none',
     borderBottom: '2px solid transparent',
-    color: '#a1a1aa',
+    color: colors.textMuted,
     fontSize: 10,
     fontWeight: 600,
     whiteSpace: 'nowrap',
@@ -372,9 +373,9 @@ const styles = {
     transition: 'color 0.15s, border-color 0.15s',
   },
   activeTabBtn: {
-    color: '#38bdf8',
-    borderBottomColor: '#38bdf8',
-    background: '#18181b',
+    color: colors.accent,
+    borderBottomColor: colors.accent,
+    background: colors.surfaceRaised,
   },
   contentBody: {
     flex: 1,
@@ -393,8 +394,8 @@ const styles = {
     gap: 8,
   },
   transcriptItem: {
-    background: '#18181b',
-    border: '1px solid #27272a',
+    background: colors.surfaceRaised,
+    border: `1px solid ${colors.border}`,
     borderRadius: 6,
     padding: '8px 10px',
     cursor: 'pointer',
@@ -409,20 +410,20 @@ const styles = {
   itemTime: {
     fontSize: 10,
     fontFamily: 'monospace',
-    color: '#38bdf8',
+    color: colors.accent,
   },
   confidenceMini: {
     fontSize: 10,
-    color: '#71717a',
+    color: colors.hex_71717a,
   },
   speechText: {
     fontSize: 12,
-    color: '#e4e4e7',
+    color: colors.hex_e4e4e7,
     lineHeight: 1.4,
   },
   acousticItem: {
-    background: '#18181b',
-    border: '1px solid #27272a',
+    background: colors.surfaceRaised,
+    border: `1px solid ${colors.border}`,
     borderRadius: 6,
     padding: '8px 10px',
     cursor: 'pointer',
@@ -430,34 +431,34 @@ const styles = {
   acousticScore: {
     fontSize: 10,
     fontFamily: 'monospace',
-    color: '#22c55e',
-    background: '#052e16',
+    color: colors.success,
+    background: colors.hex_052e16,
     padding: '1px 4px',
     borderRadius: 3,
   },
   acousticName: {
     fontSize: 12,
     fontWeight: 600,
-    color: '#f4f4f5',
+    color: colors.text,
   },
   categoryTag: {
     display: 'inline-block',
     fontSize: 9,
     fontFamily: 'monospace',
-    color: '#a1a1aa',
-    background: '#27272a',
+    color: colors.textMuted,
+    background: colors.border,
     padding: '1px 5px',
     borderRadius: 3,
     marginTop: 4,
   },
   muted: {
     fontSize: 11,
-    color: '#71717a',
+    color: colors.hex_71717a,
     fontStyle: 'italic',
   },
   metaBlock: {
-    background: '#18181b',
-    border: '1px solid #27272a',
+    background: colors.surfaceRaised,
+    border: `1px solid ${colors.border}`,
     borderRadius: 6,
     padding: '10px 12px',
     display: 'flex',
@@ -467,7 +468,7 @@ const styles = {
   metaHeading: {
     fontSize: 12,
     fontWeight: 700,
-    color: '#f4f4f5',
+    color: colors.text,
     margin: 0,
   },
   metaList: {
@@ -481,15 +482,15 @@ const styles = {
     fontSize: 11,
   },
   dt: {
-    color: '#a1a1aa',
+    color: colors.textMuted,
   },
   dd: {
-    color: '#f4f4f5',
+    color: colors.text,
     fontWeight: 600,
   },
   provenanceBlock: {
-    background: '#18181b',
-    border: '1px solid #27272a',
+    background: colors.surfaceRaised,
+    border: `1px solid ${colors.border}`,
     borderRadius: 6,
     padding: '10px 12px',
     display: 'flex',
@@ -505,28 +506,28 @@ const styles = {
   provHeading: {
     fontSize: 12,
     fontWeight: 700,
-    color: '#f4f4f5',
+    color: colors.text,
     margin: 0,
   },
   provText: {
     fontSize: 11,
-    color: '#a1a1aa',
+    color: colors.textMuted,
     lineHeight: 1.4,
   },
   notesLabel: {
     fontSize: 11,
     fontWeight: 600,
-    color: '#e4e4e7',
+    color: colors.hex_e4e4e7,
     marginBottom: 4,
     display: 'block',
   },
   notesArea: {
     width: '100%',
-    background: '#18181b',
-    border: '1px solid #27272a',
+    background: colors.surfaceRaised,
+    border: `1px solid ${colors.border}`,
     borderRadius: 6,
     padding: 8,
-    color: '#f4f4f5',
+    color: colors.text,
     fontSize: 12,
     fontFamily: 'inherit',
     lineHeight: 1.4,
