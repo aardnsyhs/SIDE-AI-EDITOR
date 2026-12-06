@@ -6487,11 +6487,18 @@ test("Stage 4F Phase 2: smoke_runner QA verdict (B1/B2/B3), real-profile guard, 
   const isolated = smoke.assertIsolatedSmokeUserData(path.join(os.tmpdir(), "side-editor-smoke-unit"), fakeAppData, "side-ai-video-editor");
   assert.ok(isolated.includes("side-editor-smoke-unit"));
 
-  // Windows preflight: fails fast when binary is missing
-  assert.throws(
-    () => smoke.runSmokePreflight(path.resolve(__dirname, "../.."), () => ({ status: 1 })),
-    /missing or failed pre-flight/,
-  );
+  // Windows preflight: fails fast when binary is missing on win32, or rejects non-win32 cleanly
+  if (process.platform === "win32") {
+    assert.throws(
+      () => smoke.runSmokePreflight(path.resolve(__dirname, "../.."), () => ({ status: 1 })),
+      /missing or failed pre-flight/,
+    );
+  } else {
+    assert.throws(
+      () => smoke.runSmokePreflight(path.resolve(__dirname, "../.."), () => ({ status: 1 })),
+      /Windows-only/,
+    );
+  }
 });
 
 // Summary runner

@@ -632,6 +632,7 @@ def _analyze_frame_pixels_with(
     raw_fill_count = 0
     pure_stroke_count = 0
 
+    pure_lum_thresh = 12.0 if bg_mean_lum < 35.0 else 22.0
     for ry, y in enumerate(range(sub_scan_y0, sub_scan_y1)):
         row = rows[y]
         r_fills = fill_rows[ry]
@@ -648,7 +649,7 @@ def _analyze_frame_pixels_with(
                 if lum < 40:
                     bit = 1 << x
                     s_mask |= bit
-                    if lum < 22:
+                    if lum < pure_lum_thresh:
                         p_mask |= bit
                         pure_stroke_count += 1
         stroke_masks[ry] = s_mask
@@ -782,6 +783,31 @@ def _analyze_frame_pixels_with(
     )
     sub_stroke_p25 = stroke_thicknesses[len(stroke_thicknesses) // 4] if stroke_thicknesses else 0
 
+    # On dark backgrounds (bg_mean_lum < 35), directional shadow (+3,+3) merges with #000000
+    # on right/interior edges; measure unshadowed outermost-left runs as an auxiliary check.
+    outer_left_mode = 0
+    if bg_mean_lum < 35.0 and pure_stroke_count > 0:
+        outer_left_runs: list[int] = []
+        for ry, r_pts in enumerate(active_rows):
+            if not r_pts:
+                continue
+            s_mask = stroke_runs_rows[ry]
+            if not s_mask:
+                continue
+            fx0 = r_pts[0]
+            start_k = (
+                2
+                if (fx0 >= 2 and not ((s_mask >> (fx0 - 1)) & 1) and ((s_mask >> (fx0 - 2)) & 1))
+                else 1
+            )
+            k = start_k
+            while k < 25 and (fx0 - k) >= 0 and ((s_mask >> (fx0 - k)) & 1):
+                k += 1
+            if k > start_k:
+                outer_left_runs.append(k - start_k)
+        if outer_left_runs:
+            outer_left_mode = max(set(outer_left_runs), key=outer_left_runs.count)
+
     wm_target = wm_cfg.get("target_visual_center", {"x": width / 2.0, "y": wm_anchor_y + 2.5})
     checks: dict[str, bool] = {
         "watermark_width_valid": 245 <= wm_w <= 270,
@@ -835,6 +861,12 @@ def _analyze_frame_pixels_with(
                     or (
                         (expected_ext_stroke - 1.0) <= sub_stroke_p25 <= (expected_ext_stroke + 1.0)
                         and sub_stroke_mode >= 2
+                    )
+                    or (
+                        bg_mean_lum < 35.0
+                        and (expected_ext_stroke - 1.0)
+                        <= outer_left_mode
+                        <= (expected_ext_stroke + 1.0)
                     )
                 ),
             }

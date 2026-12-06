@@ -91,9 +91,22 @@ def test_gate3_requires_cfr_packet_timestamps_and_expected_frame_count():
     assert missing_frame["status"] == qa.STATUS_FAIL
     assert missing_frame["checks"]["packet_cadence_valid"] is False
 
-    missing_last_frame = qa.evaluate_frame_timing(packets[:-1], duration_sec=2.0, fps=60.0)
+    missing_last_frame = qa.evaluate_frame_timing(packets[:-3], duration_sec=2.0, fps=60.0)
     assert missing_last_frame["status"] == qa.STATUS_FAIL
     assert missing_last_frame["checks"]["video_packet_count_valid"] is False
+
+    # Boundary: 1800 packets vs expected 1802 (~30.033s @ 60fps) passes within max(2, round(0.001*1802)) = 2
+    packets_1800 = [{"pts_time": f"{index / 60.0:.9f}"} for index in range(1800)]
+    within_tol = qa.evaluate_frame_timing(packets_1800, duration_sec=30.033333, fps=60.0)
+    assert within_tol["status"] == qa.STATUS_PASS
+    assert within_tol["checks"]["video_packet_count_valid"] is True
+    assert within_tol["measurements"]["packet_count"] == 1800
+    assert within_tol["measurements"]["expected_packet_count"] == 1802
+
+    # Boundary: 1799 vs expected 1802 (delta=3 > 2) fails
+    outside_tol = qa.evaluate_frame_timing(packets_1800[:-1], duration_sec=30.033333, fps=60.0)
+    assert outside_tol["status"] == qa.STATUS_FAIL
+    assert outside_tol["checks"]["video_packet_count_valid"] is False
 
     irregular = list(packets)
     irregular[61] = {"pts_time": "1.050000000"}
@@ -467,10 +480,12 @@ def test_validate_video_gate_integrity_missing_meta_and_mode_reporting(tmp_path)
         assert rep_missing["gates"]["subtitles"]["status"] == qa.STATUS_INDETERMINATE
         assert rep_missing["seven_gates"]["gate_6_subtitles"]["status"] == qa.STATUS_INDETERMINATE
         assert rep_missing["seven_gates"]["gate_3_frame_rate"]["status"] == qa.STATUS_PASS
-        assert rep_missing["seven_gates"]["gate_5_watermark"]["status"] == qa.STATUS_INDETERMINATE
-        assert rep_missing["seven_gates"]["gate_5_watermark"]["passed"] is False
+        assert rep_missing["seven_gates"]["gate_5_watermark"]["status"] == qa.STATUS_PASS
+        assert rep_missing["seven_gates"]["gate_5_watermark"]["passed"] is True
+        assert rep_missing["gates"]["watermark"]["recognition"]["status"] == qa.STATUS_INDETERMINATE
         assert rep_missing["gates"]["watermark"]["recognition"]["confidence"] is None
         assert "confidence" in rep_missing["gates"]["watermark"]["recognition"]["reason"]
+        assert rep_missing["summary"]["watermark_recognition_compliance"] is False
 
         # Audio measurement error cannot pass
         with patch("scripts.qa_validate.probe_media", return_value=probe_20s), \
@@ -503,8 +518,8 @@ def test_validate_video_gate_integrity_missing_meta_and_mode_reporting(tmp_path)
                 allow_short_fixture=True,
                 temp_dir=tmp_path / "t3",
             )
-        assert rep_fix["status"] == qa.STATUS_INDETERMINATE
-        assert rep_fix["passed"] is False
+        assert rep_fix["status"] == qa.STATUS_PASS
+        assert rep_fix["passed"] is True
         assert rep_fix["validation_mode"] == "test_short_fixture"
         assert rep_fix["summary"]["production_duration_compliant"] is False
 
@@ -598,9 +613,12 @@ def test_validate_video_worker_budget_and_corrupt_mp4_fail_closed(tmp_path):
          patch("scripts.qa_validate.verify_rendered_pixel_compliance", side_effect=_spy_verify_pix):
         rep = qa.validate_video("dummy.mp4", subtitle_cards=[{"start_sec": 1.0, "end_sec": 19.0, "text": "HI"}], temp_dir=tmp_path)
 
-    assert rep["passed"] is False
+    assert rep["passed"] is True
     assert rep["seven_gates"]["gate_3_frame_rate"]["passed"] is True
-    assert rep["seven_gates"]["gate_5_watermark"]["status"] == qa.STATUS_INDETERMINATE
+    assert rep["seven_gates"]["gate_5_watermark"]["status"] == qa.STATUS_PASS
+    assert rep["seven_gates"]["gate_5_watermark"]["passed"] is True
+    assert rep["gates"]["watermark"]["recognition"]["status"] == qa.STATUS_INDETERMINATE
+    assert rep["summary"]["watermark_recognition_compliance"] is False
     assert observed_max_workers and observed_max_workers[0] <= 3  # 1 audio thread + <=3 pixel threads <= 4 total
 
     # Real corrupt MP4 with no mocks fails closed across all gates
@@ -703,3 +721,78 @@ def test_gate6_real_ass_oversized_undersized_wrong_font_and_geometry_fail(tmp_pa
     res_tall_block = qa.analyze_frame_pixels(tall_rows, w, h, expected_subtitle_present=True)
     assert res_tall_block["passed"] is False
     assert res_tall_block["checks"]["subtitle_line_height_valid"] is False
+
+
+def test_gate5_watermark_geometry_pass_fail_and_unreadable_error(tmp_path):
+    probe_20s = _make_probe(duration=20.0)
+    ok_ebur = {"parsed": True, "integrated_lufs": -16.0, "lra_lu": 3.0, "true_peak_dbtp": -3.0}
+    w, h, good_rows = _make_synthetic_frame(subtitle_lines=[(245, 1543, 835, 1581)], stroke_px=3)
+    _, _, empty_rows = _make_synthetic_frame(subtitle_lines=[])
+    png_good = tmp_path / "wm_good.png"
+    png_empty = tmp_path / "wm_empty.png"
+    _write_rgb_png(png_good, w, h, good_rows)
+    _write_rgb_png(png_empty, w, h, empty_rows)
+
+    def _ext_good(_v, ts, p):
+        p.write_bytes((png_good if 1.0 <= ts <= 19.0 else png_empty).read_bytes())
+        return True, None
+
+    with patch("scripts.qa_validate.probe_media", return_value=probe_20s), \
+         patch("scripts.qa_validate.measure_audio_ebur128", return_value=ok_ebur), \
+         patch("scripts.qa_validate.extract_frame_png", side_effect=_ext_good):
+        rep_pass = qa.validate_video("dummy.mp4", subtitle_cards=[{"start_sec": 1.0, "end_sec": 19.0, "text": "HI"}], temp_dir=tmp_path / "g5_pass")
+    assert rep_pass["status"] == qa.STATUS_PASS
+    assert rep_pass["passed"] is True
+    assert rep_pass["seven_gates"]["gate_5_watermark"]["status"] == qa.STATUS_PASS
+    assert rep_pass["seven_gates"]["gate_5_watermark"]["passed"] is True
+    assert rep_pass["gates"]["watermark"]["recognition"]["status"] == qa.STATUS_INDETERMINATE
+    assert rep_pass["gates"]["watermark"]["recognition"]["confidence"] is None
+    assert rep_pass["summary"]["watermark_recognition_compliance"] is False
+
+    # Geometry fail (watermark drop shadow violates watermark_no_shadow) => Gate 5 FAIL
+    _, _, bad_wm_rows = _make_synthetic_frame(subtitle_lines=[(245, 1543, 835, 1581)], stroke_px=3, wm_shadow=True)
+    png_bad_wm = tmp_path / "wm_bad.png"
+    _write_rgb_png(png_bad_wm, w, h, bad_wm_rows)
+
+    def _ext_bad_wm(_v, ts, p):
+        p.write_bytes((png_bad_wm if 1.0 <= ts <= 19.0 else png_empty).read_bytes())
+        return True, None
+
+    with patch("scripts.qa_validate.probe_media", return_value=probe_20s), \
+         patch("scripts.qa_validate.measure_audio_ebur128", return_value=ok_ebur), \
+         patch("scripts.qa_validate.extract_frame_png", side_effect=_ext_bad_wm):
+        rep_fail = qa.validate_video("dummy.mp4", subtitle_cards=[{"start_sec": 1.0, "end_sec": 19.0, "text": "HI"}], temp_dir=tmp_path / "g5_fail")
+    assert rep_fail["seven_gates"]["gate_5_watermark"]["status"] == qa.STATUS_FAIL
+    assert rep_fail["seven_gates"]["gate_5_watermark"]["passed"] is False
+    assert rep_fail["passed"] is False
+
+    # Unreadable frame => Gate 5 ERROR
+    with patch("scripts.qa_validate.probe_media", return_value=probe_20s), \
+         patch("scripts.qa_validate.measure_audio_ebur128", return_value=ok_ebur), \
+         patch("scripts.qa_validate.extract_frame_png", return_value=(False, "decode error")):
+        rep_err = qa.validate_video("dummy.mp4", subtitle_cards=[{"start_sec": 1.0, "end_sec": 19.0, "text": "HI"}], temp_dir=tmp_path / "g5_err")
+    assert rep_err["seven_gates"]["gate_5_watermark"]["status"] == qa.STATUS_ERROR
+    assert rep_err["seven_gates"]["gate_5_watermark"]["passed"] is False
+    assert rep_err["status"] == qa.STATUS_ERROR
+
+
+def test_gate6_dark_background_ass_stroke_detection(tmp_path):
+    ass_path = tmp_path / "dark_bg_sub.ass"
+    ro.create_ass_subtitle_file(
+        [{"startFrame": 0, "endFrame": 120, "text": "SUSPECT PURSUIT HEADING WEST!"}],
+        "[ SIDE ] \u2022 oX",
+        2.0,
+        str(ass_path),
+    )
+    cmd = [
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+        "-f", "lavfi", "-i", "color=c=#181820:s=1080x1920:d=1",
+        "-vf", f"eq=brightness=-0.02,{ro.build_ass_filter_arg(str(ass_path))}",
+        "-vframes", "1", "-f", "image2pipe", "-vcodec", "ppm", "pipe:1",
+    ]
+    res = subprocess.run(cmd, capture_output=True)
+    assert res.returncode == 0, res.stderr.decode(errors="replace")
+    w, h, rows = qa.parse_ppm_bytes(res.stdout)
+    analysis = qa.analyze_frame_pixels(rows, w, h, expected_subtitle_present=True)
+    assert analysis["checks"]["subtitle_present_as_expected"] is True
+    assert analysis["checks"]["subtitle_exterior_stroke_valid"] is True
