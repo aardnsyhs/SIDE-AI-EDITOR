@@ -103,7 +103,7 @@ export default function ImportVod() {
             disabled={phase === 'selecting'}
             aria-busy={phase === 'selecting'}
           >
-            <Upload size={14} aria-hidden="true" />
+            <Upload size={20} aria-hidden="true" />
             {phase === 'selecting' ? 'Opening...' : 'Choose File'}
           </AppButton>
         </div>
@@ -118,7 +118,7 @@ export default function ImportVod() {
       {isReady && selectedFile && probedMeta && (
         <Card style={styles.infoCard}>
           <div style={styles.infoHeader}>
-            <FileVideo size={18} color={colors.accentSoft} aria-hidden="true" />
+            <FileVideo size={16} color={colors.accentSoft} aria-hidden="true" />
             <span style={styles.infoFileName}>{selectedFile.fileName}</span>
           </div>
           <dl style={styles.metaGrid}>

@@ -24,6 +24,10 @@ import {
   Save,
   ShieldAlert,
   ShieldCheck,
+  Clapperboard,
+  Maximize,
+  Minimize,
+  X,
 } from "lucide-react";
 import MasterPlayer from "../components/review/MasterPlayer";
 import TrimTimeline from "../components/review/TrimTimeline";
@@ -431,6 +435,16 @@ export default function HighlightReviewWorkspace() {
   const [renderOutputs, setRenderOutputs] = useState([]);
   const [exportNotice, setExportNotice] = useState(null);
   const renderSummaryRef = useRef(null);
+  const [focusPreview, setFocusPreview] = useState(false);
+
+  useEffect(() => {
+    if (!focusPreview) return undefined;
+    const onKeyDown = (e) => {
+      if (e.key === "Escape") setFocusPreview(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [focusPreview]);
 
   // Subscribe to analysis progress and lifecycle events from main process
   useEffect(() => {
@@ -1122,7 +1136,7 @@ export default function HighlightReviewWorkspace() {
       {/* Workspace Top Header Bar */}
       <header style={styles.header}>
         <div style={styles.headerLeft}>
-          <Film size={18} aria-hidden="true" style={{ color: colors.accent }} />
+          <Film size={16} aria-hidden="true" style={{ color: colors.accent }} />
           <h1 style={styles.h1}>Highlight Review Workspace</h1>
 
           {/* VOD Selector Dropdown */}
@@ -1172,7 +1186,7 @@ export default function HighlightReviewWorkspace() {
                 title="Pause running analysis job"
                 aria-label="Pause running analysis job"
               >
-                <Pause size={14} aria-hidden="true" />
+                <Pause size={16} aria-hidden="true" />
                 <span>
                   {analysisStage === "PAUSING" ? "Pausing..." : "Pause"}
                 </span>
@@ -1184,7 +1198,7 @@ export default function HighlightReviewWorkspace() {
                 title="Cancel running analysis job"
                 aria-label="Cancel running analysis job"
               >
-                <XCircle size={14} aria-hidden="true" />
+                <XCircle size={16} aria-hidden="true" />
                 <span>
                   {analysisStage === "CANCELING"
                     ? "Canceling..."
@@ -1201,7 +1215,7 @@ export default function HighlightReviewWorkspace() {
                 title="Resume paused analysis job"
                 aria-label="Resume paused analysis job"
               >
-                <Play size={14} aria-hidden="true" />
+                <Play size={16} aria-hidden="true" />
                 <span>Resume</span>
               </button>
               <button
@@ -1211,7 +1225,7 @@ export default function HighlightReviewWorkspace() {
                 title="Cancel paused analysis job"
                 aria-label="Cancel paused analysis job"
               >
-                <XCircle size={14} aria-hidden="true" />
+                <XCircle size={16} aria-hidden="true" />
                 <span>
                   {analysisStage === "CANCELING" ? "Canceling..." : "Cancel"}
                 </span>
@@ -1225,7 +1239,7 @@ export default function HighlightReviewWorkspace() {
               title="Run AI highlight analysis on selected VOD"
               aria-label="Run AI highlight analysis"
             >
-              <Sparkles size={14} aria-hidden="true" />
+              <Sparkles size={16} aria-hidden="true" />
               <span>
                 {candidates.length > 0 ? "Re-analyze VOD" : "Run AI Analysis"}
               </span>
@@ -1241,7 +1255,7 @@ export default function HighlightReviewWorkspace() {
             title="Reload analysis evidence"
             aria-label="Reload analysis evidence"
           >
-            <RefreshCw size={13} aria-hidden="true" />
+            <RefreshCw size={16} aria-hidden="true" />
             <span>Reload</span>
           </button>
 
@@ -1259,7 +1273,7 @@ export default function HighlightReviewWorkspace() {
             }
             aria-label="Export Handoff Contract for Rendering"
           >
-            <Download size={14} aria-hidden="true" />
+            <Download size={16} aria-hidden="true" />
             <span>Export Handoff ({approvedCount})</span>
           </button>
 
@@ -1288,7 +1302,7 @@ export default function HighlightReviewWorkspace() {
                 : "Optional: choose local BGM track for sidechain-ducked mix"
             }
           >
-            <Music size={13} aria-hidden="true" />
+            <Music size={16} aria-hidden="true" />
             <span>
               {selectedBgm ? `BGM: ${selectedBgm.filename}` : "Select BGM"}
             </span>
@@ -1302,9 +1316,26 @@ export default function HighlightReviewWorkspace() {
               aria-label="Clear Background Music Selection"
               title="Remove selected BGM track"
             >
-              ×
+              <X size={16} aria-hidden="true" />
             </button>
           )}
+
+          <AppButton
+            variant={focusPreview ? "accent" : "secondary"}
+            size="sm"
+            style={styles.focusToggleBtn}
+            onClick={() => setFocusPreview((p) => !p)}
+            aria-pressed={focusPreview}
+            aria-label={focusPreview ? "Tampilkan Panel" : "Fokus Preview"}
+            title="Sembunyikan kandidat & inspector - preview 9:16 full area atas (Esc untuk keluar)"
+          >
+            {focusPreview ? (
+              <Minimize size={20} aria-hidden="true" />
+            ) : (
+              <Maximize size={20} aria-hidden="true" />
+            )}
+            <span>{focusPreview ? "Tampilkan Panel" : "Fokus Preview"}</span>
+          </AppButton>
 
           <AppButton
             variant="primary"
@@ -1324,7 +1355,7 @@ export default function HighlightReviewWorkspace() {
             }
             aria-label="Render approved moments into branded vertical MP4 videos"
           >
-            <Film size={14} aria-hidden="true" />
+            <Clapperboard size={20} aria-hidden="true" />
             <span>
               {isRendering ? "Rendering..." : `Render MP4 (${approvedCount})`}
             </span>
@@ -1382,7 +1413,7 @@ export default function HighlightReviewWorkspace() {
                   aria-label="Pause active analysis"
                   title="Pause active analysis"
                 >
-                  <Pause size={13} aria-hidden="true" />
+                  <Pause size={16} aria-hidden="true" />
                   Pause
                 </button>
               )}
@@ -1393,7 +1424,7 @@ export default function HighlightReviewWorkspace() {
                 aria-label="Resume paused analysis"
                 title="Resume paused analysis"
               >
-                <Play size={13} aria-hidden="true" />
+                <Play size={16} aria-hidden="true" />
                 Resume
               </button>
             )}
@@ -1404,7 +1435,7 @@ export default function HighlightReviewWorkspace() {
               aria-label="Cancel active analysis"
               title="Cancel active analysis"
             >
-              <XCircle size={13} aria-hidden="true" />
+              <XCircle size={16} aria-hidden="true" />
               {analysisStage === "CANCELING" ? "Canceling..." : "Cancel"}
             </button>
           </div>
@@ -1448,7 +1479,7 @@ export default function HighlightReviewWorkspace() {
             onClick={handleCancelRender}
             aria-label="Cancel active render"
           >
-            <XCircle size={13} aria-hidden="true" />
+            <XCircle size={16} aria-hidden="true" />
             Cancel
           </button>
         </div>
@@ -1457,7 +1488,7 @@ export default function HighlightReviewWorkspace() {
       {renderStatus === "COMPLETED" && (
         <div style={styles.renderSuccessBanner} role="status">
           <CheckCircle2
-            size={14}
+            size={16}
             aria-hidden="true"
             style={{ color: colors.success }}
           />
@@ -1477,7 +1508,7 @@ export default function HighlightReviewWorkspace() {
       {renderStatus === "QA_FAILED" && (
         <div style={styles.renderQaFailedBanner} role="alert">
           <ShieldAlert
-            size={14}
+            size={16}
             aria-hidden="true"
             style={{ color: colors.warning }}
           />
@@ -1495,7 +1526,7 @@ export default function HighlightReviewWorkspace() {
       {exportNotice && (
         <div style={styles.renderSuccessBanner} role="status">
           <CheckCircle2
-            size={14}
+            size={16}
             aria-hidden="true"
             style={{ color: colors.success }}
           />
@@ -1517,7 +1548,7 @@ export default function HighlightReviewWorkspace() {
               onClick={() => handleRevealRenderOutput(null)}
               title="Open job render folder"
             >
-              <FolderOpen size={12} aria-hidden="true" />
+              <FolderOpen size={16} aria-hidden="true" />
               <span>Open Output Folder</span>
             </button>
           </div>
@@ -1534,13 +1565,13 @@ export default function HighlightReviewWorkspace() {
                   <div style={styles.renderOutputMeta}>
                     {qaPassed ? (
                       <ShieldCheck
-                        size={14}
+                        size={16}
                         aria-hidden="true"
                         style={{ color: colors.success, flexShrink: 0 }}
                       />
                     ) : (
                       <ShieldAlert
-                        size={14}
+                        size={16}
                         aria-hidden="true"
                         style={{ color: colors.danger, flexShrink: 0 }}
                       />
@@ -1575,7 +1606,7 @@ export default function HighlightReviewWorkspace() {
                       onClick={() => handleRevealRenderOutput(item.filename)}
                       title="Show rendered MP4 in Explorer"
                     >
-                      <FolderOpen size={12} aria-hidden="true" />
+                      <FolderOpen size={16} aria-hidden="true" />
                       <span>Reveal</span>
                     </button>
                     <button
@@ -1591,7 +1622,7 @@ export default function HighlightReviewWorkspace() {
                           : "Blocked: clip did not pass 7-gate QA"
                       }
                     >
-                      <Save size={12} aria-hidden="true" />
+                      <Save size={16} aria-hidden="true" />
                       <span>
                         {qaPassed ? "Save Approved Copy" : "Export Blocked"}
                       </span>
@@ -1606,35 +1637,46 @@ export default function HighlightReviewWorkspace() {
 
       {analysisStatus === "CANCELED" && (
         <div style={styles.canceledBanner} role="status">
-          <AlertCircle size={14} aria-hidden="true" />
+          <AlertCircle size={16} aria-hidden="true" />
           <span>Analysis was canceled by user. Partial results saved.</span>
         </div>
       )}
 
       {error && (
         <div style={styles.errorAlert} role="alert">
-          <AlertCircle size={15} aria-hidden="true" />
+          <AlertCircle size={16} aria-hidden="true" />
           <span>{error}</span>
         </div>
       )}
 
-      {/* Main Workspace 3-Column Layout */}
-      <div style={styles.mainGrid}>
-        {/* Left Column: Candidate Queue */}
-        <section style={styles.leftCol} aria-label="Highlight candidates">
-          <CandidateQueue
-            candidates={candidates}
-            selectedCandidateId={selectedCandidateId}
-            onSelectCandidate={handleSelectCandidate}
-            onUpdateStatus={handleUpdateStatus}
-          />
-        </section>
+      {/* Main Workspace 3-Column Layout (Pattern B hides side panels in focus mode) */}
+      <div
+        style={{
+          ...styles.mainGrid,
+          ...(focusPreview ? { gridTemplateColumns: "1fr" } : {}),
+        }}
+      >
+        {!focusPreview && (
+          <section style={styles.leftCol} aria-label="Highlight candidates">
+            <CandidateQueue
+              candidates={candidates}
+              selectedCandidateId={selectedCandidateId}
+              onSelectCandidate={handleSelectCandidate}
+              onUpdateStatus={handleUpdateStatus}
+            />
+          </section>
+        )}
 
         {/* Center Column: Master Player + 9:16 Crop Guide + Trim Timeline */}
         <section
           style={styles.centerCol}
           aria-label="Master player and trim controls"
         >
+          {focusPreview && (
+            <div style={styles.focusChip} role="status">
+              <span>Mode Fokus Preview - tekan Esc atau Tampilkan Panel untuk kembali</span>
+            </div>
+          )}
           <MasterPlayer
             src={videoSrc}
             trimStartSec={selectedCandidate?.trim_start_sec || 0}
@@ -1663,22 +1705,23 @@ export default function HighlightReviewWorkspace() {
           />
         </section>
 
-        {/* Right Column: Evidence Inspector & Subtitle Editor */}
-        <section
-          style={styles.rightCol}
-          aria-label="Evidence and subtitle editor"
-        >
-          <EvidenceInspector
-            candidate={selectedCandidate}
-            currentPlaySec={currentPlaySec}
-            totalDurationSec={selectedVod?.meta?.duration || null}
-            onSeek={handleSeek}
-            onUpdateNotes={handleUpdateNotes}
-            onUpdateSubtitleCards={handleUpdateSubtitleCards}
-            subtitleSaveState={subtitleSaveState}
-            registerDraftFlush={registerDraftFlush}
-          />
-        </section>
+        {!focusPreview && (
+          <section
+            style={styles.rightCol}
+            aria-label="Evidence and subtitle editor"
+          >
+            <EvidenceInspector
+              candidate={selectedCandidate}
+              currentPlaySec={currentPlaySec}
+              totalDurationSec={selectedVod?.meta?.duration || null}
+              onSeek={handleSeek}
+              onUpdateNotes={handleUpdateNotes}
+              onUpdateSubtitleCards={handleUpdateSubtitleCards}
+              subtitleSaveState={subtitleSaveState}
+              registerDraftFlush={registerDraftFlush}
+            />
+          </section>
+        )}
       </div>
 
       {/* Export Handoff Modal */}
@@ -1829,16 +1872,35 @@ const styles = {
   exportBtnDisabled: {
     opacity: 0.5,
     cursor: "not-allowed",
-    background: colors.border,
+    background: colors.surfaceRaised,
+    color: colors.textMuted,
     border: `1px solid ${colors.borderStrong}`,
+  },
+  focusToggleBtn: {
+    display: "inline-flex",
+    alignItems: "center",
+    gap: 6,
+  },
+  focusChip: {
+    alignSelf: "center",
+    display: "inline-flex",
+    alignItems: "center",
+    gap: 8,
+    padding: "5px 12px",
+    borderRadius: radii.pill,
+    background: colors.surfaceRaised,
+    border: `1px solid ${colors.borderStrong}`,
+    color: colors.text,
+    fontSize: typography.sizes.sm,
+    fontWeight: typography.weights.semibold,
   },
   renderBtn: {
     display: "flex",
     alignItems: "center",
     gap: 6,
-    background: colors.accentHover,
+    background: colors.accent,
     border: `1px solid ${colors.accent}`,
-    color: colors.white,
+    color: colors.accentInk,
     padding: "6px 14px",
     borderRadius: radii.md,
     fontSize: typography.sizes.sm,
@@ -2025,7 +2087,7 @@ const styles = {
     gap: 5,
     background: colors.successStrong,
     border: `1px solid ${colors.success}`,
-    color: colors.white,
+    color: colors.accentInk,
     padding: "4px 9px",
     borderRadius: 4,
     fontSize: 11,

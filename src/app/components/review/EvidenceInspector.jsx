@@ -1,10 +1,10 @@
 import React, { useState } from 'react';
 import {
   Captions,
-  MessageSquare,
-  Activity,
+  MessagesSquare,
+  AudioWaveform,
   Layers,
-  FileText,
+  StickyNote,
   ShieldCheck,
   Clock,
 } from 'lucide-react';
@@ -52,7 +52,7 @@ export default function EvidenceInspector({
           <span style={styles.concordanceBadge}>{candidate.concordance}</span>
         </div>
         <div style={styles.timeInfo}>
-          <Clock size={12} aria-hidden="true" style={styles.clockIcon} />
+          <Clock size={16} aria-hidden="true" style={styles.clockIcon} />
           <span>
             {fmtTime(candidate.trim_start_sec)} to {fmtTime(candidate.trim_end_sec)} ({Math.max(0, candidate.trim_end_sec - candidate.trim_start_sec).toFixed(1)}s)
           </span>
@@ -68,7 +68,7 @@ export default function EvidenceInspector({
           role="tab"
           aria-selected={activeTab === 'SUBTITLES'}
         >
-          <Captions size={13} aria-hidden="true" />
+          <Captions size={16} aria-hidden="true" />
           <span>Subtitles ({subtitleCards.length})</span>
         </button>
 
@@ -79,7 +79,7 @@ export default function EvidenceInspector({
           role="tab"
           aria-selected={activeTab === 'TRANSCRIPT'}
         >
-          <MessageSquare size={13} aria-hidden="true" />
+          <MessagesSquare size={16} aria-hidden="true" />
           <span>Dialogue ({speechSegments.length})</span>
         </button>
 
@@ -90,7 +90,7 @@ export default function EvidenceInspector({
           role="tab"
           aria-selected={activeTab === 'ACOUSTIC'}
         >
-          <Activity size={13} aria-hidden="true" />
+          <AudioWaveform size={16} aria-hidden="true" />
           <span>Acoustic ({acousticEvents.length})</span>
         </button>
 
@@ -101,7 +101,7 @@ export default function EvidenceInspector({
           role="tab"
           aria-selected={activeTab === 'SYNTHESIS'}
         >
-          <Layers size={13} aria-hidden="true" />
+          <Layers size={16} aria-hidden="true" />
           <span>Synthesis</span>
         </button>
 
@@ -112,7 +112,7 @@ export default function EvidenceInspector({
           role="tab"
           aria-selected={activeTab === 'NOTES'}
         >
-          <FileText size={13} aria-hidden="true" />
+          <StickyNote size={16} aria-hidden="true" />
           <span>Notes</span>
         </button>
       </div>
@@ -254,7 +254,7 @@ export default function EvidenceInspector({
 
             <div style={styles.provenanceBlock}>
               <div style={styles.provHeader}>
-                <ShieldCheck size={14} aria-hidden="true" style={{ color: colors.success }} />
+                <ShieldCheck size={16} aria-hidden="true" style={{ color: colors.success }} />
                 <h4 style={styles.provHeading}>Trust & Provenance</h4>
               </div>
               <p style={styles.provText}>

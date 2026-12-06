@@ -6,7 +6,7 @@ import {
   SkipForward,
   Volume2,
   VolumeX,
-  Sliders,
+  Crop,
   Eye,
   EyeOff,
   Repeat,
@@ -254,7 +254,7 @@ export default function MasterPlayer({
             title="Step Back 1 Frame (Left Arrow)"
             aria-label="Step Back 1 Frame"
           >
-            <SkipBack size={15} aria-hidden="true" />
+            <SkipBack size={16} aria-hidden="true" />
           </button>
 
           <button
@@ -263,7 +263,7 @@ export default function MasterPlayer({
             title={isPlaying ? 'Pause (Space)' : 'Play (Space)'}
             aria-label={isPlaying ? 'Pause video' : 'Play video'}
           >
-            {isPlaying ? <Pause size={18} aria-hidden="true" /> : <Play size={18} aria-hidden="true" />}
+            {isPlaying ? <Pause size={20} aria-hidden="true" /> : <Play size={20} aria-hidden="true" />}
           </button>
 
           <button
@@ -272,7 +272,7 @@ export default function MasterPlayer({
             title="Step Forward 1 Frame (Right Arrow)"
             aria-label="Step Forward 1 Frame"
           >
-            <SkipForward size={15} aria-hidden="true" />
+            <SkipForward size={16} aria-hidden="true" />
           </button>
 
           <button
@@ -293,13 +293,13 @@ export default function MasterPlayer({
             title="Loop Trim Bounds"
             aria-label="Loop Trim Bounds"
           >
-            <Repeat size={15} aria-hidden="true" />
+            <Repeat size={16} aria-hidden="true" />
           </button>
         </div>
 
         {/* Crop Offset Slider */}
         <div style={styles.cropSliderGroup}>
-          <Sliders size={14} aria-hidden="true" style={styles.mutedIcon} />
+          <Crop size={16} aria-hidden="true" style={styles.mutedIcon} />
           <span style={styles.sliderLabel}>9:16 Crop X:</span>
           <input
             type="range"
@@ -322,7 +322,7 @@ export default function MasterPlayer({
             title="Toggle 9:16 Portrait Mask"
             aria-label="Toggle 9:16 Portrait Mask"
           >
-            {showCropGuide ? <Eye size={15} aria-hidden="true" /> : <EyeOff size={15} aria-hidden="true" />}
+            {showCropGuide ? <Eye size={16} aria-hidden="true" /> : <EyeOff size={16} aria-hidden="true" />}
           </button>
 
           {/* Speed Selector */}
@@ -348,7 +348,7 @@ export default function MasterPlayer({
             title={isMuted ? 'Unmute' : 'Mute'}
             aria-label={isMuted ? 'Unmute' : 'Mute'}
           >
-            {isMuted ? <VolumeX size={15} aria-hidden="true" /> : <Volume2 size={15} aria-hidden="true" />}
+            {isMuted ? <VolumeX size={16} aria-hidden="true" /> : <Volume2 size={16} aria-hidden="true" />}
           </button>
         </div>
       </div>

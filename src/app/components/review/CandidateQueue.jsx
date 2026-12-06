@@ -168,7 +168,7 @@ export default function CandidateQueue({
                 {/* Card Top Row: Scenario and Confidence */}
                 <div style={styles.cardTop}>
                   <div style={styles.scenarioGroup}>
-                    <Icon size={14} aria-hidden="true" style={styles.scenarioIcon} />
+                    <Icon size={16} aria-hidden="true" style={styles.scenarioIcon} />
                     <span style={styles.scenarioName}>{cand.scenario}</span>
                   </div>
 
@@ -180,7 +180,7 @@ export default function CandidateQueue({
                 {/* Card Middle: Time bounds and duration */}
                 <div style={styles.cardMid}>
                   <div style={styles.timeSpan}>
-                    <Clock size={12} aria-hidden="true" style={styles.timeIcon} />
+                    <Clock size={16} aria-hidden="true" style={styles.timeIcon} />
                     <span>{fmtTime(cand.trim_start_sec)} - {fmtTime(cand.trim_end_sec)}</span>
                   </div>
 
@@ -215,7 +215,7 @@ export default function CandidateQueue({
                       title={isApproved ? 'Mark as Pending' : 'Approve for Rendering'}
                       aria-label={`Approve ${cand.scenario} moment`}
                     >
-                      <CheckCircle2 size={14} aria-hidden="true" />
+                      <CheckCircle2 size={16} aria-hidden="true" />
                       <span>{isApproved ? 'Approved' : 'Approve'}</span>
                     </button>
 
@@ -231,7 +231,7 @@ export default function CandidateQueue({
                       title={isRejected ? 'Mark as Pending' : 'Reject moment'}
                       aria-label={`Reject ${cand.scenario} moment`}
                     >
-                      <XCircle size={14} aria-hidden="true" />
+                      <XCircle size={16} aria-hidden="true" />
                       <span>{isRejected ? 'Rejected' : 'Reject'}</span>
                     </button>
                   </div>

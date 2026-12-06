@@ -1,41 +1,46 @@
 export const colors = {
-  // Core surfaces & borders (Linear-inspired softened dark palette)
-  background: '#0e0e10',
-  surface: '#161618',
-  surfaceRaised: '#1c1c20',
-  surfaceSlate: '#181e29',
-  surfaceTint: '#13212e',
-  border: '#26262b',
-  borderStrong: '#34343b',
+  // Core monochrome palette (3 surfaces, 3 text levels, 1px hairline borders, white accent)
+  background: '#0a0a0a',
+  surface: '#141414',
+  surfaceRaised: '#1a1a1a',
+  surfaceSlate: '#1a1a1a',
+  surfaceTint: '#232323',
+  border: '#262626',
+  borderStrong: '#383838',
 
-  // Typography
-  text: '#f4f4f5',
-  textSecondary: '#d4d4d8',
-  textMuted: '#a1a1aa',
-  textSubtle: '#71717a',
+  // Typography (3 neutral levels)
+  text: '#f5f5f5',
+  textSecondary: '#d4d4d4',
+  textMuted: '#a3a3a3',
+  textSubtle: '#737373',
 
-  // Primary accent (#38bdf8 preserved)
-  accent: '#38bdf8',
-  accentHover: '#0284c7',
-  accentSoft: '#bae6fd',
-  accentSurface: '#0f2537',
+  // Primary accent (monochrome white; dark ink on primary fill)
+  accent: '#f4f4f4',
+  accentInk: '#101010',
+  accentHover: '#ffffff',
+  accentSoft: '#f5f5f5',
+  accentSurface: '#232323',
 
-  // Semantic statuses
-  success: '#22c55e',
-  successStrong: '#16a34a',
-  successSoft: '#4ade80',
-  successSurface: '#0d2618',
-  teal: '#14b8a6',
-  tealSoft: '#ccfbf1',
-  tealSurface: '#042f2e',
-  warning: '#f59e0b',
-  warningStrong: '#d97706',
-  warningSoft: '#fbbf24',
-  warningSurface: '#271a08',
-  danger: '#ef4444',
-  dangerStrong: '#b91c1c',
-  dangerSoft: '#f87171',
-  dangerSurface: '#2a1215',
+  // Monochrome status roles (distinguished by lightness + label)
+  success: '#d9d9d9',
+  successStrong: '#d4d4d4',
+  successSoft: '#e5e5e5',
+  successSurface: '#1a1a1a',
+  teal: '#d4d4d4',
+  tealSoft: '#e5e5e5',
+  tealSurface: '#1a1a1a',
+  warning: '#bdbdbd',
+  warningStrong: '#a3a3a3',
+  warningSoft: '#d4d4d4',
+  warningSurface: '#1a1a1a',
+  danger: '#a6a6a6',
+  dangerStrong: '#737373',
+  dangerSoft: '#d4d4d4',
+  dangerSurface: '#1a1a1a',
+
+  // 6px status indicator dots only (never used on buttons/borders)
+  statusDotReady: '#22c55e',
+  statusDotError: '#ef4444',
 
   // Pure B/W (calibration & high-contrast foregrounds)
   white: '#ffffff',
@@ -45,32 +50,32 @@ export const colors = {
 export const spacing = {
   xs: 4,
   sm: 8,
-  md: 12,
-  lg: 16,
-  xl: 24,
+  md: 16,
+  lg: 24,
+  xl: 32,
   xxl: 32,
 };
 
 export const radii = {
-  sm: 6,
-  md: 8,
-  lg: 10,
-  xl: 12,
+  sm: 4,
+  md: 6,
+  lg: 8,
+  xl: 8,
   pill: 9999,
 };
 
 export const shadows = {
   none: 'none',
-  sm: '0 1px 2px rgba(0, 0, 0, 0.32)',
-  card: '0 2px 10px rgba(0, 0, 0, 0.28)',
-  md: '0 4px 16px rgba(0, 0, 0, 0.42)',
-  lg: '0 12px 32px rgba(0, 0, 0, 0.52)',
+  sm: 'none',
+  card: 'none',
+  md: 'none',
+  lg: '0 12px 32px rgba(0, 0, 0, 0.55)',
 };
 
 export const typography = {
   fontFamily: 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
   monoFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
-  sizes: { xs: 11, sm: 12, base: 13, md: 14, lg: 16, xl: 20, xxl: 22 },
+  sizes: { xs: 11, sm: 12, base: 14, md: 14, lg: 16, xl: 20, xxl: 24 },
   weights: { regular: 400, medium: 500, semibold: 600, bold: 700 },
   lineHeights: { tight: 1.25, normal: 1.45, relaxed: 1.55 },
 };

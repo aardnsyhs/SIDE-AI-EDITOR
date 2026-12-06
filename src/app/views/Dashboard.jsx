@@ -65,7 +65,7 @@ export default function Dashboard() {
         </div>
         {vods !== null && vods.length > 0 && (
           <AppButton variant="primary" size="sm" onClick={() => navigate('/import')}>
-            <Upload size={13} aria-hidden="true" />
+            <Upload size={20} aria-hidden="true" />
             Import VOD
           </AppButton>
         )}
@@ -92,7 +92,7 @@ export default function Dashboard() {
               action={(
                 <div style={styles.emptyActions}>
                   <AppButton variant="primary" onClick={() => navigate('/import')}>
-                    <Upload size={14} aria-hidden="true" />
+                    <Upload size={20} aria-hidden="true" />
                     Import your first VOD
                   </AppButton>
                   <AppButton variant="secondary" onClick={() => navigate('/settings')}>

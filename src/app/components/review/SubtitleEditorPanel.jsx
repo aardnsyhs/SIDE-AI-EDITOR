@@ -5,7 +5,7 @@ import {
   Scissors,
   Merge,
   RotateCcw,
-  Edit3,
+  Pencil,
   Check,
   X,
   AlertCircle,
@@ -356,7 +356,7 @@ export default function SubtitleEditorPanel({
       <div style={styles.toolbar}>
         <div style={styles.toolbarTopRow}>
           <div style={styles.playheadPill}>
-            <Play size={11} aria-hidden="true" style={{ color: colors.accent }} />
+            <Play size={16} aria-hidden="true" style={{ color: colors.accent }} />
             <span>Playhead: {fmtTimecode(currentPlaySec)} ({fmtSec(currentPlaySec)}s)</span>
           </div>
           <span
@@ -382,7 +382,7 @@ export default function SubtitleEditorPanel({
             onClick={() => (isAddOpen ? setIsAddOpen(false) : openAddForm())}
             aria-expanded={isAddOpen}
           >
-            <Plus size={13} aria-hidden="true" />
+            <Plus size={16} aria-hidden="true" />
             <span>{isAddOpen ? 'Close Add Form' : 'Add Card'}</span>
           </button>
 
@@ -398,7 +398,7 @@ export default function SubtitleEditorPanel({
                   : 'Subtitles already match AI defaults'
               }
             >
-              <RotateCcw size={12} aria-hidden="true" />
+              <RotateCcw size={16} aria-hidden="true" />
               <span>Restore All AI</span>
             </button>
           )}
@@ -408,7 +408,7 @@ export default function SubtitleEditorPanel({
       {/* Persistence or Validation Error Alert */}
       {(validationError || subtitleSaveState.status === 'ERROR') && (
         <div style={styles.errorBanner} role="alert">
-          <AlertCircle size={14} aria-hidden="true" style={{ flexShrink: 0 }} />
+          <AlertCircle size={16} aria-hidden="true" style={{ flexShrink: 0 }} />
           <span>{validationError || subtitleSaveState.error || 'Subtitle validation or save error.'}</span>
           {validationError && (
             <button
@@ -417,7 +417,7 @@ export default function SubtitleEditorPanel({
               onClick={() => setValidationError(null)}
               aria-label="Dismiss validation error"
             >
-              <X size={12} aria-hidden="true" />
+              <X size={16} aria-hidden="true" />
             </button>
           )}
         </div>
@@ -458,7 +458,7 @@ export default function SubtitleEditorPanel({
                   title="Use current playhead for start time"
                   aria-label="Use current playhead for new card start time"
                 >
-                  <Crosshair size={11} aria-hidden="true" />
+                  <Crosshair size={16} aria-hidden="true" />
                 </button>
               </div>
             </div>
@@ -481,7 +481,7 @@ export default function SubtitleEditorPanel({
                   title="Use current playhead for end time"
                   aria-label="Use current playhead for new card end time"
                 >
-                  <Crosshair size={11} aria-hidden="true" />
+                  <Crosshair size={16} aria-hidden="true" />
                 </button>
               </div>
             </div>
@@ -501,7 +501,7 @@ export default function SubtitleEditorPanel({
 
           <div style={styles.formButtons}>
             <button type="submit" style={styles.applyBtn}>
-              <Check size={12} aria-hidden="true" />
+              <Check size={16} aria-hidden="true" />
               <span>Create Card</span>
             </button>
             <button
@@ -534,13 +534,13 @@ export default function SubtitleEditorPanel({
           <div style={styles.emptyActions}>
             {!isAddOpen && (
               <button type="button" style={styles.primaryActionBtn} onClick={openAddForm}>
-                <Plus size={13} aria-hidden="true" />
+                <Plus size={16} aria-hidden="true" />
                 <span>Add Manual Subtitle</span>
               </button>
             )}
             {hasAiSpeech && (
               <button type="button" style={styles.secondaryActionBtn} onClick={handleRestoreAllAi}>
-                <RotateCcw size={12} aria-hidden="true" />
+                <RotateCcw size={16} aria-hidden="true" />
                 <span>Restore AI Cards</span>
               </button>
             )}
@@ -602,7 +602,7 @@ export default function SubtitleEditorPanel({
                   <div style={styles.warningList}>
                     {warnings.map((w) => (
                       <div key={w.code} style={styles.warningRow}>
-                        <AlertTriangle size={12} aria-hidden="true" style={{ flexShrink: 0 }} />
+                        <AlertTriangle size={16} aria-hidden="true" style={{ flexShrink: 0 }} />
                         <span>{w.message}</span>
                       </div>
                     ))}
@@ -645,7 +645,7 @@ export default function SubtitleEditorPanel({
                         style={styles.applyBtn}
                         onClick={commitTextDraft}
                       >
-                        <Check size={12} aria-hidden="true" />
+                        <Check size={16} aria-hidden="true" />
                         <span>Apply Text</span>
                       </button>
                       <button
@@ -823,7 +823,7 @@ export default function SubtitleEditorPanel({
                     }}
                     aria-label={`Edit text of card ${idx + 1}`}
                   >
-                    <Edit3 size={11} aria-hidden="true" />
+                    <Pencil size={16} aria-hidden="true" />
                     <span>Edit</span>
                   </button>
 
@@ -841,7 +841,7 @@ export default function SubtitleEditorPanel({
                     }
                     aria-label={`Split card ${idx + 1}`}
                   >
-                    <Scissors size={11} aria-hidden="true" />
+                    <Scissors size={16} aria-hidden="true" />
                     <span>{splitInfo.usesPlayhead ? `Split @ ${splitInfo.targetSec.toFixed(1)}s` : 'Split Mid'}</span>
                   </button>
 
@@ -853,7 +853,7 @@ export default function SubtitleEditorPanel({
                     title={canMergeNext ? 'Merge this card with the next card' : 'No following card to merge'}
                     aria-label={`Merge card ${idx + 1} with next card`}
                   >
-                    <Merge size={11} aria-hidden="true" />
+                    <Merge size={16} aria-hidden="true" />
                     <span>Merge</span>
                   </button>
 
@@ -870,7 +870,7 @@ export default function SubtitleEditorPanel({
                       }
                       aria-label={`Reset card ${idx + 1} to original AI content`}
                     >
-                      <RotateCcw size={11} aria-hidden="true" />
+                      <RotateCcw size={16} aria-hidden="true" />
                       <span>Reset AI</span>
                     </button>
                   )}
@@ -882,7 +882,7 @@ export default function SubtitleEditorPanel({
                     title="Delete this subtitle card"
                     aria-label={`Delete card ${idx + 1}`}
                   >
-                    <Trash2 size={11} aria-hidden="true" />
+                    <Trash2 size={16} aria-hidden="true" />
                     <span>Delete</span>
                   </button>
                 </div>

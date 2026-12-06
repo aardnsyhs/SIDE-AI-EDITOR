@@ -48,7 +48,7 @@ export default function ExportHandoffModal({
         {/* Modal Header */}
         <div style={styles.header}>
           <div style={styles.titleGroup}>
-            <FileCheck size={18} aria-hidden="true" style={{ color: colors.accent }} />
+            <FileCheck size={16} aria-hidden="true" style={{ color: colors.accent }} />
             <h3 id="modal-title" style={styles.title}>Export Renderer Handoff Contract</h3>
           </div>
           <button style={styles.closeBtn} onClick={onClose} aria-label="Close export dialog">
@@ -99,7 +99,7 @@ export default function ExportHandoffModal({
                 <ul style={styles.candidatesUl} role="list">
                   {approvedCandidates.map((c, idx) => (
                     <li key={c.id || idx} style={styles.candidateRow}>
-                      <Film size={12} aria-hidden="true" style={{ color: colors.accent }} />
+                      <Film size={16} aria-hidden="true" style={{ color: colors.accent }} />
                       <span style={styles.candScenario}>{c.scenario}</span>
                       <span style={styles.candTimes}>
                         {c.trim_start_sec.toFixed(1)}s &rarr; {c.trim_end_sec.toFixed(1)}s ({Math.max(0, c.trim_end_sec - c.trim_start_sec).toFixed(1)}s)
@@ -115,22 +115,22 @@ export default function ExportHandoffModal({
               {/* Invariants Checklist */}
               <div style={styles.checklist}>
                 <div style={styles.checkItem}>
-                  <CheckCircle2 size={13} aria-hidden="true" style={{ color: colors.success }} />
+                  <CheckCircle2 size={16} aria-hidden="true" style={{ color: colors.success }} />
                   <span>3-Band Layout: Top 460px, Center 1000px, Bottom 460px</span>
                 </div>
                 <div style={styles.checkItem}>
-                  <CheckCircle2 size={13} aria-hidden="true" style={{ color: colors.success }} />
+                  <CheckCircle2 size={16} aria-hidden="true" style={{ color: colors.success }} />
                   <span>Brand Watermark: Montserrat Bold 38px at Y=428</span>
                 </div>
                 <div style={styles.checkItem}>
-                  <CheckCircle2 size={13} aria-hidden="true" style={{ color: colors.success }} />
+                  <CheckCircle2 size={16} aria-hidden="true" style={{ color: colors.success }} />
                   <span>Brand Subtitles: Bungee Regular 54px at Y=1562</span>
                 </div>
               </div>
 
               {errorMsg && (
                 <div style={styles.errorBanner} role="alert">
-                  <AlertCircle size={15} aria-hidden="true" />
+                  <AlertCircle size={16} aria-hidden="true" />
                   <span>{errorMsg}</span>
                 </div>
               )}
@@ -153,7 +153,7 @@ export default function ExportHandoffModal({
                     onStartRender();
                   }}
                 >
-                  <Film size={14} aria-hidden="true" />
+                  <Film size={16} aria-hidden="true" />
                   <span>Render Branded MP4s Now</span>
                 </button>
               )}
@@ -168,7 +168,7 @@ export default function ExportHandoffModal({
                 onClick={handleExport}
                 disabled={isExporting || approvedCandidates.length === 0}
               >
-                <Download size={14} aria-hidden="true" />
+                <Download size={16} aria-hidden="true" />
                 <span>{isExporting ? 'Exporting...' : 'Export Handoff Contract'}</span>
               </button>
             </>

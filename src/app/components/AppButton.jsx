@@ -2,27 +2,27 @@ import { colors, radii, typography } from '../theme';
 
 const VARIANT_STYLES = {
   primary: {
-    background: colors.accentHover,
-    color: colors.white,
-    border: `1px solid ${colors.accentHover}`,
+    background: colors.accent,
+    color: colors.accentInk,
+    border: `1px solid ${colors.accent}`,
     fontWeight: typography.weights.semibold,
   },
   accent: {
-    background: colors.accentSurface,
-    color: colors.accentSoft,
+    background: colors.accent,
+    color: colors.accentInk,
     border: `1px solid ${colors.accent}`,
     fontWeight: typography.weights.semibold,
   },
   secondary: {
     background: colors.surfaceRaised,
-    color: colors.textSecondary,
+    color: colors.text,
     border: `1px solid ${colors.border}`,
     fontWeight: typography.weights.medium,
   },
   danger: {
-    background: colors.dangerSurface,
-    color: colors.dangerSoft,
-    border: `1px solid ${colors.dangerStrong}`,
+    background: 'transparent',
+    color: colors.textSecondary,
+    border: `1px solid ${colors.borderStrong}`,
     fontWeight: typography.weights.medium,
   },
   ghost: {

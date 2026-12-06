@@ -174,7 +174,7 @@ function VodCard({ vod, onDelete }) {
               }
               aria-label={`Review highlights for ${vod.originalName}`}
             >
-              <Film size={13} aria-hidden="true" />
+              <Film size={16} aria-hidden="true" />
               Review
             </AppButton>
             <AppButton
@@ -185,7 +185,7 @@ function VodCard({ vod, onDelete }) {
               disabled={deleting}
               aria-label={`Remove ${vod.originalName}`}
             >
-              <Trash2 size={13} aria-hidden="true" />
+              <Trash2 size={16} aria-hidden="true" />
               {deleting ? "Removing..." : "Remove"}
             </AppButton>
           </div>
@@ -242,7 +242,7 @@ export default function Library() {
             onClick={load}
             aria-label="Refresh library"
           >
-            <RefreshCw size={14} aria-hidden="true" />
+            <RefreshCw size={16} aria-hidden="true" />
             Refresh
           </AppButton>
           <AppButton
@@ -250,7 +250,7 @@ export default function Library() {
             size="sm"
             onClick={() => navigate("/import")}
           >
-            <Upload size={14} aria-hidden="true" />
+            <Upload size={16} aria-hidden="true" />
             Import VOD
           </AppButton>
         </div>
@@ -258,7 +258,7 @@ export default function Library() {
 
       {error && (
         <div style={styles.errorBanner} role="alert">
-          <AlertCircle size={15} aria-hidden="true" />
+          <AlertCircle size={16} aria-hidden="true" />
           <span>Failed to load library: {error}</span>
         </div>
       )}
@@ -274,7 +274,7 @@ export default function Library() {
             style={styles.empty}
             action={
               <AppButton variant="primary" onClick={() => navigate("/import")}>
-                <Upload size={14} aria-hidden="true" />
+                <Upload size={16} aria-hidden="true" />
                 Import VOD
               </AppButton>
             }

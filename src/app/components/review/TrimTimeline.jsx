@@ -247,7 +247,7 @@ export default function TrimTimeline({
             title="Set In-point to current playhead position"
             aria-label="Set In-point to current playhead"
           >
-            <ArrowLeftToLine size={13} aria-hidden="true" />
+            <ArrowLeftToLine size={16} aria-hidden="true" />
             Set In
           </button>
           <button
@@ -256,7 +256,7 @@ export default function TrimTimeline({
             title="Set Out-point to current playhead position"
             aria-label="Set Out-point to current playhead"
           >
-            <ArrowRightToLine size={13} aria-hidden="true" />
+            <ArrowRightToLine size={16} aria-hidden="true" />
             Set Out
           </button>
           <button
@@ -265,7 +265,7 @@ export default function TrimTimeline({
             title="Reset trim bounds to original AI detection interval"
             aria-label="Reset trim to AI bounds"
           >
-            <RotateCcw size={13} aria-hidden="true" />
+            <RotateCcw size={16} aria-hidden="true" />
             Reset AI
           </button>
         </div>
