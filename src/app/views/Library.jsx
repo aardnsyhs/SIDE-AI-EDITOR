@@ -469,7 +469,7 @@ const styles = {
     gap: 5,
     background: colors.accentHover,
     border: `1px solid ${colors.accent}`,
-    color: colors.white,
+    color: colors.accentInk,
     borderRadius: 4,
     padding: "4px 8px",
     fontSize: 11,

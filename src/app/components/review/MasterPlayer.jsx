@@ -431,12 +431,12 @@ const styles = {
   },
   playBtn: {
     background: colors.accentHover,
-    color: colors.white,
+    color: colors.accentInk,
     border: `1px solid ${colors.accent}`,
   },
   activeToggle: {
     background: colors.accentHover,
-    color: colors.accent,
+    color: colors.accentInk,
     borderColor: colors.accent,
   },
   btnText: {
@@ -488,7 +488,7 @@ const styles = {
   },
   activeRateBtn: {
     background: colors.accentHover,
-    color: colors.white,
+    color: colors.accentInk,
     fontWeight: 600,
   },
 };

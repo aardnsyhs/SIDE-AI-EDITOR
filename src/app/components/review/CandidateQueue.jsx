@@ -303,7 +303,7 @@ const styles = {
   },
   activeTabBtn: {
     background: colors.accentHover,
-    color: colors.white,
+    color: colors.accentInk,
   },
   subFilterRow: {
     display: 'flex',
@@ -456,7 +456,7 @@ const styles = {
   },
   approvedBtnActive: {
     background: colors.successStrong,
-    color: colors.white,
+    color: colors.accentInk,
     borderColor: colors.success,
   },
   rejectBtn: {

@@ -392,7 +392,7 @@ const styles = {
     gap: 6,
     background: colors.accentHover,
     border: `1px solid ${colors.accent}`,
-    color: colors.white,
+    color: colors.accentInk,
     padding: '6px 12px',
     borderRadius: 4,
     fontSize: 12,

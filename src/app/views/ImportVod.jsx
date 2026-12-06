@@ -224,7 +224,7 @@ const styles = {
   dropSub: { fontSize: typography.sizes.base, color: colors.textMuted, textAlign: 'center', maxWidth: 420, lineHeight: typography.lineHeights.normal, margin: 0 },
   selectBtn: {
     display: 'flex', alignItems: 'center', gap: spacing.sm,
-    background: colors.accentHover, color: colors.white, border: `1px solid ${colors.accentHover}`,
+    background: colors.accentHover, color: colors.accentInk, border: `1px solid ${colors.accentHover}`,
     borderRadius: radii.md, padding: '9px 20px', fontSize: typography.sizes.base, fontWeight: typography.weights.semibold, cursor: 'pointer', marginTop: spacing.xs,
   },
 
@@ -243,7 +243,7 @@ const styles = {
     borderRadius: radii.md, padding: '8px 16px', fontSize: typography.sizes.base, cursor: 'pointer',
   },
   importBtn: {
-    background: colors.accentHover, color: colors.white, border: `1px solid ${colors.accentHover}`,
+    background: colors.accentHover, color: colors.accentInk, border: `1px solid ${colors.accentHover}`,
     borderRadius: radii.md, padding: '8px 16px', fontSize: typography.sizes.base, fontWeight: typography.weights.semibold, cursor: 'pointer',
   },
 
