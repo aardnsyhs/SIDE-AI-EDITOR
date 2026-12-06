@@ -936,40 +936,54 @@ test("synthesizeCandidates: generates multimodal candidates with attached eviden
 
 test("synthesizeCandidates: fallback to coarse triage intervals when no visual evidence", () => {
   const triageLedger = {
-    triage_intervals: [
+    duration_sec: 50.0,
+    sub_interval_s: 10,
+    intervals: [
       {
-        interval_idx: 0,
+        index: 0,
         start_sec: 0.0,
-        end_sec: 15.0,
-        duration_sec: 15.0,
-        pacing_tier: "P1_DENSE",
-        heuristic_score: 0.85,
+        end_sec: 10.0,
+        priority: "P1_MULTIMODAL",
       },
       {
-        interval_idx: 1,
-        start_sec: 15.0,
+        index: 1,
+        start_sec: 10.0,
+        end_sec: 20.0,
+        priority: "P2B_SILENT_ACTION", // excluded
+      },
+      {
+        index: 2,
+        start_sec: 20.0,
         end_sec: 30.0,
-        duration_sec: 15.0,
-        pacing_tier: "P3_SPARSE", // should be excluded from candidate moments
-        heuristic_score: 0.2,
+        priority: "P3_AMBIENT", // excluded
       },
       {
-        interval_idx: 2,
+        index: 3,
         start_sec: 30.0,
         end_sec: 45.0,
-        duration_sec: 15.0,
-        pacing_tier: "P2_PACED",
-        heuristic_score: 0.65,
+        priority: "P2A_DIALOGUE",
       },
     ],
   };
 
   const results = synthesizeCandidates(triageLedger, null, null, null);
   assert.strictEqual(results.length, 2);
+  assert.strictEqual(results[0].id, "iv_0_0.0");
   assert.strictEqual(results[0].original_start_sec, 0.0);
-  assert.strictEqual(results[0].scenario, "CONFRONTATION");
+  assert.strictEqual(results[0].scenario, "UNKNOWN");
+  assert.strictEqual(results[0].confidence, null);
+  assert.strictEqual(results[0].ranking_score, 0.0);
+  assert.strictEqual(results[1].id, "iv_3_30.0");
   assert.strictEqual(results[1].original_start_sec, 30.0);
-  assert.strictEqual(results[1].scenario, "AMBIENT_TRANSITION");
+  assert.strictEqual(results[1].scenario, "UNKNOWN");
+  assert.strictEqual(results[1].confidence, null);
+  assert.strictEqual(results[1].ranking_score, 0.0);
+
+  // Legacy triage_intervals key must NOT be read by Path 2
+  const legacyOnly = synthesizeCandidates({
+    triage_intervals: [{ interval_idx: 0, start_sec: 0.0, end_sec: 15.0, pacing_tier: "P1_DENSE" }],
+  }, null, null, null);
+  assert.strictEqual(legacyOnly.length, 0);
 });
 
 test("synthesizeCandidates: preserves user review edits without mutating AI bounds", () => {
@@ -1070,21 +1084,30 @@ test("synthesizeCandidates: safe confidence and scenario fallbacks (Task C)", ()
   assert.strictEqual(res1[0].confidence, null);
   assert.strictEqual(res1[0].scenario, "UNKNOWN"); // Must NOT default to 'CONFRONTATION'
 
-  // Case 3: Path 2 Coarse Fallback with missing heuristic_score
+  // Case 3: Path 2 Coarse Fallback keeps confidence null, ranking_score 0.0, and preserves explicit scenario
   const triageFallback = {
-    triage_intervals: [
+    intervals: [
       {
-        interval_idx: 0,
+        index: 0,
         start_sec: 0.0,
         end_sec: 10.0,
-        pacing_tier: "P1_DENSE",
-        // heuristic_score omitted
+        priority: "P1_MULTIMODAL",
+      },
+      {
+        index: 1,
+        start_sec: 10.0,
+        end_sec: 20.0,
+        priority: "P2A_DIALOGUE",
+        scenario: "VEHICLE_PURSUIT",
       },
     ],
   };
   const res2 = synthesizeCandidates(triageFallback, null, null, null, null);
-  assert.strictEqual(res2.length, 1);
-  assert.strictEqual(res2[0].confidence, null); // Must NOT invent 0.75 or 0.80
+  assert.strictEqual(res2.length, 2);
+  assert.strictEqual(res2[0].confidence, null);
+  assert.strictEqual(res2[0].ranking_score, 0.0);
+  assert.strictEqual(res2[0].scenario, "UNKNOWN");
+  assert.strictEqual(res2[1].scenario, "VEHICLE_PURSUIT");
 });
 
 test("review workflow: end-to-end load, review, and handoff contract export", () => {
@@ -6388,6 +6411,86 @@ test("Block 4E-6: migrated JSX views load cleanly via Babel without bridge and L
   assert.ok(
     appSrc.includes("return onMenuImportVod("),
     "App.jsx must return unsubscribe cleanup directly",
+  );
+});
+
+test("Stage 4F Phase 2: smoke_runner QA verdict (B1/B2/B3), real-profile guard, and Windows preflight", () => {
+  const Module = require("module");
+  const smokePath = require.resolve("../../electron/smoke_runner");
+  delete require.cache[smokePath];
+  const origLoad = Module._load;
+  Module._load = (req, parent, isMain) => (req === "electron" ? { app: {} } : origLoad.call(this, req, parent, isMain));
+
+  let smoke;
+  try {
+    smoke = require(smokePath);
+  } finally {
+    Module._load = origLoad;
+    delete require.cache[smokePath];
+  }
+
+  // B1/B2/B3: extractRenderQaVerdict reads renders array, enforces last_run.allPassed & 7 gates
+  assert.strictEqual(smoke.extractRenderQaVerdict(null, "moment_pursuit_01").ready, false);
+  assert.strictEqual(smoke.extractRenderQaVerdict({ version: 1, renders: [] }, "moment_pursuit_01").ready, false);
+  assert.strictEqual(
+    smoke.extractRenderQaVerdict(
+      {
+        version: 1,
+        last_run: { allPassed: true },
+        renders: [{ candidate_id: "moment_pursuit_01", qa_status: "UNVERIFIED", qa_passed: false }],
+      },
+      "moment_pursuit_01",
+    ).ready,
+    false,
+  );
+
+  const allPassSevenGates = {
+    gate_1_container_and_codec: { status: "PASS", passed: true },
+    gate_2_geometry: { status: "PASS", passed: true },
+    gate_3_frame_rate: { status: "PASS", passed: true },
+    gate_4_audio_compliance: { status: "PASS", passed: true },
+    gate_5_watermark: { status: "PASS", passed: true },
+    gate_6_subtitles: { status: "PASS", passed: true },
+    gate_7_duration: { status: "PASS", passed: true },
+  };
+  const validDoc = {
+    version: 1,
+    job_id: "job_test_smoke",
+    updated_at: "2026-12-06T00:00:00.000Z",
+    last_run: { totalCount: 1, passedCount: 1, failedCount: 0, allPassed: true, status: "COMPLETED" },
+    renders: [
+      {
+        candidate_id: "moment_pursuit_01",
+        qa_passed: true,
+        qa_status: "PASS",
+        failed_gates: [],
+        seven_gates: allPassSevenGates,
+      },
+    ],
+  };
+  const passVerdict = smoke.extractRenderQaVerdict(validDoc, "moment_pursuit_01");
+  assert.strictEqual(passVerdict.ready, true);
+  assert.strictEqual(passVerdict.lastRunAllPassed, true);
+  assert.strictEqual(passVerdict.sevenGatesPassed, true);
+  assert.strictEqual(passVerdict.passed, true);
+
+  // B3: dropping last_run.allPassed fails verdict even if candidate record passed
+  const droppedAllPassed = { ...validDoc, last_run: { allPassed: false } };
+  assert.strictEqual(smoke.extractRenderQaVerdict(droppedAllPassed, "moment_pursuit_01").passed, false);
+
+  // Profile isolation guard: rejects production Roaming AppData path, accepts isolated tmpdir
+  const fakeAppData = path.join("C:", "Users", "Test", "AppData", "Roaming");
+  assert.throws(
+    () => smoke.assertIsolatedSmokeUserData(path.join(fakeAppData, "side-ai-video-editor"), fakeAppData, "side-ai-video-editor"),
+    /Refusing to run smoke test against production userData/,
+  );
+  const isolated = smoke.assertIsolatedSmokeUserData(path.join(os.tmpdir(), "side-editor-smoke-unit"), fakeAppData, "side-ai-video-editor");
+  assert.ok(isolated.includes("side-editor-smoke-unit"));
+
+  // Windows preflight: fails fast when binary is missing
+  assert.throws(
+    () => smoke.runSmokePreflight(path.resolve(__dirname, "../.."), () => ({ status: 1 })),
+    /missing or failed pre-flight/,
   );
 });
 

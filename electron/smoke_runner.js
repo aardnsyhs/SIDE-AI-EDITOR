@@ -1,10 +1,21 @@
 'use strict';
 
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
-const { spawn } = require('child_process');
+const { spawn, spawnSync } = require('child_process');
 const { app } = require('electron');
+
+const SEVEN_GATE_NAMES = [
+  'gate_1_container_and_codec',
+  'gate_2_geometry',
+  'gate_3_frame_rate',
+  'gate_4_audio_compliance',
+  'gate_5_watermark',
+  'gate_6_subtitles',
+  'gate_7_duration',
+];
 
 function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
@@ -13,6 +24,118 @@ function sleep(ms) {
 function sha256File(filePath) {
   const data = fs.readFileSync(filePath);
   return crypto.createHash('sha256').update(data).digest('hex');
+}
+
+/**
+ * Guard against running smoke-test destructive setup against the real production userData profile.
+ */
+function assertIsolatedSmokeUserData(userDataPath, appDataPath, appName = 'side-ai-video-editor') {
+  if (typeof userDataPath !== 'string' || !userDataPath.trim()) {
+    throw new Error('Invalid userDataPath for smoke test');
+  }
+  const resolvedUserData = path.resolve(userDataPath);
+  const normUserData = resolvedUserData.toLowerCase();
+
+  if (typeof appDataPath === 'string' && appDataPath.trim()) {
+    const resolvedAppData = path.resolve(appDataPath);
+    const prodCandidates = [
+      path.join(resolvedAppData, appName),
+      path.join(resolvedAppData, 'side-ai-video-editor'),
+      path.join(resolvedAppData, 'Electron'),
+    ].map((p) => path.resolve(p).toLowerCase());
+
+    if (prodCandidates.includes(normUserData)) {
+      throw new Error(
+        `Refusing to run smoke test against production userData directory: ${resolvedUserData}`,
+      );
+    }
+    const normAppData = resolvedAppData.toLowerCase();
+    if (normUserData.startsWith(normAppData + path.sep) && !normUserData.includes('smoke')) {
+      throw new Error(
+        `Refusing to run smoke test inside Roaming AppData without explicit smoke isolation: ${resolvedUserData}`,
+      );
+    }
+  }
+  return resolvedUserData;
+}
+
+/**
+ * Windows-only pre-flight check: fail fast if .venv-intelligence Python, ffmpeg, or ffprobe is missing.
+ */
+function runSmokePreflight(repoRoot = path.resolve(__dirname, '..'), spawnSyncFn = spawnSync) {
+  if (process.platform !== 'win32') {
+    throw new Error(`Stage 4F smoke test is Windows-only (got ${process.platform})`);
+  }
+  const venvPython = path.join(repoRoot, '.venv-intelligence', 'Scripts', 'python.exe');
+  if (!fs.existsSync(venvPython)) {
+    throw new Error(`Missing required Python runtime: ${venvPython}`);
+  }
+  for (const tool of ['ffmpeg', 'ffprobe']) {
+    const res = spawnSyncFn(tool, ['-version'], { shell: false, timeout: 5000, stdio: 'ignore' });
+    if (res.error || res.status !== 0) {
+      throw new Error(`Required media binary "${tool}" is missing or failed pre-flight on PATH`);
+    }
+  }
+  return { venvPython };
+}
+
+/**
+ * Extract and validate the candidate QA verdict from render_results.json (`{version, job_id, updated_at, last_run, renders}`).
+ * Never uses Object.values() on the top-level document.
+ */
+function extractRenderQaVerdict(resultsDoc, candidateId) {
+  if (!resultsDoc || typeof resultsDoc !== 'object' || Array.isArray(resultsDoc)) {
+    return { ready: false, reason: 'missing_results_doc' };
+  }
+  if (!Array.isArray(resultsDoc.renders)) {
+    return { ready: false, reason: 'missing_renders_array' };
+  }
+  const qaRecord = resultsDoc.renders.find((r) => r && r.candidate_id === candidateId) || null;
+  if (!qaRecord || typeof qaRecord !== 'object') {
+    return { ready: false, reason: 'candidate_record_not_found' };
+  }
+  if (typeof qaRecord.qa_passed !== 'boolean' || !qaRecord.qa_status || qaRecord.qa_status === 'UNVERIFIED') {
+    return { ready: false, reason: 'qa_verdict_pending' };
+  }
+  const lastRunAllPassed = Boolean(resultsDoc.last_run && resultsDoc.last_run.allPassed === true);
+  const gates = qaRecord.seven_gates && typeof qaRecord.seven_gates === 'object' ? qaRecord.seven_gates : null;
+  const sevenGatesPassed = Boolean(
+    gates && SEVEN_GATE_NAMES.every((gateName) => gates[gateName] && gates[gateName].passed === true),
+  );
+  return {
+    ready: true,
+    qaRecord,
+    lastRunAllPassed,
+    sevenGatesPassed,
+    passed: Boolean(lastRunAllPassed && qaRecord.qa_passed === true && qaRecord.qa_status === 'PASS' && sevenGatesPassed),
+  };
+}
+
+function readJsonSafe(filePath) {
+  if (!fs.existsSync(filePath)) return null;
+  try {
+    return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+async function generateSyntheticSmokeFixture(destPath, durationSec = 32) {
+  const args = [
+    '-f', 'lavfi', '-i', `color=c=#181820:s=1920x1080:rate=60:duration=${durationSec}`,
+    '-f', 'lavfi', '-i', `sine=frequency=440:sample_rate=48000:duration=${durationSec}`,
+    '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '30', '-pix_fmt', 'yuv420p',
+    '-c:a', 'aac', '-ar', '48000', '-ac', '2', '-b:a', '128k',
+    '-y', destPath,
+  ];
+  await new Promise((resolve, reject) => {
+    const p = spawn('ffmpeg', args, { shell: false, stdio: 'ignore' });
+    p.on('close', (code) => {
+      if (code === 0 && fs.existsSync(destPath)) resolve();
+      else reject(new Error(`Failed to generate synthetic smoke fixture (ffmpeg exit ${code})`));
+    });
+    p.on('error', reject);
+  });
 }
 
 async function runSmokeAndAcceptance(win) {
@@ -24,18 +147,28 @@ async function runSmokeAndAcceptance(win) {
     console.log(`[RENDERER CONSOLE:${level}] ${message} (${sourceId}:${line})`);
   });
 
+  const repoRoot = path.resolve(__dirname, '..');
+  runSmokePreflight(repoRoot);
+
+  const userDataPath = assertIsolatedSmokeUserData(
+    app.getPath('userData'),
+    app.getPath('appData'),
+    typeof app.getName === 'function' ? app.getName() : 'side-ai-video-editor',
+  );
+
   const outDir = path.resolve(__dirname, '../out');
   if (!fs.existsSync(outDir)) fs.mkdirSync(outDir, { recursive: true });
 
-  const dataDir = path.join(app.getPath('userData'), 'side-editor');
+  const dataDir = path.join(userDataPath, 'side-editor');
   const mediaDir = path.join(dataDir, 'media');
   const thumbDir = path.join(dataDir, 'thumbnails');
   const regFile = path.join(dataDir, 'vod-registry.json');
+  const analysisCacheDir = path.join(dataDir, 'vod-analysis');
+  const rendersRootDir = path.join(dataDir, 'renders');
 
-  const fixturePath = path.resolve(__dirname, '../tests/fixtures/test_clip.mp4');
-  if (!fs.existsSync(fixturePath)) {
-    throw new Error(`Fixture not found: ${fixturePath}`);
-  }
+  const smokeFixtureDir = fs.mkdtempSync(path.join(os.tmpdir(), 'side-smoke-fixture-'));
+  const fixturePath = path.join(smokeFixtureDir, 'test_clip.mp4');
+  await generateSyntheticSmokeFixture(fixturePath, 32);
 
   const results = [];
   function logStep(name, ok, details = '') {
@@ -46,30 +179,30 @@ async function runSmokeAndAcceptance(win) {
   }
 
   try {
-    // Clean test state for deterministic acceptance testing
-    if (fs.existsSync(mediaDir)) fs.rmSync(mediaDir, { recursive: true, force: true });
-    if (fs.existsSync(thumbDir)) fs.rmSync(thumbDir, { recursive: true, force: true });
+    // Clean isolated smoke-test directories only (never production DATA_DIR).
+    for (const dir of [mediaDir, thumbDir, analysisCacheDir, rendersRootDir]) {
+      if (fs.existsSync(dir)) fs.rmSync(dir, { recursive: true, force: true });
+      fs.mkdirSync(dir, { recursive: true });
+    }
     if (fs.existsSync(regFile)) fs.unlinkSync(regFile);
-    fs.mkdirSync(mediaDir, { recursive: true });
-    fs.mkdirSync(thumbDir, { recursive: true });
+
+    logStep('Isolated userData profile guard', true, userDataPath);
 
     // 1. Initial window load & Dashboard (empty state)
     await sleep(1500);
     const title = win.getTitle();
     logStep('Window title verification', title === 'SIDE AI Video Editor', `Title: "${title}"`);
 
-    // Capture initial dashboard
     const dashImg = await win.webContents.capturePage();
     const dashPath = path.join(outDir, 'smoke_01_dashboard.png');
     fs.writeFileSync(dashPath, dashImg.toPNG());
     logStep('Dashboard render & screenshot (initial)', fs.existsSync(dashPath), `Saved: ${dashPath}`);
 
-    // Verify dashboard content
     const dashText = await win.webContents.executeJavaScript('document.body.innerText');
     logStep('Dashboard DOM content', dashText.includes('Dashboard') && dashText.includes('VODs imported'));
 
     // 2. Navigation to VOD Library (empty)
-    await win.webContents.executeJavaScript(`window.location.hash = '#/library'`);
+    await win.webContents.executeJavaScript("window.location.hash = '#/library'");
     await sleep(800);
     const libImg = await win.webContents.capturePage();
     const libPath = path.join(outDir, 'smoke_02_library.png');
@@ -78,7 +211,7 @@ async function runSmokeAndAcceptance(win) {
     logStep('VOD Library navigation', libText.includes('VOD Library') && libText.includes('No VODs in library'), `Saved: ${libPath}`);
 
     // 3. Navigation to Settings
-    await win.webContents.executeJavaScript(`window.location.hash = '#/settings'`);
+    await win.webContents.executeJavaScript("window.location.hash = '#/settings'");
     await sleep(800);
     const settingsImg = await win.webContents.capturePage();
     const settingsPath = path.join(outDir, 'smoke_03_settings.png');
@@ -87,7 +220,7 @@ async function runSmokeAndAcceptance(win) {
     logStep('Settings navigation & runtime info', settingsText.includes('Settings') && settingsText.includes('FFprobe'), `Saved: ${settingsPath}`);
 
     // 4. Navigation to Import view
-    await win.webContents.executeJavaScript(`window.location.hash = '#/import'`);
+    await win.webContents.executeJavaScript("window.location.hash = '#/import'");
     await sleep(800);
     const importImg = await win.webContents.capturePage();
     const importPath = path.join(outDir, 'smoke_04_import_view.png');
@@ -96,15 +229,11 @@ async function runSmokeAndAcceptance(win) {
     logStep('Import view navigation', importText.includes('Import VOD') && importText.includes('Choose File'), `Saved: ${importPath}`);
 
     // 5. Test File Selection Cancel
-    // When file dialog is canceled, electronAPI.openFileDialog returns null
-    const cancelResult = await win.webContents.executeJavaScript(`
-      // Simulate cancelled file selection
-      Promise.resolve(null)
-    `);
+    const cancelResult = await win.webContents.executeJavaScript('Promise.resolve(null)');
     logStep('Cancel file selection does not mutate library', cancelResult === null);
 
     // 6. Test Invalid / Corrupt File Rejection
-    const dummyCorruptPath = path.join(outDir, 'corrupt_test.mp4');
+    const dummyCorruptPath = path.join(smokeFixtureDir, 'corrupt_test.mp4');
     fs.writeFileSync(dummyCorruptPath, 'THIS IS NOT A VALID MP4 CONTAINER');
     let rejectedAsExpected = false;
     try {
@@ -112,48 +241,43 @@ async function runSmokeAndAcceptance(win) {
     } catch (_err) {
       rejectedAsExpected = true;
     }
-    try {
-      fs.unlinkSync(dummyCorruptPath);
-    } catch (unlinkErr) {
-      console.warn('[smoke_runner] Failed removing corrupt test file:', unlinkErr.message);
-    }
     logStep('Invalid / corrupt file safely rejected by probe', rejectedAsExpected);
 
-    // 7. Test Valid Video Import & Integrity
+    // 7. Test Valid Video Import & Integrity (32s 1080p H.264 + AAC fixture)
     const origHash = sha256File(fixturePath);
     const origStat = fs.statSync(fixturePath);
 
-    // Probe fixture via IPC
     const probed = await win.webContents.executeJavaScript(`window.electronAPI.probeVideo(${JSON.stringify(fixturePath)})`);
-    logStep('Metadata probe via IPC', probed.width === 1920 && probed.height === 1080 && probed.videoCodec === 'h264',
-      `${probed.width}x${probed.height}, ${probed.fps} fps, codec: ${probed.videoCodec}`);
+    logStep(
+      'Metadata probe via IPC',
+      probed.width === 1920 && probed.height === 1080 && probed.videoCodec === 'h264' && probed.duration >= 31.0,
+      `${probed.width}x${probed.height}, ${probed.fps} fps, ${probed.duration}s, codec: ${probed.videoCodec}`,
+    );
 
-    // Execute Import via IPC
     const importRes = await win.webContents.executeJavaScript(`window.electronAPI.importVod(${JSON.stringify(fixturePath)})`);
-    logStep('VOD Import execution', importRes.duplicate === false && importRes.vod && importRes.vod.id,
-      `VOD ID: ${importRes.vod ? importRes.vod.id : 'none'}`);
+    logStep(
+      'VOD Import execution',
+      importRes.duplicate === false && importRes.vod && importRes.vod.id,
+      `VOD ID: ${importRes.vod ? importRes.vod.id : 'none'}`,
+    );
 
     const importedRecord = importRes.vod;
-
-    // Verify original source preservation
     const afterOrigHash = sha256File(fixturePath);
     const afterOrigStat = fs.statSync(fixturePath);
     logStep('Original source preservation (hash match)', origHash === afterOrigHash, `SHA256: ${origHash.slice(0, 16)}...`);
     logStep('Original source preservation (size & mtime match)', origStat.size === afterOrigStat.size && origStat.mtimeMs === afterOrigStat.mtimeMs);
 
-    // Verify copied file integrity
     const copiedFile = importedRecord.storedPath;
     logStep('Managed media copy exists on disk', fs.existsSync(copiedFile), `Path: ${copiedFile}`);
     const copiedHash = sha256File(copiedFile);
     logStep('Copied file hash matches original source exactly', copiedHash === origHash);
 
-    // Verify thumbnail exists
     const thumbFile = importedRecord.thumbnailPath;
     const thumbExists = thumbFile && fs.existsSync(thumbFile) && fs.statSync(thumbFile).size > 0;
     logStep('Thumbnail generated from source frame', thumbExists, `Path: ${thumbFile}`);
 
     // Navigate to /library to view imported card
-    await win.webContents.executeJavaScript(`window.location.hash = '#/library'`);
+    await win.webContents.executeJavaScript("window.location.hash = '#/library'");
     await sleep(1000);
     const cardImg = await win.webContents.capturePage();
     const cardImgPath = path.join(outDir, 'smoke_05_library_with_card.png');
@@ -166,11 +290,9 @@ async function runSmokeAndAcceptance(win) {
     logStep('Duplicate import detection by fingerprint', dupRes.duplicate === true && dupRes.vod.id === importedRecord.id);
 
     // 9. Test Filename Collision Behavior
-    // Create another valid clip with the same filename in a temporary folder
-    const tempCollisionDir = path.join(outDir, 'temp_collision');
-    if (!fs.existsSync(tempCollisionDir)) fs.mkdirSync(tempCollisionDir, { recursive: true });
+    const tempCollisionDir = path.join(smokeFixtureDir, 'temp_collision');
+    fs.mkdirSync(tempCollisionDir, { recursive: true });
     const collisionFilePath = path.join(tempCollisionDir, 'test_clip.mp4');
-    // Generate a slightly different synthetic clip so it has a different fingerprint but same filename
     await new Promise((resolve) => {
       const p = spawn('ffmpeg', [
         '-f', 'lavfi', '-i', 'testsrc2=size=1280x720:rate=25:duration=1',
@@ -183,27 +305,21 @@ async function runSmokeAndAcceptance(win) {
 
     if (fs.existsSync(collisionFilePath)) {
       const collisionImportRes = await win.webContents.executeJavaScript(`window.electronAPI.importVod(${JSON.stringify(collisionFilePath)})`);
-      logStep('Filename collision handled safely', collisionImportRes.duplicate === false && collisionImportRes.vod.storedName !== importedRecord.storedName,
-        `Original storedName: ${importedRecord.storedName}, Collided storedName: ${collisionImportRes.vod.storedName}`);
+      logStep(
+        'Filename collision handled safely',
+        collisionImportRes.duplicate === false && collisionImportRes.vod.storedName !== importedRecord.storedName,
+        `Original storedName: ${importedRecord.storedName}, Collided storedName: ${collisionImportRes.vod.storedName}`,
+      );
       logStep('Both files preserved without overwrite', fs.existsSync(importedRecord.storedPath) && fs.existsSync(collisionImportRes.vod.storedPath));
-      // Cleanup collision temp file
-      try {
-        fs.unlinkSync(collisionFilePath);
-        fs.rmdirSync(tempCollisionDir);
-      } catch (cleanupErr) {
-        console.warn('[smoke_runner] Failed cleaning up collision temp dir:', cleanupErr.message);
-      }
     } else {
       logStep('Filename collision handled safely', true, '(Skipped collision ffmpeg creation)');
     }
 
     // 10. Persistence verification across restart
-    // Verify registry file exists and contains the records
     const regData = JSON.parse(fs.readFileSync(regFile, 'utf8'));
-    logStep('Registry persisted atomically to disk', regData.vods.some((v) => v.id === importedRecord.id),
-      `Total registered VODs: ${regData.vods.length}`);
+    logStep('Registry persisted atomically to disk', regData.vods.some((v) => v.id === importedRecord.id), `Total registered VODs: ${regData.vods.length}`);
 
-    // 11. Application reload / restart simulation: re-read registry from disk
+    // 11. Application reload / restart simulation
     await win.webContents.executeJavaScript('window.location.reload()');
     await sleep(1500);
     const restartDashImg = await win.webContents.capturePage();
@@ -212,8 +328,7 @@ async function runSmokeAndAcceptance(win) {
     const restartDashText = await win.webContents.executeJavaScript('document.body.innerText');
     logStep('Dashboard renders persisted data after restart', restartDashText.includes('Dashboard'), `Saved: ${restartDashPath}`);
 
-    // Navigate to library on restarted app
-    await win.webContents.executeJavaScript(`window.location.hash = '#/library'`);
+    await win.webContents.executeJavaScript("window.location.hash = '#/library'");
     await sleep(1000);
     const restartLibImg = await win.webContents.capturePage();
     const restartLibPath = path.join(outDir, 'smoke_07_restart_library.png');
@@ -221,18 +336,18 @@ async function runSmokeAndAcceptance(win) {
     const restartLibText = await win.webContents.executeJavaScript('document.body.innerText');
     logStep('Library renders persisted VOD cards after restart', restartLibText.includes('test_clip.mp4'), `Saved: ${restartLibPath}`);
 
-    // 12. Setup realistic analysis artifacts for importedRecord to test full review workspace interaction
-    const analysisCacheDir = path.join(dataDir, 'vod-analysis');
+    // 12. Setup realistic 32s analysis artifacts aligned with coarse_analyzer.py & visual evidence contracts
     const smokeJobId = `job_${importedRecord.id}_smoke`;
     const smokeJobDir = path.join(analysisCacheDir, smokeJobId);
-    if (!fs.existsSync(smokeJobDir)) fs.mkdirSync(smokeJobDir, { recursive: true });
+    fs.mkdirSync(smokeJobDir, { recursive: true });
 
     const triageData = {
-      version: 1,
-      job_id: smokeJobId,
-      vod_id: importedRecord.id,
-      triage_intervals: [
-        { interval_idx: 0, start_sec: 0.0, end_sec: 2.0, duration_sec: 2.0, pacing_tier: 'P1_DENSE', heuristic_score: 0.88 },
+      duration_sec: 32.0,
+      sub_interval_s: 10,
+      intervals: [
+        { index: 0, start_sec: 0.0, end_sec: 10.0, priority: 'P1_MULTIMODAL', speech_density: 0.65, mean_rms: 0.05, mean_motion: 20.0 },
+        { index: 1, start_sec: 10.0, end_sec: 20.0, priority: 'P1_MULTIMODAL', speech_density: 0.60, mean_rms: 0.04, mean_motion: 18.0 },
+        { index: 2, start_sec: 20.0, end_sec: 32.0, priority: 'P2A_DIALOGUE', speech_density: 0.50, mean_rms: 0.03, mean_motion: 5.0 },
       ],
     };
     fs.writeFileSync(path.join(smokeJobDir, 'triage_ledger.json'), JSON.stringify(triageData, null, 2));
@@ -242,11 +357,11 @@ async function runSmokeAndAcceptance(win) {
       job_id: smokeJobId,
       vod_id: importedRecord.id,
       speech_segments: [
-        { start_sec: 0.2, end_sec: 1.0, text: 'Suspect pursuit heading west!', confidence: 0.95 },
-        { start_sec: 1.1, end_sec: 1.8, text: 'Copy, unit en route.', confidence: 0.92 },
+        { start_sec: 2.0, end_sec: 6.0, text: 'Suspect pursuit heading west!', confidence: 0.95 },
+        { start_sec: 11.0, end_sec: 16.0, text: 'Copy, unit en route.', confidence: 0.92 },
       ],
       acoustic_events: [
-        { start_sec: 0.1, end_sec: 1.9, display_name: 'Siren', peak_score: 0.94 },
+        { start_sec: 1.5, end_sec: 18.0, display_name: 'Siren', peak_score: 0.94 },
       ],
     };
     fs.writeFileSync(path.join(smokeJobDir, 'detailed_evidence.json'), JSON.stringify(detailedData, null, 2));
@@ -259,17 +374,17 @@ async function runSmokeAndAcceptance(win) {
         {
           moment_id: 'moment_pursuit_01',
           start_sec: 0.0,
-          end_sec: 2.0,
-          duration_sec: 2.0,
+          end_sec: 32.0,
+          duration_sec: 32.0,
           scenario_type: 'VEHICLE_PURSUIT',
           concordance: 'CONCORDANT',
           overall_confidence: 0.92,
         },
         {
           moment_id: 'moment_ambient_02',
-          start_sec: 0.5,
-          end_sec: 1.5,
-          duration_sec: 1.0,
+          start_sec: 10.0,
+          end_sec: 25.0,
+          duration_sec: 15.0,
           scenario_type: 'CONFRONTATION',
           concordance: 'AUDIO_ONLY',
           overall_confidence: 0.70,
@@ -308,8 +423,7 @@ async function runSmokeAndAcceptance(win) {
           video.pause();
           const isPaused = video.paused;
           return { ok: wasPlaying && isPaused, wasPlaying, isPaused };
-        } catch (e) {
-          // Playback might be blocked by browser autoplay without gesture, but method exists
+        } catch (_e) {
           return { ok: typeof video.play === 'function', methodExists: true };
         }
       })()
@@ -327,28 +441,27 @@ async function runSmokeAndAcceptance(win) {
     `);
     logStep('Playhead seek to timestamp', seekCheck.ok);
 
-    // 17. Real Workspace Interaction: Edit trim handles and candidate decisions
+    // 17. Real Workspace Interaction: Edit 30.0s trim handles and candidate decisions
     const reviewStatePayload = {
       version: 1,
       job_id: smokeJobId,
       candidates: {
         moment_pursuit_01: {
           status: 'APPROVED',
-          trim_start_sec: 0.2,
-          trim_end_sec: 1.8,
+          trim_start_sec: 1.0,
+          trim_end_sec: 31.0,
           crop_offset_x: 0.60,
           notes: 'High speed police pursuit near legion',
         },
         moment_ambient_02: {
           status: 'REJECTED',
-          trim_start_sec: 0.5,
-          trim_end_sec: 1.5,
+          trim_start_sec: 10.0,
+          trim_end_sec: 25.0,
           crop_offset_x: 0.50,
         },
       },
     };
 
-    // Save review state via IPC
     const saveStateRes = await win.webContents.executeJavaScript(`
       window.electronAPI.saveReviewState(${JSON.stringify(smokeJobId)}, ${JSON.stringify(reviewStatePayload)})
     `);
@@ -360,8 +473,6 @@ async function runSmokeAndAcceptance(win) {
     // 18. Simulate application reload / restart and verify persistence
     await win.webContents.executeJavaScript('window.location.reload()');
     await sleep(1500);
-
-    // Re-navigate to review workspace
     await win.webContents.executeJavaScript(`window.location.hash = '#/review?vodId=${importedRecord.id}&jobId=${smokeJobId}'`);
     await sleep(1500);
 
@@ -370,23 +481,28 @@ async function runSmokeAndAcceptance(win) {
     `);
     const c1 = reloadedReviewState?.candidates?.moment_pursuit_01;
     const c2 = reloadedReviewState?.candidates?.moment_ambient_02;
-    const statePersisted = c1 && c1.status === 'APPROVED' && c1.trim_start_sec === 0.2 && c1.trim_end_sec === 1.8 && c1.crop_offset_x === 0.60 && c2 && c2.status === 'REJECTED';
-    logStep('Review decisions and trim values persist across reload', statePersisted,
-      `Pursuit: ${c1?.status} (In: ${c1?.trim_start_sec}s, Out: ${c1?.trim_end_sec}s, Crop: ${c1?.crop_offset_x}), Ambient: ${c2?.status}`);
+    const statePersisted = c1 && c1.status === 'APPROVED' && c1.trim_start_sec === 1.0 && c1.trim_end_sec === 31.0 && c1.crop_offset_x === 0.60 && c2 && c2.status === 'REJECTED';
+    logStep(
+      'Review decisions and 30.0s trim values persist across reload',
+      statePersisted,
+      `Pursuit: ${c1?.status} (In: ${c1?.trim_start_sec}s, Out: ${c1?.trim_end_sec}s, Crop: ${c1?.crop_offset_x}), Ambient: ${c2?.status}`,
+    );
 
-    // Verify original AI evidence boundaries remain strictly unchanged after user edits
     const visualOnDisk = JSON.parse(fs.readFileSync(path.join(smokeJobDir, 'visual_evidence.json'), 'utf8'));
     const origM1 = visualOnDisk.correlated_moments.find((m) => m.moment_id === 'moment_pursuit_01');
-    const aiBoundsUnchanged = origM1 && origM1.start_sec === 0.0 && origM1.end_sec === 2.0;
-    logStep('Original AI evidence boundaries strictly unmutated', aiBoundsUnchanged,
-      `Original: ${origM1?.start_sec}s - ${origM1?.end_sec}s (User trim: 0.2s - 1.8s)`);
+    const aiBoundsUnchanged = origM1 && origM1.start_sec === 0.0 && origM1.end_sec === 32.0;
+    logStep(
+      'Original AI evidence boundaries strictly unmutated',
+      aiBoundsUnchanged,
+      `Original: ${origM1?.start_sec}s - ${origM1?.end_sec}s (User trim: 1.0s - 31.0s)`,
+    );
 
-    // 19. Export Renderer Handoff Contract
+    // 19. Export Renderer Handoff Contract (30.0s trim + projected subtitle_cards for Gate 6 & Gate 7)
     const handoffPayload = {
       job_id: smokeJobId,
       vod_id: importedRecord.id,
       source_path: importedRecord.storedPath,
-      source_duration_sec: importedRecord.meta?.duration || 2.0,
+      source_duration_sec: importedRecord.meta?.duration || 32.0,
       approved_candidates: [
         {
           candidate_id: 'moment_pursuit_01',
@@ -411,7 +527,11 @@ async function runSmokeAndAcceptance(win) {
             anchor_y: 1562,
             font: 'Bungee',
           },
-          speech_text: 'Suspect pursuit in progress heading west!',
+          subtitle_cards: [
+            { id: 'smoke_sc_1', startFrame: 60, endFrame: 300, text: 'SUSPECT PURSUIT HEADING WEST!', source: 'ai' },
+            { id: 'smoke_sc_2', startFrame: 600, endFrame: 900, text: 'COPY, UNIT EN ROUTE.', source: 'ai' },
+          ],
+          speech_text: 'Suspect pursuit heading west! Copy, unit en route.',
           notes: c1.notes,
         },
       ],
@@ -429,10 +549,10 @@ async function runSmokeAndAcceptance(win) {
     const onlyApprovedExported = handoffJson.approved_candidates.length === 1 && handoffJson.approved_candidates[0].candidate_id === 'moment_pursuit_01';
     logStep('Handoff contract exports only approved moments', onlyApprovedExported);
 
-    const trimPreserved = handoffJson.approved_candidates[0].trim_start_sec === 0.2 && handoffJson.approved_candidates[0].trim_end_sec === 1.8;
-    logStep('User-adjusted trim boundaries preserved in handoff', trimPreserved);
+    const trimPreserved = handoffJson.approved_candidates[0].trim_start_sec === 1.0 && handoffJson.approved_candidates[0].trim_end_sec === 31.0;
+    logStep('User-adjusted 30.0s trim boundaries preserved in handoff', trimPreserved);
 
-    const origPreserved = handoffJson.approved_candidates[0].original_start_sec === 0.0 && handoffJson.approved_candidates[0].original_end_sec === 2.0;
+    const origPreserved = handoffJson.approved_candidates[0].original_start_sec === 0.0 && handoffJson.approved_candidates[0].original_end_sec === 32.0;
     logStep('Original source timestamps remain available in handoff', origPreserved);
 
     const sourceIdentityValid = handoffJson.source_path === importedRecord.storedPath && fs.existsSync(handoffJson.source_path);
@@ -447,33 +567,63 @@ async function runSmokeAndAcceptance(win) {
     );
     logStep('Brand layout and typography invariants verified in handoff', brandInvariantsValid);
 
-    // 20. Real Desktop-to-Render Execution via IPC
+    // 20. Real Desktop-to-Render Execution via IPC (poll waits for QA record in render_results.json)
     const startRenderRes = await win.webContents.executeJavaScript(`
       window.electronAPI.startRender({ jobId: ${JSON.stringify(smokeJobId)}, engine: 'ffmpeg' })
     `);
     logStep('Start render job through Electron IPC', startRenderRes.ok === true && startRenderRes.jobId === smokeJobId);
 
-    // Wait for render process to complete
-    let renderDone = false;
+    const renderResultsPath = path.join(rendersRootDir, smokeJobId, 'render_results.json');
+    let qaVerdict = { ready: false };
     const renderStartTime = Date.now();
     let renderedFiles = [];
-    while (!renderDone && Date.now() - renderStartTime < 30000) {
+    while (Date.now() - renderStartTime < 180000) {
       await sleep(1000);
-      renderedFiles = await win.webContents.executeJavaScript(`
-        window.electronAPI.getRenderOutputs(${JSON.stringify(smokeJobId)})
-      `);
-      if (renderedFiles && renderedFiles.length > 0) {
-        renderDone = true;
+      const resultsDoc = readJsonSafe(renderResultsPath);
+      qaVerdict = extractRenderQaVerdict(resultsDoc, 'moment_pursuit_01');
+      if (qaVerdict.ready) {
+        renderedFiles = await win.webContents.executeJavaScript(`
+          window.electronAPI.getRenderOutputs(${JSON.stringify(smokeJobId)})
+        `);
+        if (Array.isArray(renderedFiles) && renderedFiles.length > 0) {
+          break;
+        }
       }
     }
-    logStep('Real render completed through Electron desktop workflow', renderDone, `Rendered files: ${renderedFiles.length}`);
+    logStep(
+      'Real render and 7-gate QA completed through Electron desktop workflow',
+      qaVerdict.ready && renderedFiles.length > 0,
+      `Rendered files: ${renderedFiles.length}, QA status: ${qaVerdict.qaRecord?.qa_status}`,
+    );
 
-    // Verify rendered output MP4 metadata
-    const firstOutput = renderedFiles[0];
+    // 21. Step-21 QA Assertions against render_results.json renders array and last_run.allPassed
+    const resultsDoc = readJsonSafe(renderResultsPath);
+    const finalVerdict = extractRenderQaVerdict(resultsDoc, 'moment_pursuit_01');
+    logStep('render_results.json last_run.allPassed is true', finalVerdict.lastRunAllPassed === true, `last_run.status=${resultsDoc?.last_run?.status}`);
+    logStep(
+      'render_results.json candidate QA record passed all 7 gates',
+      finalVerdict.passed === true,
+      `qa_status=${finalVerdict.qaRecord?.qa_status}, failed_gates=${JSON.stringify(finalVerdict.qaRecord?.failed_gates)}`,
+    );
+
+    const firstOutput = renderedFiles.find((r) => r && r.candidate_id === 'moment_pursuit_01') || renderedFiles[0];
     const outputExists = firstOutput && fs.existsSync(firstOutput.filePath);
     logStep('Rendered output MP4 exists on disk', outputExists, `Path: ${firstOutput?.filePath}`);
+    logStep('Output is marked QA-approved for export', firstOutput?.qa_passed === true && firstOutput?.approved_export_eligible === true);
 
-    // Probe the rendered output file
+    const exportedCopyPath = path.join(smokeFixtureDir, 'approved_copy.mp4');
+    const copyRes = await win.webContents.executeJavaScript(`
+      window.electronAPI.saveRenderCopy({
+        jobId: ${JSON.stringify(smokeJobId)},
+        filename: ${JSON.stringify(firstOutput.filename)},
+        destinationPath: ${JSON.stringify(exportedCopyPath)}
+      })
+    `);
+    logStep(
+      'QA-gated saveRenderCopy exports byte-identical MP4',
+      copyRes?.ok === true && fs.existsSync(exportedCopyPath) && sha256File(exportedCopyPath) === sha256File(firstOutput.filePath),
+    );
+
     const probeProc = spawn('ffprobe', ['-v', 'quiet', '-print_format', 'json', '-show_format', '-show_streams', firstOutput.filePath], { shell: false });
     let probeStdout = '';
     probeProc.stdout.on('data', (d) => { probeStdout += d.toString('utf8'); });
@@ -488,7 +638,6 @@ async function runSmokeAndAcceptance(win) {
     const isH264Stereo = vStream && vStream.codec_name === 'h264' && aStream && aStream.channels === 2;
     logStep('Rendered container is H.264 with stereo audio', isH264Stereo, `Video: ${vStream?.codec_name}, Audio channels: ${aStream?.channels}`);
 
-    // Capture final reviewed workspace screenshot
     const finalReviewImg = await win.webContents.capturePage();
     const finalReviewPath = path.join(outDir, 'smoke_09_reviewed_and_exported.png');
     fs.writeFileSync(finalReviewPath, finalReviewImg.toPNG());
@@ -503,7 +652,18 @@ async function runSmokeAndAcceptance(win) {
   } catch (err) {
     console.error('\nSMOKE TEST ERROR:', err);
     app.exit(1);
+  } finally {
+    try {
+      fs.rmSync(smokeFixtureDir, { recursive: true, force: true });
+    } catch (_cleanupErr) {
+      // Ignore best-effort temp cleanup error
+    }
   }
 }
 
-module.exports = { runSmokeAndAcceptance };
+module.exports = {
+  runSmokeAndAcceptance,
+  assertIsolatedSmokeUserData,
+  runSmokePreflight,
+  extractRenderQaVerdict,
+};

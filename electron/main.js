@@ -49,6 +49,19 @@ if (protocol && protocol.registerSchemesAsPrivileged) {
 
 // ---- Paths & Artifact Constants ------------------------------------------
 
+const isSmokeMode = process.argv.includes('--smoke-test') || process.env.SIDE_SMOKE_TEST === '1';
+if (isSmokeMode && app && typeof app.setPath === 'function' && typeof app.getPath === 'function') {
+  const hasExplicitUserDataArg = process.argv.some(
+    (arg) => typeof arg === 'string' && arg.startsWith('--user-data-dir'),
+  );
+  if (!hasExplicitUserDataArg) {
+    const smokeUserData = process.env.SIDE_SMOKE_USER_DATA
+      || path.join(require('os').tmpdir(), `side-editor-smoke-${process.pid}`);
+    fs.mkdirSync(smokeUserData, { recursive: true });
+    app.setPath('userData', smokeUserData);
+  }
+}
+
 const DATA_DIR = path.join(app.getPath('userData'), 'side-editor');
 const MEDIA_DIR = path.join(DATA_DIR, 'media');
 const THUMB_DIR = path.join(DATA_DIR, 'thumbnails');
@@ -61,7 +74,7 @@ const SIDE_CACHE_MODEL_DIR = path.join(REPO_ROOT, '.side-cache', 'models');
 const VENV_INTEL_PYTHON = path.join(REPO_ROOT, '.venv-intelligence', 'Scripts', 'python.exe');
 const ANALYSIS_WORKER = path.join(REPO_ROOT, 'scripts', 'intelligence', 'analysis_worker.py');
 const RENDER_ORCHESTRATOR = path.join(REPO_ROOT, 'scripts', 'render_orchestrator.py');
-const RENDERS_DIR = path.join(REPO_ROOT, 'out', 'renders');
+const RENDERS_DIR = isSmokeMode ? path.join(DATA_DIR, 'renders') : path.join(REPO_ROOT, 'out', 'renders');
 
 const JOB_ARTIFACT_FILES = Object.freeze({
   TRIAGE_LEDGER: 'triage_ledger.json',

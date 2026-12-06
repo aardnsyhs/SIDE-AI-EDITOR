@@ -192,19 +192,18 @@ function synthesizeCandidates(
     }
   }
   // Path 2: Coarse Triage Fallback (Slice 3B.1 / 3B.2)
-  else if (triageLedger?.triage_intervals && triageLedger.triage_intervals.length > 0) {
-    const candidateIntervals = triageLedger.triage_intervals.filter((iv) => iv.pacing_tier === 'P1_DENSE' || iv.pacing_tier === 'P2_PACED');
+  else if (Array.isArray(triageLedger?.intervals) && triageLedger.intervals.length > 0) {
+    const candidateIntervals = triageLedger.intervals.filter(
+      (iv) => iv && (iv.priority === 'P1_MULTIMODAL' || iv.priority === 'P2A_DIALOGUE')
+    );
     for (const iv of candidateIntervals) {
-      const id = `iv_${iv.interval_idx}_${iv.start_sec.toFixed(1)}`;
+      const id = `iv_${iv.index}_${Number(iv.start_sec).toFixed(1)}`;
       const userReview = existingReviews[id] || {};
 
-      const rawConf = iv.heuristic_score;
-      const confidence = typeof rawConf === 'number' && !Number.isNaN(rawConf) ? rawConf : null;
-
-      const scenario = iv.scenario
-        || (iv.pacing_tier === 'P1_DENSE' ? 'CONFRONTATION' : (iv.pacing_tier === 'P2_PACED' ? 'AMBIENT_TRANSITION' : 'UNKNOWN'));
-
-      const ranking_score = confidence ?? 0.0;
+      const confidence = null;
+      const rawScenario = iv.scenario;
+      const scenario = typeof rawScenario === 'string' && rawScenario.trim().length > 0 ? rawScenario.trim() : 'UNKNOWN';
+      const ranking_score = 0.0;
 
       const relatedSpeech = getSpeechInRange(iv.start_sec, iv.end_sec);
       const relatedAcoustics = getAcousticsInRange(iv.start_sec, iv.end_sec);
