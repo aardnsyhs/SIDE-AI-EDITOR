@@ -1,5 +1,4 @@
 import React, { useState, useEffect } from 'react';
-import { FolderOpen } from 'lucide-react';
 import { getAppInfo } from '../utils/electronClient';
 import Card from '../components/Card';
 import SectionHeader from '../components/SectionHeader';
@@ -35,14 +34,32 @@ export default function Settings() {
 
       {error && <p style={styles.errMsg}>{error}</p>}
 
-      <section style={styles.section} aria-labelledby="sec-about">
-        <SectionHeader id="sec-about" title="About" style={{ marginBottom: 0 }} />
-        <Card style={styles.card}>
-          <InfoRow label="Application" value="SIDE AI Video Editor" />
-          <InfoRow label="Version" value={info?.version ?? '--'} />
-          <InfoRow label="Edition" value="Desktop Studio" />
-        </Card>
-      </section>
+      <div style={styles.sectionsGrid}>
+        <section style={styles.section} aria-labelledby="sec-about">
+          <SectionHeader id="sec-about" title="About" style={{ marginBottom: 0 }} />
+          <Card style={styles.card}>
+            <InfoRow label="Application" value="SIDE AI Video Editor" />
+            <InfoRow label="Version" value={info?.version ?? '--'} />
+            <InfoRow label="Edition" value="Desktop Studio" />
+          </Card>
+        </section>
+
+        <section style={styles.section} aria-labelledby="sec-tools">
+          <SectionHeader id="sec-tools" title="Tools" style={{ marginBottom: 0 }} />
+          <Card style={styles.card}>
+            <InfoRow
+              label="FFprobe"
+              value={info == null ? 'Checking...' : info.ffprobeAvailable ? 'Available' : 'Not found'}
+              highlight={info?.ffprobeAvailable === false ? 'error' : info?.ffprobeAvailable ? 'ok' : null}
+            />
+          </Card>
+          {info?.ffprobeAvailable === false && (
+            <p style={styles.warnMsg}>
+              FFprobe was not found on PATH. Video probing and import will not work. Install FFmpeg and ensure it is on the system PATH.
+            </p>
+          )}
+        </section>
+      </div>
 
       <section style={styles.section} aria-labelledby="sec-paths">
         <SectionHeader id="sec-paths" title="Local storage" style={{ marginBottom: 0 }} />
@@ -53,22 +70,6 @@ export default function Settings() {
         <p style={styles.note}>
           Imported VODs are copied into the media directory. Thumbnails and the VOD registry are stored alongside them. These directories are managed by the application.
         </p>
-      </section>
-
-      <section style={styles.section} aria-labelledby="sec-tools">
-        <SectionHeader id="sec-tools" title="Tools" style={{ marginBottom: 0 }} />
-        <Card style={styles.card}>
-          <InfoRow
-            label="FFprobe"
-            value={info == null ? 'Checking...' : info.ffprobeAvailable ? 'Available' : 'Not found'}
-            highlight={info?.ffprobeAvailable === false ? 'error' : info?.ffprobeAvailable ? 'ok' : null}
-          />
-        </Card>
-        {info?.ffprobeAvailable === false && (
-          <p style={styles.warnMsg}>
-            FFprobe was not found on PATH. Video probing and import will not work. Install FFmpeg and ensure it is on the system PATH.
-          </p>
-        )}
       </section>
     </div>
   );
@@ -90,11 +91,17 @@ function InfoRow({ label, value, mono, highlight }) {
 }
 
 const styles = {
-  page: { padding: '36px 40px', display: 'flex', flexDirection: 'column', gap: spacing.xl, maxWidth: 760 },
+  page: { padding: '32px 32px 36px', display: 'flex', flexDirection: 'column', gap: 28, maxWidth: 1180, width: '100%', margin: '0 auto' },
   header: {},
-  h1: { fontSize: typography.sizes.xxl, fontWeight: typography.weights.semibold, color: colors.text, letterSpacing: '-0.02em', lineHeight: typography.lineHeights.tight, margin: 0 },
-  subtitle: { fontSize: typography.sizes.base, color: colors.textMuted, margin: '4px 0 0', lineHeight: typography.lineHeights.normal },
-  section: { display: 'flex', flexDirection: 'column', gap: spacing.sm },
+  h1: { fontSize: 32, fontWeight: 800, color: colors.text, letterSpacing: '-0.03em', lineHeight: 1.05, margin: 0 },
+  subtitle: { fontSize: typography.sizes.base, color: colors.textMuted, margin: '8px 0 0', lineHeight: typography.lineHeights.normal },
+  sectionsGrid: {
+    display: 'grid',
+    gridTemplateColumns: '1fr 1fr',
+    gap: 20,
+    alignItems: 'start',
+  },
+  section: { display: 'flex', flexDirection: 'column', gap: spacing.sm, minWidth: 0 },
   card: {
     background: colors.surface, border: `1px solid ${colors.border}`, borderRadius: radii.lg,
     padding: '4px 0', display: 'flex', flexDirection: 'column', boxShadow: 'none',

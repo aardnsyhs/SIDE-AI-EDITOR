@@ -93,7 +93,7 @@ export default function ImportVod() {
       {/* Idle / file picker */}
       {(phase === 'idle' || phase === 'selecting') && (
         <div style={styles.dropZone}>
-          <FileVideo size={36} color={colors.textMuted} aria-hidden="true" />
+          <FileVideo size={40} color={colors.textMuted} aria-hidden="true" />
           <p style={styles.dropLabel}>Select a local video file to import</p>
           <p style={styles.dropSub}>MP4, MKV, MOV, AVI, WebM, TS and other FFmpeg-readable formats</p>
           <AppButton
@@ -106,6 +106,33 @@ export default function ImportVod() {
             <Upload size={20} aria-hidden="true" />
             {phase === 'selecting' ? 'Opening...' : 'Choose File'}
           </AppButton>
+        </div>
+      )}
+
+      {/* How import works (static guide, no logic) */}
+      {(phase === 'idle' || phase === 'selecting') && (
+        <div style={styles.steps} aria-label="How import works">
+          <div style={styles.step}>
+            <span style={styles.stepNum}>1</span>
+            <div>
+              <b style={styles.stepTitle}>Choose a file</b>
+              <span style={styles.stepText}>Pick a local GTA V RP recording from your disk.</span>
+            </div>
+          </div>
+          <div style={styles.step}>
+            <span style={styles.stepNum}>2</span>
+            <div>
+              <b style={styles.stepTitle}>Validate</b>
+              <span style={styles.stepText}>FFprobe reads format, duration, and codecs.</span>
+            </div>
+          </div>
+          <div style={styles.step}>
+            <span style={styles.stepNum}>3</span>
+            <div>
+              <b style={styles.stepTitle}>Import</b>
+              <span style={styles.stepText}>The file is copied into your library, ready to review.</span>
+            </div>
+          </div>
         </div>
       )}
 
@@ -210,13 +237,13 @@ function StatusCard({ title, subtitle, busy }) {
 }
 
 const styles = {
-  page: { padding: '36px 40px', display: 'flex', flexDirection: 'column', gap: spacing.xl, maxWidth: 720 },
+  page: { padding: '32px 32px 36px', display: 'flex', flexDirection: 'column', gap: 28, maxWidth: 1180, width: '100%', margin: '0 auto' },
   header: {},
-  h1: { fontSize: typography.sizes.xxl, fontWeight: typography.weights.semibold, color: colors.text, letterSpacing: '-0.02em', lineHeight: typography.lineHeights.tight, margin: 0 },
+  h1: { fontSize: 32, fontWeight: 800, color: colors.text, letterSpacing: '-0.03em', lineHeight: 1.05, margin: 0 },
   subtitle: { fontSize: typography.sizes.base, color: colors.textMuted, margin: '4px 0 0', lineHeight: typography.lineHeights.normal },
 
   dropZone: {
-    border: `1.5px dashed ${colors.borderStrong}`, borderRadius: radii.xl, padding: '56px 32px',
+    border: `1.5px dashed ${colors.borderStrong}`, borderRadius: radii.xl, padding: '64px 32px',
     display: 'flex', flexDirection: 'column', alignItems: 'center', gap: spacing.md,
     background: colors.surface,
   },
@@ -228,9 +255,40 @@ const styles = {
     borderRadius: radii.md, padding: '9px 20px', fontSize: typography.sizes.base, fontWeight: typography.weights.semibold, cursor: 'pointer', marginTop: spacing.xs,
   },
 
+  steps: {
+    display: 'grid',
+    gridTemplateColumns: 'repeat(3, minmax(0, 1fr))',
+    gap: 16,
+  },
+  step: {
+    display: 'flex',
+    gap: 12,
+    alignItems: 'flex-start',
+    background: colors.surface,
+    border: `1px solid ${colors.border}`,
+    borderRadius: radii.lg,
+    padding: '16px 18px',
+  },
+  stepNum: {
+    width: 24,
+    height: 24,
+    flexShrink: 0,
+    borderRadius: '50%',
+    background: colors.accentSurface,
+    border: `1px solid ${colors.borderStrong}`,
+    color: colors.text,
+    fontSize: 12,
+    fontWeight: 700,
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  stepTitle: { fontSize: typography.sizes.base, fontWeight: typography.weights.semibold, color: colors.text, display: 'block' },
+  stepText: { fontSize: typography.sizes.sm, color: colors.textMuted, lineHeight: typography.lineHeights.normal, display: 'block', marginTop: 2 },
+
   infoCard: {
     background: colors.surface, border: `1px solid ${colors.border}`, borderRadius: radii.lg, padding: '20px 24px',
-    display: 'flex', flexDirection: 'column', gap: spacing.lg,
+    display: 'flex', flexDirection: 'column', gap: spacing.lg, maxWidth: 720,
   },
   infoHeader: { display: 'flex', alignItems: 'center', gap: 10 },
   infoFileName: { fontSize: typography.sizes.md, fontWeight: typography.weights.semibold, color: colors.text, wordBreak: 'break-all' },
@@ -249,14 +307,14 @@ const styles = {
 
   resultCard: {
     display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: spacing.md,
-    background: colors.successSurface, border: `1px solid ${colors.successStrong}`, borderRadius: radii.lg, padding: '24px',
+    background: colors.successSurface, border: `1px solid ${colors.successStrong}`, borderRadius: radii.lg, padding: '24px', maxWidth: 720,
   },
   resultTitle: { fontSize: typography.sizes.lg, fontWeight: typography.weights.semibold, color: colors.text },
   resultSub: { fontSize: typography.sizes.base, color: colors.textMuted, marginTop: 2, lineHeight: typography.lineHeights.normal },
 
   statusCard: {
     display: 'flex', alignItems: 'center', gap: 14,
-    background: colors.surface, border: `1px solid ${colors.border}`, borderRadius: 8, padding: '20px 24px',
+    background: colors.surface, border: `1px solid ${colors.border}`, borderRadius: 8, padding: '20px 24px', maxWidth: 720,
   },
   statusTitle: { fontSize: 14, fontWeight: 600, color: colors.text },
   statusSub: { fontSize: 12, color: colors.textSubtle, marginTop: 3 },

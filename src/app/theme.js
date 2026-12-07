@@ -8,6 +8,11 @@ export const colors = {
   border: '#262626',
   borderStrong: '#383838',
 
+  // Timeline track surfaces (distinct monochrome tones, V1 brightest, BGM darkest)
+  trackVideo: '#2e2e2e',
+  trackAudio: '#262626',
+  trackBgm: '#1f1f1f',
+
   // Typography (3 neutral levels)
   text: '#f5f5f5',
   textSecondary: '#d4d4d4',

@@ -2623,8 +2623,13 @@ const styles = {
   },
   mainGrid: {
     position: "relative",
-    flex: "1 0 auto",
-    minHeight: 540,
+    // Defect fix (2026-12-07): the old flex "1 0 auto" + minHeight 540
+    // forced the upper zone to at least 540px, so at 1280x800 the
+    // timeline dock (about 330px) plus the 52px top bar pushed the A1/BGM
+    // tracks below the fold. Let the upper zone shrink to its content
+    // (flex "1 1 auto", minHeight 0) so the dock fits without scrolling.
+    flex: "1 1 auto",
+    minHeight: 0,
     minWidth: 0,
     maxWidth: "100%",
     display: "grid",
@@ -2658,9 +2663,10 @@ const styles = {
     flexDirection: "column",
     alignItems: "center",
     justifyContent: "center",
-    gap: 14,
-    padding: "20px 24px",
+    gap: 8,
+    padding: "8px 24px",
     minWidth: 0,
+    minHeight: 0,
     background: colors.background,
   },
   iconRail: {

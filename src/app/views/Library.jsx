@@ -102,43 +102,31 @@ function VodCard({ vod, onDelete }) {
         ) : (
           <MediaPlaceholder size={160} />
         )}
+        <span style={styles.durBadge}>{fmt(vod.meta?.duration)}</span>
       </div>
       <div style={styles.cardBody}>
         <p style={styles.cardName} title={vod.originalName}>
           {vod.originalName}
         </p>
-        <dl style={styles.meta}>
-          <MetaRow label="Duration" value={fmt(vod.meta?.duration)} />
-          <MetaRow
-            label="Resolution"
-            value={
-              vod.meta?.width && vod.meta?.height
-                ? `${vod.meta.width}x${vod.meta.height}`
-                : "--"
-            }
-          />
-          <MetaRow
-            label="Frame rate"
-            value={vod.meta?.fps ? `${vod.meta.fps} fps` : "--"}
-          />
-          <MetaRow label="Codec" value={vod.meta?.videoCodec || "--"} />
-          <MetaRow
-            label="Audio"
-            value={
-              vod.meta?.audioCodec
-                ? `${vod.meta.audioCodec}${vod.meta.audioChannels ? ` (${vod.meta.audioChannels}ch)` : ""}`
-                : "None"
-            }
-          />
-          <MetaRow label="File size" value={fmtSize(vod.meta?.fileSize)} />
-          <MetaRow label="Imported" value={fmtDate(vod.importedAt)} />
-        </dl>
+        <span style={styles.cardMeta}>
+          {vod.meta?.width && vod.meta?.height
+            ? `${vod.meta.width}x${vod.meta.height}`
+            : "--"}
+          {` \u00b7 `}
+          {vod.meta?.fps ? `${vod.meta.fps} fps` : "--"}
+          {` \u00b7 `}
+          {fmtSize(vod.meta?.fileSize)}
+        </span>
+        <span style={styles.cardSub}>
+          Imported {fmtDate(vod.importedAt)} &middot;{" "}
+          {vod.analysisJobs?.length || 0} job
+          {(vod.analysisJobs?.length || 0) === 1 ? "" : "s"}
+        </span>
         {vod.analysisJobs?.length > 0 && (
           <div
             style={styles.jobs}
             aria-label={`Analysis jobs for ${vod.originalName}`}
           >
-            <p style={styles.jobsHeading}>Analysis jobs</p>
             {vod.analysisJobs.map((job) => (
               <button
                 key={job.jobId}
@@ -152,11 +140,11 @@ function VodCard({ vod, onDelete }) {
               >
                 <span>
                   {job.status}
-                  {job.needsRecovery ? " · Recovery needed" : ""}
+                  {job.needsRecovery ? " \u00b7 Recovery needed" : ""}
                 </span>
                 <span style={styles.jobMeta}>
                   {job.updatedAt ? fmtDate(job.updatedAt) : "Date unavailable"}
-                  {job.hasCandidateResults ? "" : " · Results unavailable"}
+                  {job.hasCandidateResults ? "" : " \u00b7 Results unavailable"}
                 </span>
               </button>
             ))}
@@ -192,15 +180,6 @@ function VodCard({ vod, onDelete }) {
         </div>
       </div>
     </Card>
-  );
-}
-
-function MetaRow({ label, value }) {
-  return (
-    <div style={styles.metaRow}>
-      <dt style={styles.metaLabel}>{label}</dt>
-      <dd style={styles.metaValue}>{value}</dd>
-    </div>
   );
 }
 
@@ -297,11 +276,13 @@ export default function Library() {
 
 const styles = {
   page: {
-    padding: "36px 40px",
+    padding: "32px 32px 36px",
     display: "flex",
     flexDirection: "column",
-    gap: spacing.xl,
-    maxWidth: 1120,
+    gap: 28,
+    maxWidth: 1180,
+    width: "100%",
+    margin: "0 auto",
   },
   header: {
     display: "flex",
@@ -315,11 +296,11 @@ const styles = {
     gap: spacing.sm,
   },
   h1: {
-    fontSize: typography.sizes.xxl,
-    fontWeight: typography.weights.semibold,
+    fontSize: 32,
+    fontWeight: 800,
     color: colors.text,
-    letterSpacing: "-0.02em",
-    lineHeight: typography.lineHeights.tight,
+    letterSpacing: "-0.03em",
+    lineHeight: 1.05,
     margin: 0,
   },
   subtitle: {
@@ -370,7 +351,7 @@ const styles = {
   grid: {
     listStyle: "none",
     display: "grid",
-    gridTemplateColumns: "repeat(auto-fill, minmax(280px, 1fr))",
+    gridTemplateColumns: "repeat(auto-fill, minmax(300px, 1fr))",
     gap: 16,
   },
   card: {
@@ -381,6 +362,7 @@ const styles = {
     overflow: "hidden",
     display: "flex",
     flexDirection: "column",
+    height: "100%",
     transition: "border-color 0.15s, box-shadow 0.15s",
   },
   cardHover: {
@@ -388,43 +370,60 @@ const styles = {
     boxShadow: shadows.md,
   },
   cardThumb: {
+    position: "relative",
+    aspectRatio: "16 / 9",
     background: colors.background,
     display: "flex",
     justifyContent: "center",
     alignItems: "center",
     padding: 0,
+    overflow: "hidden",
   },
   thumbImg: {
+    position: "absolute",
+    inset: 0,
     width: "100%",
-    height: "auto",
+    height: "100%",
     display: "block",
     objectFit: "cover",
-    aspectRatio: "16/9",
+  },
+  durBadge: {
+    position: "absolute",
+    right: 8,
+    bottom: 8,
+    background: "rgba(0, 0, 0, 0.78)",
+    fontSize: 11,
+    fontWeight: 700,
+    fontFamily: typography.monoFamily,
+    padding: "3px 7px",
+    borderRadius: radii.sm,
+    color: colors.text,
   },
   cardBody: {
     padding: "14px 16px",
     display: "flex",
     flexDirection: "column",
-    gap: 10,
+    gap: 5,
     flex: 1,
   },
   cardName: {
-    fontSize: 13,
+    fontSize: 13.5,
     fontWeight: 600,
     color: colors.text,
     overflow: "hidden",
     textOverflow: "ellipsis",
     whiteSpace: "nowrap",
   },
-  meta: { display: "flex", flexDirection: "column", gap: 4 },
-  metaRow: { display: "flex", justifyContent: "space-between", gap: 8 },
-  metaLabel: { fontSize: 11, color: colors.textMuted, flexShrink: 0 },
-  metaValue: {
-    fontSize: 11,
-    color: colors.text,
-    textAlign: "right",
-    fontVariantNumeric: "tabular-nums",
-    wordBreak: "break-word",
+  cardMeta: {
+    color: colors.textMuted,
+    fontSize: 11.5,
+    fontWeight: 600,
+    display: "block",
+  },
+  cardSub: {
+    color: colors.textSubtle,
+    fontSize: 11.5,
+    display: "block",
   },
   jobs: {
     display: "flex",
@@ -432,8 +431,8 @@ const styles = {
     gap: 4,
     maxHeight: 128,
     overflowY: "auto",
+    marginTop: 5,
   },
-  jobsHeading: { fontSize: 11, color: colors.textMuted, fontWeight: 600 },
   jobBtn: {
     display: "flex",
     alignItems: "center",

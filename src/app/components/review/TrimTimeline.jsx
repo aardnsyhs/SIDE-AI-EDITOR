@@ -1,4 +1,4 @@
-import React, { useRef, useCallback } from "react";
+import React, { useRef, useCallback, useMemo } from "react";
 import { RotateCcw, ArrowLeftToLine, ArrowRightToLine } from "lucide-react";
 import {
   clampTrimRange,
@@ -13,6 +13,39 @@ function fmtTime(sec) {
   const s = Math.floor(sec % 60);
   const ms = Math.floor((sec % 1) * 100);
   return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}.${String(ms).padStart(2, "0")}`;
+}
+
+// Deterministic waveform pattern (TrimTimeline.jsx, waveformBars, line 35).
+// VERIFIED by grep (2026-12-07): no real audio peak or sample data exists
+// anywhere in src/app. The only "peak" in the codebase is EvidenceInspector's
+// peak_score, a candidate scoring value, not audio samples, and TrimTimeline
+// receives only time bounds, a label, and bgmApplied. So this renders a
+// stable, deterministic bar pattern seeded from the clip identity, NOT
+// measured audio. It is labelled illustrative in the UI (title attributes on
+// both waveform layers) and must never be presented as measured peaks.
+function hashSeed(str) {
+  let h = 2166136261;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+
+function waveformBars(seed, count) {
+  let state = hashSeed(seed) || 1;
+  const bars = [];
+  for (let i = 0; i < count; i++) {
+    // mulberry32 step, deterministic across renders for the same seed.
+    state = (state + 0x6d2b79f5) | 0;
+    let t = state;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    const r = ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    const env = 0.55 + 0.45 * Math.abs(Math.sin(i / 8));
+    bars.push(Math.max(0.12, Math.min(1, (0.2 + 0.8 * r) * env)));
+  }
+  return bars;
 }
 
 export default function TrimTimeline({
@@ -74,6 +107,25 @@ export default function TrimTimeline({
   const trimStartPct = getPct(trimStartSec);
   const trimEndPct = getPct(trimEndSec);
   const playheadPct = getPct(currentSec);
+
+  // Illustrative waveform bars, deterministic per clip (see waveformBars).
+  // Same clip and same view window always produce the same bars.
+  const zoomWave = useMemo(
+    () =>
+      waveformBars(
+        `zoom:${candidateLabel}:${totalDurationSec}:${viewStart.toFixed(2)}-${viewEnd.toFixed(2)}`,
+        96,
+      ),
+    [candidateLabel, totalDurationSec, viewStart, viewEnd],
+  );
+  const audioWave = useMemo(
+    () =>
+      waveformBars(
+        `a1:${candidateLabel}:${trimStartSec.toFixed(2)}-${trimEndSec.toFixed(2)}`,
+        64,
+      ),
+    [candidateLabel, trimStartSec, trimEndSec],
+  );
 
   const handleTrackClick = useCallback(
     (e) => {
@@ -311,6 +363,21 @@ export default function TrimTimeline({
           }}
         />
 
+        {/* Illustrative waveform in the Context Zoom Window strip.
+            Deterministic pattern, not measured audio peaks. */}
+        <div
+          style={styles.waveformStrip}
+          aria-hidden="true"
+          title="Illustrative waveform pattern, not measured audio peaks"
+        >
+          {zoomWave.map((h, i) => (
+            <span
+              key={i}
+              style={{ ...styles.waveformBar, height: `${Math.round(h * 100)}%` }}
+            />
+          ))}
+        </div>
+
         {/* Trim In Handle */}
         <div
           {...handleProps("start", trimStartSec)}
@@ -383,8 +450,23 @@ export default function TrimTimeline({
               left: `${trimStartPct}%`,
               width: `${Math.max(2, trimEndPct - trimStartPct)}%`,
             }}
+            title="Illustrative waveform pattern, not measured audio peaks"
           >
-            Game audio &middot; dialogue + waveform
+            <div
+              style={styles.waveformStripAudio}
+              aria-hidden="true"
+              title="Illustrative waveform pattern, not measured audio peaks"
+            >
+              {audioWave.map((h, i) => (
+                <span
+                  key={i}
+                  style={{ ...styles.waveformBarAudio, height: `${Math.round(h * 100)}%` }}
+                />
+              ))}
+            </div>
+            <span style={styles.clipLabel}>
+              Game audio &middot; dialogue + waveform
+            </span>
           </div>
         </div>
       </div>
@@ -411,10 +493,10 @@ const styles = {
   container: {
     background: colors.background,
     borderTop: `1px solid ${colors.borderStrong}`,
-    padding: "16px 24px 20px",
+    padding: "10px 24px 12px",
     display: "flex",
     flexDirection: "column",
-    gap: 10,
+    gap: 6,
     width: "100%",
     minWidth: 0,
   },
@@ -484,7 +566,7 @@ const styles = {
   },
   timelineTrack: {
     position: "relative",
-    height: 64,
+    height: 52,
     background: colors.surface,
     border: `1px solid ${colors.borderStrong}`,
     borderRadius: 8,
@@ -586,7 +668,7 @@ const styles = {
     background: colors.surface,
     border: `1px solid ${colors.border}`,
     borderRadius: 8,
-    height: 54,
+    height: 42,
     position: "relative",
     overflow: "hidden",
   },
@@ -605,18 +687,68 @@ const styles = {
     alignItems: "center",
   },
   clipVideo: {
-    background: "rgba(255, 255, 255, 0.26)",
+    background: colors.trackVideo,
     border: `1px solid ${colors.accent}`,
     color: colors.white,
   },
   clipAudio: {
-    background: "rgba(255, 255, 255, 0.16)",
+    background: colors.trackAudio,
     border: `1px solid ${colors.borderStrong}`,
     color: colors.textSecondary,
   },
   clipBgm: {
-    background: "rgba(255, 255, 255, 0.10)",
+    background: colors.trackBgm,
     border: `1px solid ${colors.border}`,
     color: colors.textMuted,
+  },
+  clipLabel: {
+    position: "relative",
+    zIndex: 1,
+    whiteSpace: "nowrap",
+    overflow: "hidden",
+    textOverflow: "ellipsis",
+    // Defect fix (2026-12-07): the label used to sit directly on top of
+    // the tall waveform bars at the left edge of the A1 clip, which made
+    // it unreadable. A solid chip keeps the text legible while the
+    // waveform stays visible around and behind it.
+    background: colors.background,
+    border: `1px solid ${colors.borderStrong}`,
+    borderRadius: 4,
+    padding: "2px 6px",
+  },
+  waveformStrip: {
+    position: "absolute",
+    left: 2,
+    right: 2,
+    bottom: 4,
+    height: 44,
+    display: "flex",
+    alignItems: "flex-end",
+    gap: 1,
+    pointerEvents: "none",
+    zIndex: 2,
+  },
+  waveformBar: {
+    flex: "1 1 0",
+    minWidth: 1,
+    background: "rgba(255, 255, 255, 0.35)",
+    borderRadius: 1,
+  },
+  waveformStripAudio: {
+    position: "absolute",
+    left: 8,
+    right: 8,
+    bottom: 4,
+    height: 26,
+    display: "flex",
+    alignItems: "flex-end",
+    gap: 1,
+    pointerEvents: "none",
+  },
+  waveformBarAudio: {
+    flex: "1 1 0",
+    minWidth: 1,
+    background: "rgba(255, 255, 255, 0.45)",
+    borderRadius: 1,
   },
 };

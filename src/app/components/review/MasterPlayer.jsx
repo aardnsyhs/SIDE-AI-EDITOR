@@ -37,6 +37,14 @@ export default function MasterPlayer({
   const [showCropGuide, setShowCropGuide] = useState(true);
   const [videoError, setVideoError] = useState(null);
 
+  // Defect fix (2026-12-07): the crop-guide band labels ("CENTER SHARP
+  // (1000px)" etc.) are centred in the same stage as the empty-state
+  // message ("No video source loaded"), so the two texts render on top of
+  // each other when no video is loaded. Hide the guide labels whenever
+  // there is no playable source, so the empty/error message stands alone.
+  // The 9:16 geometry itself is untouched; only the labels are gated.
+  const hasVideoSource = Boolean(src) && !videoError;
+
   const sortedSubtitleCards = useMemo(() => {
     if (!Array.isArray(subtitleCards) || subtitleCards.length === 0) return [];
     return subtitleCards.slice().sort((a, b) => a.start_sec - b.start_sec);
@@ -231,7 +239,7 @@ export default function MasterPlayer({
           cropOffsetX={cropOffsetX}
           onChangeCropOffsetX={onChangeCropOffsetX}
           showOverlay={showCropGuide}
-          showGuides={showGuides}
+          showGuides={showGuides && hasVideoSource}
           activeSubtitleCard={activeSubtitleCard}
         />
       </div>
@@ -405,7 +413,7 @@ const styles = {
     display: 'flex',
     alignItems: 'center',
     justifyContent: 'space-between',
-    padding: '8px 12px',
+    padding: '6px 12px',
     background: colors.surface,
     borderTop: `1px solid ${colors.border}`,
     flexWrap: 'wrap',
@@ -420,8 +428,8 @@ const styles = {
     display: 'flex',
     alignItems: 'center',
     justifyContent: 'center',
-    width: 32,
-    height: 32,
+    width: 30,
+    height: 30,
     borderRadius: 4,
     background: colors.surfaceRaised,
     border: `1px solid ${colors.border}`,
