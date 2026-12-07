@@ -33,6 +33,8 @@ import {
   AudioWaveform,
   StickyNote,
   PanelLeftOpen,
+  MoreHorizontal,
+  Check,
 } from "lucide-react";
 import MasterPlayer from "../components/review/MasterPlayer";
 import TrimTimeline from "../components/review/TrimTimeline";
@@ -71,7 +73,7 @@ import {
   onRenderEvent,
   getVideoUrl,
 } from "../utils/electronClient";
-import { colors, radii, typography } from '../theme';
+import { colors, radii, shadows, typography } from '../theme';
 
 export const DEFAULT_UI_RENDER_ENGINE = "ffmpeg";
 
@@ -444,17 +446,42 @@ export default function HighlightReviewWorkspace() {
   const [candCollapsed, setCandCollapsed] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [activeInspectorTab, setActiveInspectorTab] = useState("SUBTITLES");
+  const [menuOpen, setMenuOpen] = useState(false);
+  const menuRef = useRef(null);
+  const menuBtnRef = useRef(null);
 
   useEffect(() => {
-    if (!focusPreview && !drawerOpen) return undefined;
+    if (!menuOpen && !focusPreview && !drawerOpen) return undefined;
     const onKeyDown = (e) => {
       if (e.key !== "Escape") return;
-      if (focusPreview) setFocusPreview(false);
-      else if (drawerOpen) setDrawerOpen(false);
+      if (menuOpen) {
+        setMenuOpen(false);
+        menuBtnRef.current?.focus();
+      } else if (focusPreview) {
+        setFocusPreview(false);
+      } else if (drawerOpen) {
+        setDrawerOpen(false);
+      }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [focusPreview, drawerOpen]);
+  }, [menuOpen, focusPreview, drawerOpen]);
+
+  useEffect(() => {
+    if (!menuOpen) return undefined;
+    const onPointerDown = (e) => {
+      if (
+        menuRef.current &&
+        !menuRef.current.contains(e.target) &&
+        menuBtnRef.current &&
+        !menuBtnRef.current.contains(e.target)
+      ) {
+        setMenuOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    return () => document.removeEventListener("mousedown", onPointerDown);
+  }, [menuOpen]);
 
   // Subscribe to analysis progress and lifecycle events from main process
   useEffect(() => {
@@ -1140,238 +1167,326 @@ export default function HighlightReviewWorkspace() {
     (c) => c.status === "APPROVED",
   ).length;
   const videoSrc = selectedVod ? getVideoUrl(selectedVod.id) : null;
+  const activeJob = useMemo(() => {
+    if (!selectedVod?.analysisJobs?.length || !activeJobId) return null;
+    return selectedVod.analysisJobs.find((j) => j.jobId === activeJobId) || null;
+  }, [selectedVod, activeJobId]);
+  const jobStatusLabel =
+    analysisStatus && analysisStatus !== "IDLE"
+      ? analysisStatus
+      : activeJob?.status || (activeJobId ? "READY" : "NO JOB");
 
   return (
     <div style={styles.workspace}>
-      {/* Workspace Top Header Bar */}
-      <header style={styles.header}>
-        <div style={styles.headerLeft}>
-          <Film size={15} aria-hidden="true" style={{ color: colors.accent, flexShrink: 0 }} />
-          <h1 style={styles.h1}>Highlight Review Workspace</h1>
+      <h1 style={styles.srOnly}>Highlight Review Workspace</h1>
+      <select
+        value={renderEngine}
+        onChange={(e) => setRenderEngine(e.target.value)}
+        disabled={isRendering}
+        style={styles.srOnly}
+        aria-label="Render Engine"
+        tabIndex={-1}
+        aria-hidden="true"
+      >
+        <option value="ffmpeg">FFmpeg QSV (Default)</option>
+        <option value="remotion">Remotion</option>
+      </select>
 
-          {/* VOD Selector Dropdown */}
-          <select
-            value={selectedVodId || ""}
-            onChange={(e) => handleSelectVod(e.target.value)}
-            style={styles.vodSelect}
-            aria-label="Select VOD to review"
-          >
-            {vods.map((v) => (
-              <option key={v.id} value={v.id}>
-                {v.originalName} (
-                {v.meta?.duration
-                  ? `${Math.round(v.meta.duration)}s`
-                  : "Unknown"}
-                )
-              </option>
-            ))}
-          </select>
-          <select
-            value={activeJobId || ""}
-            onChange={(e) => handleSelectJob(e.target.value)}
-            style={styles.vodSelect}
-            aria-label="Select analysis job"
-            disabled={!selectedVod?.analysisJobs?.length}
-          >
-            <option value="">Select analysis job</option>
-            {(selectedVod?.analysisJobs || []).map((job) => (
-              <option key={job.jobId} value={job.jobId}>
-                {job.status}
-                {job.needsRecovery ? " · Recovery needed" : ""}
-                {job.hasCandidateResults ? "" : " · Results unavailable"}
-              </option>
-            ))}
-          </select>
-        </div>
-
-        <div style={styles.headerRight}>
-          {isAnalyzing ? (
-            <div style={{ display: "flex", gap: "6px" }}>
-              <button
-                style={styles.pauseJobBtn}
-                onClick={handlePauseAnalysis}
-                disabled={
-                  analysisStage === "PAUSING" || analysisStage === "CANCELING"
-                }
-                title="Pause running analysis job"
-                aria-label="Pause running analysis job"
-              >
-                <Pause size={16} aria-hidden="true" />
-                <span>
-                  {analysisStage === "PAUSING" ? "Pausing..." : "Pause"}
-                </span>
-              </button>
-              <button
-                style={styles.cancelJobBtn}
-                onClick={handleCancelAnalysis}
-                disabled={analysisStage === "CANCELING"}
-                title="Cancel running analysis job"
-                aria-label="Cancel running analysis job"
-              >
-                <XCircle size={16} aria-hidden="true" />
-                <span>
-                  {analysisStage === "CANCELING"
-                    ? "Canceling..."
-                    : "Cancel Analysis"}
-                </span>
-              </button>
-            </div>
-          ) : analysisStatus === "PAUSED" ? (
-            <div style={{ display: "flex", gap: "6px" }}>
-              <button
-                style={styles.resumeJobBtn}
-                onClick={handleResumeAnalysis}
-                disabled={analysisStage === "CANCELING"}
-                title="Resume paused analysis job"
-                aria-label="Resume paused analysis job"
-              >
-                <Play size={16} aria-hidden="true" />
-                <span>Resume</span>
-              </button>
-              <button
-                style={styles.cancelJobBtn}
-                onClick={handleCancelAnalysis}
-                disabled={analysisStage === "CANCELING"}
-                title="Cancel paused analysis job"
-                aria-label="Cancel paused analysis job"
-              >
-                <XCircle size={16} aria-hidden="true" />
-                <span>
-                  {analysisStage === "CANCELING" ? "Canceling..." : "Cancel"}
-                </span>
-              </button>
-            </div>
-          ) : (
-            <button
-              style={styles.runAnalysisBtn}
-              onClick={handleStartAnalysis}
-              disabled={!selectedVod}
-              title="Run AI highlight analysis on selected VOD"
-              aria-label="Run AI highlight analysis"
+      {/* Workspace Top Header Bar (52px, clean 5 controls + overflow menu) */}
+      <div style={styles.headerWrap}>
+        <header style={styles.header}>
+          <div style={styles.headerLeft}>
+            {/* VOD Selector Dropdown */}
+            <select
+              value={selectedVodId || ""}
+              onChange={(e) => handleSelectVod(e.target.value)}
+              style={styles.vodSelect}
+              aria-label="Select VOD to review"
+              title={selectedVod?.originalName || "Select VOD to review"}
             >
-              <Sparkles size={14} aria-hidden="true" />
-              <span>
-                {candidates.length > 0 ? "Re-analyze" : "Analyze"}
-              </span>
-            </button>
-          )}
+              {vods.map((v) => (
+                <option key={v.id} value={v.id}>
+                  {v.originalName}
+                </option>
+              ))}
+            </select>
 
-          <button
-            style={styles.refreshBtn}
-            onClick={async () => {
-              await flushPendingEditsBeforeAction({ throwOnDraftError: false });
-              loadWorkspaceData();
-            }}
-            title="Reload analysis evidence"
-            aria-label="Reload analysis evidence"
-          >
-            <RefreshCw size={14} aria-hidden="true" />
-            <span>Reload</span>
-          </button>
-
-          <button
-            style={{
-              ...styles.exportBtn,
-              ...(approvedCount === 0 ? styles.exportBtnDisabled : {}),
-            }}
-            onClick={handleOpenExportModal}
-            disabled={approvedCount === 0}
-            title={
-              approvedCount === 0
-                ? "Approve at least 1 candidate to export handoff"
-                : "Export Handoff Contract"
-            }
-            aria-label="Export Handoff Contract for Rendering"
-          >
-            <Download size={14} aria-hidden="true" />
-            <span>Export ({approvedCount})</span>
-          </button>
-
-          <select
-            value={renderEngine}
-            onChange={(e) => setRenderEngine(e.target.value)}
-            disabled={isRendering}
-            style={styles.engineSelect}
-            aria-label="Render Engine"
-            title="Select compositing engine (FFmpeg QSV is recommended)"
-          >
-            <option value="ffmpeg">FFmpeg QSV (Default)</option>
-            <option value="remotion">Remotion</option>
-          </select>
-
-          <AppButton
-            variant="secondary"
-            size="sm"
-            onClick={handleSelectBgm}
-            disabled={isRendering}
-            style={styles.bgmSelectBtn}
-            aria-label="Select Background Music Audio"
-            title={
-              selectedBgm
-                ? `Selected BGM: ${selectedBgm.filePath}`
-                : "Optional: choose local BGM track for sidechain-ducked mix"
-            }
-          >
-            <Music size={14} aria-hidden="true" />
-            <span style={styles.bgmBtnLabel}>
-              {selectedBgm ? `BGM: ${selectedBgm.filename}` : "BGM"}
+            {/* Analysis Job Status Chip */}
+            <span
+              style={styles.jobStatusChip}
+              title={
+                activeJob
+                  ? `${activeJob.jobId} (${jobStatusLabel})`
+                  : jobStatusLabel
+              }
+            >
+              {jobStatusLabel}
             </span>
-          </AppButton>
-          {selectedBgm && (
+          </div>
+
+          <div style={styles.headerRight}>
+            <AppButton
+              variant={selectedBgm ? "accent" : "secondary"}
+              size="sm"
+              onClick={handleSelectBgm}
+              disabled={isRendering}
+              style={styles.bgmIconBtn}
+              aria-label="Select Background Music Audio"
+              title={
+                selectedBgm
+                  ? `Select BGM (${selectedBgm.filename})`
+                  : "Select BGM"
+              }
+            >
+              <Music size={16} aria-hidden="true" />
+            </AppButton>
+
+            <AppButton
+              variant={focusPreview ? "accent" : "secondary"}
+              size="sm"
+              style={styles.focusToggleBtn}
+              onClick={() => setFocusPreview((p) => !p)}
+              aria-pressed={focusPreview}
+              aria-label={focusPreview ? "Tampilkan Panel" : "Fokus Preview"}
+              title="Sembunyikan kandidat & inspector - preview 9:16 full area atas (Esc untuk keluar)"
+            >
+              {focusPreview ? (
+                <Minimize size={16} aria-hidden="true" />
+              ) : (
+                <Maximize size={16} aria-hidden="true" />
+              )}
+              <span>{focusPreview ? "Tampilkan Panel" : "Fokus Preview"}</span>
+            </AppButton>
+
+            <AppButton
+              variant="primary"
+              size="sm"
+              style={{
+                ...styles.renderBtn,
+                ...(approvedCount === 0 || isRendering
+                  ? styles.exportBtnDisabled
+                  : {}),
+              }}
+              onClick={handleStartRender}
+              disabled={approvedCount === 0 || isRendering}
+              title={
+                approvedCount === 0
+                  ? "Approve at least 1 candidate to render"
+                  : "Render approved moments into branded vertical MP4 videos"
+              }
+              aria-label="Render approved moments into branded vertical MP4 videos"
+            >
+              <Clapperboard size={16} aria-hidden="true" />
+              <span>
+                {isRendering ? "Rendering..." : `Render MP4 (${approvedCount})`}
+              </span>
+            </AppButton>
+
+            <button
+              ref={menuBtnRef}
+              type="button"
+              style={{
+                ...styles.moreBtn,
+                ...(menuOpen ? styles.moreBtnActive : {}),
+              }}
+              onClick={() => setMenuOpen((o) => !o)}
+              title="More actions"
+              aria-label="More actions"
+              aria-haspopup="menu"
+              aria-expanded={menuOpen}
+            >
+              <MoreHorizontal size={16} aria-hidden="true" />
+            </button>
+          </div>
+        </header>
+
+        {menuOpen && (
+          <div
+            ref={menuRef}
+            role="menu"
+            aria-label="Workspace actions"
+            style={styles.overflowMenu}
+          >
+            {isAnalyzing ? (
+              <>
+                <button
+                  type="button"
+                  role="menuitem"
+                  style={styles.menuItem}
+                  onClick={() => {
+                    setMenuOpen(false);
+                    handlePauseAnalysis();
+                  }}
+                  disabled={
+                    analysisStage === "PAUSING" || analysisStage === "CANCELING"
+                  }
+                >
+                  <Pause size={15} aria-hidden="true" />
+                  <span>
+                    {analysisStage === "PAUSING"
+                      ? "Pausing..."
+                      : "Pause Analysis"}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  style={styles.menuItem}
+                  onClick={() => {
+                    setMenuOpen(false);
+                    handleCancelAnalysis();
+                  }}
+                  disabled={analysisStage === "CANCELING"}
+                >
+                  <XCircle size={15} aria-hidden="true" />
+                  <span>
+                    {analysisStage === "CANCELING"
+                      ? "Canceling..."
+                      : "Cancel Analysis"}
+                  </span>
+                </button>
+              </>
+            ) : analysisStatus === "PAUSED" ? (
+              <>
+                <button
+                  type="button"
+                  role="menuitem"
+                  style={styles.menuItem}
+                  onClick={() => {
+                    setMenuOpen(false);
+                    handleResumeAnalysis();
+                  }}
+                  disabled={analysisStage === "CANCELING"}
+                >
+                  <Play size={15} aria-hidden="true" />
+                  <span>Resume Analysis</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  style={styles.menuItem}
+                  onClick={() => {
+                    setMenuOpen(false);
+                    handleCancelAnalysis();
+                  }}
+                  disabled={analysisStage === "CANCELING"}
+                >
+                  <XCircle size={15} aria-hidden="true" />
+                  <span>
+                    {analysisStage === "CANCELING"
+                      ? "Canceling..."
+                      : "Cancel Analysis"}
+                  </span>
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                role="menuitem"
+                style={{
+                  ...styles.menuItem,
+                  ...(!selectedVod ? styles.menuItemDisabled : {}),
+                }}
+                onClick={() => {
+                  setMenuOpen(false);
+                  handleStartAnalysis();
+                }}
+                disabled={!selectedVod}
+              >
+                <Sparkles size={15} aria-hidden="true" />
+                <span>
+                  {candidates.length > 0 ? "Re-analyze VOD" : "Analyze VOD"}
+                </span>
+              </button>
+            )}
+
             <button
               type="button"
-              onClick={() => setSelectedBgm(null)}
-              disabled={isRendering}
-              style={styles.bgmClearBtn}
-              aria-label="Clear Background Music Selection"
-              title="Remove selected BGM track"
+              role="menuitem"
+              style={styles.menuItem}
+              onClick={async () => {
+                setMenuOpen(false);
+                await flushPendingEditsBeforeAction({
+                  throwOnDraftError: false,
+                });
+                loadWorkspaceData();
+              }}
             >
-              <X size={16} aria-hidden="true" />
+              <RefreshCw size={15} aria-hidden="true" />
+              <span>Reload</span>
             </button>
-          )}
 
-          <AppButton
-            variant={focusPreview ? "accent" : "secondary"}
-            size="sm"
-            style={styles.focusToggleBtn}
-            onClick={() => setFocusPreview((p) => !p)}
-            aria-pressed={focusPreview}
-            aria-label={focusPreview ? "Tampilkan Panel" : "Fokus Preview"}
-            title="Sembunyikan kandidat & inspector - preview 9:16 full area atas (Esc untuk keluar)"
-          >
-            {focusPreview ? (
-              <Minimize size={15} aria-hidden="true" />
-            ) : (
-              <Maximize size={15} aria-hidden="true" />
+            <button
+              type="button"
+              role="menuitem"
+              style={{
+                ...styles.menuItem,
+                ...(approvedCount === 0 ? styles.menuItemDisabled : {}),
+              }}
+              onClick={() => {
+                setMenuOpen(false);
+                handleOpenExportModal();
+              }}
+              disabled={approvedCount === 0}
+            >
+              <Download size={15} aria-hidden="true" />
+              <span>Export Handoff ({approvedCount})</span>
+            </button>
+
+            {selectedBgm && (
+              <button
+                type="button"
+                role="menuitem"
+                style={{
+                  ...styles.menuItem,
+                  ...(isRendering ? styles.menuItemDisabled : {}),
+                }}
+                onClick={() => {
+                  setMenuOpen(false);
+                  setSelectedBgm(null);
+                }}
+                disabled={isRendering}
+              >
+                <X size={15} aria-hidden="true" />
+                <span style={styles.menuItemEllipsis}>
+                  Clear BGM ({selectedBgm.filename})
+                </span>
+              </button>
             )}
-            <span>{focusPreview ? "Tampilkan Panel" : "Fokus Preview"}</span>
-          </AppButton>
 
-          <AppButton
-            variant="primary"
-            size="sm"
-            style={{
-              ...styles.renderBtn,
-              ...(approvedCount === 0 || isRendering
-                ? styles.exportBtnDisabled
-                : {}),
-            }}
-            onClick={handleStartRender}
-            disabled={approvedCount === 0 || isRendering}
-            title={
-              approvedCount === 0
-                ? "Approve at least 1 candidate to render"
-                : "Render approved moments into branded vertical MP4 videos"
-            }
-            aria-label="Render approved moments into branded vertical MP4 videos"
-          >
-            <Clapperboard size={15} aria-hidden="true" />
-            <span>
-              {isRendering ? "Rendering..." : `Render MP4 (${approvedCount})`}
-            </span>
-          </AppButton>
-        </div>
-      </header>
+            <div style={styles.menuDivider} role="separator" />
+            <div style={styles.menuSectionLabel}>Render Engine</div>
+
+            {[
+              { value: "ffmpeg", label: "FFmpeg QSV (Default)" },
+              { value: "remotion", label: "Remotion" },
+            ].map((opt) => {
+              const active = renderEngine === opt.value;
+              return (
+                <button
+                  key={opt.value}
+                  type="button"
+                  role="menuitemradio"
+                  aria-checked={active}
+                  disabled={isRendering}
+                  style={{
+                    ...styles.menuItem,
+                    justifyContent: "space-between",
+                    ...(isRendering ? styles.menuItemDisabled : {}),
+                  }}
+                  onClick={() => {
+                    setRenderEngine(opt.value);
+                    setMenuOpen(false);
+                  }}
+                >
+                  <span>{opt.label}</span>
+                  {active && <Check size={14} aria-hidden="true" />}
+                </button>
+              );
+            })}
+          </div>
+        )}
+      </div>
 
       {/* Analysis Progress Banner */}
       {(isAnalyzing ||
@@ -1844,14 +1959,31 @@ const styles = {
     overflowX: "hidden",
     overflowY: "auto",
   },
+  srOnly: {
+    position: "absolute",
+    width: 1,
+    height: 1,
+    padding: 0,
+    margin: -1,
+    overflow: "hidden",
+    clip: "rect(0, 0, 0, 0)",
+    whiteSpace: "nowrap",
+    border: 0,
+  },
+  headerWrap: {
+    position: "relative",
+    flexShrink: 0,
+    minWidth: 0,
+    maxWidth: "100%",
+  },
   header: {
     height: 52,
     display: "flex",
     justifyContent: "space-between",
     alignItems: "center",
     flexWrap: "nowrap",
-    gap: 4,
-    padding: "0 8px 0 10px",
+    gap: 10,
+    padding: "0 14px 0 18px",
     background: colors.surface,
     borderBottom: `1px solid ${colors.border}`,
     flexShrink: 0,
@@ -1864,42 +1996,131 @@ const styles = {
   headerLeft: {
     display: "flex",
     alignItems: "center",
-    gap: 6,
+    gap: 10,
     flex: "1 1 auto",
-    minWidth: 332,
-  },
-  h1: {
-    fontSize: 13,
-    fontWeight: 700,
-    color: colors.white,
-    margin: 0,
-    letterSpacing: "0.01em",
-    whiteSpace: "nowrap",
-    flexShrink: 0,
+    minWidth: 0,
   },
   vodSelect: {
     background: colors.surfaceRaised,
     border: `1px solid ${colors.border}`,
     borderRadius: radii.md,
     color: colors.text,
-    fontSize: typography.sizes.xs,
-    padding: "4px 6px",
-    flex: "0 1 130px",
-    minWidth: 60,
-    maxWidth: 190,
-    width: "100%",
+    fontSize: typography.sizes.sm,
+    fontWeight: typography.weights.semibold,
+    padding: "6px 10px",
+    minHeight: 32,
+    maxWidth: 180,
+    minWidth: 0,
     overflow: "hidden",
     textOverflow: "ellipsis",
     whiteSpace: "nowrap",
+    cursor: "pointer",
+  },
+  jobStatusChip: {
+    display: "inline-flex",
+    alignItems: "center",
+    background: colors.surfaceRaised,
+    border: `1px solid ${colors.border}`,
+    borderRadius: radii.md,
+    color: colors.textSecondary,
+    fontSize: typography.sizes.xs,
+    fontWeight: typography.weights.bold,
+    letterSpacing: "0.04em",
+    padding: "5px 10px",
+    maxWidth: 120,
+    minWidth: 0,
+    overflow: "hidden",
+    textOverflow: "ellipsis",
+    whiteSpace: "nowrap",
+    flexShrink: 0,
   },
   headerRight: {
     display: "flex",
     alignItems: "center",
     flexWrap: "nowrap",
     justifyContent: "flex-end",
-    gap: 4,
+    gap: 8,
     minWidth: 0,
     flexShrink: 0,
+  },
+  bgmIconBtn: {
+    display: "inline-flex",
+    alignItems: "center",
+    justifyContent: "center",
+    padding: "6px 9px",
+    minHeight: 32,
+    flexShrink: 0,
+  },
+  moreBtn: {
+    display: "inline-flex",
+    alignItems: "center",
+    justifyContent: "center",
+    background: colors.surfaceRaised,
+    border: `1px solid ${colors.border}`,
+    borderRadius: radii.md,
+    color: colors.textSecondary,
+    padding: "6px 9px",
+    minHeight: 32,
+    cursor: "pointer",
+    flexShrink: 0,
+  },
+  moreBtnActive: {
+    background: colors.surfaceTint,
+    borderColor: colors.borderStrong,
+    color: colors.white,
+  },
+  overflowMenu: {
+    position: "absolute",
+    top: 54,
+    right: 14,
+    zIndex: 120,
+    width: 248,
+    background: colors.surface,
+    border: `1px solid ${colors.borderStrong}`,
+    borderRadius: radii.lg,
+    padding: 6,
+    boxShadow: shadows.lg,
+    display: "flex",
+    flexDirection: "column",
+    gap: 2,
+  },
+  menuItem: {
+    display: "flex",
+    alignItems: "center",
+    gap: 8,
+    width: "100%",
+    background: "transparent",
+    border: "none",
+    borderRadius: radii.md,
+    color: colors.text,
+    fontSize: typography.sizes.sm,
+    fontWeight: typography.weights.medium,
+    padding: "8px 10px",
+    textAlign: "left",
+    cursor: "pointer",
+  },
+  menuItemDisabled: {
+    opacity: 0.45,
+    cursor: "not-allowed",
+  },
+  menuItemEllipsis: {
+    minWidth: 0,
+    overflow: "hidden",
+    textOverflow: "ellipsis",
+    whiteSpace: "nowrap",
+  },
+  menuDivider: {
+    height: 1,
+    background: colors.border,
+    margin: "4px 6px",
+  },
+  menuSectionLabel: {
+    fontSize: typography.sizes.xs,
+    fontWeight: typography.weights.bold,
+    color: colors.textSubtle,
+    textTransform: "uppercase",
+    letterSpacing: "0.05em",
+    padding: "4px 10px 2px",
   },
   runAnalysisBtn: {
     display: "flex",
@@ -1995,9 +2216,10 @@ const styles = {
   focusToggleBtn: {
     display: "inline-flex",
     alignItems: "center",
-    gap: 4,
-    padding: "4px 8px",
-    fontSize: typography.sizes.xs,
+    gap: 6,
+    padding: "6px 10px",
+    minHeight: 32,
+    fontSize: typography.sizes.sm,
     whiteSpace: "nowrap",
     flexShrink: 0,
   },
@@ -2017,13 +2239,14 @@ const styles = {
   renderBtn: {
     display: "flex",
     alignItems: "center",
-    gap: 5,
+    gap: 6,
     background: colors.accent,
     border: `1px solid ${colors.accent}`,
     color: colors.accentInk,
-    padding: "4px 10px",
+    padding: "6px 12px",
+    minHeight: 32,
     borderRadius: radii.md,
-    fontSize: typography.sizes.xs,
+    fontSize: typography.sizes.sm,
     fontWeight: typography.weights.semibold,
     whiteSpace: "nowrap",
     flex: "0 0 auto",
