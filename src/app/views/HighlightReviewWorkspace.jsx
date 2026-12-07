@@ -1146,7 +1146,7 @@ export default function HighlightReviewWorkspace() {
       {/* Workspace Top Header Bar */}
       <header style={styles.header}>
         <div style={styles.headerLeft}>
-          <Film size={16} aria-hidden="true" style={{ color: colors.accent }} />
+          <Film size={15} aria-hidden="true" style={{ color: colors.accent, flexShrink: 0 }} />
           <h1 style={styles.h1}>Highlight Review Workspace</h1>
 
           {/* VOD Selector Dropdown */}
@@ -1249,7 +1249,7 @@ export default function HighlightReviewWorkspace() {
               title="Run AI highlight analysis on selected VOD"
               aria-label="Run AI highlight analysis"
             >
-              <Sparkles size={16} aria-hidden="true" />
+              <Sparkles size={14} aria-hidden="true" />
               <span>
                 {candidates.length > 0 ? "Re-analyze" : "Analyze"}
               </span>
@@ -1265,7 +1265,7 @@ export default function HighlightReviewWorkspace() {
             title="Reload analysis evidence"
             aria-label="Reload analysis evidence"
           >
-            <RefreshCw size={16} aria-hidden="true" />
+            <RefreshCw size={14} aria-hidden="true" />
             <span>Reload</span>
           </button>
 
@@ -1283,7 +1283,7 @@ export default function HighlightReviewWorkspace() {
             }
             aria-label="Export Handoff Contract for Rendering"
           >
-            <Download size={16} aria-hidden="true" />
+            <Download size={14} aria-hidden="true" />
             <span>Export ({approvedCount})</span>
           </button>
 
@@ -1312,8 +1312,8 @@ export default function HighlightReviewWorkspace() {
                 : "Optional: choose local BGM track for sidechain-ducked mix"
             }
           >
-            <Music size={16} aria-hidden="true" />
-            <span>
+            <Music size={14} aria-hidden="true" />
+            <span style={styles.bgmBtnLabel}>
               {selectedBgm ? `BGM: ${selectedBgm.filename}` : "BGM"}
             </span>
           </AppButton>
@@ -1340,9 +1340,9 @@ export default function HighlightReviewWorkspace() {
             title="Sembunyikan kandidat & inspector - preview 9:16 full area atas (Esc untuk keluar)"
           >
             {focusPreview ? (
-              <Minimize size={20} aria-hidden="true" />
+              <Minimize size={15} aria-hidden="true" />
             ) : (
-              <Maximize size={20} aria-hidden="true" />
+              <Maximize size={15} aria-hidden="true" />
             )}
             <span>{focusPreview ? "Tampilkan Panel" : "Fokus Preview"}</span>
           </AppButton>
@@ -1365,7 +1365,7 @@ export default function HighlightReviewWorkspace() {
             }
             aria-label="Render approved moments into branded vertical MP4 videos"
           >
-            <Clapperboard size={20} aria-hidden="true" />
+            <Clapperboard size={15} aria-hidden="true" />
             <span>
               {isRendering ? "Rendering..." : `Render MP4 (${approvedCount})`}
             </span>
@@ -1850,8 +1850,8 @@ const styles = {
     justifyContent: "space-between",
     alignItems: "center",
     flexWrap: "nowrap",
-    gap: 5,
-    padding: "0 10px 0 12px",
+    gap: 4,
+    padding: "0 8px 0 10px",
     background: colors.surface,
     borderBottom: `1px solid ${colors.border}`,
     flexShrink: 0,
@@ -1859,50 +1859,61 @@ const styles = {
     maxWidth: "100%",
     overflowX: "auto",
     overflowY: "hidden",
+    scrollbarWidth: "thin",
   },
   headerLeft: {
     display: "flex",
     alignItems: "center",
-    gap: 8,
-    flexShrink: 0,
+    gap: 6,
+    flex: "1 1 auto",
+    minWidth: 332,
   },
   h1: {
-    fontSize: 14,
+    fontSize: 13,
     fontWeight: 700,
     color: colors.white,
     margin: 0,
-    letterSpacing: "0.02em",
+    letterSpacing: "0.01em",
     whiteSpace: "nowrap",
+    flexShrink: 0,
   },
   vodSelect: {
     background: colors.surfaceRaised,
     border: `1px solid ${colors.border}`,
     borderRadius: radii.md,
     color: colors.text,
-    fontSize: typography.sizes.sm,
-    padding: "5px 10px",
-    maxWidth: 112,
+    fontSize: typography.sizes.xs,
+    padding: "4px 6px",
+    flex: "0 1 130px",
+    minWidth: 60,
+    maxWidth: 190,
+    width: "100%",
+    overflow: "hidden",
+    textOverflow: "ellipsis",
+    whiteSpace: "nowrap",
   },
   headerRight: {
     display: "flex",
     alignItems: "center",
     flexWrap: "nowrap",
     justifyContent: "flex-end",
-    gap: 5,
+    gap: 4,
     minWidth: 0,
     flexShrink: 0,
   },
   runAnalysisBtn: {
     display: "flex",
     alignItems: "center",
-    gap: 5,
+    gap: 4,
     background: colors.surfaceRaised,
     border: `1px solid ${colors.borderStrong}`,
     color: colors.text,
-    padding: "6px 12px",
+    padding: "4px 8px",
     borderRadius: radii.md,
-    fontSize: typography.sizes.sm,
+    fontSize: typography.sizes.xs,
     fontWeight: typography.weights.medium,
+    whiteSpace: "nowrap",
+    flexShrink: 0,
     cursor: "pointer",
   },
   cancelJobBtn: {
@@ -1951,22 +1962,26 @@ const styles = {
     background: "transparent",
     border: "1px solid transparent",
     color: colors.textMuted,
-    padding: "6px 10px",
+    padding: "4px 7px",
     borderRadius: radii.md,
-    fontSize: typography.sizes.sm,
+    fontSize: typography.sizes.xs,
+    whiteSpace: "nowrap",
+    flexShrink: 0,
     cursor: "pointer",
   },
   exportBtn: {
     display: "flex",
     alignItems: "center",
-    gap: 6,
+    gap: 4,
     background: colors.surfaceRaised,
     border: `1px solid ${colors.border}`,
     color: colors.textSecondary,
-    padding: "6px 12px",
+    padding: "4px 8px",
     borderRadius: radii.md,
-    fontSize: typography.sizes.sm,
+    fontSize: typography.sizes.xs,
     fontWeight: typography.weights.medium,
+    whiteSpace: "nowrap",
+    flexShrink: 0,
     cursor: "pointer",
     transition: "background 0.15s, opacity 0.15s",
   },
@@ -1980,7 +1995,11 @@ const styles = {
   focusToggleBtn: {
     display: "inline-flex",
     alignItems: "center",
-    gap: 6,
+    gap: 4,
+    padding: "4px 8px",
+    fontSize: typography.sizes.xs,
+    whiteSpace: "nowrap",
+    flexShrink: 0,
   },
   focusChip: {
     alignSelf: "center",
@@ -1998,14 +2017,16 @@ const styles = {
   renderBtn: {
     display: "flex",
     alignItems: "center",
-    gap: 6,
+    gap: 5,
     background: colors.accent,
     border: `1px solid ${colors.accent}`,
     color: colors.accentInk,
-    padding: "6px 14px",
+    padding: "4px 10px",
     borderRadius: radii.md,
-    fontSize: typography.sizes.sm,
+    fontSize: typography.sizes.xs,
     fontWeight: typography.weights.semibold,
+    whiteSpace: "nowrap",
+    flex: "0 0 auto",
     cursor: "pointer",
     transition: "all 0.15s ease",
   },
@@ -2063,24 +2084,37 @@ const styles = {
     border: `1px solid ${colors.border}`,
     color: colors.textSecondary,
     borderRadius: radii.md,
-    padding: "5px 8px",
+    padding: "4px 6px",
     fontSize: typography.sizes.xs,
     fontWeight: typography.weights.medium,
+    maxWidth: 138,
+    minWidth: 0,
+    overflow: "hidden",
+    textOverflow: "ellipsis",
+    whiteSpace: "nowrap",
     cursor: "pointer",
   },
   bgmSelectBtn: {
     display: "inline-flex",
     alignItems: "center",
-    gap: 5,
+    gap: 4,
     background: colors.surfaceRaised,
     border: `1px solid ${colors.border}`,
     color: colors.textSecondary,
     borderRadius: radii.md,
-    padding: "5px 10px",
+    padding: "4px 8px",
     fontSize: typography.sizes.xs,
     fontWeight: typography.weights.medium,
     cursor: "pointer",
-    maxWidth: 165,
+    maxWidth: 112,
+    minWidth: 0,
+    overflow: "hidden",
+    textOverflow: "ellipsis",
+    whiteSpace: "nowrap",
+    flexShrink: 1,
+  },
+  bgmBtnLabel: {
+    minWidth: 0,
     overflow: "hidden",
     textOverflow: "ellipsis",
     whiteSpace: "nowrap",
@@ -2103,6 +2137,9 @@ const styles = {
     flexDirection: "column",
     gap: 6,
     flexShrink: 0,
+    minWidth: 0,
+    maxWidth: "100%",
+    overflow: "hidden",
   },
   renderOutputsHeader: {
     display: "flex",
@@ -2139,7 +2176,10 @@ const styles = {
     display: "flex",
     alignItems: "center",
     gap: 8,
-    flexWrap: "wrap",
+    flexWrap: "nowrap",
+    flex: "1 1 auto",
+    minWidth: 0,
+    overflow: "hidden",
     fontSize: 11,
     color: colors.text,
   },
@@ -2147,6 +2187,10 @@ const styles = {
     fontFamily: "monospace",
     fontWeight: 600,
     color: colors.text,
+    minWidth: 0,
+    overflow: "hidden",
+    textOverflow: "ellipsis",
+    whiteSpace: "nowrap",
   },
   qaPassBadge: {
     fontSize: 10,
@@ -2206,6 +2250,8 @@ const styles = {
     borderRadius: 4,
     fontSize: 11,
     fontWeight: 600,
+    flex: "0 0 auto",
+    whiteSpace: "nowrap",
     cursor: "pointer",
   },
   saveCopyBtnDisabled: {
