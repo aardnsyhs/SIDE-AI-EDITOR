@@ -18,7 +18,7 @@ export default [
   },
   js.configs.recommended,
   {
-    files: ['electron/**/*.js', 'shared/**/*.js', 'scripts/*.js', 'tests/electron/**/*.js', 'webpack.electron.js', 'ads/**/*.js', 'tests/ads/**/*.js'],
+    files: ['electron/**/*.js', 'shared/**/*.js', 'scripts/*.js', 'tests/electron/**/*.js', 'webpack.electron.js', 'tailwind.config.js', 'postcss.config.js', 'ads/**/*.js', 'tests/ads/**/*.js'],
     languageOptions: {
       ecmaVersion: 2022,
       sourceType: 'commonjs',

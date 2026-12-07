@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import layoutConfig from '../../../../config/layout.json';
 import typographyConfig from '../../../../config/typography.json';
+import { colors } from '../../theme';
 import bungeeRegularUrl from '../../../../assets/fonts/Bungee-Regular.ttf';
 import montserratBoldUrl from '../../../../assets/fonts/Montserrat-Bold.ttf';
 
@@ -227,8 +228,10 @@ const styles = {
     position: 'absolute',
     top: 0,
     bottom: 0,
-    borderLeft: '2px solid rgba(56, 189, 248, 0.8)',
-    borderRight: '2px solid rgba(56, 189, 248, 0.8)',
+    // Thinner guide lines (2026-12-07): 1px at 0.55 reads as a guide,
+    // not a frame, on the 150% DPI Windows screen. Geometry unchanged.
+    borderLeft: `1px solid ${colors.skyBorder}`,
+    borderRight: `1px solid ${colors.skyBorder}`,
     boxShadow: '0 0 20px rgba(0, 0, 0, 0.8)',
     overflow: 'hidden',
   },
@@ -264,7 +267,7 @@ const styles = {
   centerLabel: {
     fontSize: 10,
     fontFamily: 'monospace',
-    color: 'rgba(56, 189, 248, 0.8)',
+    color: colors.skyBorder,
     letterSpacing: '0.06em',
     fontWeight: 600,
   },

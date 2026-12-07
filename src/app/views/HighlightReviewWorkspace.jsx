@@ -41,7 +41,8 @@ import TrimTimeline from "../components/review/TrimTimeline";
 import CandidateQueue from "../components/review/CandidateQueue";
 import EvidenceInspector from "../components/review/EvidenceInspector";
 import ExportHandoffModal from "../components/review/ExportHandoffModal";
-import AppButton from "../components/AppButton";
+import { Button } from "../components/ui/button";
+import { Badge } from "../components/ui/badge";
 import { synthesizeCandidates } from "../utils/candidateSynthesizer";
 import { projectSubtitleCardsForHandoff } from "../utils/subtitleUtils";
 import {
@@ -193,6 +194,16 @@ export default function HighlightReviewWorkspace() {
   // Export Modal
   const [isExportModalOpen, setIsExportModalOpen] = useState(false);
 
+  // Timeline dock height (resizable, 2026-12-07). null means the natural
+  // height, which is the height that fits all three tracks (V1/A1/BGM) at
+  // 1280x800 without scrolling. Dragging the splitter sets an explicit
+  // pixel height, clamped to 180-420px; double-click resets to null.
+  // No persistence, no config change.
+  const [dockHeight, setDockHeight] = useState(null);
+  const [splitterHover, setSplitterHover] = useState(false);
+  const dockRef = useRef(null);
+  const dockDragRef = useRef(null);
+
   // Synchronous mirrors and guards to flush drafts cleanly and block stale overwrites
   const candidatesRef = useRef([]);
   const activeJobIdRef = useRef(activeJobId);
@@ -225,6 +236,42 @@ export default function HighlightReviewWorkspace() {
   const registerDraftFlush = useCallback((fn) => {
     draftFlushRef.current = fn;
   }, []);
+
+  // Timeline dock splitter drag. Pointer capture keeps the drag alive if
+  // the cursor leaves the 6px strip mid-drag. Dragging up grows the dock
+  // and shrinks the preview zone above it (flex layout, no overlap).
+  const clampDockHeight = (h) => Math.min(420, Math.max(180, Math.round(h)));
+  const handleDockSplitterPointerDown = (e) => {
+    if (e.button !== undefined && e.button !== 0) return;
+    const startHeight =
+      dockRef.current?.offsetHeight ?? dockHeight ?? 330;
+    dockDragRef.current = { startY: e.clientY, startHeight };
+    e.currentTarget.setPointerCapture(e.pointerId);
+  };
+  const handleDockSplitterPointerMove = (e) => {
+    const drag = dockDragRef.current;
+    if (!drag) return;
+    setDockHeight(clampDockHeight(drag.startHeight + (drag.startY - e.clientY)));
+  };
+  const handleDockSplitterPointerUp = (e) => {
+    dockDragRef.current = null;
+    if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+  };
+  const handleDockSplitterKeyDown = (e) => {
+    const base = dockRef.current?.offsetHeight ?? dockHeight ?? 330;
+    if (e.key === "ArrowUp") {
+      e.preventDefault();
+      setDockHeight(clampDockHeight(base + 12));
+    } else if (e.key === "ArrowDown") {
+      e.preventDefault();
+      setDockHeight(clampDockHeight(base - 12));
+    } else if (e.key === "Home" || e.key === "Enter") {
+      e.preventDefault();
+      setDockHeight(null);
+    }
+  };
 
   // Load VOD library on mount
   useEffect(() => {
@@ -1212,7 +1259,8 @@ export default function HighlightReviewWorkspace() {
             </select>
 
             {/* Analysis Job Status Chip */}
-            <span
+            <Badge
+              variant="secondary"
               style={styles.jobStatusChip}
               title={
                 activeJob
@@ -1221,12 +1269,12 @@ export default function HighlightReviewWorkspace() {
               }
             >
               {jobStatusLabel}
-            </span>
+            </Badge>
           </div>
 
           <div style={styles.headerRight}>
-            <AppButton
-              variant={selectedBgm ? "accent" : "secondary"}
+            <Button
+              variant={selectedBgm ? "sky" : "secondary"}
               size="sm"
               onClick={handleSelectBgm}
               disabled={isRendering}
@@ -1239,10 +1287,10 @@ export default function HighlightReviewWorkspace() {
               }
             >
               <Music size={16} aria-hidden="true" />
-            </AppButton>
+            </Button>
 
-            <AppButton
-              variant={focusPreview ? "accent" : "secondary"}
+            <Button
+              variant={focusPreview ? "sky" : "secondary"}
               size="sm"
               style={styles.focusToggleBtn}
               onClick={() => setFocusPreview((p) => !p)}
@@ -1256,10 +1304,10 @@ export default function HighlightReviewWorkspace() {
                 <Maximize size={16} aria-hidden="true" />
               )}
               <span>{focusPreview ? "Tampilkan Panel" : "Fokus Preview"}</span>
-            </AppButton>
+            </Button>
 
-            <AppButton
-              variant="primary"
+            <Button
+              variant="default"
               size="sm"
               style={{
                 ...styles.renderBtn,
@@ -1280,11 +1328,12 @@ export default function HighlightReviewWorkspace() {
               <span>
                 {isRendering ? "Rendering..." : `Render MP4 (${approvedCount})`}
               </span>
-            </AppButton>
+            </Button>
 
-            <button
+            <Button
               ref={menuBtnRef}
-              type="button"
+              variant="secondary"
+              size="icon"
               style={{
                 ...styles.moreBtn,
                 ...(menuOpen ? styles.moreBtnActive : {}),
@@ -1296,7 +1345,7 @@ export default function HighlightReviewWorkspace() {
               aria-expanded={menuOpen}
             >
               <MoreHorizontal size={16} aria-hidden="true" />
-            </button>
+            </Button>
           </div>
         </header>
 
@@ -1915,8 +1964,43 @@ export default function HighlightReviewWorkspace() {
         )}
       </div>
 
+      {/* Timeline dock splitter: drag to resize, double-click to reset */}
+      <div
+        role="separator"
+        aria-orientation="horizontal"
+        aria-label="Resize timeline dock"
+        aria-valuenow={dockHeight ?? undefined}
+        aria-valuemin={180}
+        aria-valuemax={420}
+        title="Drag up or down to resize the timeline dock (double-click to reset)"
+        tabIndex={0}
+        onPointerDown={handleDockSplitterPointerDown}
+        onPointerMove={handleDockSplitterPointerMove}
+        onPointerUp={handleDockSplitterPointerUp}
+        onPointerCancel={handleDockSplitterPointerUp}
+        onDoubleClick={() => setDockHeight(null)}
+        onKeyDown={handleDockSplitterKeyDown}
+        onMouseEnter={() => setSplitterHover(true)}
+        onMouseLeave={() => setSplitterHover(false)}
+        style={{
+          ...styles.dockSplitter,
+          ...(splitterHover ? styles.dockSplitterHover : {}),
+        }}
+      >
+        <span style={styles.dockSplitterGrip} aria-hidden="true" />
+      </div>
+
       {/* Full-Width Bottom Timeline Dock */}
-      <section style={styles.timelineDock} aria-label="Timeline dock">
+      <section
+        ref={dockRef}
+        style={{
+          ...styles.timelineDock,
+          ...(dockHeight !== null
+            ? { height: dockHeight, overflow: "hidden" }
+            : {}),
+        }}
+        aria-label="Timeline dock"
+      >
         <TrimTimeline
           currentSec={currentPlaySec}
           totalDurationSec={selectedVod?.meta?.duration || 100}
@@ -2717,6 +2801,27 @@ const styles = {
     transition: "transform 0.25s ease",
     zIndex: 20,
     overflow: "hidden",
+  },
+  dockSplitter: {
+    height: 6,
+    flexShrink: 0,
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "center",
+    cursor: "ns-resize",
+    background: colors.background,
+    borderTop: `1px solid ${colors.border}`,
+    touchAction: "none",
+    userSelect: "none",
+  },
+  dockSplitterHover: {
+    background: colors.skySoft,
+  },
+  dockSplitterGrip: {
+    width: 64,
+    height: 3,
+    borderRadius: 2,
+    background: colors.borderStrong,
   },
   timelineDock: {
     width: "100%",

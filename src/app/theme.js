@@ -8,6 +8,20 @@ export const colors = {
   border: '#262626',
   borderStrong: '#383838',
 
+  // Colour variation rule (2026-12-07): the foundation stays monochrome.
+  // Exactly one chromatic accent exists, the sky blue already used by the
+  // 9:16 crop guide lines (#38bdf8). It is used ONLY for active and focus
+  // states (guide lines, splitter hover, keyboard focus rings, selected
+  // card glow), never for fills, text, or video-clip colours. Surfaces
+  // vary only by elevation: sunken wells sit below the page background,
+  // raised cards sit above it. QA status roles stay monochrome (grey
+  // tokens below) and are told apart by lightness plus their label.
+  surfaceSunken: '#0d0d0d',
+  sky: '#38bdf8',
+  skyText: '#7dd3fc',
+  skySoft: 'rgba(56, 189, 248, 0.12)',
+  skyBorder: 'rgba(56, 189, 248, 0.55)',
+
   // Timeline track surfaces (distinct monochrome tones, V1 brightest, BGM darkest)
   trackVideo: '#2e2e2e',
   trackAudio: '#262626',

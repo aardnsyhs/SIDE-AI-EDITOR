@@ -12,6 +12,8 @@ import {
   PanelLeftClose,
 } from 'lucide-react';
 import { colors } from '../../theme';
+import { Button } from '../ui/button';
+import { Card } from '../ui/card';
 
 function fmtTime(sec) {
   if (sec == null || isNaN(sec)) return '00:00';
@@ -161,7 +163,7 @@ export default function CandidateQueue({
             const isRejected = cand.status === 'REJECTED';
 
             return (
-              <div
+              <Card
                 key={cand.id}
                 style={{
                   ...styles.card,
@@ -218,7 +220,9 @@ export default function CandidateQueue({
                   </span>
 
                   <div style={styles.actionsGroup}>
-                    <button
+                    <Button
+                      variant={isApproved ? 'default' : 'secondary'}
+                      size="sm"
                       style={{
                         ...styles.actionBtn,
                         ...(isApproved ? styles.approvedBtnActive : styles.approveBtn),
@@ -232,9 +236,11 @@ export default function CandidateQueue({
                     >
                       <CheckCircle2 size={16} aria-hidden="true" />
                       <span>{isApproved ? 'Approved' : 'Approve'}</span>
-                    </button>
+                    </Button>
 
-                    <button
+                    <Button
+                      variant={isRejected ? 'default' : 'secondary'}
+                      size="sm"
                       style={{
                         ...styles.actionBtn,
                         ...(isRejected ? styles.rejectedBtnActive : styles.rejectBtn),
@@ -248,10 +254,10 @@ export default function CandidateQueue({
                     >
                       <XCircle size={16} aria-hidden="true" />
                       <span>{isRejected ? 'Rejected' : 'Reject'}</span>
-                    </button>
+                    </Button>
                   </div>
                 </div>
-              </div>
+              </Card>
             );
           })
         )}

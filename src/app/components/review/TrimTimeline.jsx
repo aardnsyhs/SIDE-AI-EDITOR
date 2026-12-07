@@ -665,7 +665,9 @@ const styles = {
     padding: "7px 0",
   },
   trackLane: {
-    background: colors.surface,
+    // Recessed well: sunken surface sits below the page background so the
+    // lanes read as grooves the clips sit in, not flat panels.
+    background: colors.surfaceSunken,
     border: `1px solid ${colors.border}`,
     borderRadius: 8,
     height: 42,
