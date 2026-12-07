@@ -31,9 +31,16 @@ export default function MasterPlayer({
   onChangeCropOffsetX,
   onTimeUpdate,
   seekTargetSec = null,
+  onToggleFocusPreview,
 }) {
   const videoRef = useRef(null);
   const lastSyncTimeRef = useRef(0);
+  // Delayed single-click timer (2026-12-07): a plain click on the video
+  // toggles play/pause, a double-click toggles Focus Preview. The click
+  // waits 250ms so a double-click does not also fire a play/pause toggle.
+  // The second click of a double-click has detail 2 and is ignored here;
+  // the dblclick handler below clears the pending timer.
+  const clickTimerRef = useRef(null);
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
@@ -137,6 +144,39 @@ export default function MasterPlayer({
     }
   }, [trimStartSec, trimEndSec]);
 
+  // Click on the video area toggles play/pause; double-click toggles
+  // Focus Preview. The crop window's own drag handling stops the click
+  // from reaching here after a drag, so dragging the crop never toggles
+  // playback. Clicks are ignored with no playable source loaded.
+  const handleViewportClick = (e) => {
+    if (!hasVideoSource) return;
+    if (e.detail === 2) return;
+    if (clickTimerRef.current) return;
+    clickTimerRef.current = setTimeout(() => {
+      clickTimerRef.current = null;
+      togglePlay();
+    }, 250);
+  };
+
+  const handleViewportDoubleClick = () => {
+    if (!hasVideoSource) return;
+    if (clickTimerRef.current) {
+      clearTimeout(clickTimerRef.current);
+      clickTimerRef.current = null;
+    }
+    if (onToggleFocusPreview) onToggleFocusPreview();
+  };
+
+  // Clear any pending single-click toggle on unmount.
+  useEffect(() => {
+    return () => {
+      if (clickTimerRef.current) {
+        clearTimeout(clickTimerRef.current);
+        clickTimerRef.current = null;
+      }
+    };
+  }, []);
+
   // Frame stepping (at 60fps, 1 frame ≈ 0.016667s)
   const stepFrame = useCallback((frames) => {
     if (!videoRef.current) return;
@@ -209,7 +249,13 @@ export default function MasterPlayer({
     <TooltipProvider>
       <div style={styles.playerContainer}>
       {/* Video Viewport Area with 9:16 Crop Overlay */}
-      <div style={styles.viewport}>
+      <div
+        style={styles.viewport}
+        onClick={handleViewportClick}
+        onDoubleClick={handleViewportDoubleClick}
+        title="Click to play or pause, double-click for Focus Preview"
+        aria-label="Video preview: click to play or pause, double-click for Focus Preview"
+      >
         {src ? (
           <video
             ref={videoRef}
@@ -431,6 +477,7 @@ const styles = {
     alignItems: 'center',
     justifyContent: 'center',
     overflow: 'hidden',
+    cursor: 'pointer',
   },
   videoElement: {
     width: '100%',

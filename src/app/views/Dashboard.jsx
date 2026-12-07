@@ -153,12 +153,47 @@ export default function Dashboard() {
           </div>
         </header>
 
-        {/* Stats Row: single hairline-separated row of 44px numbers */}
+        {/* Stats Row: single hairline-separated row of 44px numbers.
+            Each stat is a button that navigates to the view it summarises. */}
+        <style>{`
+          .stat-cell-btn { background: transparent; }
+          .stat-cell-btn:hover { background: ${colors.surface}; }
+          .stat-cell-btn:focus-visible { outline: 2px solid ${colors.sky}; outline-offset: 2px; }
+        `}</style>
         <section style={styles.statsRow} aria-label="Library summary">
-          <StatCell label="VODs imported" value={vods ? vods.length : '--'} first />
-          <StatCell label="Total footage" value={vods ? fmt(totalDuration) : '--'} />
-          <StatCell label="Analysis jobs" value={vods ? totalJobs : '--'} />
-          <StatCell label="Status" value={error ? 'Error' : 'Ready'} />
+          <StatCell
+            label="VODs imported"
+            value={vods ? vods.length : '--'}
+            first
+            onClick={() => navigate('/library')}
+            ariaLabel="VODs imported, open Library"
+            title="Buka Library"
+          />
+          <StatCell
+            label="Total footage"
+            value={vods ? fmt(totalDuration) : '--'}
+            onClick={() => navigate('/library')}
+            ariaLabel="Total footage, open Library"
+            title="Buka Library"
+          />
+          <StatCell
+            label="Analysis jobs"
+            value={vods ? totalJobs : '--'}
+            onClick={() =>
+              heroVod
+                ? navigate(`/review?vodId=${encodeURIComponent(heroVod.id)}`)
+                : navigate('/review')
+            }
+            ariaLabel="Analysis jobs, open Highlight Review"
+            title="Buka Highlight Review"
+          />
+          <StatCell
+            label="Status"
+            value={error ? 'Error' : 'Ready'}
+            onClick={() => navigate('/settings')}
+            ariaLabel="Status, open Settings"
+            title="Buka Settings"
+          />
         </section>
 
         {error && <p style={styles.errMsg}>Could not load library: {error}</p>}
@@ -386,12 +421,28 @@ export default function Dashboard() {
   );
 }
 
-function StatCell({ label, value, first = false }) {
+function StatCell({ label, value, first = false, onClick, ariaLabel, title }) {
   return (
-    <div style={{ ...styles.statCell, ...(first ? styles.statCellFirst : {}) }}>
+    <button
+      type="button"
+      className="stat-cell-btn"
+      style={{
+        ...styles.statCell,
+        ...(first ? styles.statCellFirst : {}),
+        borderTop: 'none',
+        borderRight: 'none',
+        borderBottom: 'none',
+        textAlign: 'left',
+        font: 'inherit',
+        cursor: 'pointer',
+      }}
+      onClick={onClick}
+      aria-label={ariaLabel || label}
+      title={title}
+    >
       <b style={styles.statValue}>{value}</b>
       <span style={styles.statLabel}>{label}</span>
-    </div>
+    </button>
   );
 }
 

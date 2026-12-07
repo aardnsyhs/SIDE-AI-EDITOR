@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import {
   CheckCircle2,
   XCircle,
@@ -60,6 +60,10 @@ export default function CandidateQueue({
   onSelectCandidate,
   onUpdateStatus,
   onCollapse = null,
+  // Reports the ids currently visible after filter/sort, in display
+  // order, so keyboard review shortcuts move through what the user
+  // actually sees, not the unfiltered list.
+  onVisibleCandidatesChange,
 }) {
   const [scenarioFilter, setScenarioFilter] = useState('ALL');
   const [statusFilter, setStatusFilter] = useState('ALL');
@@ -87,6 +91,12 @@ export default function CandidateQueue({
         return 0;
       });
   }, [candidates, scenarioFilter, statusFilter, sortBy]);
+
+  useEffect(() => {
+    if (onVisibleCandidatesChange) {
+      onVisibleCandidatesChange(filteredCandidates.map((c) => c.id));
+    }
+  }, [filteredCandidates, onVisibleCandidatesChange]);
 
   return (
     <div style={styles.container}>
@@ -202,8 +212,13 @@ export default function CandidateQueue({
                 role="article"
                 aria-label={`${cand.scenario} moment at ${fmtTime(cand.trim_start_sec)}`}
                 tabIndex={0}
+                // Enter selects the card. Space is deliberately NOT handled
+                // here: the MasterPlayer window listener toggles
+                // play/pause on Space, and handling it here too
+                // re-selected the card (and seeked) on the same press.
+                // Letting it bubble gives exactly one action per press.
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter' || e.key === ' ') {
+                  if (e.key === 'Enter') {
                     e.preventDefault();
                     onSelectCandidate && onSelectCandidate(cand);
                   }
@@ -258,7 +273,7 @@ export default function CandidateQueue({
                         e.stopPropagation();
                         onUpdateStatus && onUpdateStatus(cand.id, isApproved ? 'PENDING' : 'APPROVED');
                       }}
-                      title={isApproved ? 'Mark as Pending' : 'Approve for Rendering'}
+                      title={isApproved ? 'Mark as Pending (A)' : 'Approve for Rendering (A)'}
                       aria-label={`Approve ${cand.scenario} moment`}
                     >
                       <CheckCircle2 size={16} aria-hidden="true" />
@@ -276,7 +291,7 @@ export default function CandidateQueue({
                         e.stopPropagation();
                         onUpdateStatus && onUpdateStatus(cand.id, isRejected ? 'PENDING' : 'REJECTED');
                       }}
-                      title={isRejected ? 'Mark as Pending' : 'Reject moment'}
+                      title={isRejected ? 'Mark as Pending (R)' : 'Reject moment (R)'}
                       aria-label={`Reject ${cand.scenario} moment`}
                     >
                       <XCircle size={16} aria-hidden="true" />
@@ -290,6 +305,11 @@ export default function CandidateQueue({
         )}
           </div>
         </ScrollArea>
+      </div>
+
+      {/* Keyboard review shortcuts (see HighlightReviewWorkspace) */}
+      <div style={styles.shortcutHint} aria-label="Keyboard shortcuts for candidate review">
+        <span>&#8593; &#8595; pilih kandidat &middot; A setujui &middot; R tolak &middot; Spasi putar/jeda</span>
       </div>
     </div>
   );
@@ -405,9 +425,39 @@ const styles = {
     color: colors.textSubtle,
     fontSize: 12,
   },
+  shortcutHint: {
+    padding: '8px 14px',
+    borderTop: `1px solid ${colors.border}`,
+    background: colors.surface,
+    color: colors.textSubtle,
+    fontSize: 11,
+    fontWeight: 600,
+    letterSpacing: '0.04em',
+    lineHeight: 1.4,
+    textAlign: 'center',
+    flexShrink: 0,
+  },
+  // All border longhands are fully atomic (per-side width/style/color):
+  // React treats borderWidth/borderStyle/borderColor as shorthands for
+  // their side-specific longhands, so mixing them with borderLeft*
+  // fired the "don't mix shorthand and non-shorthand" warning and made
+  // React drop borderLeftWidth/borderColor on rerenders (the approved /
+  // rejected left border lost its color whenever the card was not
+  // selected). Atomic longhands keep every state deterministic.
   card: {
     background: colors.surfaceRaised,
-    border: `1px solid ${colors.border}`,
+    borderTopWidth: 1,
+    borderRightWidth: 1,
+    borderBottomWidth: 1,
+    borderLeftWidth: 1,
+    borderTopStyle: 'solid',
+    borderRightStyle: 'solid',
+    borderBottomStyle: 'solid',
+    borderLeftStyle: 'solid',
+    borderTopColor: colors.border,
+    borderRightColor: colors.border,
+    borderBottomColor: colors.border,
+    borderLeftColor: colors.border,
     borderRadius: 6,
     padding: '10px 12px',
     display: 'flex',
@@ -417,16 +467,23 @@ const styles = {
     transition: 'border-color 0.15s, background 0.15s',
   },
   selectedCard: {
-    borderColor: colors.accent,
+    borderTopColor: colors.accent,
+    borderRightColor: colors.accent,
+    borderBottomColor: colors.accent,
+    borderLeftColor: colors.accent,
     background: colors.surfaceTint,
     boxShadow: '0 0 8px rgba(56, 189, 248, 0.25)',
   },
   approvedCard: {
-    borderLeft: `3px solid ${colors.success}`,
+    borderLeftWidth: 3,
+    borderLeftStyle: 'solid',
+    borderLeftColor: colors.success,
   },
   rejectedCard: {
     opacity: 0.6,
-    borderLeft: `3px solid ${colors.danger}`,
+    borderLeftWidth: 3,
+    borderLeftStyle: 'solid',
+    borderLeftColor: colors.danger,
   },
   cardTop: {
     display: 'flex',
@@ -524,26 +581,49 @@ const styles = {
     fontSize: 10,
     fontWeight: 600,
     cursor: 'pointer',
-    border: '1px solid transparent',
+    borderTopWidth: 1,
+    borderRightWidth: 1,
+    borderBottomWidth: 1,
+    borderLeftWidth: 1,
+    borderTopStyle: 'solid',
+    borderRightStyle: 'solid',
+    borderBottomStyle: 'solid',
+    borderLeftStyle: 'solid',
+    borderTopColor: 'transparent',
+    borderRightColor: 'transparent',
+    borderBottomColor: 'transparent',
+    borderLeftColor: 'transparent',
   },
   approveBtn: {
     background: colors.surfaceRaised,
     color: colors.textMuted,
-    borderColor: colors.border,
+    borderTopColor: colors.border,
+    borderRightColor: colors.border,
+    borderBottomColor: colors.border,
+    borderLeftColor: colors.border,
   },
   approvedBtnActive: {
     background: colors.successStrong,
     color: colors.accentInk,
-    borderColor: colors.success,
+    borderTopColor: colors.success,
+    borderRightColor: colors.success,
+    borderBottomColor: colors.success,
+    borderLeftColor: colors.success,
   },
   rejectBtn: {
     background: colors.surfaceRaised,
     color: colors.textMuted,
-    borderColor: colors.border,
+    borderTopColor: colors.border,
+    borderRightColor: colors.border,
+    borderBottomColor: colors.border,
+    borderLeftColor: colors.border,
   },
   rejectedBtnActive: {
     background: colors.dangerStrong,
     color: colors.white,
-    borderColor: colors.danger,
+    borderTopColor: colors.danger,
+    borderRightColor: colors.danger,
+    borderBottomColor: colors.danger,
+    borderLeftColor: colors.danger,
   },
 };

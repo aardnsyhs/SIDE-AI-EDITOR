@@ -1,4 +1,4 @@
-import React, { useRef, useCallback, useMemo } from "react";
+import React, { useRef, useState, useCallback, useMemo } from "react";
 import { RotateCcw, ArrowLeftToLine, ArrowRightToLine } from "lucide-react";
 import {
   clampTrimRange,
@@ -63,6 +63,11 @@ export default function TrimTimeline({
 }) {
   const trackRef = useRef(null);
   const dragRef = useRef(null);
+  // Hover time tooltip (2026-12-07): {x, w, sec} while the pointer is
+  // over the Context Zoom Window strip. pointerEvents none, so it can
+  // never intercept clicks or drags; it is hidden while a trim handle
+  // is being dragged.
+  const [hover, setHover] = useState(null);
   const duration = Math.max(0, trimEndSec - trimStartSec);
   const minDuration = Math.min(MIN_CLIP_SEC, Math.max(0, totalDurationSec));
   const maxDuration = Math.min(MAX_CLIP_SEC, Math.max(0, totalDurationSec));
@@ -138,6 +143,22 @@ export default function TrimTimeline({
     },
     [viewStart, viewSpan, onSeek],
   );
+
+  // Hover position on the zoom strip, converted to a time with the same
+  // mapping as click-to-seek. Hidden while a trim handle is dragged so
+  // the tooltip never fights the drag.
+  const handleTrackPointerMove = (e) => {
+    if (!trackRef.current) return;
+    if (dragRef.current) {
+      setHover(null);
+      return;
+    }
+    const rect = trackRef.current.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const x = e.clientX - rect.left;
+    const ratio = Math.max(0, Math.min(1, x / rect.width));
+    setHover({ x, w: rect.width, sec: viewStart + ratio * viewSpan });
+  };
 
   const handlePointerDown = (edge) => (e) => {
     if (!onTrimChange) return;
@@ -330,6 +351,8 @@ export default function TrimTimeline({
         ref={trackRef}
         style={styles.timelineTrack}
         onClick={handleTrackClick}
+        onPointerMove={handleTrackPointerMove}
+        onPointerLeave={() => setHover(null)}
         onKeyDown={(e) => {
           if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
           e.preventDefault();
@@ -411,6 +434,20 @@ export default function TrimTimeline({
             left: `${playheadPct}%`,
           }}
         />
+
+        {/* Hover time tooltip (same time format as the timecodes) */}
+        {hover && (
+          <div
+            data-testid="timeline-hover-tooltip"
+            aria-hidden="true"
+            style={{
+              ...styles.hoverTooltip,
+              left: `${Math.max(34, Math.min(hover.x, hover.w - 34))}px`,
+            }}
+          >
+            {fmtTime(hover.sec)}
+          </div>
+        )}
       </div>
 
       <div style={styles.footerRow}>
@@ -636,6 +673,22 @@ const styles = {
     background: colors.white,
     pointerEvents: "none",
     zIndex: 5,
+  },
+  hoverTooltip: {
+    position: "absolute",
+    top: 4,
+    transform: "translateX(-50%)",
+    background: colors.background,
+    border: `1px solid ${colors.borderStrong}`,
+    borderRadius: 4,
+    padding: "2px 6px",
+    fontSize: 11,
+    fontFamily: "monospace",
+    fontVariantNumeric: "tabular-nums",
+    color: colors.text,
+    pointerEvents: "none",
+    whiteSpace: "nowrap",
+    zIndex: 6,
   },
   footerRow: {
     display: "flex",

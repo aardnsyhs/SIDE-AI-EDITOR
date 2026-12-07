@@ -236,6 +236,13 @@ export default function HighlightReviewWorkspace() {
   selectedVodIdRef.current = selectedVodId;
   const selectedCandidateIdRef = useRef(selectedCandidateId);
   selectedCandidateIdRef.current = selectedCandidateId;
+  // Ids visible in the candidate queue after filter/sort, in display
+  // order. Reported by CandidateQueue; the keyboard review shortcuts
+  // move through this list, not the unfiltered candidate array.
+  const visibleCandidateIdsRef = useRef([]);
+  const handleVisibleCandidatesChange = useCallback((ids) => {
+    visibleCandidateIdsRef.current = Array.isArray(ids) ? ids : [];
+  }, []);
   const loadSeqRef = useRef(0);
   const selectionSeqRef = useRef(0);
   const seekSeqRef = useRef(0);
@@ -531,6 +538,8 @@ export default function HighlightReviewWorkspace() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [focusPreview, drawerOpen]);
 
+
+
   // Subscribe to analysis progress and lifecycle events from main process
   useEffect(() => {
     return onAnalysisEvent((msg) => {
@@ -753,7 +762,15 @@ export default function HighlightReviewWorkspace() {
     [],
   );
 
-  // Update candidate status (PENDING / APPROVED / REJECTED)
+  // Update candidate status (PENDING / APPROVED / REJECTED). After an
+  // approve/reject (not a toggle back to PENDING), selection advances to
+  // the next visible candidate (or the previous one if the updated
+  // candidate was last), exactly like the A/R keyboard shortcuts. The
+  // advance is computed from the pre-change visible list: a status
+  // change can drop the candidate out of a PENDING filter, but the
+  // neighbour was visible before and stays visible after. This runs for
+  // both the Approve/Reject buttons and the keyboard path, so both
+  // behave the same.
   const handleUpdateStatus = (candidateId, newStatus) => {
     applyCandidatesUpdate(
       (prev) =>
@@ -762,6 +779,16 @@ export default function HighlightReviewWorkspace() {
         ),
       candidateId,
     );
+    if (newStatus === 'PENDING') return;
+    const visibleIds = visibleCandidateIdsRef.current;
+    if (!visibleIds || visibleIds.length === 0) return;
+    const idx = visibleIds.indexOf(candidateId);
+    const anchor = idx === -1 ? 0 : idx;
+    const nextId = visibleIds[anchor + 1] ?? visibleIds[anchor - 1] ?? null;
+    if (nextId && nextId !== candidateId) {
+      const next = candidatesRef.current.find((c) => c.id === nextId);
+      if (next) void handleSelectCandidate(next);
+    }
   };
 
   // Update trim bounds
@@ -861,6 +888,82 @@ export default function HighlightReviewWorkspace() {
     setSelectedCandidateId(cand.id);
     handleSeek(cand.trim_start_sec);
   };
+
+  // Keyboard review shortcuts (2026-12-07): ArrowUp/ArrowDown move the
+  // selection through the candidates visible in the queue (filter/sort
+  // applied), A approves, R rejects, then selection advances to the next
+  // visible candidate. Space is deliberately NOT handled here: the
+  // MasterPlayer window listener already toggles play/pause on Space, and
+  // handling it twice would flip playback twice per press.
+  // The shortcuts stay silent while the user types (input/textarea/select/
+  // contenteditable), while any Radix popover, menu, listbox, or dialog is
+  // open, and while focus sits on a control that owns the arrow keys
+  // itself (trim handles and the crop slider use role="slider"; the dock
+  // splitter uses role="separator" and consumes ArrowUp/ArrowDown for
+  // dock height). The trim handles also stopPropagation on their own
+  // keydown, so this listener never sees those keys.
+  useEffect(() => {
+    const isShortcutBlockedTarget = (target) => {
+      if (!target || typeof target.closest !== "function") return false;
+      return !!target.closest(
+        'input, textarea, select, [contenteditable="true"], [role="dialog"], [role="menu"], [role="listbox"], [role="combobox"], [role="slider"], [role="separator"]',
+      );
+    };
+    const isOverlayOpen = () =>
+      !!document.querySelector(
+        '[data-radix-popper-content-wrapper], [role="dialog"], [role="menu"], [role="listbox"]',
+      );
+    const onKeyDown = (e) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      const key = e.key;
+      if (
+        key !== "ArrowDown" &&
+        key !== "ArrowUp" &&
+        key !== "a" &&
+        key !== "A" &&
+        key !== "r" &&
+        key !== "R"
+      ) {
+        return;
+      }
+      if (isShortcutBlockedTarget(e.target) || isOverlayOpen()) return;
+      const visibleIds = visibleCandidateIdsRef.current;
+      if (!visibleIds || visibleIds.length === 0) return;
+      const currentId = selectedCandidateIdRef.current;
+      const currentIdx = visibleIds.indexOf(currentId);
+      if (key === "ArrowDown" || key === "ArrowUp") {
+        e.preventDefault();
+        const dir = key === "ArrowDown" ? 1 : -1;
+        const nextIdx =
+          currentIdx === -1
+            ? dir === 1
+              ? 0
+              : visibleIds.length - 1
+            : Math.max(0, Math.min(visibleIds.length - 1, currentIdx + dir));
+        const nextId = visibleIds[nextIdx];
+        if (nextId && nextId !== currentId) {
+          const next = candidatesRef.current.find((c) => c.id === nextId);
+          if (next) void handleSelectCandidate(next);
+        }
+        return;
+      }
+      if (!currentId) return;
+      const current = candidatesRef.current.find((c) => c.id === currentId);
+      if (!current) return;
+      // Mirror the Approve/Reject buttons: pressing the key for the status
+      // a candidate already has toggles it back to PENDING.
+      const targetStatus = key.toLowerCase() === "a" ? "APPROVED" : "REJECTED";
+      const newStatus =
+        current.status === targetStatus ? "PENDING" : targetStatus;
+      e.preventDefault();
+      // handleUpdateStatus advances the selection to the next visible
+      // candidate (or the previous one if this was the last), so the
+      // keyboard flow and the Approve/Reject buttons behave the same.
+      handleUpdateStatus(currentId, newStatus);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [handleSelectCandidate, handleUpdateStatus]);
 
   // Switch selected VOD safely after flushing pending edits on the previous job
   const handleSelectVod = async (nextVodId) => {
@@ -1813,6 +1916,7 @@ export default function HighlightReviewWorkspace() {
               onSelectCandidate={handleSelectCandidate}
               onUpdateStatus={handleUpdateStatus}
               onCollapse={() => setCandCollapsed(true)}
+              onVisibleCandidatesChange={handleVisibleCandidatesChange}
             />
           </section>
         )}
@@ -1840,6 +1944,7 @@ export default function HighlightReviewWorkspace() {
             onChangeCropOffsetX={handleChangeCropOffsetX}
             onTimeUpdate={setCurrentPlaySec}
             seekTargetSec={seekTargetSec}
+            onToggleFocusPreview={() => setFocusPreview((p) => !p)}
           />
         </section>
 
