@@ -29,6 +29,8 @@ import {
   getSubtitleCardWarnings,
 } from '../../utils/subtitleUtils';
 import { colors } from '../../theme';
+import { Input } from '../ui/input';
+import { Label } from '../ui/label';
 
 function fmtSec(sec) {
   if (sec == null || Number.isNaN(Number(sec))) return '0.00';
@@ -441,13 +443,14 @@ export default function SubtitleEditorPanel({
 
           <div style={styles.addTimeGrid}>
             <div style={styles.fieldGroup}>
-              <label htmlFor="add-card-start" style={styles.fieldLabel}>Start (s)</label>
+              <Label htmlFor="add-card-start" style={styles.fieldLabel}>Start (s)</Label>
               <div style={styles.inlineFieldRow}>
-                <input
+                <Input
                   id="add-card-start"
                   type="text"
                   inputMode="decimal"
                   style={styles.timeInput}
+                  className="h-auto" 
                   value={addStartStr}
                   onChange={(e) => setAddStartStr(e.target.value)}
                 />
@@ -464,13 +467,14 @@ export default function SubtitleEditorPanel({
             </div>
 
             <div style={styles.fieldGroup}>
-              <label htmlFor="add-card-end" style={styles.fieldLabel}>End (s)</label>
+              <Label htmlFor="add-card-end" style={styles.fieldLabel}>End (s)</Label>
               <div style={styles.inlineFieldRow}>
-                <input
+                <Input
                   id="add-card-end"
                   type="text"
                   inputMode="decimal"
                   style={styles.timeInput}
+                  className="h-auto" 
                   value={addEndStr}
                   onChange={(e) => setAddEndStr(e.target.value)}
                 />
@@ -703,7 +707,7 @@ export default function SubtitleEditorPanel({
                 {/* Timing Controls (VOD-Absolute Seconds) */}
                 <div style={styles.timingGrid}>
                   <div style={styles.timingRow}>
-                    <label htmlFor={`sub-start-${card.id}`} style={styles.timingLabel}>Start (s)</label>
+                    <Label htmlFor={`sub-start-${card.id}`} style={styles.timingLabel}>Start (s)</Label>
                     <button
                       type="button"
                       style={styles.nudgeBtn}
@@ -712,11 +716,12 @@ export default function SubtitleEditorPanel({
                     >
                       -0.1
                     </button>
-                    <input
+                    <Input
                       id={`sub-start-${card.id}`}
                       type="text"
                       inputMode="decimal"
                       style={styles.timingInput}
+                      className="h-auto" 
                       value={startInputVal}
                       onChange={(e) => {
                         const val = e.target.value;
@@ -757,7 +762,7 @@ export default function SubtitleEditorPanel({
                   </div>
 
                   <div style={styles.timingRow}>
-                    <label htmlFor={`sub-end-${card.id}`} style={styles.timingLabel}>End (s)</label>
+                    <Label htmlFor={`sub-end-${card.id}`} style={styles.timingLabel}>End (s)</Label>
                     <button
                       type="button"
                       style={styles.nudgeBtn}
@@ -766,11 +771,12 @@ export default function SubtitleEditorPanel({
                     >
                       -0.1
                     </button>
-                    <input
+                    <Input
                       id={`sub-end-${card.id}`}
                       type="text"
                       inputMode="decimal"
                       style={styles.timingInput}
+                      className="h-auto" 
                       value={endInputVal}
                       onChange={(e) => {
                         const val = e.target.value;

@@ -514,12 +514,17 @@ const styles = {
   },
   label: {
     fontSize: 11,
+    fontWeight: 600,
+    letterSpacing: "0.05em",
+    textTransform: "uppercase",
+    lineHeight: 1.4,
     color: colors.textMuted,
     fontFamily: "sans-serif",
   },
   timecode: {
     fontSize: 12,
     fontFamily: "monospace",
+    fontVariantNumeric: "tabular-nums",
     color: colors.text,
     background: colors.border,
     padding: "2px 6px",
@@ -528,6 +533,7 @@ const styles = {
   playheadTimecode: {
     fontSize: 12,
     fontFamily: "monospace",
+    fontVariantNumeric: "tabular-nums",
     color: colors.accent,
     background: colors.accentSurface,
     padding: "2px 6px",
@@ -640,6 +646,7 @@ const styles = {
     fontSize: 10,
     color: colors.textSubtle,
     fontFamily: "monospace",
+    fontVariantNumeric: "tabular-nums",
   },
   ruler: {
     display: "flex",
@@ -647,6 +654,7 @@ const styles = {
     fontSize: 10.5,
     color: colors.textSubtle,
     fontFamily: "monospace",
+    fontVariantNumeric: "tabular-nums",
     padding: "2px 2px 0",
   },
   trackRow: {

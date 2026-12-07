@@ -46,7 +46,10 @@ module.exports = {
         sm: 'calc(var(--radius) - 4px)',
       },
       fontFamily: {
+        // Inter is self-hosted via @fontsource/inter (see src/app/index.jsx).
+        // The system-ui stack stays as the offline fallback.
         sans: [
+          'Inter',
           'system-ui',
           '-apple-system',
           'BlinkMacSystemFont',
@@ -63,7 +66,23 @@ module.exports = {
           'monospace',
         ],
       },
+      // Single type scale (2026-12-07), mirrored from src/app/theme.js
+      // typography.scale. Use these named sizes in className-based UI so
+      // headings, titles, labels and timecodes stay consistent.
+      fontSize: {
+        display: ['44px', { lineHeight: '1', letterSpacing: '-0.04em', fontWeight: '800' }],
+        h1: ['32px', { lineHeight: '1.05', letterSpacing: '-0.03em', fontWeight: '800' }],
+        h2: ['20px', { lineHeight: '1.2', letterSpacing: '-0.02em', fontWeight: '700' }],
+        title: ['15px', { lineHeight: '1.3', letterSpacing: '-0.01em', fontWeight: '600' }],
+        body: ['14px', { lineHeight: '1.45', fontWeight: '400' }],
+        'body-sm': ['13px', { lineHeight: '1.45', fontWeight: '400' }],
+        control: ['12px', { lineHeight: '1.4', fontWeight: '500' }],
+        caption: ['11px', { lineHeight: '1.4', fontWeight: '400' }],
+        label: ['11px', { lineHeight: '1.4', letterSpacing: '0.08em', fontWeight: '600' }],
+        micro: ['10px', { lineHeight: '1.4', letterSpacing: '0.04em', fontWeight: '600' }],
+        timecode: ['12px', { lineHeight: '1.4', fontWeight: '500' }],
+      },
     },
   },
-  plugins: [],
+  plugins: [require('tailwindcss-animate')],
 };

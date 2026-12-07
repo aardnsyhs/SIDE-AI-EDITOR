@@ -3,11 +3,18 @@ import {
   CheckCircle2,
   AlertCircle,
   FileCheck,
-  X,
   Download,
   Film,
 } from 'lucide-react';
 import { colors, shadows } from '../../theme';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '../ui/dialog';
 
 export default function ExportHandoffModal({
   isOpen,
@@ -21,8 +28,6 @@ export default function ExportHandoffModal({
   const [isExporting, setIsExporting] = useState(false);
   const [exportResult, setExportResult] = useState(null);
   const [errorMsg, setErrorMsg] = useState(null);
-
-  if (!isOpen) return null;
 
   const totalDuration = approvedCandidates.reduce(
     (sum, c) => sum + Math.max(0, c.trim_end_sec - c.trim_start_sec),
@@ -43,18 +48,24 @@ export default function ExportHandoffModal({
   };
 
   return (
-    <div style={styles.backdrop} role="dialog" aria-modal="true" aria-labelledby="modal-title">
-      <div style={styles.modalCard}>
-        {/* Modal Header */}
-        <div style={styles.header}>
-          <div style={styles.titleGroup}>
-            <FileCheck size={16} aria-hidden="true" style={{ color: colors.accent }} />
-            <h3 id="modal-title" style={styles.title}>Export Renderer Handoff Contract</h3>
-          </div>
-          <button style={styles.closeBtn} onClick={onClose} aria-label="Close export dialog">
-            <X size={16} aria-hidden="true" />
-          </button>
-        </div>
+    <Dialog
+      open={isOpen}
+      onOpenChange={(open) => {
+        if (!open) onClose();
+      }}
+    >
+      <DialogContent className="max-w-[540px] gap-0 overflow-hidden p-0">
+        <DialogHeader
+          className="flex-row items-center justify-between space-y-0 pr-12 text-left"
+          style={styles.header}
+        >
+          <DialogTitle style={styles.title}>
+            <span style={styles.titleGroup}>
+              <FileCheck size={16} aria-hidden="true" style={{ color: colors.accent }} />
+              Export Renderer Handoff Contract
+            </span>
+          </DialogTitle>
+        </DialogHeader>
 
         {/* Modal Body */}
         <div style={styles.body}>
@@ -72,10 +83,10 @@ export default function ExportHandoffModal({
             </div>
           ) : (
             <>
-              <p style={styles.description}>
+              <DialogDescription style={styles.description}>
                 Compiles approved roleplay moments into a validated handoff contract (`render_handoff.json`)
                 with exact trim boundaries, 9:16 portrait framing coordinates, and brand typography anchors.
-              </p>
+              </DialogDescription>
 
               {/* Summary Metrics */}
               <div style={styles.statsGrid}>
@@ -139,7 +150,7 @@ export default function ExportHandoffModal({
         </div>
 
         {/* Modal Footer */}
-        <div style={styles.footer}>
+        <DialogFooter style={styles.footer}>
           {exportResult ? (
             <div style={{ display: 'flex', gap: 10, width: '100%', justifyContent: 'flex-end' }}>
               <button style={styles.cancelBtn} onClick={onClose}>
@@ -173,9 +184,9 @@ export default function ExportHandoffModal({
               </button>
             </>
           )}
-        </div>
-      </div>
-    </div>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   );
 }
 
@@ -266,6 +277,7 @@ const styles = {
     fontWeight: 700,
     color: colors.accent,
     fontFamily: 'monospace',
+    fontVariantNumeric: 'tabular-nums',
   },
   previewList: {
     display: 'flex',
@@ -303,6 +315,7 @@ const styles = {
   candTimes: {
     color: colors.textMuted,
     fontFamily: 'monospace',
+    fontVariantNumeric: 'tabular-nums',
     flex: 1,
   },
   candCrop: {

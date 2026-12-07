@@ -138,6 +138,7 @@ const styles = {
     color: colors.textMuted,
     marginTop: 2,
     letterSpacing: '0.02em',
+    lineHeight: 1.4,
   },
   collapseBtn: {
     width: 28,
@@ -167,6 +168,7 @@ const styles = {
     fontWeight: typography.weights.medium,
     color: colors.textMuted,
     textDecoration: 'none',
+    lineHeight: 1.4,
     marginBottom: 4,
     transition: 'background 0.12s, color 0.12s',
     whiteSpace: 'nowrap',
@@ -191,5 +193,6 @@ const styles = {
     color: colors.textSubtle,
     fontFamily: typography.monoFamily,
     letterSpacing: '0.03em',
+    lineHeight: 1.4,
   },
 };

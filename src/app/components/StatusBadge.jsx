@@ -31,8 +31,8 @@ const styles = {
     border: `1px solid ${colors.border}`,
     background: colors.surfaceRaised,
     color: colors.textSecondary,
+    ...typography.scale.micro,
     fontSize: typography.sizes.xs,
-    fontWeight: typography.weights.semibold,
     letterSpacing: '0.03em',
   },
   dot: {

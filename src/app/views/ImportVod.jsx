@@ -2,7 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { Upload, FileVideo, CheckCircle, XCircle, AlertTriangle } from 'lucide-react';
 import { openFileDialog, probeVideo, importVod } from '../utils/electronClient';
 import Card from '../components/Card';
-import AppButton from '../components/AppButton';
+import { Button } from '../components/ui/button';
 import { colors, radii, spacing, typography } from '../theme';
 
 function fmtSize(bytes) {
@@ -96,16 +96,18 @@ export default function ImportVod() {
           <FileVideo size={40} color={colors.textMuted} aria-hidden="true" />
           <p style={styles.dropLabel}>Select a local video file to import</p>
           <p style={styles.dropSub}>MP4, MKV, MOV, AVI, WebM, TS and other FFmpeg-readable formats</p>
-          <AppButton
-            variant="primary"
+          <Button
+            type="button"
+            variant="default"
             style={styles.selectBtn}
+            className="h-auto leading-normal"
             onClick={handleSelectFile}
             disabled={phase === 'selecting'}
             aria-busy={phase === 'selecting'}
           >
             <Upload size={20} aria-hidden="true" />
             {phase === 'selecting' ? 'Opening...' : 'Choose File'}
-          </AppButton>
+          </Button>
         </div>
       )}
 
@@ -163,10 +165,10 @@ export default function ImportVod() {
             )}
           </dl>
           <div style={styles.actions}>
-            <AppButton variant="secondary" style={styles.cancelBtn} onClick={reset}>Cancel</AppButton>
-            <AppButton variant="primary" style={styles.importBtn} onClick={handleImport}>
+            <Button type="button" variant="secondary" style={styles.cancelBtn} className="h-auto gap-1.5 leading-normal" onClick={reset}>Cancel</Button>
+            <Button type="button" variant="default" style={styles.importBtn} className="h-auto gap-1.5 leading-normal" onClick={handleImport}>
               Import to Library
-            </AppButton>
+            </Button>
           </div>
         </Card>
       )}
@@ -184,7 +186,7 @@ export default function ImportVod() {
             <p style={styles.resultTitle}>Import complete</p>
             <p style={styles.resultSub}>{importedVod.originalName} is now in your library.</p>
           </div>
-          <AppButton variant="primary" style={styles.importBtn} onClick={reset}>Import another</AppButton>
+          <Button type="button" variant="default" style={styles.importBtn} className="h-auto gap-1.5 leading-normal" onClick={reset}>Import another</Button>
         </Card>
       )}
 
@@ -196,7 +198,7 @@ export default function ImportVod() {
             <p style={styles.resultTitle}>Already imported</p>
             <p style={styles.resultSub}>This file is already in the library as "{importedVod.originalName}".</p>
           </div>
-          <AppButton variant="primary" style={styles.importBtn} onClick={reset}>OK</AppButton>
+          <Button type="button" variant="default" style={styles.importBtn} className="h-auto gap-1.5 leading-normal" onClick={reset}>OK</Button>
         </Card>
       )}
 
@@ -208,7 +210,7 @@ export default function ImportVod() {
             <p style={styles.resultTitle}>Import failed</p>
             <p style={styles.resultSub}>{errorMsg}</p>
           </div>
-          <AppButton variant="secondary" style={styles.cancelBtn} onClick={reset}>Dismiss</AppButton>
+          <Button type="button" variant="secondary" style={styles.cancelBtn} className="h-auto gap-1.5 leading-normal" onClick={reset}>Dismiss</Button>
         </Card>
       )}
     </div>
@@ -239,7 +241,7 @@ function StatusCard({ title, subtitle, busy }) {
 const styles = {
   page: { padding: '32px 32px 36px', display: 'flex', flexDirection: 'column', gap: 28, maxWidth: 1180, width: '100%', margin: '0 auto' },
   header: {},
-  h1: { fontSize: 32, fontWeight: 800, color: colors.text, letterSpacing: '-0.03em', lineHeight: 1.05, margin: 0 },
+  h1: { ...typography.scale.h1, color: colors.text, margin: 0 },
   subtitle: { fontSize: typography.sizes.base, color: colors.textMuted, margin: '4px 0 0', lineHeight: typography.lineHeights.normal },
 
   dropZone: {

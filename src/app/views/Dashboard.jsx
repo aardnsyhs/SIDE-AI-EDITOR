@@ -3,8 +3,9 @@ import { useNavigate } from 'react-router-dom';
 import { Film, Upload, Play, ArrowRight, Check } from 'lucide-react';
 import MediaPlaceholder from '../components/MediaPlaceholder';
 import StatusBadge from '../components/StatusBadge';
-import AppButton from '../components/AppButton';
+import { Button } from '../components/ui/button';
 import EmptyState from '../components/EmptyState';
+import { Skeleton } from '../components/ui/skeleton';
 import { listVods, getThumbnailData, getAppInfo } from '../utils/electronClient';
 import { colors, radii, spacing, typography } from '../theme';
 
@@ -142,13 +143,13 @@ export default function Dashboard() {
             <p style={styles.subtitle}>Local GTA V RP vertical video studio</p>
           </div>
           <div style={styles.headerActions}>
-            <AppButton variant="ghost" onClick={() => navigate('/settings')}>
+            <Button type="button" variant="ghost" className="h-[39px] gap-1.5 border border-transparent" onClick={() => navigate('/settings')}>
               Check Tools &amp; Storage
-            </AppButton>
-            <AppButton variant="primary" onClick={() => navigate('/import')}>
+            </Button>
+            <Button type="button" variant="default" className="h-[39px] font-semibold gap-1.5 border border-primary" onClick={() => navigate('/import')}>
               <Upload size={20} aria-hidden="true" />
               Import VOD
-            </AppButton>
+            </Button>
           </div>
         </header>
 
@@ -163,6 +164,17 @@ export default function Dashboard() {
         {error && <p style={styles.errMsg}>Could not load library: {error}</p>}
 
         {/* Hero Section */}
+        {vods === null && (
+          <section style={styles.heroCard} aria-label="Loading dashboard">
+            <Skeleton className="min-h-[250px] rounded-none" />
+            <div style={{ padding: 28, display: 'flex', flexDirection: 'column', gap: 12 }}>
+              <Skeleton className="h-4 w-40" />
+              <Skeleton className="h-7 w-3/4" />
+              <Skeleton className="h-4 w-full" />
+              <Skeleton className="h-4 w-2/3" />
+            </div>
+          </section>
+        )}
         {vods !== null && heroVod ? (
           <section style={styles.heroCard} aria-label="Lanjutkan review">
             <div style={styles.heroThumb}>
@@ -210,16 +222,18 @@ export default function Dashboard() {
                 </span>
               </div>
               <div style={styles.heroActions}>
-                <AppButton
-                  variant="primary"
+                <Button
+                  type="button"
+                  variant="default"
+                  className="h-[39px] font-semibold gap-1.5 border border-primary"
                   onClick={() => navigate(`/review?vodId=${encodeURIComponent(heroVod.id)}`)}
                 >
                   <Play size={20} aria-hidden="true" />
                   Lanjut Review
-                </AppButton>
-                <AppButton variant="secondary" onClick={() => navigate('/library')}>
+                </Button>
+                <Button type="button" variant="secondary" className="h-[39px] gap-1.5" onClick={() => navigate('/library')}>
                   Buka di Library
-                </AppButton>
+                </Button>
               </div>
             </div>
           </section>
@@ -233,13 +247,13 @@ export default function Dashboard() {
                 style={{ padding: 0 }}
                 action={(
                   <div style={styles.heroActions}>
-                    <AppButton variant="primary" onClick={() => navigate('/import')}>
+                    <Button type="button" variant="default" className="h-[39px] font-semibold gap-1.5 border border-primary" onClick={() => navigate('/import')}>
                       <Upload size={20} aria-hidden="true" />
                       Import your first VOD
-                    </AppButton>
-                    <AppButton variant="secondary" onClick={() => navigate('/settings')}>
+                    </Button>
+                    <Button type="button" variant="secondary" className="h-[39px] gap-1.5" onClick={() => navigate('/settings')}>
                       Check Tools &amp; Storage
-                    </AppButton>
+                    </Button>
                   </div>
                 )}
               />
@@ -260,7 +274,19 @@ export default function Dashboard() {
               <ArrowRight size={16} aria-hidden="true" />
             </button>
           </div>
-          {vods === null && <p style={styles.muted}>Loading...</p>}
+          {vods === null && (
+            <div style={styles.vodGrid} aria-label="Loading VODs">
+              {[0, 1, 2].map((i) => (
+                <div key={i} style={styles.vodCard}>
+                  <Skeleton className="aspect-video w-full rounded-none" />
+                  <div style={{ padding: 14, display: 'flex', flexDirection: 'column', gap: 8 }}>
+                    <Skeleton className="h-4 w-3/4" />
+                    <Skeleton className="h-3 w-1/2" />
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
           {vods !== null && recentVods.length === 0 && (
             <div style={styles.emptyGridNote}>
               <span style={styles.muted}>Imported recordings will appear here as quick-launch cards.</span>
@@ -397,11 +423,8 @@ const styles = {
     flexWrap: 'wrap',
   },
   h1: {
-    fontSize: 32,
-    fontWeight: 800,
+    ...typography.scale.h1,
     color: colors.text,
-    letterSpacing: '-0.03em',
-    lineHeight: 1.05,
     margin: 0,
   },
   subtitle: {
@@ -427,18 +450,13 @@ const styles = {
     borderLeft: 0,
   },
   statValue: {
-    fontSize: 44,
-    fontWeight: 800,
-    letterSpacing: '-0.04em',
-    lineHeight: 1,
+    ...typography.scale.display,
     display: 'block',
     color: colors.text,
-    fontVariantNumeric: 'tabular-nums',
   },
   statLabel: {
-    fontSize: 13,
+    ...typography.scale.label,
     color: colors.textMuted,
-    fontWeight: 600,
     display: 'block',
     marginTop: 8,
   },
@@ -525,8 +543,9 @@ const styles = {
   },
   heroTitle: {
     fontSize: 22,
-    fontWeight: 800,
+    fontWeight: 700,
     letterSpacing: '-0.02em',
+    lineHeight: 1.15,
     margin: '0 0 8px',
     color: colors.text,
     overflow: 'hidden',
@@ -550,8 +569,8 @@ const styles = {
     display: 'flex',
     alignItems: 'center',
     gap: 8,
-    fontSize: 12.5,
-    fontWeight: 700,
+    ...typography.scale.control,
+    fontWeight: 600,
     color: colors.text,
   },
   pipeDotDone: {
@@ -618,7 +637,9 @@ const styles = {
   sectionTitle: {
     margin: 0,
     fontSize: 17,
-    fontWeight: 800,
+    fontWeight: 700,
+    letterSpacing: '-0.01em',
+    lineHeight: 1.25,
     color: colors.text,
   },
   sectionLink: {
@@ -626,7 +647,8 @@ const styles = {
     alignItems: 'center',
     gap: 6,
     fontSize: 13,
-    fontWeight: 700,
+    fontWeight: 600,
+    lineHeight: 1.4,
     color: colors.text,
     background: 'transparent',
     border: 'none',
@@ -731,8 +753,7 @@ const styles = {
   },
   panelTitle: {
     margin: 0,
-    fontSize: 15,
-    fontWeight: 800,
+    ...typography.scale.title,
     color: colors.text,
   },
   panelNote: {
@@ -742,8 +763,8 @@ const styles = {
     margin: 0,
   },
   badge: {
+    ...typography.scale.micro,
     fontSize: 10.5,
-    fontWeight: 800,
     padding: '4px 9px',
     borderRadius: radii.pill,
     background: colors.surfaceTint,

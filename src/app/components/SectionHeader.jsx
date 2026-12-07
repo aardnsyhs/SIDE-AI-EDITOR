@@ -15,11 +15,8 @@ export default function SectionHeader({ title, action = null, id, style }) {
       <h2
         id={id}
         style={{
-          fontSize: typography.sizes.xs,
-          fontWeight: typography.weights.semibold,
+          ...typography.scale.label,
           color: colors.textMuted,
-          textTransform: 'uppercase',
-          letterSpacing: '0.06em',
           margin: 0,
         }}
       >

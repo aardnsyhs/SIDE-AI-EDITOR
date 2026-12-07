@@ -39,6 +39,13 @@
   body {
     background-color: hsl(var(--background));
     color: hsl(var(--foreground));
+    /* Inter is self-hosted via @fontsource/inter (imported in index.jsx),
+       so the desktop app renders the same UI font offline. */
+    font-family: 'Inter', system-ui, -apple-system, BlinkMacSystemFont,
+      'Segoe UI', Roboto, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
   }
 
   :focus-visible {

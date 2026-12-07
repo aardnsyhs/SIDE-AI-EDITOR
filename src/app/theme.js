@@ -92,9 +92,41 @@ export const shadows = {
 };
 
 export const typography = {
-  fontFamily: 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
+  // UI font: Inter, self-hosted offline via @fontsource/inter (weights
+  // 400/500/600/700/800 imported in src/app/index.jsx). No network font
+  // is loaded at runtime; the old system-ui stack stays as fallback.
+  fontFamily: "'Inter', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif",
   monoFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
   sizes: { xs: 11, sm: 12, base: 14, md: 14, lg: 16, xl: 20, xxl: 24 },
-  weights: { regular: 400, medium: 500, semibold: 600, bold: 700 },
+  weights: { regular: 400, medium: 500, semibold: 600, bold: 700, extrabold: 800 },
   lineHeights: { tight: 1.25, normal: 1.45, relaxed: 1.55 },
+  tracking: {
+    display: '-0.04em',
+    heading: '-0.03em',
+    snug: '-0.02em',
+    title: '-0.01em',
+    normal: '0',
+    label: '0.08em',
+    micro: '0.04em',
+  },
+  // Single type scale (2026-12-07). One level per job: display numbers are
+  // the largest text anywhere, headings step down by weight as well as
+  // size, labels are uppercase and tracked, and every numeric value that
+  // renders in the proportional font uses tabular-nums so digits do not
+  // jump. Monospace timecodes are fixed-width by construction; they get
+  // tabular-nums too so the rule is explicit wherever numbers render.
+  // Mirrored in tailwind.config.js fontSize for className-based (shadcn) UI.
+  scale: {
+    display: { fontSize: 44, fontWeight: 800, letterSpacing: '-0.04em', lineHeight: 1, fontVariantNumeric: 'tabular-nums' },
+    h1: { fontSize: 32, fontWeight: 800, letterSpacing: '-0.03em', lineHeight: 1.05 },
+    h2: { fontSize: 20, fontWeight: 700, letterSpacing: '-0.02em', lineHeight: 1.2 },
+    title: { fontSize: 15, fontWeight: 600, letterSpacing: '-0.01em', lineHeight: 1.3 },
+    body: { fontSize: 14, fontWeight: 400, lineHeight: 1.45 },
+    bodySmall: { fontSize: 13, fontWeight: 400, lineHeight: 1.45 },
+    control: { fontSize: 12, fontWeight: 500, lineHeight: 1.4 },
+    caption: { fontSize: 11, fontWeight: 400, lineHeight: 1.4 },
+    label: { fontSize: 11, fontWeight: 600, letterSpacing: '0.08em', lineHeight: 1.4, textTransform: 'uppercase' },
+    micro: { fontSize: 10, fontWeight: 600, letterSpacing: '0.04em', lineHeight: 1.4 },
+    timecode: { fontSize: 12, fontWeight: 500, lineHeight: 1.4, fontVariantNumeric: 'tabular-nums' },
+  },
 };

@@ -14,6 +14,20 @@ import {
 import { colors } from '../../theme';
 import { Button } from '../ui/button';
 import { Card } from '../ui/card';
+import { Tabs, TabsList, TabsTrigger } from '../ui/tabs';
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '../ui/select';
+import { ScrollArea } from '../ui/scroll-area';
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from '../ui/tooltip';
 
 function fmtTime(sec) {
   if (sec == null || isNaN(sec)) return '00:00';
@@ -85,71 +99,84 @@ export default function CandidateQueue({
               {approvedCount} Approved / {candidates.length}
             </span>
             {onCollapse && (
-              <button
-                type="button"
-                style={styles.collapseBtn}
-                onClick={onCollapse}
-                title="Collapse panel kandidat"
-                aria-label="Collapse panel kandidat"
-              >
-                <PanelLeftClose size={16} aria-hidden="true" />
-              </button>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <button
+                    type="button"
+                    style={styles.collapseBtn}
+                    onClick={onCollapse}
+                    title="Collapse panel kandidat"
+                    aria-label="Collapse panel kandidat"
+                  >
+                    <PanelLeftClose size={16} aria-hidden="true" />
+                  </button>
+                </TooltipTrigger>
+                <TooltipContent>Collapse panel kandidat</TooltipContent>
+              </Tooltip>
             )}
           </div>
         </div>
 
         {/* Status Filter Tabs */}
-        <div style={styles.tabsRow}>
-          {['ALL', 'PENDING', 'APPROVED', 'REJECTED'].map((st) => (
-            <button
-              key={st}
-              style={{
-                ...styles.tabBtn,
-                ...(statusFilter === st ? styles.activeTabBtn : {}),
-              }}
-              onClick={() => setStatusFilter(st)}
-              aria-label={`Filter by status ${st}`}
-            >
-              {st}
-              {st === 'PENDING' && ` (${pendingCount})`}
-              {st === 'APPROVED' && ` (${approvedCount})`}
-              {st === 'REJECTED' && ` (${rejectedCount})`}
-            </button>
-          ))}
-        </div>
+        <Tabs value={statusFilter} onValueChange={setStatusFilter}>
+          <TabsList className="w-full" aria-label="Filter candidates by status">
+            <TabsTrigger value="ALL" className="flex-1 px-1 text-[10px]" aria-label="Filter by status ALL">
+              ALL
+            </TabsTrigger>
+            <TabsTrigger value="PENDING" className="flex-1 px-1 text-[10px]" aria-label="Filter by status PENDING">
+              PENDING ({pendingCount})
+            </TabsTrigger>
+            <TabsTrigger value="APPROVED" className="flex-1 px-1 text-[10px]" aria-label="Filter by status APPROVED">
+              APPROVED ({approvedCount})
+            </TabsTrigger>
+            <TabsTrigger value="REJECTED" className="flex-1 px-1 text-[10px]" aria-label="Filter by status REJECTED">
+              REJECTED ({rejectedCount})
+            </TabsTrigger>
+          </TabsList>
+        </Tabs>
 
         {/* Scenario Filter and Sort Row */}
         <div style={styles.subFilterRow}>
-          <select
-            value={scenarioFilter}
-            onChange={(e) => setScenarioFilter(e.target.value)}
-            style={styles.selectInput}
-            aria-label="Filter by scenario type"
-          >
-            <option value="ALL">All Scenarios</option>
-            <option value="VEHICLE_PURSUIT">Vehicle Pursuit</option>
-            <option value="COMBAT">Combat</option>
-            <option value="POLICE_ENCOUNTER">Police Encounter</option>
-            <option value="CONFRONTATION">Confrontation</option>
-            <option value="GROUP_INTERACTION">Group Interaction</option>
-          </select>
+          <div style={{ flex: 1, minWidth: 0 }}>
+            <Select value={scenarioFilter} onValueChange={setScenarioFilter}>
+              <SelectTrigger className="h-7 text-[11px]" aria-label="Filter by scenario type">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="ALL">All Scenarios</SelectItem>
+                <SelectItem value="VEHICLE_PURSUIT">Vehicle Pursuit</SelectItem>
+                <SelectItem value="COMBAT">Combat</SelectItem>
+                <SelectItem value="POLICE_ENCOUNTER">Police Encounter</SelectItem>
+                <SelectItem value="CONFRONTATION">Confrontation</SelectItem>
+                <SelectItem value="GROUP_INTERACTION">Group Interaction</SelectItem>
+              </SelectContent>
+            </Select>
+          </div>
 
-          <select
-            value={sortBy}
-            onChange={(e) => setSortBy(e.target.value)}
-            style={styles.selectInput}
-            aria-label="Sort candidates by"
-          >
-            <option value="TIME_ASC">Time (Ascending)</option>
-            <option value="TIME_DESC">Time (Descending)</option>
-            <option value="CONF_DESC">Confidence (High to Low)</option>
-            <option value="DUR_DESC">Duration (Longest First)</option>
-          </select>
+          <div style={{ flex: 1, minWidth: 0 }}>
+            <Select value={sortBy} onValueChange={setSortBy}>
+              <SelectTrigger className="h-7 text-[11px]" aria-label="Sort candidates by">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="TIME_ASC">Time (Ascending)</SelectItem>
+                <SelectItem value="TIME_DESC">Time (Descending)</SelectItem>
+                <SelectItem value="CONF_DESC">Confidence (High to Low)</SelectItem>
+                <SelectItem value="DUR_DESC">Duration (Longest First)</SelectItem>
+              </SelectContent>
+            </Select>
+          </div>
         </div>
       </div>
 
       {/* Candidate Cards List */}
-      <div style={styles.listContainer} role="feed" aria-label="Highlight candidate moments">
+      <div
+        style={{ ...styles.listContainer, overflow: 'hidden', padding: 0 }}
+        role="feed"
+        aria-label="Highlight candidate moments"
+      >
+        <ScrollArea className="h-full w-full">
+          <div style={{ padding: '10px 12px', display: 'flex', flexDirection: 'column', gap: 8 }}>
         {filteredCandidates.length === 0 ? (
           <div style={styles.empty}>
             <p style={styles.emptyText}>No candidates match the selected filters.</p>
@@ -261,6 +288,8 @@ export default function CandidateQueue({
             );
           })
         )}
+          </div>
+        </ScrollArea>
       </div>
     </div>
   );
@@ -413,14 +442,16 @@ const styles = {
     color: colors.accent,
   },
   scenarioName: {
-    fontSize: 12,
-    fontWeight: 700,
+    fontSize: 13,
+    fontWeight: 600,
     color: colors.text,
-    letterSpacing: '0.02em',
+    letterSpacing: '-0.01em',
+    lineHeight: 1.3,
   },
   confidenceScore: {
     fontSize: 11,
     fontFamily: 'monospace',
+    fontVariantNumeric: 'tabular-nums',
     fontWeight: 700,
     color: colors.success,
     background: colors.successSurface,
@@ -440,6 +471,7 @@ const styles = {
     fontSize: 11,
     color: colors.textMuted,
     fontFamily: 'monospace',
+    fontVariantNumeric: 'tabular-nums',
   },
   timeIcon: {
     color: colors.textSubtle,
@@ -447,15 +479,17 @@ const styles = {
   durationBadge: {
     fontSize: 11,
     fontFamily: 'monospace',
+    fontVariantNumeric: 'tabular-nums',
     color: colors.text,
     background: colors.border,
     padding: '1px 5px',
     borderRadius: 3,
   },
   speechSnippet: {
-    fontSize: 11,
+    fontSize: 12,
     fontStyle: 'italic',
     color: colors.textSecondary,
+    lineHeight: 1.45,
     margin: '2px 0',
     whiteSpace: 'nowrap',
     overflow: 'hidden',
@@ -470,10 +504,12 @@ const styles = {
     borderTop: `1px solid ${colors.border}`,
   },
   concordanceBadge: {
-    fontSize: 9,
+    fontSize: 10,
     fontFamily: 'monospace',
+    fontVariantNumeric: 'tabular-nums',
     color: colors.textMuted,
     letterSpacing: '0.04em',
+    lineHeight: 1.4,
   },
   actionsGroup: {
     display: 'flex',

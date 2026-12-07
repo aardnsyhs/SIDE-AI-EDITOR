@@ -14,6 +14,13 @@ import {
 import CropGuide916 from './CropGuide916';
 import { findActiveSubtitleSync } from '../../utils/subtitleUtils';
 import { colors } from '../../theme';
+import { Slider } from '../ui/slider';
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipProvider,
+  TooltipTrigger,
+} from '../ui/tooltip';
 
 export default function MasterPlayer({
   src,
@@ -178,6 +185,7 @@ export default function MasterPlayer({
         ['INPUT', 'TEXTAREA', 'SELECT', 'BUTTON', 'A'].includes(tag) ||
         role === 'button' ||
         role === 'tab' ||
+        role === 'slider' ||
         (target && target.isContentEditable)
       ) {
         return;
@@ -198,7 +206,8 @@ export default function MasterPlayer({
   }, [togglePlay, stepFrame]);
 
   return (
-    <div style={styles.playerContainer}>
+    <TooltipProvider>
+      <div style={styles.playerContainer}>
       {/* Video Viewport Area with 9:16 Crop Overlay */}
       <div style={styles.viewport}>
         {src ? (
@@ -247,91 +256,125 @@ export default function MasterPlayer({
       {/* Primary Transport Controls */}
       <div style={styles.controlsBar}>
         <div style={styles.transportGroup}>
-          <button
-            style={styles.iconBtn}
-            onClick={jumpToIn}
-            title="Jump to Trim In"
-            aria-label="Jump to Trim In"
-          >
-            <span style={styles.btnText}>In</span>
-          </button>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <button
+                style={styles.iconBtn}
+                onClick={jumpToIn}
+                title="Jump to Trim In"
+                aria-label="Jump to Trim In"
+              >
+                <span style={styles.btnText}>In</span>
+              </button>
+            </TooltipTrigger>
+            <TooltipContent>Jump to Trim In</TooltipContent>
+          </Tooltip>
 
-          <button
-            style={styles.iconBtn}
-            onClick={() => stepFrame(-1)}
-            title="Step Back 1 Frame (Left Arrow)"
-            aria-label="Step Back 1 Frame"
-          >
-            <SkipBack size={16} aria-hidden="true" />
-          </button>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <button
+                style={styles.iconBtn}
+                onClick={() => stepFrame(-1)}
+                title="Step Back 1 Frame (Left Arrow)"
+                aria-label="Step Back 1 Frame"
+              >
+                <SkipBack size={16} aria-hidden="true" />
+              </button>
+            </TooltipTrigger>
+            <TooltipContent>Step Back 1 Frame (Left Arrow)</TooltipContent>
+          </Tooltip>
 
-          <button
-            style={{ ...styles.iconBtn, ...styles.playBtn }}
-            onClick={togglePlay}
-            title={isPlaying ? 'Pause (Space)' : 'Play (Space)'}
-            aria-label={isPlaying ? 'Pause video' : 'Play video'}
-          >
-            {isPlaying ? <Pause size={20} aria-hidden="true" /> : <Play size={20} aria-hidden="true" />}
-          </button>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <button
+                style={{ ...styles.iconBtn, ...styles.playBtn }}
+                onClick={togglePlay}
+                title={isPlaying ? 'Pause (Space)' : 'Play (Space)'}
+                aria-label={isPlaying ? 'Pause video' : 'Play video'}
+              >
+                {isPlaying ? <Pause size={20} aria-hidden="true" /> : <Play size={20} aria-hidden="true" />}
+              </button>
+            </TooltipTrigger>
+            <TooltipContent>{isPlaying ? 'Pause (Space)' : 'Play (Space)'}</TooltipContent>
+          </Tooltip>
 
-          <button
-            style={styles.iconBtn}
-            onClick={() => stepFrame(1)}
-            title="Step Forward 1 Frame (Right Arrow)"
-            aria-label="Step Forward 1 Frame"
-          >
-            <SkipForward size={16} aria-hidden="true" />
-          </button>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <button
+                style={styles.iconBtn}
+                onClick={() => stepFrame(1)}
+                title="Step Forward 1 Frame (Right Arrow)"
+                aria-label="Step Forward 1 Frame"
+              >
+                <SkipForward size={16} aria-hidden="true" />
+              </button>
+            </TooltipTrigger>
+            <TooltipContent>Step Forward 1 Frame (Right Arrow)</TooltipContent>
+          </Tooltip>
 
-          <button
-            style={styles.iconBtn}
-            onClick={jumpToOut}
-            title="Jump to Trim Out"
-            aria-label="Jump to Trim Out"
-          >
-            <span style={styles.btnText}>Out</span>
-          </button>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <button
+                style={styles.iconBtn}
+                onClick={jumpToOut}
+                title="Jump to Trim Out"
+                aria-label="Jump to Trim Out"
+              >
+                <span style={styles.btnText}>Out</span>
+              </button>
+            </TooltipTrigger>
+            <TooltipContent>Jump to Trim Out</TooltipContent>
+          </Tooltip>
 
-          <button
-            style={{
-              ...styles.iconBtn,
-              ...(loopTrim ? styles.activeToggle : {}),
-            }}
-            onClick={() => setLoopTrim((p) => !p)}
-            title="Loop Trim Bounds"
-            aria-label="Loop Trim Bounds"
-          >
-            <Repeat size={16} aria-hidden="true" />
-          </button>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <button
+                style={{
+                  ...styles.iconBtn,
+                  ...(loopTrim ? styles.activeToggle : {}),
+                }}
+                onClick={() => setLoopTrim((p) => !p)}
+                title="Loop Trim Bounds"
+                aria-label="Loop Trim Bounds"
+              >
+                <Repeat size={16} aria-hidden="true" />
+              </button>
+            </TooltipTrigger>
+            <TooltipContent>Loop Trim Bounds</TooltipContent>
+          </Tooltip>
         </div>
 
         {/* Crop Offset Slider */}
         <div style={styles.cropSliderGroup}>
           <Crop size={16} aria-hidden="true" style={styles.mutedIcon} />
           <span style={styles.sliderLabel}>9:16 Crop X:</span>
-          <input
-            type="range"
-            min="0"
-            max="1"
-            step="0.01"
-            value={cropOffsetX}
-            onChange={(e) => onChangeCropOffsetX && onChangeCropOffsetX(parseFloat(e.target.value))}
-            style={styles.rangeInput}
+          <Slider
+            min={0}
+            max={1}
+            step={0.01}
+            value={[cropOffsetX]}
+            onValueChange={([v]) => onChangeCropOffsetX?.(v)}
             aria-label="9:16 Portrait Horizontal Crop Offset"
+            className="w-[100px]"
           />
           <span style={styles.sliderValue}>{(cropOffsetX * 100).toFixed(0)}%</span>
         </div>
 
         {/* View and Audio Controls */}
         <div style={styles.auxGroup}>
-          <button
-            style={{ ...styles.iconBtn, ...(showCropGuide ? styles.activeToggle : {}) }}
-            onClick={() => setShowCropGuide((p) => !p)}
-            title="Toggle 9:16 Portrait Mask"
-            aria-label="Toggle 9:16 Portrait Mask"
-          >
-            {showCropGuide ? <Eye size={16} aria-hidden="true" /> : <EyeOff size={16} aria-hidden="true" />}
-          </button>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <button
+                style={{ ...styles.iconBtn, ...(showCropGuide ? styles.activeToggle : {}) }}
+                onClick={() => setShowCropGuide((p) => !p)}
+                title="Toggle 9:16 Portrait Mask"
+                aria-label="Toggle 9:16 Portrait Mask"
+              >
+                {showCropGuide ? <Eye size={16} aria-hidden="true" /> : <EyeOff size={16} aria-hidden="true" />}
+              </button>
+            </TooltipTrigger>
+            <TooltipContent>Toggle 9:16 Portrait Mask</TooltipContent>
+          </Tooltip>
 
           {/* Speed Selector */}
           <div style={styles.rateGroup}>
@@ -350,17 +393,23 @@ export default function MasterPlayer({
             ))}
           </div>
 
-          <button
-            style={styles.iconBtn}
-            onClick={toggleMute}
-            title={isMuted ? 'Unmute' : 'Mute'}
-            aria-label={isMuted ? 'Unmute' : 'Mute'}
-          >
-            {isMuted ? <VolumeX size={16} aria-hidden="true" /> : <Volume2 size={16} aria-hidden="true" />}
-          </button>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <button
+                style={styles.iconBtn}
+                onClick={toggleMute}
+                title={isMuted ? 'Unmute' : 'Mute'}
+                aria-label={isMuted ? 'Unmute' : 'Mute'}
+              >
+                {isMuted ? <VolumeX size={16} aria-hidden="true" /> : <Volume2 size={16} aria-hidden="true" />}
+              </button>
+            </TooltipTrigger>
+            <TooltipContent>{isMuted ? 'Unmute' : 'Mute'}</TooltipContent>
+          </Tooltip>
         </div>
       </div>
-    </div>
+      </div>
+    </TooltipProvider>
   );
 }
 
@@ -462,6 +511,7 @@ const styles = {
   sliderLabel: {
     fontSize: 12,
     color: colors.textMuted,
+    lineHeight: 1.4,
   },
   rangeInput: {
     width: 100,
@@ -471,6 +521,7 @@ const styles = {
   sliderValue: {
     fontSize: 12,
     fontFamily: 'monospace',
+    fontVariantNumeric: 'tabular-nums',
     color: colors.accent,
     minWidth: 32,
   },

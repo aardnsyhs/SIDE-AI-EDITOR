@@ -93,7 +93,7 @@ function InfoRow({ label, value, mono, highlight }) {
 const styles = {
   page: { padding: '32px 32px 36px', display: 'flex', flexDirection: 'column', gap: 28, maxWidth: 1180, width: '100%', margin: '0 auto' },
   header: {},
-  h1: { fontSize: 32, fontWeight: 800, color: colors.text, letterSpacing: '-0.03em', lineHeight: 1.05, margin: 0 },
+  h1: { ...typography.scale.h1, color: colors.text, margin: 0 },
   subtitle: { fontSize: typography.sizes.base, color: colors.textMuted, margin: '8px 0 0', lineHeight: typography.lineHeights.normal },
   sectionsGrid: {
     display: 'grid',

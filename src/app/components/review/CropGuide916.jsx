@@ -19,6 +19,7 @@ export default function CropGuide916({
 }) {
   const cropWindowRef = useRef(null);
   const [cropHeightPx, setCropHeightPx] = useState(0);
+  const [cropWidthPx, setCropWidthPx] = useState(0);
 
   useEffect(() => {
     const el = cropWindowRef.current;
@@ -28,6 +29,7 @@ export default function CropGuide916({
       const rect = el.getBoundingClientRect();
       if (rect && rect.height > 0) {
         setCropHeightPx(rect.height);
+        if (rect.width > 0) setCropWidthPx(rect.width);
       }
     };
 
@@ -57,7 +59,16 @@ export default function CropGuide916({
   const bottomBandPct = (bands.bottom_blur.height / canvas.height) * 100;
 
   // Fallback scale ~0.16 handles pre-layout / SSR frames before ResizeObserver measures height.
-  const previewScale = cropHeightPx > 0 ? cropHeightPx / canvas.height : 0.16;
+  // The scale fits the 1080x1920 stage inside the crop window on BOTH axes.
+  // Sizing from height alone assumed the crop is always exactly 9:16, but the
+  // upper zone can flex-shrink the viewport in height (width stays 16:9), so
+  // the crop is squeezed and a height-only scale left the stage narrower than
+  // the crop. The stage is centred horizontally below, so the centred
+  // subtitle and watermark no longer shift left by (cropWidth - stageWidth) / 2.
+  const previewScale =
+    cropWidthPx > 0 && cropHeightPx > 0
+      ? Math.min(cropWidthPx / canvas.width, cropHeightPx / canvas.height)
+      : 0.16;
 
   const subtitleText =
     activeSubtitleCard && typeof activeSubtitleCard.text === 'string'
@@ -129,7 +140,7 @@ export default function CropGuide916({
           style={{
             position: 'absolute',
             top: 0,
-            left: 0,
+            left: Math.max(0, (cropWidthPx - canvas.width * previewScale) / 2),
             width: canvas.width,
             height: canvas.height,
             transform: `scale(${previewScale})`,

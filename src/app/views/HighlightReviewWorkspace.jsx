@@ -34,7 +34,6 @@ import {
   StickyNote,
   PanelLeftOpen,
   MoreHorizontal,
-  Check,
 } from "lucide-react";
 import MasterPlayer from "../components/review/MasterPlayer";
 import TrimTimeline from "../components/review/TrimTimeline";
@@ -43,6 +42,30 @@ import EvidenceInspector from "../components/review/EvidenceInspector";
 import ExportHandoffModal from "../components/review/ExportHandoffModal";
 import { Button } from "../components/ui/button";
 import { Badge } from "../components/ui/badge";
+import {
+  DropdownMenu,
+  DropdownMenuTrigger,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
+  DropdownMenuSeparator,
+} from "../components/ui/dropdown-menu";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "../components/ui/select";
+import { Progress } from "../components/ui/progress";
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipProvider,
+  TooltipTrigger,
+} from "../components/ui/tooltip";
 import { synthesizeCandidates } from "../utils/candidateSynthesizer";
 import { projectSubtitleCardsForHandoff } from "../utils/subtitleUtils";
 import {
@@ -493,18 +516,12 @@ export default function HighlightReviewWorkspace() {
   const [candCollapsed, setCandCollapsed] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [activeInspectorTab, setActiveInspectorTab] = useState("SUBTITLES");
-  const [menuOpen, setMenuOpen] = useState(false);
-  const menuRef = useRef(null);
-  const menuBtnRef = useRef(null);
 
   useEffect(() => {
-    if (!menuOpen && !focusPreview && !drawerOpen) return undefined;
+    if (!focusPreview && !drawerOpen) return undefined;
     const onKeyDown = (e) => {
       if (e.key !== "Escape") return;
-      if (menuOpen) {
-        setMenuOpen(false);
-        menuBtnRef.current?.focus();
-      } else if (focusPreview) {
+      if (focusPreview) {
         setFocusPreview(false);
       } else if (drawerOpen) {
         setDrawerOpen(false);
@@ -512,23 +529,7 @@ export default function HighlightReviewWorkspace() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [menuOpen, focusPreview, drawerOpen]);
-
-  useEffect(() => {
-    if (!menuOpen) return undefined;
-    const onPointerDown = (e) => {
-      if (
-        menuRef.current &&
-        !menuRef.current.contains(e.target) &&
-        menuBtnRef.current &&
-        !menuBtnRef.current.contains(e.target)
-      ) {
-        setMenuOpen(false);
-      }
-    };
-    document.addEventListener("mousedown", onPointerDown);
-    return () => document.removeEventListener("mousedown", onPointerDown);
-  }, [menuOpen]);
+  }, [focusPreview, drawerOpen]);
 
   // Subscribe to analysis progress and lifecycle events from main process
   useEffect(() => {
@@ -1224,8 +1225,12 @@ export default function HighlightReviewWorkspace() {
       : activeJob?.status || (activeJobId ? "READY" : "NO JOB");
 
   return (
-    <div style={styles.workspace}>
+    <TooltipProvider>
+      <div style={styles.workspace}>
       <h1 style={styles.srOnly}>Highlight Review Workspace</h1>
+      {/* Hidden engine select: mirrors the overflow-menu radio group.
+          Kept because the Block 1 test asserts its SSR output
+          (aria-label "Render Engine" + ffmpeg option selected). */}
       <select
         value={renderEngine}
         onChange={(e) => setRenderEngine(e.target.value)}
@@ -1238,25 +1243,32 @@ export default function HighlightReviewWorkspace() {
         <option value="ffmpeg">FFmpeg QSV (Default)</option>
         <option value="remotion">Remotion</option>
       </select>
-
       {/* Workspace Top Header Bar (52px, clean 5 controls + overflow menu) */}
       <div style={styles.headerWrap}>
         <header style={styles.header}>
           <div style={styles.headerLeft}>
             {/* VOD Selector Dropdown */}
-            <select
-              value={selectedVodId || ""}
-              onChange={(e) => handleSelectVod(e.target.value)}
-              style={styles.vodSelect}
-              aria-label="Select VOD to review"
-              title={selectedVod?.originalName || "Select VOD to review"}
-            >
-              {vods.map((v) => (
-                <option key={v.id} value={v.id}>
-                  {v.originalName}
-                </option>
-              ))}
-            </select>
+            <div style={{ maxWidth: 180, minWidth: 0, flex: "1 1 180px" }}>
+              <Select
+                value={selectedVodId || ""}
+                onValueChange={handleSelectVod}
+              >
+                <SelectTrigger
+                  className="w-full"
+                  aria-label="Select VOD to review"
+                  title={selectedVod?.originalName || "Select VOD to review"}
+                >
+                  <SelectValue placeholder="Select VOD to review" />
+                </SelectTrigger>
+                <SelectContent>
+                  {vods.map((v) => (
+                    <SelectItem key={v.id} value={v.id}>
+                      {v.originalName}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
 
             {/* Analysis Job Status Chip */}
             <Badge
@@ -1273,38 +1285,55 @@ export default function HighlightReviewWorkspace() {
           </div>
 
           <div style={styles.headerRight}>
-            <Button
-              variant={selectedBgm ? "sky" : "secondary"}
-              size="sm"
-              onClick={handleSelectBgm}
-              disabled={isRendering}
-              style={styles.bgmIconBtn}
-              aria-label="Select Background Music Audio"
-              title={
-                selectedBgm
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  variant={selectedBgm ? "sky" : "secondary"}
+                  size="sm"
+                  onClick={handleSelectBgm}
+                  disabled={isRendering}
+                  style={styles.bgmIconBtn}
+                  aria-label="Select Background Music Audio"
+                  title={
+                    selectedBgm
+                      ? `Select BGM (${selectedBgm.filename})`
+                      : "Select BGM"
+                  }
+                >
+                  <Music size={16} aria-hidden="true" />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent>
+                {selectedBgm
                   ? `Select BGM (${selectedBgm.filename})`
-                  : "Select BGM"
-              }
-            >
-              <Music size={16} aria-hidden="true" />
-            </Button>
+                  : "Select BGM"}
+              </TooltipContent>
+            </Tooltip>
 
-            <Button
-              variant={focusPreview ? "sky" : "secondary"}
-              size="sm"
-              style={styles.focusToggleBtn}
-              onClick={() => setFocusPreview((p) => !p)}
-              aria-pressed={focusPreview}
-              aria-label={focusPreview ? "Tampilkan Panel" : "Fokus Preview"}
-              title="Sembunyikan kandidat & inspector - preview 9:16 full area atas (Esc untuk keluar)"
-            >
-              {focusPreview ? (
-                <Minimize size={16} aria-hidden="true" />
-              ) : (
-                <Maximize size={16} aria-hidden="true" />
-              )}
-              <span>{focusPreview ? "Tampilkan Panel" : "Fokus Preview"}</span>
-            </Button>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  variant={focusPreview ? "sky" : "secondary"}
+                  size="sm"
+                  style={styles.focusToggleBtn}
+                  onClick={() => setFocusPreview((p) => !p)}
+                  aria-pressed={focusPreview}
+                  aria-label={focusPreview ? "Tampilkan Panel" : "Fokus Preview"}
+                  title="Sembunyikan kandidat & inspector - preview 9:16 full area atas (Esc untuk keluar)"
+                >
+                  {focusPreview ? (
+                    <Minimize size={16} aria-hidden="true" />
+                  ) : (
+                    <Maximize size={16} aria-hidden="true" />
+                  )}
+                  <span>{focusPreview ? "Tampilkan Panel" : "Fokus Preview"}</span>
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent>
+                Sembunyikan kandidat &amp; inspector - preview 9:16 full area atas
+                (Esc untuk keluar)
+              </TooltipContent>
+            </Tooltip>
 
             <Button
               variant="default"
@@ -1330,211 +1359,142 @@ export default function HighlightReviewWorkspace() {
               </span>
             </Button>
 
-            <Button
-              ref={menuBtnRef}
-              variant="secondary"
-              size="icon"
-              style={{
-                ...styles.moreBtn,
-                ...(menuOpen ? styles.moreBtnActive : {}),
-              }}
-              onClick={() => setMenuOpen((o) => !o)}
-              title="More actions"
-              aria-label="More actions"
-              aria-haspopup="menu"
-              aria-expanded={menuOpen}
-            >
-              <MoreHorizontal size={16} aria-hidden="true" />
-            </Button>
+            <DropdownMenu>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <DropdownMenuTrigger asChild>
+                    <Button
+                      variant="secondary"
+                      size="icon"
+                      style={styles.moreBtn}
+                      title="More actions"
+                      aria-label="More actions"
+                    >
+                      <MoreHorizontal size={16} aria-hidden="true" />
+                    </Button>
+                  </DropdownMenuTrigger>
+                </TooltipTrigger>
+                <TooltipContent>More actions</TooltipContent>
+              </Tooltip>
+              <DropdownMenuContent align="end" className="w-[248px]">
+                {isAnalyzing ? (
+                  <>
+                    <DropdownMenuItem
+                      className="gap-2"
+                      onSelect={() => handlePauseAnalysis()}
+                      disabled={
+                        analysisStage === "PAUSING" ||
+                        analysisStage === "CANCELING"
+                      }
+                    >
+                      <Pause size={15} aria-hidden="true" />
+                      <span>
+                        {analysisStage === "PAUSING"
+                          ? "Pausing..."
+                          : "Pause Analysis"}
+                      </span>
+                    </DropdownMenuItem>
+                    <DropdownMenuItem
+                      className="gap-2"
+                      onSelect={() => handleCancelAnalysis()}
+                      disabled={analysisStage === "CANCELING"}
+                    >
+                      <XCircle size={15} aria-hidden="true" />
+                      <span>
+                        {analysisStage === "CANCELING"
+                          ? "Canceling..."
+                          : "Cancel Analysis"}
+                      </span>
+                    </DropdownMenuItem>
+                  </>
+                ) : analysisStatus === "PAUSED" ? (
+                  <>
+                    <DropdownMenuItem
+                      className="gap-2"
+                      onSelect={() => handleResumeAnalysis()}
+                      disabled={analysisStage === "CANCELING"}
+                    >
+                      <Play size={15} aria-hidden="true" />
+                      <span>Resume Analysis</span>
+                    </DropdownMenuItem>
+                    <DropdownMenuItem
+                      className="gap-2"
+                      onSelect={() => handleCancelAnalysis()}
+                      disabled={analysisStage === "CANCELING"}
+                    >
+                      <XCircle size={15} aria-hidden="true" />
+                      <span>
+                        {analysisStage === "CANCELING"
+                          ? "Canceling..."
+                          : "Cancel Analysis"}
+                      </span>
+                    </DropdownMenuItem>
+                  </>
+                ) : (
+                  <DropdownMenuItem
+                    className="gap-2"
+                    onSelect={() => handleStartAnalysis()}
+                    disabled={!selectedVod}
+                  >
+                    <Sparkles size={15} aria-hidden="true" />
+                    <span>
+                      {candidates.length > 0 ? "Re-analyze VOD" : "Analyze VOD"}
+                    </span>
+                  </DropdownMenuItem>
+                )}
+
+                <DropdownMenuItem
+                  className="gap-2"
+                  onSelect={async () => {
+                    await flushPendingEditsBeforeAction({
+                      throwOnDraftError: false,
+                    });
+                    loadWorkspaceData();
+                  }}
+                >
+                  <RefreshCw size={15} aria-hidden="true" />
+                  <span>Reload</span>
+                </DropdownMenuItem>
+
+                <DropdownMenuItem
+                  className="gap-2"
+                  onSelect={() => handleOpenExportModal()}
+                  disabled={approvedCount === 0}
+                >
+                  <Download size={15} aria-hidden="true" />
+                  <span>Export Handoff ({approvedCount})</span>
+                </DropdownMenuItem>
+
+                {selectedBgm && (
+                  <DropdownMenuItem
+                    className="gap-2"
+                    onSelect={() => setSelectedBgm(null)}
+                    disabled={isRendering}
+                  >
+                    <X size={15} aria-hidden="true" />
+                    <span style={styles.menuItemEllipsis}>
+                      Clear BGM ({selectedBgm.filename})
+                    </span>
+                  </DropdownMenuItem>
+                )}
+
+                <DropdownMenuSeparator />
+                <DropdownMenuLabel>Render Engine</DropdownMenuLabel>
+                <DropdownMenuRadioGroup
+                  value={renderEngine}
+                  onValueChange={setRenderEngine}
+                >
+                  <DropdownMenuRadioItem value="ffmpeg" disabled={isRendering}>
+                    FFmpeg QSV (Default)
+                  </DropdownMenuRadioItem>
+                  <DropdownMenuRadioItem value="remotion" disabled={isRendering}>
+                    Remotion
+                  </DropdownMenuRadioItem>
+                </DropdownMenuRadioGroup>
+              </DropdownMenuContent>
+            </DropdownMenu>
           </div>
         </header>
-
-        {menuOpen && (
-          <div
-            ref={menuRef}
-            role="menu"
-            aria-label="Workspace actions"
-            style={styles.overflowMenu}
-          >
-            {isAnalyzing ? (
-              <>
-                <button
-                  type="button"
-                  role="menuitem"
-                  style={styles.menuItem}
-                  onClick={() => {
-                    setMenuOpen(false);
-                    handlePauseAnalysis();
-                  }}
-                  disabled={
-                    analysisStage === "PAUSING" || analysisStage === "CANCELING"
-                  }
-                >
-                  <Pause size={15} aria-hidden="true" />
-                  <span>
-                    {analysisStage === "PAUSING"
-                      ? "Pausing..."
-                      : "Pause Analysis"}
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  style={styles.menuItem}
-                  onClick={() => {
-                    setMenuOpen(false);
-                    handleCancelAnalysis();
-                  }}
-                  disabled={analysisStage === "CANCELING"}
-                >
-                  <XCircle size={15} aria-hidden="true" />
-                  <span>
-                    {analysisStage === "CANCELING"
-                      ? "Canceling..."
-                      : "Cancel Analysis"}
-                  </span>
-                </button>
-              </>
-            ) : analysisStatus === "PAUSED" ? (
-              <>
-                <button
-                  type="button"
-                  role="menuitem"
-                  style={styles.menuItem}
-                  onClick={() => {
-                    setMenuOpen(false);
-                    handleResumeAnalysis();
-                  }}
-                  disabled={analysisStage === "CANCELING"}
-                >
-                  <Play size={15} aria-hidden="true" />
-                  <span>Resume Analysis</span>
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  style={styles.menuItem}
-                  onClick={() => {
-                    setMenuOpen(false);
-                    handleCancelAnalysis();
-                  }}
-                  disabled={analysisStage === "CANCELING"}
-                >
-                  <XCircle size={15} aria-hidden="true" />
-                  <span>
-                    {analysisStage === "CANCELING"
-                      ? "Canceling..."
-                      : "Cancel Analysis"}
-                  </span>
-                </button>
-              </>
-            ) : (
-              <button
-                type="button"
-                role="menuitem"
-                style={{
-                  ...styles.menuItem,
-                  ...(!selectedVod ? styles.menuItemDisabled : {}),
-                }}
-                onClick={() => {
-                  setMenuOpen(false);
-                  handleStartAnalysis();
-                }}
-                disabled={!selectedVod}
-              >
-                <Sparkles size={15} aria-hidden="true" />
-                <span>
-                  {candidates.length > 0 ? "Re-analyze VOD" : "Analyze VOD"}
-                </span>
-              </button>
-            )}
-
-            <button
-              type="button"
-              role="menuitem"
-              style={styles.menuItem}
-              onClick={async () => {
-                setMenuOpen(false);
-                await flushPendingEditsBeforeAction({
-                  throwOnDraftError: false,
-                });
-                loadWorkspaceData();
-              }}
-            >
-              <RefreshCw size={15} aria-hidden="true" />
-              <span>Reload</span>
-            </button>
-
-            <button
-              type="button"
-              role="menuitem"
-              style={{
-                ...styles.menuItem,
-                ...(approvedCount === 0 ? styles.menuItemDisabled : {}),
-              }}
-              onClick={() => {
-                setMenuOpen(false);
-                handleOpenExportModal();
-              }}
-              disabled={approvedCount === 0}
-            >
-              <Download size={15} aria-hidden="true" />
-              <span>Export Handoff ({approvedCount})</span>
-            </button>
-
-            {selectedBgm && (
-              <button
-                type="button"
-                role="menuitem"
-                style={{
-                  ...styles.menuItem,
-                  ...(isRendering ? styles.menuItemDisabled : {}),
-                }}
-                onClick={() => {
-                  setMenuOpen(false);
-                  setSelectedBgm(null);
-                }}
-                disabled={isRendering}
-              >
-                <X size={15} aria-hidden="true" />
-                <span style={styles.menuItemEllipsis}>
-                  Clear BGM ({selectedBgm.filename})
-                </span>
-              </button>
-            )}
-
-            <div style={styles.menuDivider} role="separator" />
-            <div style={styles.menuSectionLabel}>Render Engine</div>
-
-            {[
-              { value: "ffmpeg", label: "FFmpeg QSV (Default)" },
-              { value: "remotion", label: "Remotion" },
-            ].map((opt) => {
-              const active = renderEngine === opt.value;
-              return (
-                <button
-                  key={opt.value}
-                  type="button"
-                  role="menuitemradio"
-                  aria-checked={active}
-                  disabled={isRendering}
-                  style={{
-                    ...styles.menuItem,
-                    justifyContent: "space-between",
-                    ...(isRendering ? styles.menuItemDisabled : {}),
-                  }}
-                  onClick={() => {
-                    setRenderEngine(opt.value);
-                    setMenuOpen(false);
-                  }}
-                >
-                  <span>{opt.label}</span>
-                  {active && <Check size={14} aria-hidden="true" />}
-                </button>
-              );
-            })}
-          </div>
-        )}
       </div>
 
       {/* Analysis Progress Banner */}
@@ -1566,16 +1526,17 @@ export default function HighlightReviewWorkspace() {
               <span style={styles.bannerPercent}>{analysisPercent}%</span>
               <span style={styles.bannerMsg}>{analysisMessage}</span>
             </div>
-            <div style={styles.progressBarBg}>
-              <div
-                style={{
-                  ...styles.progressBarFill,
-                  width: `${analysisPercent}%`,
-                  background:
-                    analysisStatus === "PAUSED" ? colors.warningStrong : colors.accent,
-                }}
-              />
-            </div>
+            {/* Track kept at the old bar background (#383838, borderStrong)
+                and 4px height; indicator is white while running (bg-primary
+                #f5f5f5, 1/255 off the old colors.accent #f4f4f4 fill) and the
+                grey warningStrong token (#a3a3a3) while paused. */}
+            <Progress
+              value={analysisPercent}
+              className="h-1 bg-[#383838]"
+              indicatorClassName={
+                analysisStatus === 'PAUSED' ? 'bg-[#a3a3a3]' : undefined
+              }
+            />
           </div>
           <div style={{ display: "flex", gap: "6px", alignItems: "center" }}>
             {isAnalyzing &&
@@ -1638,15 +1599,7 @@ export default function HighlightReviewWorkspace() {
               <span style={styles.bannerPercent}>{renderPercent}%</span>
               <span style={styles.bannerMsg}>{renderMessage}</span>
             </div>
-            <div style={styles.progressBarBg}>
-              <div
-                style={{
-                  ...styles.progressBarFill,
-                  width: `${renderPercent}%`,
-                  background: colors.success,
-                }}
-              />
-            </div>
+            <Progress value={renderPercent} className="h-1" />
           </div>
           <button
             style={styles.bannerCancelBtn}
@@ -1835,16 +1788,21 @@ export default function HighlightReviewWorkspace() {
         }}
       >
         {!focusPreview && candCollapsed && (
-          <button
-            type="button"
-            style={styles.candReopenBtn}
-            onClick={() => setCandCollapsed(false)}
-            title="Tampilkan panel kandidat"
-            aria-label="Tampilkan panel kandidat"
-          >
-            <PanelLeftOpen size={16} aria-hidden="true" />
-            <span>Kandidat</span>
-          </button>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <button
+                type="button"
+                style={styles.candReopenBtn}
+                onClick={() => setCandCollapsed(false)}
+                title="Tampilkan panel kandidat"
+                aria-label="Tampilkan panel kandidat"
+              >
+                <PanelLeftOpen size={16} aria-hidden="true" />
+                <span>Kandidat</span>
+              </button>
+            </TooltipTrigger>
+            <TooltipContent>Tampilkan panel kandidat</TooltipContent>
+          </Tooltip>
         )}
 
         {!focusPreview && !candCollapsed && (
@@ -1897,41 +1855,50 @@ export default function HighlightReviewWorkspace() {
             ].map(({ id, icon: RailIcon, label }) => {
               const active = drawerOpen && activeInspectorTab === id;
               return (
-                <button
-                  key={id}
-                  type="button"
-                  style={{
-                    ...styles.railBtn,
-                    ...(active ? styles.railBtnActive : {}),
-                  }}
-                  onClick={() => {
-                    if (drawerOpen && activeInspectorTab === id) {
-                      setDrawerOpen(false);
-                    } else {
-                      setActiveInspectorTab(id);
-                      setDrawerOpen(true);
-                    }
-                  }}
-                  title={label}
-                  aria-label={`Toggle ${label} inspector`}
-                  aria-pressed={active}
-                >
-                  <RailIcon size={20} aria-hidden="true" />
-                </button>
+                <Tooltip key={id}>
+                  <TooltipTrigger asChild>
+                    <button
+                      type="button"
+                      style={{
+                        ...styles.railBtn,
+                        ...(active ? styles.railBtnActive : {}),
+                      }}
+                      onClick={() => {
+                        if (drawerOpen && activeInspectorTab === id) {
+                          setDrawerOpen(false);
+                        } else {
+                          setActiveInspectorTab(id);
+                          setDrawerOpen(true);
+                        }
+                      }}
+                      title={label}
+                      aria-label={`Toggle ${label} inspector`}
+                      aria-pressed={active}
+                    >
+                      <RailIcon size={20} aria-hidden="true" />
+                    </button>
+                  </TooltipTrigger>
+                  <TooltipContent>{label}</TooltipContent>
+                </Tooltip>
               );
             })}
             <span style={styles.railLabel}>INSPECTOR</span>
             <span style={{ flex: 1 }} />
             {drawerOpen && (
-              <button
-                type="button"
-                style={styles.railBtn}
-                onClick={() => setDrawerOpen(false)}
-                title="Tutup drawer"
-                aria-label="Tutup drawer inspector"
-              >
-                <X size={16} aria-hidden="true" />
-              </button>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <button
+                    type="button"
+                    style={styles.railBtn}
+                    onClick={() => setDrawerOpen(false)}
+                    title="Tutup drawer"
+                    aria-label="Tutup drawer inspector"
+                  >
+                    <X size={16} aria-hidden="true" />
+                  </button>
+                </TooltipTrigger>
+                <TooltipContent>Tutup drawer</TooltipContent>
+              </Tooltip>
             )}
           </nav>
         )}
@@ -2026,7 +1993,8 @@ export default function HighlightReviewWorkspace() {
         onConfirmExport={handleConfirmExport}
         onStartRender={handleStartRender}
       />
-    </div>
+      </div>
+    </TooltipProvider>
   );
 }
 
@@ -2647,17 +2615,6 @@ const styles = {
   bannerMsg: {
     fontSize: 11,
     color: colors.accentSoft,
-  },
-  progressBarBg: {
-    height: 4,
-    background: colors.borderStrong,
-    borderRadius: 2,
-    overflow: "hidden",
-  },
-  progressBarFill: {
-    height: "100%",
-    background: colors.accent,
-    transition: "width 0.2s",
   },
   bannerPauseBtn: {
     display: "flex",

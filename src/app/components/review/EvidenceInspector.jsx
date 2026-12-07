@@ -10,6 +10,13 @@ import {
   X,
 } from 'lucide-react';
 import SubtitleEditorPanel from './SubtitleEditorPanel';
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '../ui/tabs';
+import { ScrollArea } from '../ui/scroll-area';
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from '../ui/tooltip';
 import { colors } from '../../theme';
 
 function fmtTime(sec) {
@@ -61,15 +68,20 @@ export default function EvidenceInspector({
           <div style={styles.headerRight}>
             <span style={styles.concordanceBadge}>{candidate.concordance}</span>
             {onClose && (
-              <button
-                type="button"
-                style={styles.closeBtn}
-                onClick={onClose}
-                title="Tutup inspector"
-                aria-label="Tutup inspector"
-              >
-                <X size={16} aria-hidden="true" />
-              </button>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <button
+                    type="button"
+                    style={styles.closeBtn}
+                    onClick={onClose}
+                    title="Tutup inspector"
+                    aria-label="Tutup inspector"
+                  >
+                    <X size={16} aria-hidden="true" />
+                  </button>
+                </TooltipTrigger>
+                <TooltipContent>Tutup inspector</TooltipContent>
+              </Tooltip>
             )}
           </div>
         </div>
@@ -82,67 +94,39 @@ export default function EvidenceInspector({
       </div>
 
       {/* Tab navigation */}
-      <div style={styles.navTabs} role="tablist" aria-label="Evidence and editor categories">
-        <button
-          type="button"
-          style={{ ...styles.tabBtn, ...(activeTab === 'SUBTITLES' ? styles.activeTabBtn : {}) }}
-          onClick={() => setActiveTab('SUBTITLES')}
-          role="tab"
-          aria-selected={activeTab === 'SUBTITLES'}
+      <Tabs value={activeTab} onValueChange={setActiveTab}>
+        <TabsList
+          className="w-full rounded-none border-b border-border bg-transparent p-0"
+          aria-label="Evidence and editor categories"
         >
-          <Captions size={16} aria-hidden="true" />
-          <span>Subtitles ({subtitleCards.length})</span>
-        </button>
+          <TabsTrigger value="SUBTITLES" className="flex-1 px-1 py-2 text-[10px] gap-1">
+            <Captions size={16} aria-hidden="true" />
+            <span>Subtitles ({subtitleCards.length})</span>
+          </TabsTrigger>
+          <TabsTrigger value="DIALOGUE" className="flex-1 px-1 py-2 text-[10px] gap-1">
+            <MessagesSquare size={16} aria-hidden="true" />
+            <span>Dialogue ({speechSegments.length})</span>
+          </TabsTrigger>
+          <TabsTrigger value="ACOUSTIC" className="flex-1 px-1 py-2 text-[10px] gap-1">
+            <AudioWaveform size={16} aria-hidden="true" />
+            <span>Acoustic ({acousticEvents.length})</span>
+          </TabsTrigger>
+          <TabsTrigger value="SYNTHESIS" className="flex-1 px-1 py-2 text-[10px] gap-1">
+            <Layers size={16} aria-hidden="true" />
+            <span>Synthesis</span>
+          </TabsTrigger>
+          <TabsTrigger value="NOTES" className="flex-1 px-1 py-2 text-[10px] gap-1">
+            <StickyNote size={16} aria-hidden="true" />
+            <span>Notes</span>
+          </TabsTrigger>
+        </TabsList>
 
-        <button
-          type="button"
-          style={{ ...styles.tabBtn, ...(activeTab === 'TRANSCRIPT' ? styles.activeTabBtn : {}) }}
-          onClick={() => setActiveTab('TRANSCRIPT')}
-          role="tab"
-          aria-selected={activeTab === 'TRANSCRIPT'}
-        >
-          <MessagesSquare size={16} aria-hidden="true" />
-          <span>Dialogue ({speechSegments.length})</span>
-        </button>
-
-        <button
-          type="button"
-          style={{ ...styles.tabBtn, ...(activeTab === 'ACOUSTIC' ? styles.activeTabBtn : {}) }}
-          onClick={() => setActiveTab('ACOUSTIC')}
-          role="tab"
-          aria-selected={activeTab === 'ACOUSTIC'}
-        >
-          <AudioWaveform size={16} aria-hidden="true" />
-          <span>Acoustic ({acousticEvents.length})</span>
-        </button>
-
-        <button
-          type="button"
-          style={{ ...styles.tabBtn, ...(activeTab === 'SYNTHESIS' ? styles.activeTabBtn : {}) }}
-          onClick={() => setActiveTab('SYNTHESIS')}
-          role="tab"
-          aria-selected={activeTab === 'SYNTHESIS'}
-        >
-          <Layers size={16} aria-hidden="true" />
-          <span>Synthesis</span>
-        </button>
-
-        <button
-          type="button"
-          style={{ ...styles.tabBtn, ...(activeTab === 'NOTES' ? styles.activeTabBtn : {}) }}
-          onClick={() => setActiveTab('NOTES')}
-          role="tab"
-          aria-selected={activeTab === 'NOTES'}
-        >
-          <StickyNote size={16} aria-hidden="true" />
-          <span>Notes</span>
-        </button>
-      </div>
-
-      {/* Tab Panels */}
-      <div style={styles.contentBody}>
+        {/* Tab Panels */}
+        <div style={{ ...styles.contentBody, overflow: 'hidden', padding: 0 }}>
+          <ScrollArea className="h-full w-full">
+            <div style={{ padding: '12px 14px' }}>
         {/* Tab 0: Interactive Subtitle Editor (Slice 4C.2) */}
-        {activeTab === 'SUBTITLES' && (
+        <TabsContent value="SUBTITLES" className="mt-0">
           <SubtitleEditorPanel
             candidate={candidate}
             currentPlaySec={currentPlaySec}
@@ -152,10 +136,10 @@ export default function EvidenceInspector({
             subtitleSaveState={subtitleSaveState}
             registerDraftFlush={registerDraftFlush}
           />
-        )}
+        </TabsContent>
 
         {/* Tab 1: Immutable AI Transcript */}
-        {activeTab === 'TRANSCRIPT' && (
+        <TabsContent value="DIALOGUE" className="mt-0">
           <div style={styles.tabContent}>
             {speechSegments.length === 0 ? (
               <p style={styles.muted}>No transcribed speech detected in this interval.</p>
@@ -190,10 +174,10 @@ export default function EvidenceInspector({
               </ul>
             )}
           </div>
-        )}
+        </TabsContent>
 
         {/* Tab 2: Acoustic Events */}
-        {activeTab === 'ACOUSTIC' && (
+        <TabsContent value="ACOUSTIC" className="mt-0">
           <div style={styles.tabContent}>
             {acousticEvents.length === 0 ? (
               <p style={styles.muted}>No distinctive non-speech audio events detected.</p>
@@ -231,10 +215,10 @@ export default function EvidenceInspector({
               </ul>
             )}
           </div>
-        )}
+        </TabsContent>
 
         {/* Tab 3: Multimodal Synthesis & Provenance */}
-        {activeTab === 'SYNTHESIS' && (
+        <TabsContent value="SYNTHESIS" className="mt-0">
           <div style={styles.tabContent}>
             <div style={styles.metaBlock}>
               <h4 style={styles.metaHeading}>Multimodal Evidence Summary</h4>
@@ -287,10 +271,10 @@ export default function EvidenceInspector({
               </p>
             </div>
           </div>
-        )}
+        </TabsContent>
 
         {/* Tab 4: Editor Notes */}
-        {activeTab === 'NOTES' && (
+        <TabsContent value="NOTES" className="mt-0">
           <div style={styles.tabContent}>
             <label htmlFor="editor-notes-input" style={styles.notesLabel}>
               Clip Annotations & Production Notes:
@@ -304,8 +288,11 @@ export default function EvidenceInspector({
               rows={6}
             />
           </div>
-        )}
-      </div>
+        </TabsContent>
+            </div>
+          </ScrollArea>
+        </div>
+      </Tabs>
     </div>
   );
 }
@@ -373,6 +360,7 @@ const styles = {
   concordanceBadge: {
     fontSize: 10,
     fontFamily: 'monospace',
+    fontVariantNumeric: 'tabular-nums',
     color: colors.accent,
     background: colors.accentSurface,
     padding: '2px 6px',
@@ -386,6 +374,7 @@ const styles = {
     fontSize: 11,
     color: colors.textMuted,
     fontFamily: 'monospace',
+    fontVariantNumeric: 'tabular-nums',
   },
   clockIcon: {
     color: colors.textSubtle,
@@ -450,6 +439,7 @@ const styles = {
   itemTime: {
     fontSize: 10,
     fontFamily: 'monospace',
+    fontVariantNumeric: 'tabular-nums',
     color: colors.accent,
   },
   confidenceMini: {
@@ -471,6 +461,7 @@ const styles = {
   acousticScore: {
     fontSize: 10,
     fontFamily: 'monospace',
+    fontVariantNumeric: 'tabular-nums',
     color: colors.success,
     background: colors.successSurface,
     padding: '1px 4px',
@@ -483,8 +474,9 @@ const styles = {
   },
   categoryTag: {
     display: 'inline-block',
-    fontSize: 9,
+    fontSize: 10,
     fontFamily: 'monospace',
+    fontVariantNumeric: 'tabular-nums',
     color: colors.textMuted,
     background: colors.border,
     padding: '1px 5px',

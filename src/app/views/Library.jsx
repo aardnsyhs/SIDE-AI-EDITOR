@@ -4,13 +4,24 @@ import { RefreshCw, Trash2, AlertCircle, Film, Upload } from "lucide-react";
 import MediaPlaceholder from "../components/MediaPlaceholder";
 import StatusBadge from "../components/StatusBadge";
 import Card from "../components/Card";
-import AppButton from "../components/AppButton";
+import { Button } from "../components/ui/button";
 import EmptyState from "../components/EmptyState";
+import { Skeleton } from "../components/ui/skeleton";
 import {
   listVods,
   getThumbnailData,
   deleteVodRecord,
 } from "../utils/electronClient";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "../components/ui/alert-dialog";
 import { colors, radii, shadows, spacing, typography } from '../theme';
 
 function fmt(seconds) {
@@ -44,6 +55,8 @@ function fmtDate(iso) {
 function VodCard({ vod, onDelete }) {
   const [thumb, setThumb] = useState(null);
   const [deleting, setDeleting] = useState(false);
+  const [confirmOpen, setConfirmOpen] = useState(false);
+  const [deleteError, setDeleteError] = useState(null);
   const [hovered, setHovered] = useState(false);
   const navigate = useNavigate();
 
@@ -62,24 +75,23 @@ function VodCard({ vod, onDelete }) {
     };
   }, [vod.id, vod.hasThumbnail]);
 
+  // Destructive confirm lives in an AlertDialog (replaces window.confirm);
+  // a failed delete stays visible as a persistent inline error in the card
+  // (replaces window.alert) so the failure is not lost when a dialog closes.
   async function handleDelete() {
-    if (
-      !window.confirm(
-        `Remove "${vod.originalName}" from the library? The stored copy will be deleted.`,
-      )
-    )
-      return;
+    setDeleteError(null);
     setDeleting(true);
     try {
       await deleteVodRecord(vod.id);
       onDelete(vod.id);
     } catch (e) {
-      alert(`Delete failed: ${e.message}`);
+      setDeleteError(`Delete failed: ${e.message}`);
       setDeleting(false);
     }
   }
 
   return (
+    <>
     <Card
       as="article"
       style={{
@@ -153,10 +165,12 @@ function VodCard({ vod, onDelete }) {
         <div style={styles.cardFooter}>
           <StatusBadge status={vod.status} />
           <div style={styles.footerActions}>
-            <AppButton
-              variant="primary"
+            <Button
+              type="button"
+              variant="default"
               size="sm"
               style={styles.reviewBtn}
+              className="h-auto leading-normal"
               onClick={() =>
                 navigate(`/review?vodId=${encodeURIComponent(vod.id)}`)
               }
@@ -164,22 +178,44 @@ function VodCard({ vod, onDelete }) {
             >
               <Film size={16} aria-hidden="true" />
               Review
-            </AppButton>
-            <AppButton
+            </Button>
+            <Button
+              type="button"
               variant="danger"
               size="sm"
               style={styles.deleteBtn}
-              onClick={handleDelete}
+              className="h-auto leading-normal"
+              onClick={() => setConfirmOpen(true)}
               disabled={deleting}
               aria-label={`Remove ${vod.originalName}`}
             >
               <Trash2 size={16} aria-hidden="true" />
               {deleting ? "Removing..." : "Remove"}
-            </AppButton>
+            </Button>
           </div>
         </div>
+        {deleteError && (
+          <p style={styles.deleteError} role="alert">
+            {deleteError}
+          </p>
+        )}
       </div>
     </Card>
+    <AlertDialog open={confirmOpen} onOpenChange={setConfirmOpen}>
+      <AlertDialogContent>
+        <AlertDialogHeader>
+          <AlertDialogTitle>Remove this VOD?</AlertDialogTitle>
+          <AlertDialogDescription>
+            {`Remove "${vod.originalName}" from the library? The stored copy will be deleted.`}
+          </AlertDialogDescription>
+        </AlertDialogHeader>
+        <AlertDialogFooter>
+          <AlertDialogCancel>Cancel</AlertDialogCancel>
+          <AlertDialogAction onClick={handleDelete}>Remove</AlertDialogAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
+    </>
   );
 }
 
@@ -214,24 +250,28 @@ export default function Library() {
           <p style={styles.subtitle}>Manage imported GTA V RP recordings and analysis jobs</p>
         </div>
         <div style={styles.headerActions}>
-          <AppButton
+          <Button
+            type="button"
             variant="ghost"
             size="sm"
             style={styles.refreshBtn}
+            className="h-auto leading-normal"
             onClick={load}
             aria-label="Refresh library"
           >
             <RefreshCw size={16} aria-hidden="true" />
             Refresh
-          </AppButton>
-          <AppButton
-            variant="primary"
+          </Button>
+          <Button
+            type="button"
+            variant="default"
             size="sm"
+            className="h-[30px] px-2.5 font-semibold gap-1.5 border border-primary"
             onClick={() => navigate("/import")}
           >
             <Upload size={16} aria-hidden="true" />
             Import VOD
-          </AppButton>
+          </Button>
         </div>
       </header>
 
@@ -242,7 +282,22 @@ export default function Library() {
         </div>
       )}
 
-      {vods === null && <p style={styles.loading}>Loading library...</p>}
+      {vods === null && (
+        <ul style={styles.grid} role="list" aria-label="Loading library">
+          {[0, 1, 2].map((i) => (
+            <li key={i}>
+              <div style={styles.card}>
+                <Skeleton className="aspect-video w-full rounded-none" />
+                <div style={{ padding: "14px 16px", display: "flex", flexDirection: "column", gap: 8 }}>
+                  <Skeleton className="h-4 w-3/4" />
+                  <Skeleton className="h-3 w-1/2" />
+                  <Skeleton className="h-3 w-2/3" />
+                </div>
+              </div>
+            </li>
+          ))}
+        </ul>
+      )}
 
       {vods !== null && vods.length === 0 && !error && (
         <Card style={styles.emptyCard}>
@@ -252,10 +307,10 @@ export default function Library() {
             description="Use Import VOD to add footage."
             style={styles.empty}
             action={
-              <AppButton variant="primary" onClick={() => navigate("/import")}>
+              <Button type="button" variant="default" className="h-[39px] font-semibold gap-1.5 border border-primary" onClick={() => navigate("/import")}>
                 <Upload size={16} aria-hidden="true" />
                 Import VOD
-              </AppButton>
+              </Button>
             }
           />
         </Card>
@@ -296,11 +351,8 @@ const styles = {
     gap: spacing.sm,
   },
   h1: {
-    fontSize: 32,
-    fontWeight: 800,
+    ...typography.scale.h1,
     color: colors.text,
-    letterSpacing: "-0.03em",
-    lineHeight: 1.05,
     margin: 0,
   },
   subtitle: {
@@ -332,7 +384,6 @@ const styles = {
     padding: "10px 14px",
     fontSize: 13,
   },
-  loading: { fontSize: 13, color: colors.textSubtle, padding: "20px 0" },
   emptyCard: {
     background: colors.surface,
     border: `1px solid ${colors.border}`,
@@ -346,7 +397,7 @@ const styles = {
     padding: "8px 0",
     alignItems: "flex-start",
   },
-  emptyHeading: { fontSize: 15, color: colors.textSubtle, fontWeight: 500 },
+  emptyHeading: { ...typography.scale.title, color: colors.textSubtle },
   emptyText: { fontSize: 13, color: colors.textSubtle },
   grid: {
     listStyle: "none",
@@ -395,6 +446,7 @@ const styles = {
     fontSize: 11,
     fontWeight: 700,
     fontFamily: typography.monoFamily,
+    fontVariantNumeric: 'tabular-nums',
     padding: "3px 7px",
     borderRadius: radii.sm,
     color: colors.text,
@@ -407,8 +459,7 @@ const styles = {
     flex: 1,
   },
   cardName: {
-    fontSize: 13.5,
-    fontWeight: 600,
+    ...typography.scale.title,
     color: colors.text,
     overflow: "hidden",
     textOverflow: "ellipsis",
@@ -416,13 +467,13 @@ const styles = {
   },
   cardMeta: {
     color: colors.textMuted,
-    fontSize: 11.5,
-    fontWeight: 600,
+    ...typography.scale.control,
     display: "block",
   },
   cardSub: {
     color: colors.textSubtle,
-    fontSize: 11.5,
+    ...typography.scale.control,
+    fontWeight: 400,
     display: "block",
   },
   jobs: {
@@ -486,5 +537,11 @@ const styles = {
     padding: "4px 8px",
     fontSize: 11,
     cursor: "pointer",
+  },
+  deleteError: {
+    color: colors.dangerSoft,
+    fontSize: 12,
+    padding: "0 16px 12px",
+    margin: 0,
   },
 };
