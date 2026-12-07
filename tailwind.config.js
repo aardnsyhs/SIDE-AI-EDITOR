@@ -70,8 +70,8 @@ module.exports = {
       // typography.scale. Use these named sizes in className-based UI so
       // headings, titles, labels and timecodes stay consistent.
       fontSize: {
-        display: ['44px', { lineHeight: '1', letterSpacing: '-0.04em', fontWeight: '800' }],
-        h1: ['32px', { lineHeight: '1.05', letterSpacing: '-0.03em', fontWeight: '800' }],
+        display: ['32px', { lineHeight: '1', letterSpacing: '-0.04em', fontWeight: '800' }],
+        h1: ['28px', { lineHeight: '1.05', letterSpacing: '-0.03em', fontWeight: '800' }],
         h2: ['20px', { lineHeight: '1.2', letterSpacing: '-0.02em', fontWeight: '700' }],
         title: ['15px', { lineHeight: '1.3', letterSpacing: '-0.01em', fontWeight: '600' }],
         body: ['14px', { lineHeight: '1.45', fontWeight: '400' }],

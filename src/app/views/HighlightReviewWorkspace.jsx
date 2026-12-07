@@ -27,6 +27,8 @@ import {
   Clapperboard,
   Maximize,
   Minimize,
+  ChevronDown,
+  ChevronUp,
   X,
   Captions,
   MessagesSquare,
@@ -517,6 +519,13 @@ export default function HighlightReviewWorkspace() {
   const [renderStatus, setRenderStatus] = useState("IDLE");
   const [renderSummary, setRenderSummary] = useState(null);
   const [renderOutputs, setRenderOutputs] = useState([]);
+  // Rendered-outputs banner is collapsed by default (2026-12-07): the
+  // full two-row banner is 134px tall, and on top of the 52px top bar
+  // it squeezed the preview zone and the candidate list to 140px at
+  // 1280x720 (zero fully-visible cards). The collapsed one-line row
+  // keeps the same QA information (counts + failed gates) and the
+  // Reveal / Save actions stay one click away in the expanded banner.
+  const [outputsCollapsed, setOutputsCollapsed] = useState(true);
   const [exportNotice, setExportNotice] = useState(null);
   const renderSummaryRef = useRef(null);
   const [focusPreview, setFocusPreview] = useState(false);
@@ -1764,7 +1773,39 @@ export default function HighlightReviewWorkspace() {
         </div>
       )}
 
-      {renderOutputs.length > 0 && activeJobId && (
+      {renderOutputs.length > 0 && activeJobId && outputsCollapsed && (
+        <div
+          style={styles.renderOutputsCollapsed}
+          aria-label="Rendered outputs and QA status"
+        >
+          <span style={styles.renderOutputsTitle}>
+            Rendered MP4 Outputs ({renderOutputs.length})
+          </span>
+          <span style={styles.renderOutputsSummary}>
+            {renderOutputs.filter((o) => o.qa_passed && o.approved_export_eligible).length} QA PASS
+            {' · '}
+            {renderOutputs.filter((o) => !(o.qa_passed && o.approved_export_eligible)).length} QA FAIL
+            {(() => {
+              const gates = [...new Set(renderOutputs.flatMap((o) => (Array.isArray(o.failed_gates) ? o.failed_gates : [])))];
+              return gates.length > 0 ? ` (${gates.join(', ')})` : '';
+            })()}
+          </span>
+          <span style={{ flex: 1 }} />
+          <button
+            type="button"
+            style={styles.outputActionBtn}
+            onClick={() => setOutputsCollapsed(false)}
+            aria-expanded={false}
+            aria-label="Expand rendered outputs"
+            title="Show per-output QA status, Reveal and Save actions"
+          >
+            <ChevronDown size={16} aria-hidden="true" />
+            <span>Show details</span>
+          </button>
+        </div>
+      )}
+
+      {renderOutputs.length > 0 && activeJobId && !outputsCollapsed && (
         <div
           style={styles.renderOutputsBar}
           aria-label="Rendered outputs and QA status"
@@ -1773,6 +1814,18 @@ export default function HighlightReviewWorkspace() {
             <span style={styles.renderOutputsTitle}>
               Rendered MP4 Outputs ({renderOutputs.length})
             </span>
+            <span style={{ display: 'flex', gap: 6 }}>
+            <button
+              type="button"
+              style={styles.outputActionBtn}
+              onClick={() => setOutputsCollapsed(true)}
+              aria-expanded={true}
+              aria-label="Collapse rendered outputs"
+              title="Collapse to a one-line summary"
+            >
+              <ChevronUp size={16} aria-hidden="true" />
+              <span>Hide details</span>
+            </button>
             <button
               style={styles.outputActionBtn}
               onClick={() => handleRevealRenderOutput(null)}
@@ -1781,6 +1834,7 @@ export default function HighlightReviewWorkspace() {
               <FolderOpen size={16} aria-hidden="true" />
               <span>Open Output Folder</span>
             </button>
+            </span>
           </div>
           <div style={styles.renderOutputsList}>
             {renderOutputs.map((item) => {
@@ -2521,6 +2575,31 @@ const styles = {
     maxWidth: "100%",
     overflow: "hidden",
   },
+  // Collapsed one-line form of the outputs banner (default). Same QA
+  // information as the full banner (counts + failed gates), ~36px
+  // instead of ~134px, so the workspace fits at 1280x720.
+  renderOutputsCollapsed: {
+    background: colors.surfaceSlate,
+    borderBottom: `1px solid ${colors.borderStrong}`,
+    padding: "4px 18px",
+    display: "flex",
+    alignItems: "center",
+    gap: 12,
+    flexShrink: 0,
+    minWidth: 0,
+    maxWidth: "100%",
+    overflow: "hidden",
+    whiteSpace: "nowrap",
+  },
+  renderOutputsSummary: {
+    fontSize: 11,
+    fontWeight: 600,
+    color: colors.textMuted,
+    minWidth: 0,
+    overflow: "hidden",
+    textOverflow: "ellipsis",
+    whiteSpace: "nowrap",
+  },
   renderOutputsHeader: {
     display: "flex",
     alignItems: "center",
@@ -2774,12 +2853,21 @@ const styles = {
     // timeline dock (about 330px) plus the 52px top bar pushed the A1/BGM
     // tracks below the fold. Let the upper zone shrink to its content
     // (flex "1 1 auto", minHeight 0) so the dock fits without scrolling.
+    // Second defect fix (2026-12-07): with no gridTemplateRows the
+    // single row was content-sized, so at 1280x720 with the outputs
+    // banner the candidate column grew to 337px inside a 231px zone and
+    // was clipped at the dock boundary, leaving only ~81px of candidate
+    // list visible (zero fully-visible cards) while its ScrollArea
+    // still reported a 140px viewport. minmax(0, 1fr) constrains the
+    // row to the grid container so the flex children inside it can
+    // actually shrink and scroll.
     flex: "1 1 auto",
     minHeight: 0,
     minWidth: 0,
     maxWidth: "100%",
     display: "grid",
     gridTemplateColumns: "296px minmax(0, 1fr) 54px",
+    gridTemplateRows: "minmax(0, 1fr)",
     overflow: "hidden",
   },
   candReopenBtn: {
@@ -2801,6 +2889,7 @@ const styles = {
   },
   leftCol: {
     height: "100%",
+    minHeight: 0,
     minWidth: 0,
     overflow: "hidden",
   },

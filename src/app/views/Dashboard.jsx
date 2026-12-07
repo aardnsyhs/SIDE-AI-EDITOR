@@ -153,7 +153,7 @@ export default function Dashboard() {
           </div>
         </header>
 
-        {/* Stats Row: single hairline-separated row of 44px numbers.
+        {/* Stats Row: single hairline-separated row of 32px numbers.
             Each stat is a button that navigates to the view it summarises. */}
         <style>{`
           .stat-cell-btn { background: transparent; }
@@ -202,7 +202,7 @@ export default function Dashboard() {
         {vods === null && (
           <section style={styles.heroCard} aria-label="Loading dashboard">
             <Skeleton className="min-h-[250px] rounded-none" />
-            <div style={{ padding: 28, display: 'flex', flexDirection: 'column', gap: 12 }}>
+            <div style={{ padding: 20, display: 'flex', flexDirection: 'column', gap: 12 }}>
               <Skeleton className="h-4 w-40" />
               <Skeleton className="h-7 w-3/4" />
               <Skeleton className="h-4 w-full" />
@@ -456,10 +456,10 @@ const styles = {
     maxWidth: 1180,
     width: '100%',
     margin: '0 auto',
-    padding: '32px 32px 36px',
+    padding: '20px 24px 24px',
     display: 'flex',
     flexDirection: 'column',
-    gap: 28,
+    gap: 20,
   },
   header: {
     display: 'flex',
@@ -489,7 +489,7 @@ const styles = {
     gridTemplateColumns: 'repeat(4, minmax(0, 1fr))',
     borderTop: `1px solid ${colors.borderStrong}`,
     borderBottom: `1px solid ${colors.borderStrong}`,
-    padding: '24px 0',
+    padding: '16px 0',
   },
   statCell: {
     padding: '0 24px',
@@ -529,7 +529,7 @@ const styles = {
   },
   heroThumb: {
     position: 'relative',
-    minHeight: 250,
+    minHeight: 200,
     background: colors.background,
     display: 'flex',
     alignItems: 'center',
@@ -569,7 +569,7 @@ const styles = {
     zIndex: 2,
   },
   heroBody: {
-    padding: 28,
+    padding: 20,
     minWidth: 0,
   },
   chipRow: {
@@ -607,14 +607,14 @@ const styles = {
     color: colors.textMuted,
     fontSize: typography.sizes.base,
     lineHeight: 1.6,
-    margin: '0 0 20px',
+    margin: '0 0 16px',
     maxWidth: '58ch',
   },
   pipe: {
     display: 'flex',
     alignItems: 'center',
     flexWrap: 'wrap',
-    marginBottom: 20,
+    marginBottom: 16,
   },
   pipeStep: {
     display: 'flex',
@@ -677,13 +677,13 @@ const styles = {
     background: colors.surface,
     border: `1px solid ${colors.borderStrong}`,
     borderRadius: radii.lg,
-    padding: '28px 28px',
+    padding: '20px 20px',
   },
   sectionHead: {
     display: 'flex',
     alignItems: 'center',
     justifyContent: 'space-between',
-    marginBottom: 16,
+    marginBottom: 12,
   },
   sectionTitle: {
     margin: 0,
@@ -761,7 +761,7 @@ const styles = {
     color: colors.text,
   },
   vodBody: {
-    padding: 14,
+    padding: 12,
   },
   vodTitle: {
     fontSize: 13.5,
@@ -793,13 +793,13 @@ const styles = {
   grid2: {
     display: 'grid',
     gridTemplateColumns: '1.4fr 1fr',
-    gap: 20,
+    gap: 16,
   },
   panel: {
     background: colors.surface,
     border: `1px solid ${colors.border}`,
     borderRadius: radii.lg,
-    padding: 20,
+    padding: 16,
     minWidth: 0,
   },
   panelTitle: {

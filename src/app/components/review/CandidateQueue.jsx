@@ -129,17 +129,17 @@ export default function CandidateQueue({
 
         {/* Status Filter Tabs */}
         <Tabs value={statusFilter} onValueChange={setStatusFilter}>
-          <TabsList className="w-full" aria-label="Filter candidates by status">
-            <TabsTrigger value="ALL" className="flex-1 px-1 text-[10px]" aria-label="Filter by status ALL">
+          <TabsList className="w-full p-0.5" aria-label="Filter candidates by status">
+            <TabsTrigger value="ALL" className="flex-1 px-1 py-1 text-[10px]" aria-label="Filter by status ALL">
               ALL
             </TabsTrigger>
-            <TabsTrigger value="PENDING" className="flex-1 px-1 text-[10px]" aria-label="Filter by status PENDING">
+            <TabsTrigger value="PENDING" className="flex-1 px-1 py-1 text-[10px]" aria-label="Filter by status PENDING">
               PENDING ({pendingCount})
             </TabsTrigger>
-            <TabsTrigger value="APPROVED" className="flex-1 px-1 text-[10px]" aria-label="Filter by status APPROVED">
+            <TabsTrigger value="APPROVED" className="flex-1 px-1 py-1 text-[10px]" aria-label="Filter by status APPROVED">
               APPROVED ({approvedCount})
             </TabsTrigger>
-            <TabsTrigger value="REJECTED" className="flex-1 px-1 text-[10px]" aria-label="Filter by status REJECTED">
+            <TabsTrigger value="REJECTED" className="flex-1 px-1 py-1 text-[10px]" aria-label="Filter by status REJECTED">
               REJECTED ({rejectedCount})
             </TabsTrigger>
           </TabsList>
@@ -149,7 +149,7 @@ export default function CandidateQueue({
         <div style={styles.subFilterRow}>
           <div style={{ flex: 1, minWidth: 0 }}>
             <Select value={scenarioFilter} onValueChange={setScenarioFilter}>
-              <SelectTrigger className="h-7 text-[11px]" aria-label="Filter by scenario type">
+              <SelectTrigger className="h-6 text-[11px]" aria-label="Filter by scenario type">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
@@ -165,7 +165,7 @@ export default function CandidateQueue({
 
           <div style={{ flex: 1, minWidth: 0 }}>
             <Select value={sortBy} onValueChange={setSortBy}>
-              <SelectTrigger className="h-7 text-[11px]" aria-label="Sort candidates by">
+              <SelectTrigger className="h-6 text-[11px]" aria-label="Sort candidates by">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
@@ -186,7 +186,7 @@ export default function CandidateQueue({
         aria-label="Highlight candidate moments"
       >
         <ScrollArea className="h-full w-full">
-          <div style={{ padding: '10px 12px', display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <div style={{ padding: '6px 10px', display: 'flex', flexDirection: 'column', gap: 6 }}>
         {filteredCandidates.length === 0 ? (
           <div style={styles.empty}>
             <p style={styles.emptyText}>No candidates match the selected filters.</p>
@@ -265,6 +265,7 @@ export default function CandidateQueue({
                     <Button
                       variant={isApproved ? 'default' : 'secondary'}
                       size="sm"
+                      className="h-6"
                       style={{
                         ...styles.actionBtn,
                         ...(isApproved ? styles.approvedBtnActive : styles.approveBtn),
@@ -283,6 +284,7 @@ export default function CandidateQueue({
                     <Button
                       variant={isRejected ? 'default' : 'secondary'}
                       size="sm"
+                      className="h-6"
                       style={{
                         ...styles.actionBtn,
                         ...(isRejected ? styles.rejectedBtnActive : styles.rejectBtn),
@@ -307,7 +309,11 @@ export default function CandidateQueue({
         </ScrollArea>
       </div>
 
-      {/* Keyboard review shortcuts (see HighlightReviewWorkspace) */}
+      {/* Keyboard review shortcuts (see HighlightReviewWorkspace).
+          Two lines at 296px column width: the full text is kept (the
+          interaction harness asserts on "pilih kandidat"), so this
+          footer is 2 lines tall and the card/dock compaction below
+          budgets for it. */}
       <div style={styles.shortcutHint} aria-label="Keyboard shortcuts for candidate review">
         <span>&#8593; &#8595; pilih kandidat &middot; A setujui &middot; R tolak &middot; Spasi putar/jeda</span>
       </div>
@@ -326,11 +332,11 @@ const styles = {
     overflow: 'hidden',
   },
   header: {
-    padding: '12px 14px',
+    padding: '8px 12px',
     borderBottom: `1px solid ${colors.border}`,
     display: 'flex',
     flexDirection: 'column',
-    gap: 10,
+    gap: 5,
     background: colors.surface,
   },
   titleRow: {
@@ -346,8 +352,8 @@ const styles = {
     flexShrink: 0,
   },
   collapseBtn: {
-    width: 30,
-    height: 30,
+    width: 26,
+    height: 26,
     borderRadius: 6,
     border: `1px solid ${colors.border}`,
     background: colors.surfaceRaised,
@@ -411,11 +417,12 @@ const styles = {
   },
   listContainer: {
     flex: 1,
+    minHeight: 0,
     overflowY: 'auto',
-    padding: '10px 12px',
+    padding: '8px 10px',
     display: 'flex',
     flexDirection: 'column',
-    gap: 8,
+    gap: 6,
   },
   empty: {
     padding: 24,
@@ -426,13 +433,13 @@ const styles = {
     fontSize: 12,
   },
   shortcutHint: {
-    padding: '8px 14px',
+    padding: '5px 10px',
     borderTop: `1px solid ${colors.border}`,
     background: colors.surface,
     color: colors.textSubtle,
     fontSize: 11,
     fontWeight: 600,
-    letterSpacing: '0.04em',
+    letterSpacing: '0.02em',
     lineHeight: 1.4,
     textAlign: 'center',
     flexShrink: 0,
@@ -459,10 +466,10 @@ const styles = {
     borderBottomColor: colors.border,
     borderLeftColor: colors.border,
     borderRadius: 6,
-    padding: '10px 12px',
+    padding: '6px 10px',
     display: 'flex',
     flexDirection: 'column',
-    gap: 6,
+    gap: 2,
     cursor: 'pointer',
     transition: 'border-color 0.15s, background 0.15s',
   },
@@ -546,8 +553,8 @@ const styles = {
     fontSize: 12,
     fontStyle: 'italic',
     color: colors.textSecondary,
-    lineHeight: 1.45,
-    margin: '2px 0',
+    lineHeight: 1.35,
+    margin: '0',
     whiteSpace: 'nowrap',
     overflow: 'hidden',
     textOverflow: 'ellipsis',
@@ -556,8 +563,8 @@ const styles = {
     display: 'flex',
     justifyContent: 'space-between',
     alignItems: 'center',
-    marginTop: 2,
-    paddingTop: 6,
+    marginTop: 0,
+    paddingTop: 4,
     borderTop: `1px solid ${colors.border}`,
   },
   concordanceBadge: {

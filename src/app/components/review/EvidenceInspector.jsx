@@ -94,7 +94,17 @@ export default function EvidenceInspector({
       </div>
 
       {/* Tab navigation */}
-      <Tabs value={activeTab} onValueChange={setActiveTab}>
+      <Tabs
+        value={activeTab}
+        onValueChange={setActiveTab}
+        // Flex column that actually shrinks (2026-12-07): this Tabs root
+        // is a flex item of the container, but it used to be a plain
+        // block div, so its contentBody (flex: 1) never constrained and
+        // the inspector ScrollArea grew to its content height (326px)
+        // inside a 231px drawer, clipped at the bottom with
+        // scrollHeight == clientHeight, i.e. nothing to scroll.
+        style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}
+      >
         <TabsList
           className="w-full rounded-none border-b border-border bg-transparent p-0"
           aria-label="Evidence and editor categories"
@@ -408,6 +418,7 @@ const styles = {
   },
   contentBody: {
     flex: 1,
+    minHeight: 0,
     overflowY: 'auto',
     padding: '12px 14px',
   },

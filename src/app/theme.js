@@ -116,9 +116,13 @@ export const typography = {
   // jump. Monospace timecodes are fixed-width by construction; they get
   // tabular-nums too so the rule is explicit wherever numbers render.
   // Mirrored in tailwind.config.js fontSize for className-based (shadcn) UI.
+  // Density pass (2026-12-07): display 44 -> 32 and h1 32 -> 28. At a
+  // 1280x720 viewport the old scale made the Dashboard 1241px tall
+  // (521px of scrolling) and the stats alone ate a quarter of the
+  // screen; 32px display numbers stay clearly larger than card titles.
   scale: {
-    display: { fontSize: 44, fontWeight: 800, letterSpacing: '-0.04em', lineHeight: 1, fontVariantNumeric: 'tabular-nums' },
-    h1: { fontSize: 32, fontWeight: 800, letterSpacing: '-0.03em', lineHeight: 1.05 },
+    display: { fontSize: 32, fontWeight: 800, letterSpacing: '-0.04em', lineHeight: 1, fontVariantNumeric: 'tabular-nums' },
+    h1: { fontSize: 28, fontWeight: 800, letterSpacing: '-0.03em', lineHeight: 1.05 },
     h2: { fontSize: 20, fontWeight: 700, letterSpacing: '-0.02em', lineHeight: 1.2 },
     title: { fontSize: 15, fontWeight: 600, letterSpacing: '-0.01em', lineHeight: 1.3 },
     body: { fontSize: 14, fontWeight: 400, lineHeight: 1.45 },
