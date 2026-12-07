@@ -210,6 +210,28 @@ def validate_candidate_ledger(path: str, *, job_id: str, vod_id: str, duration_s
     return len(candidates)
 
 
+def has_colab_transcript(job_dir: str) -> bool:
+    """True when the job's review state records an imported Colab transcript.
+
+    Missing or unparsable review_state.json means no guard: jobs without
+    an imported Colab transcript behave exactly as before.
+    """
+    review_path = os.path.join(job_dir, "review_state.json")
+    try:
+        with open(review_path, encoding="utf-8") as handle:
+            state = json.load(handle)
+    except (OSError, json.JSONDecodeError):
+        return False
+    candidates = state.get("candidates") if isinstance(state, dict) else None
+    if not isinstance(candidates, dict):
+        return False
+    return any(
+        isinstance(entry, dict)
+        and entry.get("transcript_source") == "colab-large-v3-turbo"
+        for entry in candidates.values()
+    )
+
+
 # ---------------------------------------------------------------------------
 # Main analysis runner
 # ---------------------------------------------------------------------------
@@ -226,6 +248,26 @@ def run(args: dict) -> None:
 
     model_path = os.path.join(model_dir, "silero_vad.onnx")
     job_dir = get_or_create_job_dir(cache_root, job_id)
+
+    # --- Colab transcript precedence (Plane 1 remote GPU worker) ---
+    # A review state that records a Colab large-v3-turbo transcript must
+    # never be overwritten by local base-model analysis. Whole-run skip:
+    # re-running any stage would regenerate candidate_highlights.json
+    # without the Colab speech and orphan the imported review entries.
+    if has_colab_transcript(job_dir):
+        emit("warning", {
+            "job_id": job_id,
+            "vod_id": vod_id,
+            "message": (
+                f"Skipping local analysis for {job_id}: review state records "
+                "transcript_source=colab-large-v3-turbo (imported "
+                "openai/whisper-large-v3-turbo); local base-model transcription "
+                "will not overwrite it. To re-run local analysis, delete "
+                "review_state.json for this job first (this also discards "
+                "review edits)."
+            ),
+        })
+        return
 
     # --- Progress callback wired to emit ---
     def on_progress(evt: dict) -> None:
