@@ -36,9 +36,24 @@ function registerColabIpc(ctx) {
     if (!VALID_COLAB_BACKENDS.has(backend)) {
       throw new Error(`Invalid colab_backend: ${backend}`);
     }
+    let existing = {};
+    try {
+      if (fs.existsSync(settingsPath)) {
+        const parsed = JSON.parse(fs.readFileSync(settingsPath, "utf8"));
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          existing = parsed;
+        }
+      }
+    } catch {
+      existing = {};
+    }
     fs.mkdirSync(path.dirname(settingsPath), { recursive: true });
     const tmp = `${settingsPath}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify({ colab_backend: backend }, null, 2), "utf8");
+    fs.writeFileSync(
+      tmp,
+      JSON.stringify({ ...existing, colab_backend: backend }, null, 2),
+      "utf8",
+    );
     fs.renameSync(tmp, settingsPath);
     return backend;
   }
@@ -103,10 +118,17 @@ function registerColabIpc(ctx) {
     }
     const ver = await cli.checkCliVersion();
     let usageText = "";
+    let accountEmail = null;
+    let accountMismatch = false;
     if (ver.installed) {
       try {
         const u = await cli.usage();
         usageText = (u.stdout || "").trim();
+        const emailMatch = usageText.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/);
+        if (emailMatch) {
+          accountEmail = emailMatch[0];
+          accountMismatch = accountEmail.toLowerCase() !== "hoky230726@gmail.com";
+        }
       } catch {
         usageText = "";
       }
@@ -117,6 +139,9 @@ function registerColabIpc(ctx) {
       version: ver.version,
       raw: ver.raw || "",
       usageText,
+      accountEmail,
+      accountMismatch,
+      expectedAccount: "hoky230726@gmail.com",
       error: ver.error || null,
     };
   });

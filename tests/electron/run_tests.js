@@ -4756,7 +4756,7 @@ test("Block 4E-4: main.js exports compatibility, 26-channel 1:1 IPC mapping, and
     assert.strictEqual(
       invokeMatches.length,
       39,
-      `Expected 26 preload channels, got ${invokeMatches.length}`,
+      `Expected 39 preload channels, got ${invokeMatches.length}`,
     );
     assert.deepStrictEqual(duplicateChannels, []);
     for (const ch of invokeMatches) {
@@ -7110,6 +7110,106 @@ test("Colab CLI (WSL2): toWslPath, sanitizeSessionName, classifyCliError, cliRun
   await handlers.get("colab:start-analysis")(null, {});
   assert.strictEqual(mcpStarted, 1);
   assert.strictEqual(cliStarted, 1);
+
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test("Colab CLI (WSL2) audit fixes: M1 stale poll fail-fast, M2 signal sentinel, M4 pipeline.log capture, M6 stop retry, M9 settings merge", async () => {
+  const { createColabCliClient } = require("../../electron/colab/cliClient");
+  const { createColabCliRunner } = require("../../electron/colab/cliRunner");
+  const { registerColabIpc } = require("../../electron/ipc/colabIpc");
+  const { EventEmitter } = require("events");
+
+  // M2: signal-kill resolves code -1 instead of 0
+  const sigClient = createColabCliClient({
+    spawn: () => {
+      const proc = new EventEmitter();
+      proc.stdin = { write: () => {}, end: () => {} };
+      proc.stdout = new EventEmitter();
+      proc.stderr = new EventEmitter();
+      setImmediate(() => proc.emit("close", null));
+      return proc;
+    },
+  });
+  await assert.rejects(() => sigClient.runColab(["version"]), /exited with code -1/);
+
+  // M9: writeBackendSetting preserves existing keys
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-colab-minors-"));
+  const settingsPath = path.join(tmpDir, "colab-settings.json");
+  fs.writeFileSync(settingsPath, JSON.stringify({ custom_note: "keep_me", colab_backend: "mcp" }));
+  const handlers = new Map();
+  registerColabIpc({
+    ipcMain: { handle: (ch, fn) => handlers.set(ch, fn) },
+    paths: { DATA_DIR: tmpDir },
+    colabOAuth: { getAuthStatus: () => ({ configured: false }) },
+    colabMcp: {},
+    colabRuntimeManager: { cleanupAll: async () => {} },
+    colabRunner: { startColabJob: async () => ({}), cancelColabJob: () => ({ ok: false }) },
+    colabCli: {
+      checkWslAvailable: async () => ({ available: true }),
+      checkCliVersion: async () => ({ installed: true, version: "0.8.1" }),
+      usage: async () => ({ stdout: "Balance: 0.0\n" }),
+    },
+    colabCliRunner: { startColabJob: async () => ({}), cancelColabJob: () => ({ ok: false }), cleanupAll: async () => {} },
+  });
+  await handlers.get("colab:set-backend")(null, { backend: "cli-wsl" });
+  const savedSettings = JSON.parse(fs.readFileSync(settingsPath, "utf8"));
+  assert.strictEqual(savedSettings.custom_note, "keep_me");
+  assert.strictEqual(savedSettings.colab_backend, "cli-wsl");
+
+  // M1 + M4 + M6: fail fast after 3 download errors, capture pipeline.log on failure, retry stop if first stop fails
+  const vodPath = path.join(tmpDir, "slice.mp4");
+  fs.writeFileSync(vodPath, Buffer.from("mp4"));
+  const events = [];
+  let stopAttempts = 0;
+  let downloadedLog = false;
+  let dlPollCount = 0;
+
+  const runner = createColabCliRunner({
+    cli: {
+      checkWslAvailable: async () => ({ available: true }),
+      checkCliVersion: async () => ({ installed: true, version: "0.8.1" }),
+      newSession: async () => {},
+      upload: async () => {},
+      install: async () => {},
+      execCode: async () => {},
+      download: async (_s, remote, dest) => {
+        if (remote.endsWith("pipeline.log")) {
+          downloadedLog = true;
+          fs.writeFileSync(dest, "Traceback: simulated");
+          return;
+        }
+        dlPollCount += 1;
+        if (dlPollCount === 1) {
+          fs.writeFileSync(dest, JSON.stringify({ stage: "analyzing", percent: 55 }));
+          return;
+        }
+        throw new Error("transient network drop");
+      },
+      stop: async () => {
+        stopAttempts += 1;
+        if (stopAttempts === 1) throw new Error("stop hiccup");
+      },
+    },
+    paths: { ANALYSIS_CACHE_DIR: tmpDir, REPO_ROOT: path.resolve(__dirname, "../..") },
+    sendToRenderer: (_ch, msg) => events.push(msg),
+    sleepFn: async () => {},
+    pollIntervalMs: 1,
+    maxPolls: 50,
+    maxConsecutiveDownloadFailures: 3,
+  });
+
+  await runner.startColabJob({ vodId: "vod_m1", vodPath, durationSec: 15 });
+  for (let i = 0; i < 40; i++) {
+    if (events.some((e) => e.event === "error")) break;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  assert.ok(dlPollCount <= 4, `Expected fast fail on download errors, got ${dlPollCount}`);
+  assert.strictEqual(downloadedLog, true);
+  assert.strictEqual(stopAttempts, 1);
+  // M6: cleanupAll retries stop because first stop failed
+  await runner.cleanupAll();
+  assert.strictEqual(stopAttempts, 2);
 
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });

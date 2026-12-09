@@ -83,11 +83,11 @@ function createColabCliRunner(opts) {
 
   async function stopSessionSafe(sessionName) {
     if (!sessionName) return;
-    activeSessions.delete(sessionName);
     try {
       await cli.stop(sessionName);
+      activeSessions.delete(sessionName);
     } catch {
-      // Best-effort cleanup; ignore already stopped sessions
+      // Keep in activeSessions so quit cleanup can retry
     }
   }
 
@@ -186,16 +186,29 @@ function createColabCliRunner(opts) {
         percent: 35,
         message: "CLI (WSL): starting Whisper + Qwen2.5-VL pipeline in background...",
       });
-      await cli.execCode(sessionName, launchCode, { onChild: trackChild });
+      await cli.execCode(sessionName, launchCode, {
+        execTimeoutSec: 0,
+        onChild: trackChild,
+      });
 
       const progressLocalPath = path.join(jobDir, "colab_progress.json");
       const maxPolls = opts.maxPolls || 120;
+      const maxConsecutiveDlErrors = opts.maxConsecutiveDownloadFailures || 3;
+      let consecutiveDlErrors = 0;
       let pipelineDone = false;
 
       for (let poll = 0; poll < maxPolls; poll += 1) {
         if (cancelState.canceled) return { canceled: true };
         await sleepFn(pollIntervalMs);
         if (cancelState.canceled) return { canceled: true };
+
+        if (fsApi.existsSync(progressLocalPath)) {
+          try {
+            fsApi.unlinkSync(progressLocalPath);
+          } catch {
+            // ignore
+          }
+        }
 
         let downloadedProgress = false;
         try {
@@ -206,9 +219,13 @@ function createColabCliRunner(opts) {
             { timeoutMs: 45_000, onChild: trackChild },
           );
           downloadedProgress = fsApi.existsSync(progressLocalPath);
+          consecutiveDlErrors = 0;
         } catch (pollErr) {
-          // progress.json may not exist during first few seconds; ignore transient download errors
           if (pollErr && pollErr.code === "RUNTIME_CRASH") throw pollErr;
+          consecutiveDlErrors += 1;
+          if (poll >= 2 && consecutiveDlErrors >= maxConsecutiveDlErrors) {
+            throw pollErr;
+          }
         }
 
         if (downloadedProgress) {
@@ -291,6 +308,18 @@ function createColabCliRunner(opts) {
       );
 
       return { canceled: false, sessionName };
+    } catch (err) {
+      try {
+        await cli.download(
+          sessionName,
+          "/content/output/pipeline.log",
+          path.join(jobDir, "pipeline.log"),
+          { timeoutMs: 20_000 },
+        );
+      } catch {
+        // Best-effort log capture before session teardown
+      }
+      throw err;
     } finally {
       cancelState.activeChild = null;
       await stopSessionSafe(sessionName);

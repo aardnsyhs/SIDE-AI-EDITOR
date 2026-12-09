@@ -186,6 +186,32 @@ def extract_json(raw: str) -> dict:
     raise ValueError(f"Tidak ada JSON valid di output Qwen. Raw: {raw[:300]!r}")
 
 
+def _clean_json_text(raw: str) -> str:
+    cleaned = re.sub(r",\s*([}\]])", r"\1", raw)
+    cleaned = re.sub(r'([}\]"0-9]|true|false|null)\s*\n(\s*["{\[])', r'\1,\n\2', cleaned)
+    return re.sub(r'([}\]"0-9]|true|false|null)[ \t]+(["{\[])', r'\1, \2', cleaned)
+
+
+def repair_and_parse_qwen_json(raw_output: str, retry_fn=None) -> tuple[dict, str]:
+    """Parse Qwen JSON output with regex repair and one optional regeneration retry."""
+    try:
+        return extract_json(raw_output), raw_output
+    except (ValueError, json.JSONDecodeError) as first_err:
+        cleaned_raw = _clean_json_text(raw_output)
+        try:
+            return extract_json(cleaned_raw), raw_output
+        except (ValueError, json.JSONDecodeError) as clean_err:
+            print(f"[qwen_json_repair] repair failed ({first_err} / {clean_err}); len={len(raw_output)} head={raw_output[:300]!r} tail={raw_output[-300:]!r}")
+            if retry_fn is None:
+                raise
+            retried_raw = retry_fn(raw_output)
+            try:
+                return extract_json(_clean_json_text(retried_raw)), retried_raw
+            except (ValueError, json.JSONDecodeError) as retry_err:
+                print(f"[qwen_json_repair] retry failed ({retry_err}); retried_raw={retried_raw[:500]!r}")
+                raise
+
+
 def apply_proper_nouns(text: str) -> str:
     def repl(m):
         return LOWER_TO_PROPER.get(m.group(0).lower(), m.group(0))
@@ -470,48 +496,40 @@ Catatan: yang di dalam <...> di atas adalah placeholder, BUKAN nilai yang harus 
         {"role": "system", "content": [{"type": "text", "text": system_prompt}]},
         {"role": "user", "content": content},
     ]
-    def _generate_qwen(msgs, max_new_tokens=600):
+    def _generate_qwen(msgs, max_new_tokens=1200):
         t_in = vlm_processor.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
         imgs, vids = process_vision_info(msgs)
         inp = vlm_processor(
             text=[t_in], images=imgs, videos=vids, padding=True, return_tensors="pt"
         ).to("cuda")
-        gen_ids = vlm_model.generate(**inp, max_new_tokens=max_new_tokens, do_sample=False)
+        gen_ids = vlm_model.generate(**inp, max_new_tokens=max_new_tokens, do_sample=False, repetition_penalty=1.15)
         out_ids = gen_ids[0, inp.input_ids.shape[1] :]
         return vlm_processor.decode(out_ids, skip_special_tokens=True).strip()
 
-    raw_output = _generate_qwen(messages, max_new_tokens=600)
-    try:
-        qwen = extract_json(raw_output)
-    except (ValueError, json.JSONDecodeError):
-        # Clean trailing commas and missing commas between object keys before retrying
-        cleaned_raw = re.sub(r",\s*([}\]])", r"\1", raw_output)
-        cleaned_raw = re.sub(r'([}\]"0-9]|true|false|null)\s*\n(\s*")', r'\1,\n\2', cleaned_raw)
-        try:
-            qwen = extract_json(cleaned_raw)
-        except (ValueError, json.JSONDecodeError):
-            retry_msgs = messages + [
-                {"role": "assistant", "content": [{"type": "text", "text": raw_output}]},
-                {
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "text",
-                            "text": "Outputmu bukan JSON valid (kurang koma antar field). Balas HANYA objek JSON valid tanpa teks lain.",
-                        }
-                    ],
-                },
-            ]
-            t_in = vlm_processor.apply_chat_template(retry_msgs, tokenize=False, add_generation_prompt=True)
-            imgs, vids = process_vision_info(retry_msgs)
-            inp = vlm_processor(
-                text=[t_in], images=imgs, videos=vids, padding=True, return_tensors="pt"
-            ).to("cuda")
-            gen_ids = vlm_model.generate(**inp, max_new_tokens=600, do_sample=True, temperature=0.2)
-            raw_output = vlm_processor.decode(gen_ids[0, inp.input_ids.shape[1] :], skip_special_tokens=True).strip()
-            cleaned_retry = re.sub(r",\s*([}\]])", r"\1", raw_output)
-            cleaned_retry = re.sub(r'([}\]"0-9]|true|false|null)\s*\n(\s*")', r'\1,\n\2', cleaned_retry)
-            qwen = extract_json(cleaned_retry)
+    raw_output = _generate_qwen(messages, max_new_tokens=1200)
+
+    def _retry_qwen_json(bad_raw: str) -> str:
+        retry_msgs = messages + [
+            {"role": "assistant", "content": [{"type": "text", "text": bad_raw}]},
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "Outputmu bukan JSON valid (kurang koma antar field). Balas HANYA objek JSON valid tanpa teks lain.",
+                    }
+                ],
+            },
+        ]
+        t_in = vlm_processor.apply_chat_template(retry_msgs, tokenize=False, add_generation_prompt=True)
+        imgs, vids = process_vision_info(retry_msgs)
+        inp = vlm_processor(
+            text=[t_in], images=imgs, videos=vids, padding=True, return_tensors="pt"
+        ).to("cuda")
+        gen_ids = vlm_model.generate(**inp, max_new_tokens=1200, do_sample=True, temperature=0.2, repetition_penalty=1.15)
+        return vlm_processor.decode(gen_ids[0, inp.input_ids.shape[1] :], skip_special_tokens=True).strip()
+
+    qwen, raw_output = repair_and_parse_qwen_json(raw_output, retry_fn=_retry_qwen_json)
     qwen["skor"] = {k: float(v) for k, v in qwen["skor"].items()}
     if isinstance(qwen["layak_render"], str):
         qwen["layak_render"] = qwen["layak_render"].strip().lower() in {"true", "1", "ya", "yes"}

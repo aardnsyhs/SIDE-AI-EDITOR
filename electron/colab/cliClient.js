@@ -158,7 +158,7 @@ function createColabCliClient(opts = {}) {
         if (timer) clearTimeout(timer);
         if (settled) return;
         settled = true;
-        resolve({ code: code ?? 0, stdout, stderr });
+        resolve({ code: code === null ? -1 : code, stdout, stderr });
       });
 
       if (stdinText !== null && proc.stdin) {
