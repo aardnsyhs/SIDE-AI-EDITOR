@@ -1,19 +1,17 @@
 "use strict";
 
+const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
 const { ColabMcpError } = require("./mcpClient");
 
 const DEFAULT_IDLE_DELETE_MS = 10 * 60 * 1000;
+// 24 MiB raw bytes (~32 MB base64 JSON), safely under Jupyter/Colab 50 MB chunk limit
+const DEFAULT_UPLOAD_CHUNK_BYTES = 24 * 1024 * 1024;
 
 function extractConnectionInfo(runtimeObj) {
   if (!runtimeObj || typeof runtimeObj !== "object") return null;
-  const info =
-    runtimeObj.connectionInfo ||
-    runtimeObj.connection_info ||
-    (runtimeObj.runtime &&
-      (runtimeObj.runtime.connectionInfo || runtimeObj.runtime.connection_info)) ||
-    null;
+  const info = runtimeObj.connectionInfo || null;
   if (!info || !info.url || !info.token) return null;
   return {
     url: String(info.url).replace(/\/+$/, ""),
@@ -21,30 +19,21 @@ function extractConnectionInfo(runtimeObj) {
   };
 }
 
-function extractRuntimeName(runtimeObj) {
-  if (!runtimeObj || typeof runtimeObj !== "object") return "";
-  return (
-    runtimeObj.name ||
-    runtimeObj.runtimeName ||
-    runtimeObj.runtime_name ||
-    (runtimeObj.runtime && runtimeObj.runtime.name) ||
-    ""
+function isT4Runtime(rt) {
+  return Boolean(rt && rt.runtimeSpec && rt.runtimeSpec.accelerator === "T4");
+}
+
+function isEligibleT4Spec(spec) {
+  return Boolean(
+    spec &&
+      spec.eligible !== false &&
+      spec.key &&
+      spec.key.accelerator === "T4",
   );
 }
 
-function isT4Runtime(rt) {
-  const text = JSON.stringify(rt || {}).toUpperCase();
-  return text.includes("T4");
-}
-
-function isIdleOrReadyRuntime(rt) {
-  const state = String((rt && (rt.state || rt.status)) || "").toUpperCase();
-  if (!state) return true;
-  return !state.includes("DELET") && !state.includes("ERROR") && !state.includes("FAILED");
-}
-
 /**
- * Manage Colab T4 runtime reuse, Jupyter Contents/files HTTP transfer, and cleanup.
+ * Manage Colab T4 runtime reuse, chunked Jupyter Contents/files HTTP transfer, and cleanup.
  */
 function createColabRuntimeManager(opts = {}) {
   const fetchFn = opts.fetchFn || globalThis.fetch;
@@ -52,6 +41,9 @@ function createColabRuntimeManager(opts = {}) {
   const idleDeleteMs = Number.isFinite(opts.idleDeleteMs)
     ? opts.idleDeleteMs
     : DEFAULT_IDLE_DELETE_MS;
+  const uploadChunkBytes = Number.isFinite(opts.uploadChunkBytes)
+    ? opts.uploadChunkBytes
+    : DEFAULT_UPLOAD_CHUNK_BYTES;
 
   const trackedRuntimes = new Set();
   const idleTimers = new Map();
@@ -70,7 +62,7 @@ function createColabRuntimeManager(opts = {}) {
     const timer = setTimeout(async () => {
       idleTimers.delete(runtimeName);
       try {
-        await mcp.deleteRuntime({ runtimeName });
+        await mcp.deleteRuntime({ name: runtimeName, allowMissing: true });
       } catch {
         // Ignore cleanup failure on already-expired runtime
       } finally {
@@ -84,19 +76,31 @@ function createColabRuntimeManager(opts = {}) {
   async function ensureT4Runtime(mcp, { forceNew = false } = {}) {
     if (!forceNew) {
       const listRes = await mcp.listRuntimes();
-      const runtimes = Array.isArray(listRes?.runtimes)
+      const runtimes = Array.isArray(listRes && listRes.runtimes)
         ? listRes.runtimes
-        : Array.isArray(listRes)
-          ? listRes
-          : [];
-      const reusable = runtimes.find((rt) => isT4Runtime(rt) && isIdleOrReadyRuntime(rt));
-      if (reusable) {
-        const runtimeName = extractRuntimeName(reusable);
+        : [];
+      for (const rt of runtimes) {
+        if (!isT4Runtime(rt) || !rt.name) continue;
+        let idle = true;
+        if (typeof mcp.listSessions === "function") {
+          try {
+            const sessRes = await mcp.listSessions({ parent: rt.name });
+            const sessions = Array.isArray(sessRes && sessRes.sessions)
+              ? sessRes.sessions
+              : [];
+            idle = sessions.length === 0;
+          } catch {
+            idle = true;
+          }
+        }
+        if (!idle) continue;
+
+        const runtimeName = rt.name;
         cancelIdleCleanup(runtimeName);
         trackedRuntimes.add(runtimeName);
-        let conn = extractConnectionInfo(reusable);
+        let conn = extractConnectionInfo(rt);
         if (!conn) {
-          const fresh = await mcp.getRuntime({ runtimeName });
+          const fresh = await mcp.getRuntime({ name: runtimeName });
           conn = extractConnectionInfo(fresh);
         }
         return { runtimeName, connectionInfo: conn, reused: true };
@@ -104,42 +108,40 @@ function createColabRuntimeManager(opts = {}) {
     }
 
     const specsRes = await mcp.listRuntimeSpecs();
-    const specs = Array.isArray(specsRes?.runtimeSpecs)
+    const specs = Array.isArray(specsRes && specsRes.runtimeSpecs)
       ? specsRes.runtimeSpecs
-      : Array.isArray(specsRes?.specs)
-        ? specsRes.specs
-        : Array.isArray(specsRes)
-          ? specsRes
-          : [];
-    const t4Spec = specs.find((s) => isT4Runtime(s));
+      : [];
+    const t4Spec = specs.find(isEligibleT4Spec);
     if (!t4Spec) {
       throw new ColabMcpError(
         "FAILED_PRECONDITION",
-        "No T4 GPU runtime spec available on your Colab account.",
+        "No eligible T4 GPU runtime spec available on your Colab account.",
       );
     }
 
-    const specName = t4Spec.name || t4Spec.id || t4Spec.accelerator || "GPU_T4";
-    const created = await mcp.createRuntime({ runtimeSpec: specName });
-    const runtimeName = extractRuntimeName(created);
+    const created = await mcp.createRuntime({
+      runtime: { runtimeSpec: t4Spec.key },
+      requestId: crypto.randomUUID(),
+    });
+    const runtimeName = created && created.name ? String(created.name) : "";
     if (!runtimeName) {
       throw new ColabMcpError(
         "COLAB_MCP_ERROR",
-        "Colab create_runtime did not return a runtime name.",
+        "Colab create_runtime did not return a runtime resource name.",
       );
     }
     trackedRuntimes.add(runtimeName);
     cancelIdleCleanup(runtimeName);
     let conn = extractConnectionInfo(created);
     if (!conn) {
-      const fresh = await mcp.getRuntime({ runtimeName });
+      const fresh = await mcp.getRuntime({ name: runtimeName });
       conn = extractConnectionInfo(fresh);
     }
     return { runtimeName, connectionInfo: conn, reused: false };
   }
 
   async function refreshConnectionInfo(mcp, runtimeName) {
-    const fresh = await mcp.getRuntime({ runtimeName });
+    const fresh = await mcp.getRuntime({ name: runtimeName });
     const conn = extractConnectionInfo(fresh);
     if (!conn) {
       throw new ColabMcpError(
@@ -150,6 +152,43 @@ function createColabRuntimeManager(opts = {}) {
     return conn;
   }
 
+  async function putChunkWithRefresh(
+    activeConn,
+    cleanName,
+    payloadObj,
+    refreshFn,
+  ) {
+    let conn = activeConn;
+    const body = JSON.stringify(payloadObj);
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const url = `${conn.url}/api/contents/content/${encodeURIComponent(cleanName)}`;
+      const res = await fetchFn(url, {
+        method: "PUT",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Colab-Runtime-Proxy-Token": conn.token,
+        },
+        body,
+      });
+      if ((res.status === 401 || res.status === 403) && attempt === 0 && refreshFn) {
+        conn = await refreshFn();
+        continue;
+      }
+      if (!res.ok) {
+        const errText = await res.text().catch(() => "");
+        throw new ColabMcpError(
+          res.status === 429 ? "RESOURCE_EXHAUSTED" : "COLAB_UPLOAD_FAILED",
+          `Failed uploading ${cleanName} to Colab runtime (${res.status}): ${errText}`,
+        );
+      }
+      return conn;
+    }
+    return conn;
+  }
+
+  /**
+   * Stream local file from disk and upload via Jupyter Contents API in <50 MB chunks.
+   */
   async function uploadFileToRuntime(
     connectionInfo,
     remoteFilename,
@@ -162,37 +201,49 @@ function createColabRuntimeManager(opts = {}) {
         "Missing runtime connectionInfo for file upload.",
       );
     }
-    const bytes = fsApi.readFileSync(localFilePath);
-    const body = JSON.stringify({
-      type: "file",
-      format: "base64",
-      content: bytes.toString("base64"),
-    });
     const cleanName = String(remoteFilename).replace(/^\/+/, "");
-
+    const stat = fsApi.statSync(localFilePath);
+    const totalSize = stat.size;
     let activeConn = connectionInfo;
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-      const url = `${activeConn.url}/api/contents/content/${encodeURIComponent(cleanName)}`;
-      const res = await fetchFn(url, {
-        method: "PUT",
-        headers: {
-          "Content-Type": "application/json",
-          "X-Colab-Runtime-Proxy-Token": activeConn.token,
+
+    if (totalSize <= uploadChunkBytes) {
+      const bytes = fsApi.readFileSync(localFilePath);
+      return await putChunkWithRefresh(
+        activeConn,
+        cleanName,
+        {
+          type: "file",
+          format: "base64",
+          content: bytes.toString("base64"),
         },
-        body,
-      });
-      if ((res.status === 401 || res.status === 403) && attempt === 0 && refreshFn) {
-        activeConn = await refreshFn();
-        continue;
-      }
-      if (!res.ok) {
-        const errText = await res.text().catch(() => "");
-        throw new ColabMcpError(
-          res.status === 429 ? "RESOURCE_EXHAUSTED" : "COLAB_UPLOAD_FAILED",
-          `Failed uploading ${cleanName} to Colab runtime (${res.status}): ${errText}`,
+        refreshFn,
+      );
+    }
+
+    const totalChunks = Math.ceil(totalSize / uploadChunkBytes);
+    const fd = fsApi.openSync(localFilePath, "r");
+    try {
+      for (let i = 0; i < totalChunks; i += 1) {
+        const offset = i * uploadChunkBytes;
+        const len = Math.min(uploadChunkBytes, totalSize - offset);
+        const buf = Buffer.allocUnsafe(len);
+        const bytesRead = fsApi.readSync(fd, buf, 0, len, offset);
+        const slice = bytesRead === len ? buf : buf.subarray(0, bytesRead);
+        const isLast = i === totalChunks - 1;
+        activeConn = await putChunkWithRefresh(
+          activeConn,
+          cleanName,
+          {
+            type: "file",
+            format: "base64",
+            chunk: isLast ? -1 : i + 1,
+            content: slice.toString("base64"),
+          },
+          refreshFn,
         );
       }
-      return activeConn;
+    } finally {
+      fsApi.closeSync(fd);
     }
     return activeConn;
   }
@@ -245,7 +296,7 @@ function createColabRuntimeManager(opts = {}) {
     cancelIdleCleanup(runtimeName);
     trackedRuntimes.delete(runtimeName);
     try {
-      await mcp.deleteRuntime({ runtimeName });
+      await mcp.deleteRuntime({ name: runtimeName, allowMissing: true });
     } catch {
       // Ignore already deleted runtime
     }
@@ -259,6 +310,7 @@ function createColabRuntimeManager(opts = {}) {
   }
 
   return {
+    DEFAULT_UPLOAD_CHUNK_BYTES,
     ensureT4Runtime,
     refreshConnectionInfo,
     uploadFileToRuntime,
@@ -273,7 +325,7 @@ function createColabRuntimeManager(opts = {}) {
 
 module.exports = {
   DEFAULT_IDLE_DELETE_MS,
+  DEFAULT_UPLOAD_CHUNK_BYTES,
   extractConnectionInfo,
-  extractRuntimeName,
   createColabRuntimeManager,
 };

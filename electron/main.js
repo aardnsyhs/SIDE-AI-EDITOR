@@ -503,14 +503,23 @@ if (app && typeof app.whenReady === 'function') {
     if (process.platform !== 'darwin') app.quit();
   });
 
-  app.on('before-quit', () => {
+  let quitCleanupDone = false;
+  app.on('before-quit', (e) => {
     registry.terminateAll();
-    if (colabRuntimeCleanup) colabRuntimeCleanup();
+    if (colabRuntimeCleanup && !quitCleanupDone) {
+      e.preventDefault();
+      quitCleanupDone = true;
+      Promise.race([
+        colabRuntimeCleanup(),
+        new Promise((r) => setTimeout(r, 4000)),
+      ]).finally(() => {
+        app.quit();
+      });
+    }
   });
 
   app.on('will-quit', () => {
     registry.terminateAll();
-    if (colabRuntimeCleanup) colabRuntimeCleanup();
   });
 
   app.on('activate', () => {

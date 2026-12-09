@@ -9,6 +9,7 @@ const COLAB_MCP_ENDPOINT = "https://colaboratory.googleapis.com/mcp";
 const ALLOWED_TOOLS = Object.freeze([
   "list_runtime_specs",
   "list_runtimes",
+  "list_sessions",
   "create_runtime",
   "create_session",
   "execute_code",
@@ -191,6 +192,7 @@ function createColabMcpClient(opts = {}) {
     close,
     listRuntimeSpecs: () => callTool("list_runtime_specs", {}),
     listRuntimes: () => callTool("list_runtimes", {}),
+    listSessions: (args) => callTool("list_sessions", args),
     createRuntime: (args) => callTool("create_runtime", args),
     getRuntime: (args) => callTool("get_runtime", args),
     deleteRuntime: (args) => callTool("delete_runtime", args),

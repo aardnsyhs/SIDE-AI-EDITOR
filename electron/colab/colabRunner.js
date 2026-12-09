@@ -1,9 +1,13 @@
 "use strict";
 
+const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
 const { spawn: spawnDefault, execFileSync } = require("child_process");
 const { ColabMcpError, classifyColabError } = require("./mcpClient");
+
+// In-app Colab analysis targets short or pre-sliced VODs (e.g. 180s slices).
+const MAX_COLAB_SLICE_DURATION_SEC = 600;
 
 function resolveNotebookCommit(repoRoot, explicitCommit) {
   if (explicitCommit && String(explicitCommit).trim()) {
@@ -41,6 +45,18 @@ function buildErrorHint(code) {
         fallbackHint:
           "Colab runtime crashed (OOM or disconnected). Retry with a fresh T4 runtime.",
       };
+    case "PIPELINE_TIMEOUT":
+      return {
+        retryable: true,
+        fallbackHint:
+          "Colab pipeline timed out waiting for .done marker. Retry or check runtime logs.",
+      };
+    case "VOD_TOO_LONG":
+      return {
+        retryable: false,
+        fallbackHint:
+          "Colab MCP supports short or pre-sliced VODs (<= 10 min / 180s slices). Split long VODs first or use Local Fallback.",
+      };
     case "TOKEN_EXPIRED":
       return {
         retryable: false,
@@ -53,6 +69,21 @@ function buildErrorHint(code) {
         fallbackHint: "Check logs or fall back to local Plane 1 analysis.",
       };
   }
+}
+
+/**
+ * Write checkpoint.json atomically so listAnalysisJobs discovers Colab jobs after reload.
+ */
+function writeColabCheckpoint(fsApi, jobDir, data) {
+  const checkpointPath = path.join(jobDir, "checkpoint.json");
+  const tmpPath = `${checkpointPath}.tmp`;
+  const payload = {
+    ...data,
+    updated_at: new Date().toISOString(),
+  };
+  fsApi.mkdirSync(jobDir, { recursive: true });
+  fsApi.writeFileSync(tmpPath, JSON.stringify(payload, null, 2), "utf8");
+  fsApi.renameSync(tmpPath, checkpointPath);
 }
 
 /**
@@ -156,15 +187,17 @@ function createColabAnalysisRunner(opts) {
     }
   }
 
-  async function executeWithDeadlineReattach(mcpClient, args) {
-    const executionId = args.executionId;
+  async function executeWithDeadlineReattach(mcpClient, { session, code }) {
+    const executionId = crypto.randomUUID();
     try {
-      return await callWithRateLimitRetry(() => mcpClient.executeCode(args));
+      return await callWithRateLimitRetry(() =>
+        mcpClient.executeCode({ session, code, executionId }),
+      );
     } catch (err) {
       const classified = err instanceof ColabMcpError ? err : classifyColabError(err);
-      if (classified.code === "DEADLINE_EXCEEDED" && executionId) {
+      if (classified.code === "DEADLINE_EXCEEDED") {
         return await callWithRateLimitRetry(() =>
-          mcpClient.executeCode({ ...args, executionId }),
+          mcpClient.executeCode({ session, code, executionId }),
         );
       }
       throw classified;
@@ -209,14 +242,18 @@ function createColabAnalysisRunner(opts) {
     let activeConn = connectionInfo;
     const refreshConn = () => runtimeManager.refreshConnectionInfo(mcp, runtimeName);
 
-    let sessionId = null;
+    let sessionName = null;
     try {
       const sessRes = await callWithRateLimitRetry(() =>
-        mcp.createSession({ runtimeName }),
+        mcp.createSession({ parent: runtimeName }),
       );
-      sessionId =
-        (sessRes && (sessRes.sessionId || sessRes.session_id || sessRes.name)) ||
-        `sess_${jobId}`;
+      if (!sessRes || !sessRes.name) {
+        throw new ColabMcpError(
+          "COLAB_MCP_ERROR",
+          "Colab create_session did not return a session resource name.",
+        );
+      }
+      sessionName = String(sessRes.name);
 
       if (cancelState.canceled) return { canceled: true };
 
@@ -242,9 +279,9 @@ function createColabAnalysisRunner(opts) {
 
       if (cancelState.canceled) return { canceled: true };
 
-      const launchExecId = `launch_${jobId}`;
       const cmd = [
-        "import subprocess, shlex",
+        "import os, subprocess",
+        "os.makedirs('/content/output', exist_ok=True)",
         "args = ['python3', '/content/colab_pipeline.py',",
         `  '--video-path', ${JSON.stringify(`/content/${remoteVideoName}`)},`,
         "  '--output-dir', '/content/output',",
@@ -252,26 +289,23 @@ function createColabAnalysisRunner(opts) {
         `  '--notebook-commit', ${JSON.stringify(notebookCommit)},`,
         "  '--install-deps']",
         "logf = open('/content/output/pipeline.log', 'w')",
-        "import os; os.makedirs('/content/output', exist_ok=True)",
         "p = subprocess.Popen(args, stdout=logf, stderr=subprocess.STDOUT, start_new_session=True)",
         "print(f'LAUNCHED pid={p.pid}')",
       ].join("\n");
 
       await executeWithDeadlineReattach(mcp, {
-        runtimeName,
-        sessionId,
-        executionId: launchExecId,
+        session: sessionName,
         code: cmd,
       });
 
       // Poll .done and progress.json with short execute_code calls
       const maxPolls = opts.maxPolls || 360;
+      let pipelineDone = false;
       for (let poll = 0; poll < maxPolls; poll += 1) {
         if (cancelState.canceled) return { canceled: true };
         await sleepFn(pollIntervalMs);
         if (cancelState.canceled) return { canceled: true };
 
-        const pollExecId = `poll_${jobId}_${poll}`;
         const pollCode = [
           "import json, pathlib",
           "out = pathlib.Path('/content/output')",
@@ -281,9 +315,7 @@ function createColabAnalysisRunner(opts) {
         ].join("\n");
 
         const pollRes = await executeWithDeadlineReattach(mcp, {
-          runtimeName,
-          sessionId,
-          executionId: pollExecId,
+          session: sessionName,
           code: pollCode,
         });
 
@@ -309,8 +341,16 @@ function createColabAnalysisRunner(opts) {
           });
         }
         if (parsed && parsed.done) {
+          pipelineDone = true;
           break;
         }
+      }
+
+      if (!pipelineDone) {
+        throw new ColabMcpError(
+          "PIPELINE_TIMEOUT",
+          `Colab pipeline did not finish within ${maxPolls} polls.`,
+        );
       }
 
       emitProgress(jobId, vodId, {
@@ -367,9 +407,9 @@ function createColabAnalysisRunner(opts) {
 
       return { canceled: false, runtimeName };
     } finally {
-      if (sessionId) {
+      if (sessionName) {
         try {
-          await mcp.deleteSession({ runtimeName, sessionId });
+          await mcp.deleteSession({ name: sessionName });
         } catch {
           // ignore session cleanup error
         }
@@ -378,23 +418,40 @@ function createColabAnalysisRunner(opts) {
     }
   }
 
-  async function startColabJob({ vodId, vodPath }) {
+  async function startColabJob({ vodId, vodPath, durationSec }) {
     if (!vodId || !vodPath) {
       throw new Error("vodId and vodPath are required for Colab analysis.");
     }
     if (!fsApi.existsSync(vodPath)) {
       throw new Error(`VOD file not found: ${vodPath}`);
     }
+    if (
+      typeof durationSec === "number" &&
+      Number.isFinite(durationSec) &&
+      durationSec > MAX_COLAB_SLICE_DURATION_SEC
+    ) {
+      throw new ColabMcpError(
+        "VOD_TOO_LONG",
+        `VOD duration (${Math.round(durationSec)}s) exceeds Colab slice limit (${MAX_COLAB_SLICE_DURATION_SEC}s). Use pre-sliced <= 180s clips or Local Fallback.`,
+      );
+    }
 
     const ts = Date.now();
     const jobId = `job_${vodId}_${ts.toString(36)}`;
     const jobDir = path.join(paths.ANALYSIS_CACHE_DIR, jobId);
-    fsApi.mkdirSync(jobDir, { recursive: true });
+    const createdAt = new Date().toISOString();
+    writeColabCheckpoint(fsApi, jobDir, {
+      job_id: jobId,
+      vod_id: vodId,
+      vod_path: vodPath,
+      status: "RUNNING",
+      source: "colab",
+      created_at: createdAt,
+    });
 
     const cancelState = { canceled: false };
     activeJobs.set(jobId, cancelState);
 
-    // Run asynchronously so IPC returns jobId immediately and streams progress
     (async () => {
       try {
         let result;
@@ -425,6 +482,14 @@ function createColabAnalysisRunner(opts) {
         }
 
         if (result && result.canceled) {
+          writeColabCheckpoint(fsApi, jobDir, {
+            job_id: jobId,
+            vod_id: vodId,
+            vod_path: vodPath,
+            status: "CANCELED",
+            source: "colab",
+            created_at: createdAt,
+          });
           emitProgress(jobId, vodId, {
             stage: "CANCELED",
             status: "CANCELED",
@@ -434,6 +499,14 @@ function createColabAnalysisRunner(opts) {
           return;
         }
 
+        writeColabCheckpoint(fsApi, jobDir, {
+          job_id: jobId,
+          vod_id: vodId,
+          vod_path: vodPath,
+          status: "COMPLETED",
+          source: "colab",
+          created_at: createdAt,
+        });
         emitProgress(jobId, vodId, {
           stage: "COMPLETED",
           status: "COMPLETED",
@@ -443,6 +516,15 @@ function createColabAnalysisRunner(opts) {
       } catch (err) {
         const code = err && err.code ? err.code : "COLAB_MCP_ERROR";
         const hint = buildErrorHint(code);
+        writeColabCheckpoint(fsApi, jobDir, {
+          job_id: jobId,
+          vod_id: vodId,
+          vod_path: vodPath,
+          status: "FAILED",
+          source: "colab",
+          error_message: err.message,
+          created_at: createdAt,
+        });
         if (log && typeof log.error === "function") {
           log.error("colab_job_failed", { jobId, vodId, code, message: err.message });
         }
@@ -471,6 +553,7 @@ function createColabAnalysisRunner(opts) {
   }
 
   return {
+    MAX_COLAB_SLICE_DURATION_SEC,
     startColabJob,
     cancelColabJob,
     runPythonWorker,
@@ -478,8 +561,10 @@ function createColabAnalysisRunner(opts) {
 }
 
 module.exports = {
+  MAX_COLAB_SLICE_DURATION_SEC,
   resolveNotebookCommit,
   buildErrorHint,
+  writeColabCheckpoint,
   runPythonWorker,
   createColabAnalysisRunner,
 };

@@ -6589,7 +6589,7 @@ test("Colab MCP: OAuth safeStorage encryption, token refresh, and TOKEN_EXPIRED 
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
-test("Colab MCP: runtimeManager reuses idle T4, transfers via Contents/files API, and cleans up", async () => {
+test("Colab MCP: runtimeManager matches runtimeSpec.accelerator===T4, checks list_sessions, chunks uploads, and cleans up", async () => {
   const { createColabRuntimeManager } = require("../../electron/colab/runtimeManager");
   const { classifyColabError } = require("../../electron/colab/mcpClient");
   assert.strictEqual(classifyColabError("FAILED_PRECONDITION: quota exceeded").code, "FAILED_PRECONDITION");
@@ -6597,32 +6597,82 @@ test("Colab MCP: runtimeManager reuses idle T4, transfers via Contents/files API
   assert.strictEqual(classifyColabError("DEADLINE_EXCEEDED").code, "DEADLINE_EXCEEDED");
   assert.strictEqual(classifyColabError("Out of memory SIGKILL").code, "RUNTIME_CRASH");
 
+  const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+  const mcpCalls = [];
   const deleted = [];
+  let sessionListMode = "busy";
+
   const fakeMcp = {
-    listRuntimes: async () => ({
-      runtimes: [
-        {
-          name: "rt-t4-idle",
-          accelerator: "NVIDIA_TESLA_T4",
-          state: "RUNNING",
-          connectionInfo: { url: "https://rt.example", token: "tok_old" },
-        },
-      ],
-    }),
-    getRuntime: async () => ({
-      name: "rt-t4-idle",
-      connectionInfo: { url: "https://rt.example", token: "tok_fresh" },
-    }),
-    deleteRuntime: async ({ runtimeName }) => {
-      deleted.push(runtimeName);
+    listRuntimes: async (args) => {
+      mcpCalls.push(["list_runtimes", args]);
+      return {
+        runtimes: [
+          {
+            name: "runtimes/rt-cpu",
+            runtimeSpec: { accelerator: "NONE", shape: "SHAPE_STANDARD", variant: "VARIANT_CPU" },
+            connectionInfo: { url: "https://cpu.example", token: "tok_cpu", expireTime: "2026-12-10T00:00:00Z" },
+          },
+          {
+            name: "runtimes/rt-t4-1",
+            runtimeSpec: { accelerator: "T4", shape: "SHAPE_STANDARD", variant: "VARIANT_GPU" },
+            connectionInfo: { url: "https://rt.example", token: "tok_old", expireTime: "2026-12-10T00:00:00Z" },
+          },
+        ],
+      };
+    },
+    listSessions: async (args) => {
+      mcpCalls.push(["list_sessions", args]);
+      assert.strictEqual(args.parent, "runtimes/rt-t4-1");
+      return sessionListMode === "busy"
+        ? { sessions: [{ name: "runtimes/rt-t4-1/sessions/active" }] }
+        : { sessions: [] };
+    },
+    listRuntimeSpecs: async (args) => {
+      mcpCalls.push(["list_runtime_specs", args]);
+      return {
+        runtimeSpecs: [
+          { eligible: true, key: { accelerator: "NONE", shape: "SHAPE_STANDARD", variant: "VARIANT_CPU" } },
+          { eligible: true, key: { accelerator: "T4", shape: "SHAPE_STANDARD", variant: "VARIANT_GPU" } },
+        ],
+      };
+    },
+    createRuntime: async (args) => {
+      mcpCalls.push(["create_runtime", args]);
+      assert.strictEqual(args.runtime.runtimeSpec.accelerator, "T4");
+      assert.ok(UUID_RE.test(args.requestId), "create_runtime requestId must be UUIDv4");
+      return {
+        name: "runtimes/rt-t4-new",
+        runtimeSpec: args.runtime.runtimeSpec,
+        connectionInfo: { url: "https://new.example", token: "tok_new", expireTime: "2026-12-10T00:00:00Z" },
+      };
+    },
+    getRuntime: async (args) => {
+      mcpCalls.push(["get_runtime", args]);
+      assert.ok(typeof args.name === "string" && args.name.startsWith("runtimes/"));
+      return {
+        name: args.name,
+        connectionInfo: { url: "https://rt.example", token: "tok_fresh", expireTime: "2026-12-10T00:00:00Z" },
+      };
+    },
+    deleteRuntime: async (args) => {
+      mcpCalls.push(["delete_runtime", args]);
+      assert.ok(typeof args.name === "string" && args.name.startsWith("runtimes/"));
+      deleted.push(args.name);
       return {};
     },
   };
 
   const requests = [];
   const rm = createColabRuntimeManager({
+    uploadChunkBytes: 4, // Force multi-chunk upload in test
     fetchFn: async (url, init) => {
-      requests.push({ url, method: init.method, token: init.headers["X-Colab-Runtime-Proxy-Token"] });
+      const parsedBody = init.body ? JSON.parse(init.body) : null;
+      requests.push({
+        url,
+        method: init.method,
+        token: init.headers["X-Colab-Runtime-Proxy-Token"],
+        chunk: parsedBody ? parsedBody.chunk : undefined,
+      });
       if (init.headers["X-Colab-Runtime-Proxy-Token"] === "tok_old") {
         return { ok: false, status: 401, text: async () => "expired" };
       }
@@ -6635,56 +6685,83 @@ test("Colab MCP: runtimeManager reuses idle T4, transfers via Contents/files API
     },
   });
 
-  const rt = await rm.ensureT4Runtime(fakeMcp);
-  assert.strictEqual(rt.reused, true);
-  assert.strictEqual(rt.runtimeName, "rt-t4-idle");
+  // Busy T4 runtime -> creates a new T4 runtime
+  const rtNew = await rm.ensureT4Runtime(fakeMcp);
+  assert.strictEqual(rtNew.reused, false);
+  assert.strictEqual(rtNew.runtimeName, "runtimes/rt-t4-new");
+
+  // Idle T4 runtime -> reuses runtimes/rt-t4-1
+  sessionListMode = "idle";
+  const rtReuse = await rm.ensureT4Runtime(fakeMcp);
+  assert.strictEqual(rtReuse.reused, true);
+  assert.strictEqual(rtReuse.runtimeName, "runtimes/rt-t4-1");
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-colab-rm-"));
   const upFile = path.join(tmpDir, "slice.mp4");
   const downFile = path.join(tmpDir, "candidates.json");
-  fs.writeFileSync(upFile, Buffer.from("mp4bytes"));
+  fs.writeFileSync(upFile, Buffer.from("0123456789")); // 10 bytes -> chunks 1, 2, -1 at 4B/chunk
 
   const conn2 = await rm.uploadFileToRuntime(
-    rt.connectionInfo,
+    rtReuse.connectionInfo,
     "slice.mp4",
     upFile,
-    () => rm.refreshConnectionInfo(fakeMcp, rt.runtimeName),
+    () => rm.refreshConnectionInfo(fakeMcp, rtReuse.runtimeName),
   );
   assert.strictEqual(conn2.token, "tok_fresh");
-  assert.strictEqual(requests[0].method, "PUT");
-  assert.ok(requests[0].url.endsWith("/api/contents/content/slice.mp4"));
+  assert.deepStrictEqual(
+    requests.filter((r) => r.method === "PUT" && r.token === "tok_fresh").map((r) => r.chunk),
+    [1, 2, -1],
+  );
 
   await rm.downloadFileFromRuntime(conn2, "output/candidates.json", downFile);
   assert.strictEqual(fs.readFileSync(downFile, "utf8"), '{"ok":true}');
 
   await rm.cleanupAll(fakeMcp);
-  assert.deepStrictEqual(deleted, ["rt-t4-idle"]);
+  assert.deepStrictEqual(deleted.sort(), ["runtimes/rt-t4-1", "runtimes/rt-t4-new"]);
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
-test("Colab MCP: colabRunner orchestrates upload, background poll, download, merge+import spawn, and crash recovery", async () => {
+test("Colab MCP: colabRunner enforces live MCP wire shapes, PIPELINE_TIMEOUT, VOD_TOO_LONG, and listAnalysisJobs discovery", async () => {
   const { createColabAnalysisRunner } = require("../../electron/colab/colabRunner");
   const { ColabMcpError } = require("../../electron/colab/mcpClient");
+  const { listAnalysisJobs } = require("../../electron/ipc/vodIpc");
   const { EventEmitter } = require("events");
 
+  const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-colab-runner-"));
   const vodPath = path.join(tmpDir, "subslice_180s.mp4");
   fs.writeFileSync(vodPath, Buffer.from("video"));
 
   const events = [];
   const spawned = [];
-  let execCalls = 0;
+  const execCalls = [];
+  const createSessionCalls = [];
+  const deleteSessionCalls = [];
   let createAttempts = 0;
 
   const fakeMcp = {
-    createSession: async () => ({ sessionId: "sess_1" }),
-    deleteSession: async () => ({}),
-    executeCode: async ({ code }) => {
-      execCalls += 1;
-      if (execCalls === 1 && code.includes("subprocess.Popen")) {
+    createSession: async (args) => {
+      createSessionCalls.push(args);
+      assert.ok(typeof args.parent === "string" && args.parent.startsWith("runtimes/"));
+      return { name: `${args.parent}/sessions/sess_live_1` };
+    },
+    deleteSession: async (args) => {
+      deleteSessionCalls.push(args);
+      assert.ok(typeof args.name === "string" && args.name.includes("/sessions/"));
+      return {};
+    },
+    executeCode: async (args) => {
+      execCalls.push(args);
+      assert.ok(typeof args.session === "string" && args.session.includes("/sessions/"));
+      assert.strictEqual(args.runtime, undefined);
+      assert.strictEqual(args.runtimeName, undefined);
+      assert.strictEqual(args.sessionId, undefined);
+      assert.ok(UUID_RE.test(args.executionId), `executionId must be UUIDv4: ${args.executionId}`);
+
+      if (execCalls.length === 1 && args.code.includes("subprocess.Popen")) {
         throw new ColabMcpError("RUNTIME_CRASH", "kernel died OOM");
       }
-      if (code.includes("progress.json")) {
+      if (args.code.includes("progress.json")) {
         return {
           stdout: JSON.stringify({
             done: true,
@@ -6700,7 +6777,7 @@ test("Colab MCP: colabRunner orchestrates upload, background poll, download, mer
     ensureT4Runtime: async () => {
       createAttempts += 1;
       return {
-        runtimeName: `rt_${createAttempts}`,
+        runtimeName: `runtimes/rt_${createAttempts}`,
         connectionInfo: { url: "https://rt.example", token: "tok" },
       };
     },
@@ -6737,25 +6814,74 @@ test("Colab MCP: colabRunner orchestrates upload, background poll, download, mer
     },
   });
 
+  // Rejects long un-sliced VODs cleanly
+  await assert.rejects(
+    () => runner.startColabJob({ vodId: "vod_long", vodPath, durationSec: 1800 }),
+    (err) => err instanceof ColabMcpError && err.code === "VOD_TOO_LONG",
+  );
+
   const { ok, jobId } = await runner.startColabJob({
     vodId: "vod_180s",
     vodPath,
+    durationSec: 180,
   });
   assert.strictEqual(ok, true);
   assert.ok(jobId.startsWith("job_vod_180s_"));
 
-  // Wait for async runner completion
   for (let i = 0; i < 40; i++) {
     if (events.some((e) => e.event === "complete" || e.event === "error")) break;
     await new Promise((r) => setTimeout(r, 20));
   }
 
-  assert.strictEqual(createAttempts, 2); // 1st crashed OOM, recreated runtime once
+  assert.strictEqual(createAttempts, 2);
+  assert.strictEqual(createSessionCalls.length, 2);
+  assert.strictEqual(deleteSessionCalls.length, 2);
   assert.deepStrictEqual(
     spawned.map((s) => s.script),
     ["merge_colab_candidates.py", "import_colab_transcript.py"],
   );
   assert.ok(events.some((e) => e.event === "complete" && e.data.status === "COMPLETED"));
+
+  // Verify listAnalysisJobs discovers the Colab job via checkpoint.json
+  const discovered = listAnalysisJobs({ cacheDir: tmpDir, vodId: "vod_180s" });
+  assert.strictEqual(discovered.length, 1);
+  assert.strictEqual(discovered[0].jobId, jobId);
+  assert.strictEqual(discovered[0].status, "COMPLETED");
+
+  // Verify PIPELINE_TIMEOUT when maxPolls expires without .done
+  const timeoutEvents = [];
+  const timeoutRunner = createColabAnalysisRunner({
+    oauth: { getValidAccessToken: async () => "tok" },
+    mcp: {
+      createSession: async ({ parent }) => ({ name: `${parent}/sessions/s_to` }),
+      deleteSession: async () => ({}),
+      executeCode: async ({ code }) =>
+        code.includes("progress.json")
+          ? { stdout: JSON.stringify({ done: false, progress: { stage: "transcribing", percent: 25 } }) }
+          : { stdout: "LAUNCHED" },
+    },
+    runtimeManager: fakeRm,
+    paths: {
+      ANALYSIS_CACHE_DIR: tmpDir,
+      REPO_ROOT: path.resolve(__dirname, "../.."),
+      VENV_INTEL_PYTHON: process.execPath,
+    },
+    sendToRenderer: (_ch, msg) => timeoutEvents.push(msg),
+    sleepFn: async () => {},
+    pollIntervalMs: 1,
+    maxPolls: 2,
+    notebookCommit: "6ec21baa",
+  });
+  await timeoutRunner.startColabJob({ vodId: "vod_timeout", vodPath, durationSec: 180 });
+  for (let i = 0; i < 40; i++) {
+    if (timeoutEvents.some((e) => e.event === "error")) break;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  assert.ok(
+    timeoutEvents.some((e) => e.event === "error" && e.data.errorCode === "PIPELINE_TIMEOUT"),
+    "Expected PIPELINE_TIMEOUT error event",
+  );
+
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
