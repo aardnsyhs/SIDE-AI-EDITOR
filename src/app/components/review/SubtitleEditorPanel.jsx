@@ -5,7 +5,7 @@ import {
   Scissors,
   Merge,
   RotateCcw,
-  Edit3,
+  Pencil,
   Check,
   X,
   AlertCircle,
@@ -28,6 +28,9 @@ import {
   suggestManualCardBounds,
   getSubtitleCardWarnings,
 } from '../../utils/subtitleUtils';
+import { colors } from '../../theme';
+import { Input } from '../ui/input';
+import { Label } from '../ui/label';
 
 function fmtSec(sec) {
   if (sec == null || Number.isNaN(Number(sec))) return '0.00';
@@ -355,7 +358,7 @@ export default function SubtitleEditorPanel({
       <div style={styles.toolbar}>
         <div style={styles.toolbarTopRow}>
           <div style={styles.playheadPill}>
-            <Play size={11} aria-hidden="true" style={{ color: '#38bdf8' }} />
+            <Play size={16} aria-hidden="true" style={{ color: colors.accent }} />
             <span>Playhead: {fmtTimecode(currentPlaySec)} ({fmtSec(currentPlaySec)}s)</span>
           </div>
           <span
@@ -381,7 +384,7 @@ export default function SubtitleEditorPanel({
             onClick={() => (isAddOpen ? setIsAddOpen(false) : openAddForm())}
             aria-expanded={isAddOpen}
           >
-            <Plus size={13} aria-hidden="true" />
+            <Plus size={16} aria-hidden="true" />
             <span>{isAddOpen ? 'Close Add Form' : 'Add Card'}</span>
           </button>
 
@@ -397,7 +400,7 @@ export default function SubtitleEditorPanel({
                   : 'Subtitles already match AI defaults'
               }
             >
-              <RotateCcw size={12} aria-hidden="true" />
+              <RotateCcw size={16} aria-hidden="true" />
               <span>Restore All AI</span>
             </button>
           )}
@@ -407,7 +410,7 @@ export default function SubtitleEditorPanel({
       {/* Persistence or Validation Error Alert */}
       {(validationError || subtitleSaveState.status === 'ERROR') && (
         <div style={styles.errorBanner} role="alert">
-          <AlertCircle size={14} aria-hidden="true" style={{ flexShrink: 0 }} />
+          <AlertCircle size={16} aria-hidden="true" style={{ flexShrink: 0 }} />
           <span>{validationError || subtitleSaveState.error || 'Subtitle validation or save error.'}</span>
           {validationError && (
             <button
@@ -416,7 +419,7 @@ export default function SubtitleEditorPanel({
               onClick={() => setValidationError(null)}
               aria-label="Dismiss validation error"
             >
-              <X size={12} aria-hidden="true" />
+              <X size={16} aria-hidden="true" />
             </button>
           )}
         </div>
@@ -440,13 +443,14 @@ export default function SubtitleEditorPanel({
 
           <div style={styles.addTimeGrid}>
             <div style={styles.fieldGroup}>
-              <label htmlFor="add-card-start" style={styles.fieldLabel}>Start (s)</label>
+              <Label htmlFor="add-card-start" style={styles.fieldLabel}>Start (s)</Label>
               <div style={styles.inlineFieldRow}>
-                <input
+                <Input
                   id="add-card-start"
                   type="text"
                   inputMode="decimal"
                   style={styles.timeInput}
+                  className="h-auto" 
                   value={addStartStr}
                   onChange={(e) => setAddStartStr(e.target.value)}
                 />
@@ -457,19 +461,20 @@ export default function SubtitleEditorPanel({
                   title="Use current playhead for start time"
                   aria-label="Use current playhead for new card start time"
                 >
-                  <Crosshair size={11} aria-hidden="true" />
+                  <Crosshair size={16} aria-hidden="true" />
                 </button>
               </div>
             </div>
 
             <div style={styles.fieldGroup}>
-              <label htmlFor="add-card-end" style={styles.fieldLabel}>End (s)</label>
+              <Label htmlFor="add-card-end" style={styles.fieldLabel}>End (s)</Label>
               <div style={styles.inlineFieldRow}>
-                <input
+                <Input
                   id="add-card-end"
                   type="text"
                   inputMode="decimal"
                   style={styles.timeInput}
+                  className="h-auto" 
                   value={addEndStr}
                   onChange={(e) => setAddEndStr(e.target.value)}
                 />
@@ -480,7 +485,7 @@ export default function SubtitleEditorPanel({
                   title="Use current playhead for end time"
                   aria-label="Use current playhead for new card end time"
                 >
-                  <Crosshair size={11} aria-hidden="true" />
+                  <Crosshair size={16} aria-hidden="true" />
                 </button>
               </div>
             </div>
@@ -500,7 +505,7 @@ export default function SubtitleEditorPanel({
 
           <div style={styles.formButtons}>
             <button type="submit" style={styles.applyBtn}>
-              <Check size={12} aria-hidden="true" />
+              <Check size={16} aria-hidden="true" />
               <span>Create Card</span>
             </button>
             <button
@@ -533,13 +538,13 @@ export default function SubtitleEditorPanel({
           <div style={styles.emptyActions}>
             {!isAddOpen && (
               <button type="button" style={styles.primaryActionBtn} onClick={openAddForm}>
-                <Plus size={13} aria-hidden="true" />
+                <Plus size={16} aria-hidden="true" />
                 <span>Add Manual Subtitle</span>
               </button>
             )}
             {hasAiSpeech && (
               <button type="button" style={styles.secondaryActionBtn} onClick={handleRestoreAllAi}>
-                <RotateCcw size={12} aria-hidden="true" />
+                <RotateCcw size={16} aria-hidden="true" />
                 <span>Restore AI Cards</span>
               </button>
             )}
@@ -601,7 +606,7 @@ export default function SubtitleEditorPanel({
                   <div style={styles.warningList}>
                     {warnings.map((w) => (
                       <div key={w.code} style={styles.warningRow}>
-                        <AlertTriangle size={12} aria-hidden="true" style={{ flexShrink: 0 }} />
+                        <AlertTriangle size={16} aria-hidden="true" style={{ flexShrink: 0 }} />
                         <span>{w.message}</span>
                       </div>
                     ))}
@@ -644,7 +649,7 @@ export default function SubtitleEditorPanel({
                         style={styles.applyBtn}
                         onClick={commitTextDraft}
                       >
-                        <Check size={12} aria-hidden="true" />
+                        <Check size={16} aria-hidden="true" />
                         <span>Apply Text</span>
                       </button>
                       <button
@@ -702,7 +707,7 @@ export default function SubtitleEditorPanel({
                 {/* Timing Controls (VOD-Absolute Seconds) */}
                 <div style={styles.timingGrid}>
                   <div style={styles.timingRow}>
-                    <label htmlFor={`sub-start-${card.id}`} style={styles.timingLabel}>Start (s)</label>
+                    <Label htmlFor={`sub-start-${card.id}`} style={styles.timingLabel}>Start (s)</Label>
                     <button
                       type="button"
                       style={styles.nudgeBtn}
@@ -711,11 +716,12 @@ export default function SubtitleEditorPanel({
                     >
                       -0.1
                     </button>
-                    <input
+                    <Input
                       id={`sub-start-${card.id}`}
                       type="text"
                       inputMode="decimal"
                       style={styles.timingInput}
+                      className="h-auto" 
                       value={startInputVal}
                       onChange={(e) => {
                         const val = e.target.value;
@@ -756,7 +762,7 @@ export default function SubtitleEditorPanel({
                   </div>
 
                   <div style={styles.timingRow}>
-                    <label htmlFor={`sub-end-${card.id}`} style={styles.timingLabel}>End (s)</label>
+                    <Label htmlFor={`sub-end-${card.id}`} style={styles.timingLabel}>End (s)</Label>
                     <button
                       type="button"
                       style={styles.nudgeBtn}
@@ -765,11 +771,12 @@ export default function SubtitleEditorPanel({
                     >
                       -0.1
                     </button>
-                    <input
+                    <Input
                       id={`sub-end-${card.id}`}
                       type="text"
                       inputMode="decimal"
                       style={styles.timingInput}
+                      className="h-auto" 
                       value={endInputVal}
                       onChange={(e) => {
                         const val = e.target.value;
@@ -822,7 +829,7 @@ export default function SubtitleEditorPanel({
                     }}
                     aria-label={`Edit text of card ${idx + 1}`}
                   >
-                    <Edit3 size={11} aria-hidden="true" />
+                    <Pencil size={16} aria-hidden="true" />
                     <span>Edit</span>
                   </button>
 
@@ -840,7 +847,7 @@ export default function SubtitleEditorPanel({
                     }
                     aria-label={`Split card ${idx + 1}`}
                   >
-                    <Scissors size={11} aria-hidden="true" />
+                    <Scissors size={16} aria-hidden="true" />
                     <span>{splitInfo.usesPlayhead ? `Split @ ${splitInfo.targetSec.toFixed(1)}s` : 'Split Mid'}</span>
                   </button>
 
@@ -852,7 +859,7 @@ export default function SubtitleEditorPanel({
                     title={canMergeNext ? 'Merge this card with the next card' : 'No following card to merge'}
                     aria-label={`Merge card ${idx + 1} with next card`}
                   >
-                    <Merge size={11} aria-hidden="true" />
+                    <Merge size={16} aria-hidden="true" />
                     <span>Merge</span>
                   </button>
 
@@ -869,7 +876,7 @@ export default function SubtitleEditorPanel({
                       }
                       aria-label={`Reset card ${idx + 1} to original AI content`}
                     >
-                      <RotateCcw size={11} aria-hidden="true" />
+                      <RotateCcw size={16} aria-hidden="true" />
                       <span>Reset AI</span>
                     </button>
                   )}
@@ -881,7 +888,7 @@ export default function SubtitleEditorPanel({
                     title="Delete this subtitle card"
                     aria-label={`Delete card ${idx + 1}`}
                   >
-                    <Trash2 size={11} aria-hidden="true" />
+                    <Trash2 size={16} aria-hidden="true" />
                     <span>Delete</span>
                   </button>
                 </div>
@@ -904,8 +911,8 @@ const styles = {
     display: 'flex',
     flexDirection: 'column',
     gap: 8,
-    background: '#18181b',
-    border: '1px solid #3f3f46',
+    background: colors.surfaceRaised,
+    border: `1px solid ${colors.borderStrong}`,
     borderRadius: 6,
     padding: '8px 10px',
   },
@@ -922,7 +929,7 @@ const styles = {
     gap: 5,
     fontSize: 11,
     fontFamily: 'monospace',
-    color: '#e4e4e7',
+    color: colors.text,
   },
   saveBadge: {
     fontSize: 10,
@@ -931,22 +938,22 @@ const styles = {
     borderRadius: 4,
     borderWidth: 1,
     borderStyle: 'solid',
-    borderColor: '#52525b',
+    borderColor: colors.textSubtle,
   },
   saveBadgeSaved: {
-    color: '#bbf7d0',
-    background: '#052e16',
-    borderColor: '#15803d',
+    color: colors.successSoft,
+    background: colors.successSurface,
+    borderColor: colors.successStrong,
   },
   saveBadgeSaving: {
-    color: '#bae6fd',
-    background: '#082f49',
-    borderColor: '#0369a1',
+    color: colors.accentSoft,
+    background: colors.accentSurface,
+    borderColor: colors.accentHover,
   },
   saveBadgeError: {
-    color: '#fca5a5',
-    background: '#450a0a',
-    borderColor: '#b91c1c',
+    color: colors.dangerSoft,
+    background: colors.dangerSurface,
+    borderColor: colors.dangerStrong,
   },
   toolbarActions: {
     display: 'flex',
@@ -958,9 +965,9 @@ const styles = {
     display: 'inline-flex',
     alignItems: 'center',
     gap: 4,
-    background: '#0369a1',
-    border: '1px solid #38bdf8',
-    color: '#ffffff',
+    background: colors.accentHover,
+    border: `1px solid ${colors.accent}`,
+    color: colors.accentInk,
     padding: '4px 8px',
     borderRadius: 4,
     fontSize: 11,
@@ -971,9 +978,9 @@ const styles = {
     display: 'inline-flex',
     alignItems: 'center',
     gap: 4,
-    background: '#27272a',
-    border: '1px solid #52525b',
-    color: '#e4e4e7',
+    background: colors.border,
+    border: `1px solid ${colors.textSubtle}`,
+    color: colors.text,
     padding: '4px 8px',
     borderRadius: 4,
     fontSize: 11,
@@ -984,9 +991,9 @@ const styles = {
     display: 'flex',
     alignItems: 'center',
     gap: 6,
-    background: '#450a0a',
-    border: '1px solid #ef4444',
-    color: '#fca5a5',
+    background: colors.dangerSurface,
+    border: `1px solid ${colors.danger}`,
+    color: colors.dangerSoft,
     padding: '7px 9px',
     borderRadius: 6,
     fontSize: 11,
@@ -995,8 +1002,8 @@ const styles = {
   dismissErrorBtn: {
     marginLeft: 'auto',
     background: 'transparent',
-    border: '1px solid #7f1d1d',
-    color: '#fca5a5',
+    border: `1px solid ${colors.dangerStrong}`,
+    color: colors.dangerSoft,
     borderRadius: 3,
     padding: 2,
     display: 'inline-flex',
@@ -1005,8 +1012,8 @@ const styles = {
     cursor: 'pointer',
   },
   addForm: {
-    background: '#18181b',
-    border: '1px solid #38bdf8',
+    background: colors.surfaceRaised,
+    border: `1px solid ${colors.accent}`,
     borderRadius: 6,
     padding: 10,
     display: 'flex',
@@ -1021,7 +1028,7 @@ const styles = {
   addFormTitle: {
     fontSize: 11,
     fontWeight: 700,
-    color: '#f4f4f5',
+    color: colors.text,
   },
   addTimeGrid: {
     display: 'grid',
@@ -1036,7 +1043,7 @@ const styles = {
   fieldLabel: {
     fontSize: 10,
     fontWeight: 600,
-    color: '#d4d4d8',
+    color: colors.textSecondary,
   },
   inlineFieldRow: {
     display: 'flex',
@@ -1045,10 +1052,10 @@ const styles = {
   },
   timeInput: {
     width: '100%',
-    background: '#09090b',
-    border: '1px solid #52525b',
+    background: colors.background,
+    border: `1px solid ${colors.textSubtle}`,
     borderRadius: 4,
-    color: '#f4f4f5',
+    color: colors.text,
     padding: '4px 6px',
     fontSize: 11,
     fontFamily: 'monospace',
@@ -1057,19 +1064,19 @@ const styles = {
     display: 'inline-flex',
     alignItems: 'center',
     justifyContent: 'center',
-    background: '#27272a',
-    border: '1px solid #52525b',
-    color: '#e4e4e7',
+    background: colors.border,
+    border: `1px solid ${colors.textSubtle}`,
+    color: colors.text,
     borderRadius: 4,
     padding: '4px 6px',
     cursor: 'pointer',
   },
   textArea: {
     width: '100%',
-    background: '#09090b',
-    border: '1px solid #52525b',
+    background: colors.background,
+    border: `1px solid ${colors.textSubtle}`,
     borderRadius: 4,
-    color: '#f4f4f5',
+    color: colors.text,
     padding: '6px 8px',
     fontSize: 12,
     fontFamily: 'inherit',
@@ -1085,9 +1092,9 @@ const styles = {
     display: 'inline-flex',
     alignItems: 'center',
     gap: 4,
-    background: '#0369a1',
-    border: '1px solid #38bdf8',
-    color: '#ffffff',
+    background: colors.accentHover,
+    border: `1px solid ${colors.accent}`,
+    color: colors.accentInk,
     padding: '4px 8px',
     borderRadius: 4,
     fontSize: 11,
@@ -1095,17 +1102,17 @@ const styles = {
     cursor: 'pointer',
   },
   cancelSmallBtn: {
-    background: '#27272a',
-    border: '1px solid #52525b',
-    color: '#e4e4e7',
+    background: colors.border,
+    border: `1px solid ${colors.textSubtle}`,
+    color: colors.text,
     padding: '4px 8px',
     borderRadius: 4,
     fontSize: 11,
     cursor: 'pointer',
   },
   emptyBox: {
-    background: '#18181b',
-    border: '1px solid #3f3f46',
+    background: colors.surfaceRaised,
+    border: `1px solid ${colors.borderStrong}`,
     borderRadius: 6,
     padding: 14,
     display: 'flex',
@@ -1115,11 +1122,11 @@ const styles = {
   emptyHeadline: {
     fontSize: 12,
     fontWeight: 700,
-    color: '#f4f4f5',
+    color: colors.text,
   },
   emptyDesc: {
     fontSize: 11,
-    color: '#d4d4d8',
+    color: colors.textSecondary,
     lineHeight: 1.45,
   },
   emptyActions: {
@@ -1134,10 +1141,10 @@ const styles = {
     gap: 8,
   },
   card: {
-    background: '#18181b',
+    background: colors.surfaceRaised,
     borderWidth: 1,
     borderStyle: 'solid',
-    borderColor: '#3f3f46',
+    borderColor: colors.borderStrong,
     borderRadius: 6,
     padding: '8px 10px',
     display: 'flex',
@@ -1146,8 +1153,8 @@ const styles = {
     transition: 'border-color 0.12s ease, background 0.12s ease',
   },
   activeCard: {
-    background: '#0c2436',
-    borderColor: '#38bdf8',
+    background: colors.surfaceTint,
+    borderColor: colors.accent,
   },
   cardHeader: {
     display: 'flex',
@@ -1162,7 +1169,7 @@ const styles = {
     background: 'transparent',
     border: 'none',
     padding: 0,
-    color: '#38bdf8',
+    color: colors.accent,
     fontSize: 11,
     fontFamily: 'monospace',
     fontWeight: 600,
@@ -1170,14 +1177,14 @@ const styles = {
     textAlign: 'left',
   },
   cardIndex: {
-    color: '#e4e4e7',
+    color: colors.text,
     fontWeight: 700,
   },
   cardRange: {
-    color: '#38bdf8',
+    color: colors.accent,
   },
   cardDuration: {
-    color: '#d4d4d8',
+    color: colors.textSecondary,
     fontSize: 10,
   },
   badgeGroup: {
@@ -1188,27 +1195,27 @@ const styles = {
   liveBadge: {
     fontSize: 9,
     fontWeight: 700,
-    color: '#fef08a',
-    background: '#1e293b',
-    border: '1px solid #facc15',
+    color: colors.warningSoft,
+    background: colors.surfaceSlate,
+    border: `1px solid ${colors.warningSoft}`,
     padding: '1px 5px',
     borderRadius: 3,
   },
   aiBadge: {
     fontSize: 9,
     fontWeight: 700,
-    color: '#bbf7d0',
-    background: '#052e16',
-    border: '1px solid #16a34a',
+    color: colors.successSoft,
+    background: colors.successSurface,
+    border: `1px solid ${colors.successStrong}`,
     padding: '1px 5px',
     borderRadius: 3,
   },
   manualBadge: {
     fontSize: 9,
     fontWeight: 700,
-    color: '#fde68a',
-    background: '#451a03',
-    border: '1px solid #d97706',
+    color: colors.warningSoft,
+    background: colors.warningSurface,
+    border: `1px solid ${colors.warningStrong}`,
     padding: '1px 5px',
     borderRadius: 3,
   },
@@ -1221,9 +1228,9 @@ const styles = {
     display: 'flex',
     alignItems: 'center',
     gap: 5,
-    background: '#451a03',
-    border: '1px solid #b45309',
-    color: '#fde68a',
+    background: colors.warningSurface,
+    border: `1px solid ${colors.warningStrong}`,
+    color: colors.warningSoft,
     fontSize: 10,
     padding: '3px 6px',
     borderRadius: 4,
@@ -1236,11 +1243,11 @@ const styles = {
     alignItems: 'center',
   },
   wordChip: {
-    background: '#27272a',
+    background: colors.border,
     borderWidth: 1,
     borderStyle: 'solid',
-    borderColor: '#52525b',
-    color: '#f4f4f5',
+    borderColor: colors.textSubtle,
+    color: colors.text,
     borderRadius: 4,
     padding: '2px 6px',
     fontSize: 12,
@@ -1249,9 +1256,9 @@ const styles = {
     transition: 'background 0.1s ease, border-color 0.1s ease',
   },
   activeWordChip: {
-    background: '#0369a1',
-    borderColor: '#fef08a',
-    color: '#fef08a',
+    background: colors.accentHover,
+    borderColor: colors.warningSoft,
+    color: colors.warningSoft,
     fontWeight: 700,
     textDecoration: 'underline',
   },
@@ -1261,10 +1268,10 @@ const styles = {
     gap: 3,
   },
   textSeekBtn: {
-    background: '#111113',
-    border: '1px solid #3f3f46',
+    background: colors.surface,
+    border: `1px solid ${colors.borderStrong}`,
     borderRadius: 4,
-    color: '#f4f4f5',
+    color: colors.text,
     padding: '5px 7px',
     fontSize: 12,
     lineHeight: 1.4,
@@ -1273,7 +1280,7 @@ const styles = {
   },
   syncHint: {
     fontSize: 10,
-    color: '#d4d4d8',
+    color: colors.textSecondary,
   },
   inlineEditBox: {
     display: 'flex',
@@ -1295,12 +1302,12 @@ const styles = {
   timingLabel: {
     fontSize: 10,
     fontWeight: 600,
-    color: '#d4d4d8',
+    color: colors.textSecondary,
   },
   nudgeBtn: {
-    background: '#27272a',
-    border: '1px solid #52525b',
-    color: '#e4e4e7',
+    background: colors.border,
+    border: `1px solid ${colors.textSubtle}`,
+    color: colors.text,
     borderRadius: 3,
     padding: '2px 5px',
     fontSize: 10,
@@ -1310,18 +1317,18 @@ const styles = {
   timingInput: {
     width: '100%',
     minWidth: 52,
-    background: '#09090b',
-    border: '1px solid #52525b',
-    color: '#f4f4f5',
+    background: colors.background,
+    border: `1px solid ${colors.textSubtle}`,
+    color: colors.text,
     borderRadius: 3,
     padding: '2px 5px',
     fontSize: 11,
     fontFamily: 'monospace',
   },
   playheadBtn: {
-    background: '#082f49',
-    border: '1px solid #0284c7',
-    color: '#bae6fd',
+    background: colors.accentSurface,
+    border: `1px solid ${colors.accentHover}`,
+    color: colors.accentSoft,
     borderRadius: 3,
     padding: '2px 6px',
     fontSize: 10,
@@ -1333,15 +1340,15 @@ const styles = {
     flexWrap: 'wrap',
     gap: 4,
     paddingTop: 4,
-    borderTop: '1px solid #27272a',
+    borderTop: `1px solid ${colors.border}`,
   },
   cardActionBtn: {
     display: 'inline-flex',
     alignItems: 'center',
     gap: 3,
-    background: '#27272a',
-    border: '1px solid #52525b',
-    color: '#f4f4f5',
+    background: colors.border,
+    border: `1px solid ${colors.textSubtle}`,
+    color: colors.text,
     borderRadius: 4,
     padding: '3px 6px',
     fontSize: 10,
@@ -1353,9 +1360,9 @@ const styles = {
     alignItems: 'center',
     gap: 3,
     marginLeft: 'auto',
-    background: '#450a0a',
-    border: '1px solid #b91c1c',
-    color: '#fca5a5',
+    background: colors.dangerSurface,
+    border: `1px solid ${colors.dangerStrong}`,
+    color: colors.dangerSoft,
     borderRadius: 4,
     padding: '3px 6px',
     fontSize: 10,

@@ -30,6 +30,10 @@ module.exports = {
         },
       },
       {
+        test: /\.css$/i,
+        use: ['style-loader', 'css-loader', 'postcss-loader'],
+      },
+      {
         test: /\.(ttf|woff2?|otf)$/i,
         type: 'asset/resource',
         generator: {

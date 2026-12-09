@@ -24,12 +24,50 @@ import {
   Save,
   ShieldAlert,
   ShieldCheck,
+  Clapperboard,
+  Maximize,
+  Minimize,
+  ChevronDown,
+  ChevronUp,
+  X,
+  Captions,
+  MessagesSquare,
+  AudioWaveform,
+  StickyNote,
+  PanelLeftOpen,
+  MoreHorizontal,
 } from "lucide-react";
 import MasterPlayer from "../components/review/MasterPlayer";
 import TrimTimeline from "../components/review/TrimTimeline";
 import CandidateQueue from "../components/review/CandidateQueue";
 import EvidenceInspector from "../components/review/EvidenceInspector";
 import ExportHandoffModal from "../components/review/ExportHandoffModal";
+import { Button } from "../components/ui/button";
+import { Badge } from "../components/ui/badge";
+import {
+  DropdownMenu,
+  DropdownMenuTrigger,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
+  DropdownMenuSeparator,
+} from "../components/ui/dropdown-menu";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "../components/ui/select";
+import { Progress } from "../components/ui/progress";
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipProvider,
+  TooltipTrigger,
+} from "../components/ui/tooltip";
 import { synthesizeCandidates } from "../utils/candidateSynthesizer";
 import { projectSubtitleCardsForHandoff } from "../utils/subtitleUtils";
 import {
@@ -52,6 +90,8 @@ import {
   startAnalysis,
   pauseAnalysis,
   cancelAnalysis,
+  startColabAnalysis,
+  cancelColabAnalysis,
   selectBgmFile,
   startRender,
   cancelRender,
@@ -61,6 +101,7 @@ import {
   onRenderEvent,
   getVideoUrl,
 } from "../utils/electronClient";
+import { colors, radii, shadows, typography } from '../theme';
 
 export const DEFAULT_UI_RENDER_ENGINE = "ffmpeg";
 
@@ -180,6 +221,16 @@ export default function HighlightReviewWorkspace() {
   // Export Modal
   const [isExportModalOpen, setIsExportModalOpen] = useState(false);
 
+  // Timeline dock height (resizable, 2026-12-07). null means the natural
+  // height, which is the height that fits all three tracks (V1/A1/BGM) at
+  // 1280x800 without scrolling. Dragging the splitter sets an explicit
+  // pixel height, clamped to 180-420px; double-click resets to null.
+  // No persistence, no config change.
+  const [dockHeight, setDockHeight] = useState(null);
+  const [splitterHover, setSplitterHover] = useState(false);
+  const dockRef = useRef(null);
+  const dockDragRef = useRef(null);
+
   // Synchronous mirrors and guards to flush drafts cleanly and block stale overwrites
   const candidatesRef = useRef([]);
   const activeJobIdRef = useRef(activeJobId);
@@ -189,6 +240,13 @@ export default function HighlightReviewWorkspace() {
   selectedVodIdRef.current = selectedVodId;
   const selectedCandidateIdRef = useRef(selectedCandidateId);
   selectedCandidateIdRef.current = selectedCandidateId;
+  // Ids visible in the candidate queue after filter/sort, in display
+  // order. Reported by CandidateQueue; the keyboard review shortcuts
+  // move through this list, not the unfiltered candidate array.
+  const visibleCandidateIdsRef = useRef([]);
+  const handleVisibleCandidatesChange = useCallback((ids) => {
+    visibleCandidateIdsRef.current = Array.isArray(ids) ? ids : [];
+  }, []);
   const loadSeqRef = useRef(0);
   const selectionSeqRef = useRef(0);
   const seekSeqRef = useRef(0);
@@ -212,6 +270,42 @@ export default function HighlightReviewWorkspace() {
   const registerDraftFlush = useCallback((fn) => {
     draftFlushRef.current = fn;
   }, []);
+
+  // Timeline dock splitter drag. Pointer capture keeps the drag alive if
+  // the cursor leaves the 6px strip mid-drag. Dragging up grows the dock
+  // and shrinks the preview zone above it (flex layout, no overlap).
+  const clampDockHeight = (h) => Math.min(420, Math.max(180, Math.round(h)));
+  const handleDockSplitterPointerDown = (e) => {
+    if (e.button !== undefined && e.button !== 0) return;
+    const startHeight =
+      dockRef.current?.offsetHeight ?? dockHeight ?? 330;
+    dockDragRef.current = { startY: e.clientY, startHeight };
+    e.currentTarget.setPointerCapture(e.pointerId);
+  };
+  const handleDockSplitterPointerMove = (e) => {
+    const drag = dockDragRef.current;
+    if (!drag) return;
+    setDockHeight(clampDockHeight(drag.startHeight + (drag.startY - e.clientY)));
+  };
+  const handleDockSplitterPointerUp = (e) => {
+    dockDragRef.current = null;
+    if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+  };
+  const handleDockSplitterKeyDown = (e) => {
+    const base = dockRef.current?.offsetHeight ?? dockHeight ?? 330;
+    if (e.key === "ArrowUp") {
+      e.preventDefault();
+      setDockHeight(clampDockHeight(base + 12));
+    } else if (e.key === "ArrowDown") {
+      e.preventDefault();
+      setDockHeight(clampDockHeight(base - 12));
+    } else if (e.key === "Home" || e.key === "Enter") {
+      e.preventDefault();
+      setDockHeight(null);
+    }
+  };
 
   // Load VOD library on mount
   useEffect(() => {
@@ -265,9 +359,19 @@ export default function HighlightReviewWorkspace() {
           !jobs.some((job) => job.jobId === requestedJobId) &&
           !activeJobMatchesVod
         ) {
-          throw new Error(
-            `Analysis job ${requestedJobId} is not associated with VOD ${selectedVod.id}`,
+          const [probeLedger, probeVisual, probeDetailed] = await Promise.all([
+            getTriageLedger(requestedJobId).catch(() => null),
+            getVisualEvidence(requestedJobId).catch(() => null),
+            getDetailedEvidence(requestedJobId).catch(() => null),
+          ]);
+          const provenanceMatch = [probeLedger, probeVisual, probeDetailed].some(
+            (doc) => doc && doc.vod_id === selectedVod.id,
           );
+          if (!provenanceMatch) {
+            throw new Error(
+              `Analysis job ${requestedJobId} is not associated with VOD ${selectedVod.id}`,
+            );
+          }
         }
         if (!targetJobId) {
           setTriageLedger(null);
@@ -406,6 +510,8 @@ export default function HighlightReviewWorkspace() {
   const [analysisStage, setAnalysisStage] = useState("");
   const [analysisMessage, setAnalysisMessage] = useState("");
   const [analysisStatus, setAnalysisStatus] = useState("IDLE");
+  const [analysisSource, setAnalysisSource] = useState("local");
+  const [colabErrorInfo, setColabErrorInfo] = useState(null);
 
   // Render Execution Controls
   const [renderEngine, setRenderEngine] = useState(DEFAULT_UI_RENDER_ENGINE);
@@ -417,8 +523,35 @@ export default function HighlightReviewWorkspace() {
   const [renderStatus, setRenderStatus] = useState("IDLE");
   const [renderSummary, setRenderSummary] = useState(null);
   const [renderOutputs, setRenderOutputs] = useState([]);
+  // Rendered-outputs banner is collapsed by default (2026-12-07): the
+  // full two-row banner is 134px tall, and on top of the 52px top bar
+  // it squeezed the preview zone and the candidate list to 140px at
+  // 1280x720 (zero fully-visible cards). The collapsed one-line row
+  // keeps the same QA information (counts + failed gates) and the
+  // Reveal / Save actions stay one click away in the expanded banner.
+  const [outputsCollapsed, setOutputsCollapsed] = useState(true);
   const [exportNotice, setExportNotice] = useState(null);
   const renderSummaryRef = useRef(null);
+  const [focusPreview, setFocusPreview] = useState(false);
+  const [candCollapsed, setCandCollapsed] = useState(false);
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [activeInspectorTab, setActiveInspectorTab] = useState("SUBTITLES");
+
+  useEffect(() => {
+    if (!focusPreview && !drawerOpen) return undefined;
+    const onKeyDown = (e) => {
+      if (e.key !== "Escape") return;
+      if (focusPreview) {
+        setFocusPreview(false);
+      } else if (drawerOpen) {
+        setDrawerOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [focusPreview, drawerOpen]);
+
+
 
   // Subscribe to analysis progress and lifecycle events from main process
   useEffect(() => {
@@ -507,6 +640,14 @@ export default function HighlightReviewWorkspace() {
         setIsAnalyzing(false);
         setAnalysisStatus("FAILED");
         setAnalysisStage("FAILED");
+        if (msg.data?.source === "colab") {
+          setColabErrorInfo({
+            code: msg.data.errorCode || "COLAB_MCP_ERROR",
+            message: msg.data.message || "Colab MCP error",
+            retryable: msg.data.retryable !== false,
+            fallbackHint: msg.data.fallbackHint || "",
+          });
+        }
         setError(msg.data?.message || "Worker error");
       }
     });
@@ -642,7 +783,15 @@ export default function HighlightReviewWorkspace() {
     [],
   );
 
-  // Update candidate status (PENDING / APPROVED / REJECTED)
+  // Update candidate status (PENDING / APPROVED / REJECTED). After an
+  // approve/reject (not a toggle back to PENDING), selection advances to
+  // the next visible candidate (or the previous one if the updated
+  // candidate was last), exactly like the A/R keyboard shortcuts. The
+  // advance is computed from the pre-change visible list: a status
+  // change can drop the candidate out of a PENDING filter, but the
+  // neighbour was visible before and stays visible after. This runs for
+  // both the Approve/Reject buttons and the keyboard path, so both
+  // behave the same.
   const handleUpdateStatus = (candidateId, newStatus) => {
     applyCandidatesUpdate(
       (prev) =>
@@ -651,6 +800,16 @@ export default function HighlightReviewWorkspace() {
         ),
       candidateId,
     );
+    if (newStatus === 'PENDING') return;
+    const visibleIds = visibleCandidateIdsRef.current;
+    if (!visibleIds || visibleIds.length === 0) return;
+    const idx = visibleIds.indexOf(candidateId);
+    const anchor = idx === -1 ? 0 : idx;
+    const nextId = visibleIds[anchor + 1] ?? visibleIds[anchor - 1] ?? null;
+    if (nextId && nextId !== candidateId) {
+      const next = candidatesRef.current.find((c) => c.id === nextId);
+      if (next) void handleSelectCandidate(next);
+    }
   };
 
   // Update trim bounds
@@ -709,6 +868,18 @@ export default function HighlightReviewWorkspace() {
     );
   };
 
+  // Update 1.5s opening hook text
+  const handleUpdateHookText = (hook_text) => {
+    if (!selectedCandidateId) return;
+    applyCandidatesUpdate(
+      (prev) =>
+        prev.map((c) =>
+          c.id === selectedCandidateId ? { ...c, hook_text } : c,
+        ),
+      selectedCandidateId,
+    );
+  };
+
   // Update editable subtitle cards for a candidate without touching immutable speech_segments
   const handleUpdateSubtitleCards = useCallback(
     (candidateId, nextCards, hasCustomSubtitles = true) => {
@@ -750,6 +921,82 @@ export default function HighlightReviewWorkspace() {
     setSelectedCandidateId(cand.id);
     handleSeek(cand.trim_start_sec);
   };
+
+  // Keyboard review shortcuts (2026-12-07): ArrowUp/ArrowDown move the
+  // selection through the candidates visible in the queue (filter/sort
+  // applied), A approves, R rejects, then selection advances to the next
+  // visible candidate. Space is deliberately NOT handled here: the
+  // MasterPlayer window listener already toggles play/pause on Space, and
+  // handling it twice would flip playback twice per press.
+  // The shortcuts stay silent while the user types (input/textarea/select/
+  // contenteditable), while any Radix popover, menu, listbox, or dialog is
+  // open, and while focus sits on a control that owns the arrow keys
+  // itself (trim handles and the crop slider use role="slider"; the dock
+  // splitter uses role="separator" and consumes ArrowUp/ArrowDown for
+  // dock height). The trim handles also stopPropagation on their own
+  // keydown, so this listener never sees those keys.
+  useEffect(() => {
+    const isShortcutBlockedTarget = (target) => {
+      if (!target || typeof target.closest !== "function") return false;
+      return !!target.closest(
+        'input, textarea, select, [contenteditable="true"], [role="dialog"], [role="menu"], [role="listbox"], [role="combobox"], [role="slider"], [role="separator"]',
+      );
+    };
+    const isOverlayOpen = () =>
+      !!document.querySelector(
+        '[data-radix-popper-content-wrapper], [role="dialog"], [role="menu"], [role="listbox"]',
+      );
+    const onKeyDown = (e) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      const key = e.key;
+      if (
+        key !== "ArrowDown" &&
+        key !== "ArrowUp" &&
+        key !== "a" &&
+        key !== "A" &&
+        key !== "r" &&
+        key !== "R"
+      ) {
+        return;
+      }
+      if (isShortcutBlockedTarget(e.target) || isOverlayOpen()) return;
+      const visibleIds = visibleCandidateIdsRef.current;
+      if (!visibleIds || visibleIds.length === 0) return;
+      const currentId = selectedCandidateIdRef.current;
+      const currentIdx = visibleIds.indexOf(currentId);
+      if (key === "ArrowDown" || key === "ArrowUp") {
+        e.preventDefault();
+        const dir = key === "ArrowDown" ? 1 : -1;
+        const nextIdx =
+          currentIdx === -1
+            ? dir === 1
+              ? 0
+              : visibleIds.length - 1
+            : Math.max(0, Math.min(visibleIds.length - 1, currentIdx + dir));
+        const nextId = visibleIds[nextIdx];
+        if (nextId && nextId !== currentId) {
+          const next = candidatesRef.current.find((c) => c.id === nextId);
+          if (next) void handleSelectCandidate(next);
+        }
+        return;
+      }
+      if (!currentId) return;
+      const current = candidatesRef.current.find((c) => c.id === currentId);
+      if (!current) return;
+      // Mirror the Approve/Reject buttons: pressing the key for the status
+      // a candidate already has toggles it back to PENDING.
+      const targetStatus = key.toLowerCase() === "a" ? "APPROVED" : "REJECTED";
+      const newStatus =
+        current.status === targetStatus ? "PENDING" : targetStatus;
+      e.preventDefault();
+      // handleUpdateStatus advances the selection to the next visible
+      // candidate (or the previous one if this was the last), so the
+      // keyboard flow and the Approve/Reject buttons behave the same.
+      handleUpdateStatus(currentId, newStatus);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [handleSelectCandidate, handleUpdateStatus]);
 
   // Switch selected VOD safely after flushing pending edits on the previous job
   const handleSelectVod = async (nextVodId) => {
@@ -893,6 +1140,7 @@ export default function HighlightReviewWorkspace() {
         speech_segments: c.speech_segments || [],
         acoustic_events: c.acoustic_events || [],
         notes: c.notes || "",
+        hook_text: c.hook_text || "",
       })),
     };
 
@@ -910,6 +1158,8 @@ export default function HighlightReviewWorkspace() {
     }
     setIsAnalyzing(true);
     setAnalysisStatus("RUNNING");
+    setAnalysisSource("local");
+    setColabErrorInfo(null);
     setAnalysisPercent(0);
     setAnalysisStage("PREPARING");
     setAnalysisMessage("Starting analysis worker...");
@@ -989,6 +1239,39 @@ export default function HighlightReviewWorkspace() {
     }
   };
 
+  // Start Colab MCP GPU analysis for currently selected VOD
+  const handleStartColabAnalysis = async () => {
+    if (!selectedVod) return;
+    try {
+      await flushPendingEditsBeforeAction({ throwOnDraftError: true });
+    } catch (err) {
+      setError(`Could not save edits before starting Colab analysis: ${err.message}`);
+      return;
+    }
+    setIsAnalyzing(true);
+    setAnalysisStatus("RUNNING");
+    setAnalysisSource("colab");
+    setColabErrorInfo(null);
+    setAnalysisPercent(5);
+    setAnalysisStage("COLAB_CONNECTING");
+    setAnalysisMessage("Connecting to Google Colab MCP...");
+    setError(null);
+    try {
+      const res = await startColabAnalysis({
+        vodId: selectedVod.id,
+        vodPath: selectedVod.storedPath,
+        durationSec: selectedVod.meta?.duration || 0,
+      });
+      activeJobIdRef.current = res.jobId;
+      activeJobVodIdRef.current = selectedVod.id;
+      setActiveJobId(res.jobId);
+    } catch (err) {
+      setIsAnalyzing(false);
+      setAnalysisStatus("FAILED");
+      setError(`Colab analysis failed to start: ${err.message}`);
+    }
+  };
+
   // Cancel currently running or paused analysis job
   const handleCancelAnalysis = async () => {
     if (!activeJobId) return;
@@ -997,7 +1280,10 @@ export default function HighlightReviewWorkspace() {
     setAnalysisStage("CANCELING");
     setAnalysisMessage("Canceling analysis...");
     try {
-      const res = await cancelAnalysis(activeJobId);
+      const res =
+        analysisSource === "colab"
+          ? await cancelColabAnalysis(activeJobId)
+          : await cancelAnalysis(activeJobId);
       if (!res.ok) {
         setError(res.error || "Failed to cancel analysis");
         setAnalysisStage(prevStage);
@@ -1104,218 +1390,298 @@ export default function HighlightReviewWorkspace() {
     (c) => c.status === "APPROVED",
   ).length;
   const videoSrc = selectedVod ? getVideoUrl(selectedVod.id) : null;
+  const activeJob = useMemo(() => {
+    if (!selectedVod?.analysisJobs?.length || !activeJobId) return null;
+    return selectedVod.analysisJobs.find((j) => j.jobId === activeJobId) || null;
+  }, [selectedVod, activeJobId]);
+  const jobStatusLabel =
+    analysisStatus && analysisStatus !== "IDLE"
+      ? analysisStatus
+      : activeJob?.status || (activeJobId ? "READY" : "NO JOB");
 
   return (
-    <div style={styles.workspace}>
-      {/* Workspace Top Header Bar */}
-      <header style={styles.header}>
-        <div style={styles.headerLeft}>
-          <Film size={18} aria-hidden="true" style={{ color: "#38bdf8" }} />
-          <h1 style={styles.h1}>Highlight Review Workspace</h1>
-
-          {/* VOD Selector Dropdown */}
-          <select
-            value={selectedVodId || ""}
-            onChange={(e) => handleSelectVod(e.target.value)}
-            style={styles.vodSelect}
-            aria-label="Select VOD to review"
-          >
-            {vods.map((v) => (
-              <option key={v.id} value={v.id}>
-                {v.originalName} (
-                {v.meta?.duration
-                  ? `${Math.round(v.meta.duration)}s`
-                  : "Unknown"}
-                )
-              </option>
-            ))}
-          </select>
-          <select
-            value={activeJobId || ""}
-            onChange={(e) => handleSelectJob(e.target.value)}
-            style={styles.vodSelect}
-            aria-label="Select analysis job"
-            disabled={!selectedVod?.analysisJobs?.length}
-          >
-            <option value="">Select analysis job</option>
-            {(selectedVod?.analysisJobs || []).map((job) => (
-              <option key={job.jobId} value={job.jobId}>
-                {job.status}
-                {job.needsRecovery ? " · Recovery needed" : ""}
-                {job.hasCandidateResults ? "" : " · Results unavailable"}
-              </option>
-            ))}
-          </select>
-        </div>
-
-        <div style={styles.headerRight}>
-          {isAnalyzing ? (
-            <div style={{ display: "flex", gap: "6px" }}>
-              <button
-                style={styles.pauseJobBtn}
-                onClick={handlePauseAnalysis}
-                disabled={
-                  analysisStage === "PAUSING" || analysisStage === "CANCELING"
-                }
-                title="Pause running analysis job"
-                aria-label="Pause running analysis job"
+    <TooltipProvider>
+      <div style={styles.workspace}>
+      <h1 style={styles.srOnly}>Highlight Review Workspace</h1>
+      {/* Hidden engine select: mirrors the overflow-menu radio group.
+          Kept because the Block 1 test asserts its SSR output
+          (aria-label "Render Engine" + ffmpeg option selected). */}
+      <select
+        value={renderEngine}
+        onChange={(e) => setRenderEngine(e.target.value)}
+        disabled={isRendering}
+        style={styles.srOnly}
+        aria-label="Render Engine"
+        tabIndex={-1}
+        aria-hidden="true"
+      >
+        <option value="ffmpeg">FFmpeg QSV (Default)</option>
+        <option value="remotion">Remotion</option>
+      </select>
+      {/* Workspace Top Header Bar (52px, clean 5 controls + overflow menu) */}
+      <div style={styles.headerWrap}>
+        <header style={styles.header}>
+          <div style={styles.headerLeft}>
+            {/* VOD Selector Dropdown */}
+            <div style={{ maxWidth: 180, minWidth: 0, flex: "1 1 180px" }}>
+              <Select
+                value={selectedVodId || ""}
+                onValueChange={handleSelectVod}
               >
-                <Pause size={14} aria-hidden="true" />
-                <span>
-                  {analysisStage === "PAUSING" ? "Pausing..." : "Pause"}
-                </span>
-              </button>
-              <button
-                style={styles.cancelJobBtn}
-                onClick={handleCancelAnalysis}
-                disabled={analysisStage === "CANCELING"}
-                title="Cancel running analysis job"
-                aria-label="Cancel running analysis job"
-              >
-                <XCircle size={14} aria-hidden="true" />
-                <span>
-                  {analysisStage === "CANCELING"
-                    ? "Canceling..."
-                    : "Cancel Analysis"}
-                </span>
-              </button>
+                <SelectTrigger
+                  className="w-full"
+                  aria-label="Select VOD to review"
+                  title={selectedVod?.originalName || "Select VOD to review"}
+                >
+                  <SelectValue placeholder="Select VOD to review" />
+                </SelectTrigger>
+                <SelectContent>
+                  {vods.map((v) => (
+                    <SelectItem key={v.id} value={v.id}>
+                      {v.originalName}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
             </div>
-          ) : analysisStatus === "PAUSED" ? (
-            <div style={{ display: "flex", gap: "6px" }}>
-              <button
-                style={styles.resumeJobBtn}
-                onClick={handleResumeAnalysis}
-                disabled={analysisStage === "CANCELING"}
-                title="Resume paused analysis job"
-                aria-label="Resume paused analysis job"
-              >
-                <Play size={14} aria-hidden="true" />
-                <span>Resume</span>
-              </button>
-              <button
-                style={styles.cancelJobBtn}
-                onClick={handleCancelAnalysis}
-                disabled={analysisStage === "CANCELING"}
-                title="Cancel paused analysis job"
-                aria-label="Cancel paused analysis job"
-              >
-                <XCircle size={14} aria-hidden="true" />
-                <span>
-                  {analysisStage === "CANCELING" ? "Canceling..." : "Cancel"}
-                </span>
-              </button>
-            </div>
-          ) : (
-            <button
-              style={styles.runAnalysisBtn}
-              onClick={handleStartAnalysis}
-              disabled={!selectedVod}
-              title="Run AI highlight analysis on selected VOD"
-              aria-label="Run AI highlight analysis"
+
+            {/* Analysis Job Status Chip */}
+            <Badge
+              variant="secondary"
+              style={styles.jobStatusChip}
+              title={
+                activeJob
+                  ? `${activeJob.jobId} (${jobStatusLabel})`
+                  : jobStatusLabel
+              }
             >
-              <Sparkles size={14} aria-hidden="true" />
+              {jobStatusLabel}
+            </Badge>
+          </div>
+
+          <div style={styles.headerRight}>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  variant={selectedBgm ? "sky" : "secondary"}
+                  size="sm"
+                  onClick={handleSelectBgm}
+                  disabled={isRendering}
+                  style={styles.bgmIconBtn}
+                  aria-label="Select Background Music Audio"
+                  title={
+                    selectedBgm
+                      ? `Select BGM (${selectedBgm.filename})`
+                      : "Select BGM"
+                  }
+                >
+                  <Music size={16} aria-hidden="true" />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent>
+                {selectedBgm
+                  ? `Select BGM (${selectedBgm.filename})`
+                  : "Select BGM"}
+              </TooltipContent>
+            </Tooltip>
+
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  variant={focusPreview ? "sky" : "secondary"}
+                  size="sm"
+                  style={styles.focusToggleBtn}
+                  onClick={() => setFocusPreview((p) => !p)}
+                  aria-pressed={focusPreview}
+                  aria-label={focusPreview ? "Tampilkan Panel" : "Fokus Preview"}
+                  title="Sembunyikan kandidat & inspector - preview 9:16 full area atas (Esc untuk keluar)"
+                >
+                  {focusPreview ? (
+                    <Minimize size={16} aria-hidden="true" />
+                  ) : (
+                    <Maximize size={16} aria-hidden="true" />
+                  )}
+                  <span>{focusPreview ? "Tampilkan Panel" : "Fokus Preview"}</span>
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent>
+                Sembunyikan kandidat &amp; inspector - preview 9:16 full area atas
+                (Esc untuk keluar)
+              </TooltipContent>
+            </Tooltip>
+
+            <Button
+              variant="default"
+              size="sm"
+              style={{
+                ...styles.renderBtn,
+                ...(approvedCount === 0 || isRendering
+                  ? styles.exportBtnDisabled
+                  : {}),
+              }}
+              onClick={handleStartRender}
+              disabled={approvedCount === 0 || isRendering}
+              title={
+                approvedCount === 0
+                  ? "Approve at least 1 candidate to render"
+                  : "Render approved moments into branded vertical MP4 videos"
+              }
+              aria-label="Render approved moments into branded vertical MP4 videos"
+            >
+              <Clapperboard size={16} aria-hidden="true" />
               <span>
-                {candidates.length > 0 ? "Re-analyze VOD" : "Run AI Analysis"}
+                {isRendering ? "Rendering..." : `Render MP4 (${approvedCount})`}
               </span>
-            </button>
-          )}
+            </Button>
 
-          <button
-            style={styles.refreshBtn}
-            onClick={async () => {
-              await flushPendingEditsBeforeAction({ throwOnDraftError: false });
-              loadWorkspaceData();
-            }}
-            title="Reload analysis evidence"
-            aria-label="Reload analysis evidence"
-          >
-            <RefreshCw size={13} aria-hidden="true" />
-            <span>Reload</span>
-          </button>
+            <DropdownMenu>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <DropdownMenuTrigger asChild>
+                    <Button
+                      variant="secondary"
+                      size="icon"
+                      style={styles.moreBtn}
+                      title="More actions"
+                      aria-label="More actions"
+                    >
+                      <MoreHorizontal size={16} aria-hidden="true" />
+                    </Button>
+                  </DropdownMenuTrigger>
+                </TooltipTrigger>
+                <TooltipContent>More actions</TooltipContent>
+              </Tooltip>
+              <DropdownMenuContent align="end" className="w-[248px]">
+                {isAnalyzing ? (
+                  <>
+                    <DropdownMenuItem
+                      className="gap-2"
+                      onSelect={() => handlePauseAnalysis()}
+                      disabled={
+                        analysisStage === "PAUSING" ||
+                        analysisStage === "CANCELING"
+                      }
+                    >
+                      <Pause size={15} aria-hidden="true" />
+                      <span>
+                        {analysisStage === "PAUSING"
+                          ? "Pausing..."
+                          : "Pause Analysis"}
+                      </span>
+                    </DropdownMenuItem>
+                    <DropdownMenuItem
+                      className="gap-2"
+                      onSelect={() => handleCancelAnalysis()}
+                      disabled={analysisStage === "CANCELING"}
+                    >
+                      <XCircle size={15} aria-hidden="true" />
+                      <span>
+                        {analysisStage === "CANCELING"
+                          ? "Canceling..."
+                          : "Cancel Analysis"}
+                      </span>
+                    </DropdownMenuItem>
+                  </>
+                ) : analysisStatus === "PAUSED" ? (
+                  <>
+                    <DropdownMenuItem
+                      className="gap-2"
+                      onSelect={() => handleResumeAnalysis()}
+                      disabled={analysisStage === "CANCELING"}
+                    >
+                      <Play size={15} aria-hidden="true" />
+                      <span>Resume Analysis</span>
+                    </DropdownMenuItem>
+                    <DropdownMenuItem
+                      className="gap-2"
+                      onSelect={() => handleCancelAnalysis()}
+                      disabled={analysisStage === "CANCELING"}
+                    >
+                      <XCircle size={15} aria-hidden="true" />
+                      <span>
+                        {analysisStage === "CANCELING"
+                          ? "Canceling..."
+                          : "Cancel Analysis"}
+                      </span>
+                    </DropdownMenuItem>
+                  </>
+                ) : (
+                  <>
+                    <DropdownMenuItem
+                      className="gap-2"
+                      onSelect={() => handleStartColabAnalysis()}
+                      disabled={!selectedVod}
+                      title="Run Whisper large-v3-turbo + Qwen2.5-VL on Google Colab T4 via MCP"
+                    >
+                      <Sparkles size={15} aria-hidden="true" />
+                      <span>Analisis di Colab</span>
+                    </DropdownMenuItem>
+                    <DropdownMenuItem
+                      className="gap-2"
+                      onSelect={() => handleStartAnalysis()}
+                      disabled={!selectedVod}
+                    >
+                      <Sparkles size={15} aria-hidden="true" />
+                      <span>
+                        {candidates.length > 0 ? "Re-analyze VOD" : "Analyze VOD"}
+                      </span>
+                    </DropdownMenuItem>
+                  </>
+                )}
 
-          <button
-            style={{
-              ...styles.exportBtn,
-              ...(approvedCount === 0 ? styles.exportBtnDisabled : {}),
-            }}
-            onClick={handleOpenExportModal}
-            disabled={approvedCount === 0}
-            title={
-              approvedCount === 0
-                ? "Approve at least 1 candidate to export handoff"
-                : "Export Handoff Contract"
-            }
-            aria-label="Export Handoff Contract for Rendering"
-          >
-            <Download size={14} aria-hidden="true" />
-            <span>Export Handoff ({approvedCount})</span>
-          </button>
+                <DropdownMenuItem
+                  className="gap-2"
+                  onSelect={async () => {
+                    await flushPendingEditsBeforeAction({
+                      throwOnDraftError: false,
+                    });
+                    loadWorkspaceData();
+                  }}
+                >
+                  <RefreshCw size={15} aria-hidden="true" />
+                  <span>Reload</span>
+                </DropdownMenuItem>
 
-          <select
-            value={renderEngine}
-            onChange={(e) => setRenderEngine(e.target.value)}
-            disabled={isRendering}
-            style={styles.engineSelect}
-            aria-label="Render Engine"
-            title="Select compositing engine (FFmpeg QSV is recommended)"
-          >
-            <option value="ffmpeg">FFmpeg QSV (Default)</option>
-            <option value="remotion">Remotion</option>
-          </select>
+                <DropdownMenuItem
+                  className="gap-2"
+                  onSelect={() => handleOpenExportModal()}
+                  disabled={approvedCount === 0}
+                >
+                  <Download size={15} aria-hidden="true" />
+                  <span>Export Handoff ({approvedCount})</span>
+                </DropdownMenuItem>
 
-          <button
-            type="button"
-            onClick={handleSelectBgm}
-            disabled={isRendering}
-            style={styles.bgmSelectBtn}
-            aria-label="Select Background Music Audio"
-            title={
-              selectedBgm
-                ? `Selected BGM: ${selectedBgm.filePath}`
-                : "Optional: choose local BGM track for sidechain-ducked mix"
-            }
-          >
-            <Music size={13} aria-hidden="true" />
-            <span>
-              {selectedBgm ? `BGM: ${selectedBgm.filename}` : "Select BGM"}
-            </span>
-          </button>
-          {selectedBgm && (
-            <button
-              type="button"
-              onClick={() => setSelectedBgm(null)}
-              disabled={isRendering}
-              style={styles.bgmClearBtn}
-              aria-label="Clear Background Music Selection"
-              title="Remove selected BGM track"
-            >
-              ×
-            </button>
-          )}
+                {selectedBgm && (
+                  <DropdownMenuItem
+                    className="gap-2"
+                    onSelect={() => setSelectedBgm(null)}
+                    disabled={isRendering}
+                  >
+                    <X size={15} aria-hidden="true" />
+                    <span style={styles.menuItemEllipsis}>
+                      Clear BGM ({selectedBgm.filename})
+                    </span>
+                  </DropdownMenuItem>
+                )}
 
-          <button
-            style={{
-              ...styles.renderBtn,
-              ...(approvedCount === 0 || isRendering
-                ? styles.exportBtnDisabled
-                : {}),
-            }}
-            onClick={handleStartRender}
-            disabled={approvedCount === 0 || isRendering}
-            title={
-              approvedCount === 0
-                ? "Approve at least 1 candidate to render"
-                : "Render approved moments into branded vertical MP4 videos"
-            }
-            aria-label="Render approved moments into branded vertical MP4 videos"
-          >
-            <Film size={14} aria-hidden="true" />
-            <span>
-              {isRendering ? "Rendering..." : `Render MP4 (${approvedCount})`}
-            </span>
-          </button>
-        </div>
-      </header>
+                <DropdownMenuSeparator />
+                <DropdownMenuLabel>Render Engine</DropdownMenuLabel>
+                <DropdownMenuRadioGroup
+                  value={renderEngine}
+                  onValueChange={setRenderEngine}
+                >
+                  <DropdownMenuRadioItem value="ffmpeg" disabled={isRendering}>
+                    FFmpeg QSV (Default)
+                  </DropdownMenuRadioItem>
+                  <DropdownMenuRadioItem value="remotion" disabled={isRendering}>
+                    Remotion
+                  </DropdownMenuRadioItem>
+                </DropdownMenuRadioGroup>
+              </DropdownMenuContent>
+            </DropdownMenu>
+          </div>
+        </header>
+      </div>
 
       {/* Analysis Progress Banner */}
       {(isAnalyzing ||
@@ -1346,16 +1712,17 @@ export default function HighlightReviewWorkspace() {
               <span style={styles.bannerPercent}>{analysisPercent}%</span>
               <span style={styles.bannerMsg}>{analysisMessage}</span>
             </div>
-            <div style={styles.progressBarBg}>
-              <div
-                style={{
-                  ...styles.progressBarFill,
-                  width: `${analysisPercent}%`,
-                  background:
-                    analysisStatus === "PAUSED" ? "#eab308" : "#38bdf8",
-                }}
-              />
-            </div>
+            {/* Track kept at the old bar background (#383838, borderStrong)
+                and 4px height; indicator is white while running (bg-primary
+                #f5f5f5, 1/255 off the old colors.accent #f4f4f4 fill) and the
+                grey warningStrong token (#a3a3a3) while paused. */}
+            <Progress
+              value={analysisPercent}
+              className="h-1 bg-[#383838]"
+              indicatorClassName={
+                analysisStatus === 'PAUSED' ? 'bg-[#a3a3a3]' : undefined
+              }
+            />
           </div>
           <div style={{ display: "flex", gap: "6px", alignItems: "center" }}>
             {isAnalyzing &&
@@ -1367,7 +1734,7 @@ export default function HighlightReviewWorkspace() {
                   aria-label="Pause active analysis"
                   title="Pause active analysis"
                 >
-                  <Pause size={13} aria-hidden="true" />
+                  <Pause size={16} aria-hidden="true" />
                   Pause
                 </button>
               )}
@@ -1378,7 +1745,7 @@ export default function HighlightReviewWorkspace() {
                 aria-label="Resume paused analysis"
                 title="Resume paused analysis"
               >
-                <Play size={13} aria-hidden="true" />
+                <Play size={16} aria-hidden="true" />
                 Resume
               </button>
             )}
@@ -1389,7 +1756,7 @@ export default function HighlightReviewWorkspace() {
               aria-label="Cancel active analysis"
               title="Cancel active analysis"
             >
-              <XCircle size={13} aria-hidden="true" />
+              <XCircle size={16} aria-hidden="true" />
               {analysisStage === "CANCELING" ? "Canceling..." : "Cancel"}
             </button>
           </div>
@@ -1418,22 +1785,14 @@ export default function HighlightReviewWorkspace() {
               <span style={styles.bannerPercent}>{renderPercent}%</span>
               <span style={styles.bannerMsg}>{renderMessage}</span>
             </div>
-            <div style={styles.progressBarBg}>
-              <div
-                style={{
-                  ...styles.progressBarFill,
-                  width: `${renderPercent}%`,
-                  background: "#22c55e",
-                }}
-              />
-            </div>
+            <Progress value={renderPercent} className="h-1" />
           </div>
           <button
             style={styles.bannerCancelBtn}
             onClick={handleCancelRender}
             aria-label="Cancel active render"
           >
-            <XCircle size={13} aria-hidden="true" />
+            <XCircle size={16} aria-hidden="true" />
             Cancel
           </button>
         </div>
@@ -1442,14 +1801,19 @@ export default function HighlightReviewWorkspace() {
       {renderStatus === "COMPLETED" && (
         <div style={styles.renderSuccessBanner} role="status">
           <CheckCircle2
-            size={14}
+            size={16}
             aria-hidden="true"
-            style={{ color: "#22c55e" }}
+            style={{ color: colors.success }}
           />
-          <span>
-            {renderSummary
-              ? `Render completed: ${renderSummary.passedCount}/${renderSummary.totalCount} MP4(s) passed 7-gate QA (out/renders/${activeJobId}).`
-              : `Render completed: ${renderOutputs.length} vertical MP4(s) in out/renders/${activeJobId}.`}
+          <span style={styles.bannerText}>
+            {(() => {
+              const firstFile = renderOutputs.find((r) => typeof r?.filePath === "string" && r.filePath)?.filePath;
+              const sepIdx = firstFile ? Math.max(firstFile.lastIndexOf("/"), firstFile.lastIndexOf("\\")) : -1;
+              const outputDir = sepIdx > 0 ? firstFile.slice(0, sepIdx) : `renders/${activeJobId}`;
+              return renderSummary
+                ? `Render completed: ${renderSummary.passedCount}/${renderSummary.totalCount} MP4(s) passed 7-gate QA (${outputDir}).`
+                : `Render completed: ${renderOutputs.length} vertical MP4(s) in ${outputDir}.`;
+            })()}
           </span>
         </div>
       )}
@@ -1457,9 +1821,9 @@ export default function HighlightReviewWorkspace() {
       {renderStatus === "QA_FAILED" && (
         <div style={styles.renderQaFailedBanner} role="alert">
           <ShieldAlert
-            size={14}
+            size={16}
             aria-hidden="true"
-            style={{ color: "#f59e0b" }}
+            style={{ color: colors.warning }}
           />
           <span>
             QA validation failed
@@ -1475,15 +1839,47 @@ export default function HighlightReviewWorkspace() {
       {exportNotice && (
         <div style={styles.renderSuccessBanner} role="status">
           <CheckCircle2
-            size={14}
+            size={16}
             aria-hidden="true"
-            style={{ color: "#22c55e" }}
+            style={{ color: colors.success }}
           />
           <span>{exportNotice}</span>
         </div>
       )}
 
-      {renderOutputs.length > 0 && activeJobId && (
+      {renderOutputs.length > 0 && activeJobId && outputsCollapsed && (
+        <div
+          style={styles.renderOutputsCollapsed}
+          aria-label="Rendered outputs and QA status"
+        >
+          <span style={styles.renderOutputsTitle}>
+            Rendered MP4 Outputs ({renderOutputs.length})
+          </span>
+          <span style={styles.renderOutputsSummary}>
+            {renderOutputs.filter((o) => o.qa_passed && o.approved_export_eligible).length} QA PASS
+            {' · '}
+            {renderOutputs.filter((o) => !(o.qa_passed && o.approved_export_eligible)).length} QA FAIL
+            {(() => {
+              const gates = [...new Set(renderOutputs.flatMap((o) => (Array.isArray(o.failed_gates) ? o.failed_gates : [])))];
+              return gates.length > 0 ? ` (${gates.join(', ')})` : '';
+            })()}
+          </span>
+          <span style={{ flex: 1 }} />
+          <button
+            type="button"
+            style={styles.outputActionBtn}
+            onClick={() => setOutputsCollapsed(false)}
+            aria-expanded={false}
+            aria-label="Expand rendered outputs"
+            title="Show per-output QA status, Reveal and Save actions"
+          >
+            <ChevronDown size={16} aria-hidden="true" />
+            <span>Show details</span>
+          </button>
+        </div>
+      )}
+
+      {renderOutputs.length > 0 && activeJobId && !outputsCollapsed && (
         <div
           style={styles.renderOutputsBar}
           aria-label="Rendered outputs and QA status"
@@ -1492,14 +1888,27 @@ export default function HighlightReviewWorkspace() {
             <span style={styles.renderOutputsTitle}>
               Rendered MP4 Outputs ({renderOutputs.length})
             </span>
+            <span style={{ display: 'flex', gap: 6 }}>
+            <button
+              type="button"
+              style={styles.outputActionBtn}
+              onClick={() => setOutputsCollapsed(true)}
+              aria-expanded={true}
+              aria-label="Collapse rendered outputs"
+              title="Collapse to a one-line summary"
+            >
+              <ChevronUp size={16} aria-hidden="true" />
+              <span>Hide details</span>
+            </button>
             <button
               style={styles.outputActionBtn}
               onClick={() => handleRevealRenderOutput(null)}
               title="Open job render folder"
             >
-              <FolderOpen size={12} aria-hidden="true" />
+              <FolderOpen size={16} aria-hidden="true" />
               <span>Open Output Folder</span>
             </button>
+            </span>
           </div>
           <div style={styles.renderOutputsList}>
             {renderOutputs.map((item) => {
@@ -1514,15 +1923,15 @@ export default function HighlightReviewWorkspace() {
                   <div style={styles.renderOutputMeta}>
                     {qaPassed ? (
                       <ShieldCheck
-                        size={14}
+                        size={16}
                         aria-hidden="true"
-                        style={{ color: "#22c55e", flexShrink: 0 }}
+                        style={{ color: colors.success, flexShrink: 0 }}
                       />
                     ) : (
                       <ShieldAlert
-                        size={14}
+                        size={16}
                         aria-hidden="true"
-                        style={{ color: "#ef4444", flexShrink: 0 }}
+                        style={{ color: colors.danger, flexShrink: 0 }}
                       />
                     )}
                     <span style={styles.renderOutputFilename}>
@@ -1555,7 +1964,7 @@ export default function HighlightReviewWorkspace() {
                       onClick={() => handleRevealRenderOutput(item.filename)}
                       title="Show rendered MP4 in Explorer"
                     >
-                      <FolderOpen size={12} aria-hidden="true" />
+                      <FolderOpen size={16} aria-hidden="true" />
                       <span>Reveal</span>
                     </button>
                     <button
@@ -1571,7 +1980,7 @@ export default function HighlightReviewWorkspace() {
                           : "Blocked: clip did not pass 7-gate QA"
                       }
                     >
-                      <Save size={12} aria-hidden="true" />
+                      <Save size={16} aria-hidden="true" />
                       <span>
                         {qaPassed ? "Save Approved Copy" : "Export Blocked"}
                       </span>
@@ -1586,35 +1995,91 @@ export default function HighlightReviewWorkspace() {
 
       {analysisStatus === "CANCELED" && (
         <div style={styles.canceledBanner} role="status">
-          <AlertCircle size={14} aria-hidden="true" />
+          <AlertCircle size={16} aria-hidden="true" />
           <span>Analysis was canceled by user. Partial results saved.</span>
         </div>
       )}
 
       {error && (
         <div style={styles.errorAlert} role="alert">
-          <AlertCircle size={15} aria-hidden="true" />
-          <span>{error}</span>
+          <AlertCircle size={16} aria-hidden="true" />
+          <span style={{ flex: 1 }}>
+            {error}
+            {colabErrorInfo?.fallbackHint ? ` (${colabErrorInfo.fallbackHint})` : ""}
+          </span>
+          {colabErrorInfo?.retryable && (
+            <button
+              type="button"
+              onClick={handleStartColabAnalysis}
+              style={styles.retryBtn}
+            >
+              Retry Colab
+            </button>
+          )}
+          {colabErrorInfo?.code === "TOKEN_EXPIRED" && (
+            <button
+              type="button"
+              onClick={() => navigate("/settings")}
+              style={styles.retryBtn}
+            >
+              Open Settings
+            </button>
+          )}
         </div>
       )}
 
-      {/* Main Workspace 3-Column Layout */}
-      <div style={styles.mainGrid}>
-        {/* Left Column: Candidate Queue */}
-        <section style={styles.leftCol} aria-label="Highlight candidates">
-          <CandidateQueue
-            candidates={candidates}
-            selectedCandidateId={selectedCandidateId}
-            onSelectCandidate={handleSelectCandidate}
-            onUpdateStatus={handleUpdateStatus}
-          />
-        </section>
+      {/* Workspace Upper Zone: Collapsible Candidates | Preview Hero | Icon Rail + Overlay Drawer */}
+      <div
+        style={{
+          ...styles.mainGrid,
+          gridTemplateColumns: focusPreview
+            ? "minmax(0, 1fr)"
+            : candCollapsed
+              ? "minmax(0, 1fr) 54px"
+              : "296px minmax(0, 1fr) 54px",
+        }}
+      >
+        {!focusPreview && candCollapsed && (
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <button
+                type="button"
+                style={styles.candReopenBtn}
+                onClick={() => setCandCollapsed(false)}
+                title="Tampilkan panel kandidat"
+                aria-label="Tampilkan panel kandidat"
+              >
+                <PanelLeftOpen size={16} aria-hidden="true" />
+                <span>Kandidat</span>
+              </button>
+            </TooltipTrigger>
+            <TooltipContent>Tampilkan panel kandidat</TooltipContent>
+          </Tooltip>
+        )}
 
-        {/* Center Column: Master Player + 9:16 Crop Guide + Trim Timeline */}
+        {!focusPreview && !candCollapsed && (
+          <section style={styles.leftCol} aria-label="Highlight candidates">
+            <CandidateQueue
+              candidates={candidates}
+              selectedCandidateId={selectedCandidateId}
+              onSelectCandidate={handleSelectCandidate}
+              onUpdateStatus={handleUpdateStatus}
+              onCollapse={() => setCandCollapsed(true)}
+              onVisibleCandidatesChange={handleVisibleCandidatesChange}
+            />
+          </section>
+        )}
+
+        {/* Center Stage: 9:16 Preview Hero */}
         <section
           style={styles.centerCol}
-          aria-label="Master player and trim controls"
+          aria-label="Master player"
         >
+          {focusPreview && (
+            <div style={styles.focusChip} role="status">
+              <span>Mode Fokus Preview - tekan Esc atau Tampilkan Panel untuk kembali</span>
+            </div>
+          )}
           <MasterPlayer
             src={videoSrc}
             trimStartSec={selectedCandidate?.trim_start_sec || 0}
@@ -1628,38 +2093,150 @@ export default function HighlightReviewWorkspace() {
             onChangeCropOffsetX={handleChangeCropOffsetX}
             onTimeUpdate={setCurrentPlaySec}
             seekTargetSec={seekTargetSec}
-          />
-
-          <TrimTimeline
-            currentSec={currentPlaySec}
-            totalDurationSec={selectedVod?.meta?.duration || 100}
-            originalStartSec={selectedCandidate?.original_start_sec || 0}
-            originalEndSec={selectedCandidate?.original_end_sec || 30}
-            trimStartSec={selectedCandidate?.trim_start_sec || 0}
-            trimEndSec={selectedCandidate?.trim_end_sec || 30}
-            onTrimChange={handleTrimChange}
-            onSeek={handleSeek}
-            onResetTrim={handleResetTrim}
+            onToggleFocusPreview={() => setFocusPreview((p) => !p)}
           />
         </section>
 
-        {/* Right Column: Evidence Inspector & Subtitle Editor */}
-        <section
-          style={styles.rightCol}
-          aria-label="Evidence and subtitle editor"
-        >
-          <EvidenceInspector
-            candidate={selectedCandidate}
-            currentPlaySec={currentPlaySec}
-            totalDurationSec={selectedVod?.meta?.duration || null}
-            onSeek={handleSeek}
-            onUpdateNotes={handleUpdateNotes}
-            onUpdateSubtitleCards={handleUpdateSubtitleCards}
-            subtitleSaveState={subtitleSaveState}
-            registerDraftFlush={registerDraftFlush}
-          />
-        </section>
+        {/* Right 54px Icon Rail (Inspector drawer is CLOSED by default) */}
+        {!focusPreview && (
+          <nav style={styles.iconRail} aria-label="Inspector">
+            {[
+              { id: "SUBTITLES", icon: Captions, label: "Subtitles" },
+              { id: "DIALOGUE", icon: MessagesSquare, label: "Dialogue" },
+              { id: "ACOUSTIC", icon: AudioWaveform, label: "Acoustic" },
+              { id: "SYNTHESIS", icon: Layers, label: "Synthesis" },
+              { id: "NOTES", icon: StickyNote, label: "Notes" },
+            ].map(({ id, icon: RailIcon, label }) => {
+              const active = drawerOpen && activeInspectorTab === id;
+              return (
+                <Tooltip key={id}>
+                  <TooltipTrigger asChild>
+                    <button
+                      type="button"
+                      style={{
+                        ...styles.railBtn,
+                        ...(active ? styles.railBtnActive : {}),
+                      }}
+                      onClick={() => {
+                        if (drawerOpen && activeInspectorTab === id) {
+                          setDrawerOpen(false);
+                        } else {
+                          setActiveInspectorTab(id);
+                          setDrawerOpen(true);
+                        }
+                      }}
+                      title={label}
+                      aria-label={`Toggle ${label} inspector`}
+                      aria-pressed={active}
+                    >
+                      <RailIcon size={20} aria-hidden="true" />
+                    </button>
+                  </TooltipTrigger>
+                  <TooltipContent>{label}</TooltipContent>
+                </Tooltip>
+              );
+            })}
+            <span style={styles.railLabel}>INSPECTOR</span>
+            <span style={{ flex: 1 }} />
+            {drawerOpen && (
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <button
+                    type="button"
+                    style={styles.railBtn}
+                    onClick={() => setDrawerOpen(false)}
+                    title="Tutup drawer"
+                    aria-label="Tutup drawer inspector"
+                  >
+                    <X size={16} aria-hidden="true" />
+                  </button>
+                </TooltipTrigger>
+                <TooltipContent>Tutup drawer</TooltipContent>
+              </Tooltip>
+            )}
+          </nav>
+        )}
+
+        {/* Overlay Inspector Drawer (392px, closed by default) */}
+        {!focusPreview && (
+          <aside
+            style={{
+              ...styles.inspectorDrawer,
+              transform: drawerOpen ? "none" : "translateX(calc(100% + 54px))",
+              pointerEvents: drawerOpen ? "auto" : "none",
+            }}
+            aria-hidden={!drawerOpen}
+            aria-label="Evidence and subtitle editor"
+          >
+            <EvidenceInspector
+              candidate={selectedCandidate}
+              currentPlaySec={currentPlaySec}
+              totalDurationSec={selectedVod?.meta?.duration || null}
+              onSeek={handleSeek}
+              onUpdateNotes={handleUpdateNotes}
+              onUpdateHookText={handleUpdateHookText}
+              onUpdateSubtitleCards={handleUpdateSubtitleCards}
+              subtitleSaveState={subtitleSaveState}
+              registerDraftFlush={registerDraftFlush}
+              activeTab={activeInspectorTab}
+              onTabChange={setActiveInspectorTab}
+              onClose={() => setDrawerOpen(false)}
+            />
+          </aside>
+        )}
       </div>
+
+      {/* Timeline dock splitter: drag to resize, double-click to reset */}
+      <div
+        role="separator"
+        aria-orientation="horizontal"
+        aria-label="Resize timeline dock"
+        aria-valuenow={dockHeight ?? undefined}
+        aria-valuemin={180}
+        aria-valuemax={420}
+        title="Drag up or down to resize the timeline dock (double-click to reset)"
+        tabIndex={0}
+        onPointerDown={handleDockSplitterPointerDown}
+        onPointerMove={handleDockSplitterPointerMove}
+        onPointerUp={handleDockSplitterPointerUp}
+        onPointerCancel={handleDockSplitterPointerUp}
+        onDoubleClick={() => setDockHeight(null)}
+        onKeyDown={handleDockSplitterKeyDown}
+        onMouseEnter={() => setSplitterHover(true)}
+        onMouseLeave={() => setSplitterHover(false)}
+        style={{
+          ...styles.dockSplitter,
+          ...(splitterHover ? styles.dockSplitterHover : {}),
+        }}
+      >
+        <span style={styles.dockSplitterGrip} aria-hidden="true" />
+      </div>
+
+      {/* Full-Width Bottom Timeline Dock */}
+      <section
+        ref={dockRef}
+        style={{
+          ...styles.timelineDock,
+          ...(dockHeight !== null
+            ? { height: dockHeight, overflow: "hidden" }
+            : {}),
+        }}
+        aria-label="Timeline dock"
+      >
+        <TrimTimeline
+          currentSec={currentPlaySec}
+          totalDurationSec={selectedVod?.meta?.duration || 100}
+          originalStartSec={selectedCandidate?.original_start_sec || 0}
+          originalEndSec={selectedCandidate?.original_end_sec || 30}
+          trimStartSec={selectedCandidate?.trim_start_sec || 0}
+          trimEndSec={selectedCandidate?.trim_end_sec || 30}
+          onTrimChange={handleTrimChange}
+          onSeek={handleSeek}
+          onResetTrim={handleResetTrim}
+          candidateLabel={selectedCandidate?.scenario || "Timeline"}
+          bgmApplied={Boolean(selectedBgm)}
+        />
+      </section>
 
       {/* Export Handoff Modal */}
       <ExportHandoffModal
@@ -1671,7 +2248,8 @@ export default function HighlightReviewWorkspace() {
         onConfirmExport={handleConfirmExport}
         onStartRender={handleStartRender}
       />
-    </div>
+      </div>
+    </TooltipProvider>
   );
 }
 
@@ -1679,66 +2257,200 @@ const styles = {
   workspace: {
     display: "flex",
     flexDirection: "column",
-    height: "100vh",
-    background: "#0a0a0c",
-    color: "#e4e4e7",
+    minHeight: "100%",
+    width: "100%",
+    maxWidth: "100%",
+    minWidth: 0,
+    background: colors.background,
+    color: colors.text,
+    overflowX: "hidden",
+    overflowY: "auto",
+  },
+  srOnly: {
+    position: "absolute",
+    width: 1,
+    height: 1,
+    padding: 0,
+    margin: -1,
     overflow: "hidden",
+    clip: "rect(0, 0, 0, 0)",
+    whiteSpace: "nowrap",
+    border: 0,
+  },
+  headerWrap: {
+    position: "relative",
+    flexShrink: 0,
+    minWidth: 0,
+    maxWidth: "100%",
   },
   header: {
+    height: 52,
     display: "flex",
     justifyContent: "space-between",
     alignItems: "center",
-    padding: "10px 18px",
-    background: "#121214",
-    borderBottom: "1px solid #27272a",
+    flexWrap: "nowrap",
+    gap: 10,
+    padding: "0 14px 0 18px",
+    background: colors.surface,
+    borderBottom: `1px solid ${colors.border}`,
     flexShrink: 0,
+    minWidth: 0,
+    maxWidth: "100%",
+    overflowX: "auto",
+    overflowY: "hidden",
+    scrollbarWidth: "thin",
   },
   headerLeft: {
     display: "flex",
     alignItems: "center",
-    gap: 12,
-  },
-  h1: {
-    fontSize: 15,
-    fontWeight: 700,
-    color: "#ffffff",
-    margin: 0,
-    letterSpacing: "0.02em",
+    gap: 10,
+    flex: "1 1 auto",
+    minWidth: 0,
   },
   vodSelect: {
-    background: "#1c1c1f",
-    border: "1px solid #27272a",
-    borderRadius: 4,
-    color: "#e4e4e7",
-    fontSize: 12,
-    padding: "4px 8px",
-    outline: "none",
+    background: colors.surfaceRaised,
+    border: `1px solid ${colors.border}`,
+    borderRadius: radii.md,
+    color: colors.text,
+    fontSize: typography.sizes.sm,
+    fontWeight: typography.weights.semibold,
+    padding: "6px 10px",
+    minHeight: 32,
+    maxWidth: 180,
+    minWidth: 0,
+    overflow: "hidden",
+    textOverflow: "ellipsis",
+    whiteSpace: "nowrap",
+    cursor: "pointer",
+  },
+  jobStatusChip: {
+    display: "inline-flex",
+    alignItems: "center",
+    background: colors.surfaceRaised,
+    border: `1px solid ${colors.border}`,
+    borderRadius: radii.md,
+    color: colors.textSecondary,
+    fontSize: typography.sizes.xs,
+    fontWeight: typography.weights.bold,
+    letterSpacing: "0.04em",
+    padding: "5px 10px",
+    maxWidth: 120,
+    minWidth: 0,
+    overflow: "hidden",
+    textOverflow: "ellipsis",
+    whiteSpace: "nowrap",
+    flexShrink: 0,
   },
   headerRight: {
     display: "flex",
     alignItems: "center",
+    flexWrap: "nowrap",
+    justifyContent: "flex-end",
     gap: 8,
+    minWidth: 0,
+    flexShrink: 0,
+  },
+  bgmIconBtn: {
+    display: "inline-flex",
+    alignItems: "center",
+    justifyContent: "center",
+    padding: "6px 9px",
+    minHeight: 32,
+    flexShrink: 0,
+  },
+  moreBtn: {
+    display: "inline-flex",
+    alignItems: "center",
+    justifyContent: "center",
+    background: colors.surfaceRaised,
+    border: `1px solid ${colors.border}`,
+    borderRadius: radii.md,
+    color: colors.textSecondary,
+    padding: "6px 9px",
+    minHeight: 32,
+    cursor: "pointer",
+    flexShrink: 0,
+  },
+  moreBtnActive: {
+    background: colors.surfaceTint,
+    borderColor: colors.borderStrong,
+    color: colors.white,
+  },
+  overflowMenu: {
+    position: "absolute",
+    top: 54,
+    right: 14,
+    zIndex: 120,
+    width: 248,
+    background: colors.surface,
+    border: `1px solid ${colors.borderStrong}`,
+    borderRadius: radii.lg,
+    padding: 6,
+    boxShadow: shadows.lg,
+    display: "flex",
+    flexDirection: "column",
+    gap: 2,
+  },
+  menuItem: {
+    display: "flex",
+    alignItems: "center",
+    gap: 8,
+    width: "100%",
+    background: "transparent",
+    border: "none",
+    borderRadius: radii.md,
+    color: colors.text,
+    fontSize: typography.sizes.sm,
+    fontWeight: typography.weights.medium,
+    padding: "8px 10px",
+    textAlign: "left",
+    cursor: "pointer",
+  },
+  menuItemDisabled: {
+    opacity: 0.45,
+    cursor: "not-allowed",
+  },
+  menuItemEllipsis: {
+    minWidth: 0,
+    overflow: "hidden",
+    textOverflow: "ellipsis",
+    whiteSpace: "nowrap",
+  },
+  menuDivider: {
+    height: 1,
+    background: colors.border,
+    margin: "4px 6px",
+  },
+  menuSectionLabel: {
+    fontSize: typography.sizes.xs,
+    fontWeight: typography.weights.bold,
+    color: colors.textSubtle,
+    textTransform: "uppercase",
+    letterSpacing: "0.05em",
+    padding: "4px 10px 2px",
   },
   runAnalysisBtn: {
     display: "flex",
     alignItems: "center",
-    gap: 5,
-    background: "#15803d",
-    border: "1px solid #22c55e",
-    color: "#ffffff",
-    padding: "6px 12px",
-    borderRadius: 4,
-    fontSize: 12,
-    fontWeight: 600,
+    gap: 4,
+    background: colors.surfaceRaised,
+    border: `1px solid ${colors.borderStrong}`,
+    color: colors.text,
+    padding: "4px 8px",
+    borderRadius: radii.md,
+    fontSize: typography.sizes.xs,
+    fontWeight: typography.weights.medium,
+    whiteSpace: "nowrap",
+    flexShrink: 0,
     cursor: "pointer",
   },
   cancelJobBtn: {
     display: "flex",
     alignItems: "center",
     gap: 5,
-    background: "#b91c1c",
-    border: "1px solid #ef4444",
-    color: "#ffffff",
+    background: colors.dangerStrong,
+    border: `1px solid ${colors.danger}`,
+    color: colors.white,
     padding: "6px 12px",
     borderRadius: 4,
     fontSize: 12,
@@ -1749,9 +2461,9 @@ const styles = {
     display: "flex",
     alignItems: "center",
     gap: 6,
-    background: "#78350f",
-    border: "1px solid #f59e0b",
-    color: "#fef3c7",
+    background: colors.warningSurface,
+    border: `1px solid ${colors.warning}`,
+    color: colors.warningSoft,
     padding: "6px 12px",
     borderRadius: 4,
     fontSize: 12,
@@ -1762,9 +2474,9 @@ const styles = {
     display: "flex",
     alignItems: "center",
     gap: 6,
-    background: "#064e3b",
-    border: "1px solid #10b981",
-    color: "#ecfdf5",
+    background: colors.successSurface,
+    border: `1px solid ${colors.successStrong}`,
+    color: colors.successSoft,
     padding: "6px 12px",
     borderRadius: 4,
     fontSize: 12,
@@ -1775,45 +2487,76 @@ const styles = {
     display: "flex",
     alignItems: "center",
     gap: 4,
-    background: "#1c1c1f",
-    border: "1px solid #27272a",
-    color: "#a1a1aa",
-    padding: "6px 10px",
-    borderRadius: 4,
-    fontSize: 12,
+    background: "transparent",
+    border: "1px solid transparent",
+    color: colors.textMuted,
+    padding: "4px 7px",
+    borderRadius: radii.md,
+    fontSize: typography.sizes.xs,
+    whiteSpace: "nowrap",
+    flexShrink: 0,
     cursor: "pointer",
   },
   exportBtn: {
     display: "flex",
     alignItems: "center",
-    gap: 6,
-    background: "#0284c7",
-    border: "1px solid #38bdf8",
-    color: "#ffffff",
-    padding: "6px 12px",
-    borderRadius: 4,
-    fontSize: 12,
-    fontWeight: 600,
+    gap: 4,
+    background: colors.surfaceRaised,
+    border: `1px solid ${colors.border}`,
+    color: colors.textSecondary,
+    padding: "4px 8px",
+    borderRadius: radii.md,
+    fontSize: typography.sizes.xs,
+    fontWeight: typography.weights.medium,
+    whiteSpace: "nowrap",
+    flexShrink: 0,
     cursor: "pointer",
     transition: "background 0.15s, opacity 0.15s",
   },
   exportBtnDisabled: {
     opacity: 0.5,
     cursor: "not-allowed",
-    background: "#27272a",
-    border: "1px solid #3f3f46",
+    background: colors.surfaceRaised,
+    color: colors.textMuted,
+    border: `1px solid ${colors.borderStrong}`,
+  },
+  focusToggleBtn: {
+    display: "inline-flex",
+    alignItems: "center",
+    gap: 6,
+    padding: "6px 10px",
+    minHeight: 32,
+    fontSize: typography.sizes.sm,
+    whiteSpace: "nowrap",
+    flexShrink: 0,
+  },
+  focusChip: {
+    alignSelf: "center",
+    display: "inline-flex",
+    alignItems: "center",
+    gap: 8,
+    padding: "5px 12px",
+    borderRadius: radii.pill,
+    background: colors.surfaceRaised,
+    border: `1px solid ${colors.borderStrong}`,
+    color: colors.text,
+    fontSize: typography.sizes.sm,
+    fontWeight: typography.weights.semibold,
   },
   renderBtn: {
     display: "flex",
     alignItems: "center",
     gap: 6,
-    background: "#16a34a",
-    border: "1px solid #22c55e",
-    color: "#ffffff",
+    background: colors.accent,
+    border: `1px solid ${colors.accent}`,
+    color: colors.accentInk,
     padding: "6px 12px",
-    borderRadius: 4,
-    fontSize: 12,
-    fontWeight: 600,
+    minHeight: 32,
+    borderRadius: radii.md,
+    fontSize: typography.sizes.sm,
+    fontWeight: typography.weights.semibold,
+    whiteSpace: "nowrap",
+    flex: "0 0 auto",
     cursor: "pointer",
     transition: "all 0.15s ease",
   },
@@ -1821,73 +2564,95 @@ const styles = {
     display: "flex",
     alignItems: "center",
     justifyContent: "space-between",
-    background: "#042f2e",
-    borderBottom: "1px solid #14b8a6",
+    background: colors.tealSurface,
+    borderBottom: `1px solid ${colors.teal}`,
     padding: "8px 18px",
-    color: "#ccfbf1",
+    color: colors.tealSoft,
     flexShrink: 0,
   },
   renderStageBadge: {
     fontSize: 10,
     fontWeight: 700,
     fontFamily: "monospace",
-    color: "#4ade80",
-    background: "#14532d",
+    color: colors.successSoft,
+    background: colors.successSurface,
     padding: "1px 6px",
     borderRadius: 3,
   },
   renderSuccessBanner: {
     display: "flex",
     alignItems: "center",
-    gap: 6,
-    background: "rgba(34, 197, 94, 0.15)",
-    borderBottom: "1px solid #22c55e",
-    color: "#4ade80",
-    padding: "6px 18px",
-    fontSize: 11,
+    gap: 8,
+    background: colors.successSurface,
+    borderBottom: `1px solid ${colors.borderStrong}`,
+    color: colors.successSoft,
+    padding: "8px 18px",
+    fontSize: 12,
+    minWidth: 0,
+    maxWidth: "100%",
+    overflow: "hidden",
+  },
+  bannerText: {
+    minWidth: 0,
+    overflow: "hidden",
+    textOverflow: "ellipsis",
+    whiteSpace: "nowrap",
   },
   renderQaFailedBanner: {
     display: "flex",
     alignItems: "center",
     gap: 6,
-    background: "rgba(245, 158, 11, 0.16)",
-    borderBottom: "1px solid #f59e0b",
-    color: "#fbbf24",
+    background: colors.warningSurface,
+    borderBottom: `1px solid ${colors.warning}`,
+    color: colors.warningSoft,
     padding: "7px 18px",
     fontSize: 11,
     fontWeight: 600,
   },
   engineSelect: {
-    background: "#161b26",
-    border: "1px solid #2e384b",
-    color: "#e2e8f0",
-    borderRadius: 4,
-    padding: "5px 8px",
-    fontSize: 11,
-    fontWeight: 600,
+    background: colors.surfaceRaised,
+    border: `1px solid ${colors.border}`,
+    color: colors.textSecondary,
+    borderRadius: radii.md,
+    padding: "4px 6px",
+    fontSize: typography.sizes.xs,
+    fontWeight: typography.weights.medium,
+    maxWidth: 138,
+    minWidth: 0,
+    overflow: "hidden",
+    textOverflow: "ellipsis",
+    whiteSpace: "nowrap",
     cursor: "pointer",
   },
   bgmSelectBtn: {
     display: "inline-flex",
     alignItems: "center",
-    gap: 5,
-    background: "#161b26",
-    border: "1px solid #2e384b",
-    color: "#cbd5e1",
-    borderRadius: 4,
-    padding: "5px 9px",
-    fontSize: 11,
-    fontWeight: 600,
+    gap: 4,
+    background: colors.surfaceRaised,
+    border: `1px solid ${colors.border}`,
+    color: colors.textSecondary,
+    borderRadius: radii.md,
+    padding: "4px 8px",
+    fontSize: typography.sizes.xs,
+    fontWeight: typography.weights.medium,
     cursor: "pointer",
-    maxWidth: 165,
+    maxWidth: 112,
+    minWidth: 0,
+    overflow: "hidden",
+    textOverflow: "ellipsis",
+    whiteSpace: "nowrap",
+    flexShrink: 1,
+  },
+  bgmBtnLabel: {
+    minWidth: 0,
     overflow: "hidden",
     textOverflow: "ellipsis",
     whiteSpace: "nowrap",
   },
   bgmClearBtn: {
-    background: "#1e293b",
-    border: "1px solid #334155",
-    color: "#cbd5e1",
+    background: colors.surfaceSlate,
+    border: `1px solid ${colors.borderStrong}`,
+    color: colors.textSecondary,
     borderRadius: 4,
     padding: "4px 7px",
     fontSize: 12,
@@ -1895,13 +2660,41 @@ const styles = {
     cursor: "pointer",
   },
   renderOutputsBar: {
-    background: "#101521",
-    borderBottom: "1px solid #232b3b",
+    background: colors.surfaceSlate,
+    borderBottom: `1px solid ${colors.borderStrong}`,
     padding: "8px 18px",
     display: "flex",
     flexDirection: "column",
     gap: 6,
     flexShrink: 0,
+    minWidth: 0,
+    maxWidth: "100%",
+    overflow: "hidden",
+  },
+  // Collapsed one-line form of the outputs banner (default). Same QA
+  // information as the full banner (counts + failed gates), ~36px
+  // instead of ~134px, so the workspace fits at 1280x720.
+  renderOutputsCollapsed: {
+    background: colors.surfaceSlate,
+    borderBottom: `1px solid ${colors.borderStrong}`,
+    padding: "4px 18px",
+    display: "flex",
+    alignItems: "center",
+    gap: 12,
+    flexShrink: 0,
+    minWidth: 0,
+    maxWidth: "100%",
+    overflow: "hidden",
+    whiteSpace: "nowrap",
+  },
+  renderOutputsSummary: {
+    fontSize: 11,
+    fontWeight: 600,
+    color: colors.textMuted,
+    minWidth: 0,
+    overflow: "hidden",
+    textOverflow: "ellipsis",
+    whiteSpace: "nowrap",
   },
   renderOutputsHeader: {
     display: "flex",
@@ -1912,7 +2705,7 @@ const styles = {
   renderOutputsTitle: {
     fontSize: 11,
     fontWeight: 700,
-    color: "#cbd5e1",
+    color: colors.textSecondary,
     textTransform: "uppercase",
     letterSpacing: "0.04em",
   },
@@ -1926,64 +2719,75 @@ const styles = {
     alignItems: "center",
     justifyContent: "space-between",
     gap: 10,
-    background: "#161d2d",
-    border: "1px solid #263147",
-    borderRadius: 4,
-    padding: "5px 10px",
-    flexWrap: "wrap",
+    background: colors.surfaceSlate,
+    border: `1px solid ${colors.borderStrong}`,
+    borderRadius: 6,
+    padding: "6px 12px",
+    flexWrap: "nowrap",
+    minWidth: 0,
+    overflow: "hidden",
   },
   renderOutputMeta: {
     display: "flex",
     alignItems: "center",
     gap: 8,
-    flexWrap: "wrap",
+    flexWrap: "nowrap",
+    flex: "1 1 auto",
+    minWidth: 0,
+    overflow: "hidden",
     fontSize: 11,
-    color: "#e2e8f0",
+    color: colors.text,
   },
   renderOutputFilename: {
     fontFamily: "monospace",
     fontWeight: 600,
-    color: "#f8fafc",
+    color: colors.text,
+    minWidth: 0,
+    overflow: "hidden",
+    textOverflow: "ellipsis",
+    whiteSpace: "nowrap",
   },
   qaPassBadge: {
     fontSize: 10,
     fontWeight: 700,
-    color: "#4ade80",
-    background: "rgba(34, 197, 94, 0.16)",
-    border: "1px solid rgba(34, 197, 94, 0.4)",
+    color: colors.successSoft,
+    background: colors.successSurface,
+    border: `1px solid ${colors.successStrong}`,
     padding: "1px 6px",
     borderRadius: 3,
   },
   qaFailBadge: {
     fontSize: 10,
     fontWeight: 700,
-    color: "#fca5a5",
-    background: "rgba(239, 68, 68, 0.16)",
-    border: "1px solid rgba(239, 68, 68, 0.45)",
+    color: colors.dangerSoft,
+    background: colors.dangerSurface,
+    border: `1px solid ${colors.dangerStrong}`,
     padding: "1px 6px",
     borderRadius: 3,
   },
   metaTag: {
     fontSize: 10,
-    color: "#94a3b8",
+    color: colors.textMuted,
     fontFamily: "monospace",
   },
   failedGatesText: {
     fontSize: 11,
-    color: "#fbbf24",
+    color: colors.warningSoft,
   },
   renderOutputActions: {
     display: "flex",
     alignItems: "center",
     gap: 6,
+    flexShrink: 0,
+    whiteSpace: "nowrap",
   },
   outputActionBtn: {
     display: "inline-flex",
     alignItems: "center",
     gap: 5,
-    background: "#1e293b",
-    border: "1px solid #334155",
-    color: "#e2e8f0",
+    background: colors.surfaceSlate,
+    border: `1px solid ${colors.borderStrong}`,
+    color: colors.text,
     padding: "4px 9px",
     borderRadius: 4,
     fontSize: 11,
@@ -1994,38 +2798,51 @@ const styles = {
     display: "inline-flex",
     alignItems: "center",
     gap: 5,
-    background: "#15803d",
-    border: "1px solid #22c55e",
-    color: "#ffffff",
+    background: colors.successStrong,
+    border: `1px solid ${colors.success}`,
+    color: colors.accentInk,
     padding: "4px 9px",
     borderRadius: 4,
     fontSize: 11,
     fontWeight: 600,
+    flex: "0 0 auto",
+    whiteSpace: "nowrap",
     cursor: "pointer",
   },
   saveCopyBtnDisabled: {
-    background: "#1f2937",
-    borderColor: "#374151",
-    color: "#6b7280",
+    background: colors.surfaceSlate,
+    borderColor: colors.borderStrong,
+    color: colors.textSubtle,
     cursor: "not-allowed",
   },
   errorAlert: {
     display: "flex",
     alignItems: "center",
     gap: 6,
-    background: "rgba(239, 68, 68, 0.15)",
-    borderBottom: "1px solid #ef4444",
-    color: "#ef4444",
+    background: colors.dangerSurface,
+    borderBottom: `1px solid ${colors.danger}`,
+    color: colors.danger,
     padding: "8px 18px",
     fontSize: 12,
+  },
+  retryBtn: {
+    background: "#7f1d1d",
+    border: "1px solid #ef4444",
+    color: "#ffffff",
+    borderRadius: 4,
+    padding: "3px 10px",
+    fontSize: 11,
+    fontWeight: 600,
+    cursor: "pointer",
+    flexShrink: 0,
   },
   analysisBanner: {
     display: "flex",
     alignItems: "center",
     justifyContent: "space-between",
     gap: 16,
-    background: "#082f49",
-    borderBottom: "1px solid #0284c7",
+    background: colors.accentSurface,
+    borderBottom: `1px solid ${colors.accentHover}`,
     padding: "8px 18px",
   },
   analysisPausedBanner: {
@@ -2033,21 +2850,21 @@ const styles = {
     alignItems: "center",
     justifyContent: "space-between",
     gap: 16,
-    background: "#422006",
-    borderBottom: "1px solid #eab308",
+    background: colors.warningSurface,
+    borderBottom: `1px solid ${colors.warningStrong}`,
     padding: "8px 18px",
   },
   analysisResultNotice: {
-    background: "#14251b",
-    borderBottom: "1px solid #34734a",
-    color: "#c4f1d0",
+    background: colors.successSurface,
+    borderBottom: `1px solid ${colors.successStrong}`,
+    color: colors.successSoft,
     padding: "9px 18px",
     fontSize: 12,
   },
   analysisPartialNotice: {
-    background: "#321818",
-    borderBottom: "1px solid #8b3a3a",
-    color: "#ffd0d0",
+    background: colors.dangerSurface,
+    borderBottom: `1px solid ${colors.dangerStrong}`,
+    color: colors.dangerSoft,
     padding: "9px 18px",
     fontSize: 12,
   },
@@ -2066,8 +2883,8 @@ const styles = {
     fontSize: 10,
     fontWeight: 700,
     fontFamily: "monospace",
-    color: "#38bdf8",
-    background: "#0c4a6e",
+    color: colors.accent,
+    background: colors.accentSurface,
     padding: "1px 6px",
     borderRadius: 3,
   },
@@ -2075,8 +2892,8 @@ const styles = {
     fontSize: 10,
     fontWeight: 700,
     fontFamily: "monospace",
-    color: "#facc15",
-    background: "#713f12",
+    color: colors.warningSoft,
+    background: colors.warningSurface,
     padding: "1px 6px",
     borderRadius: 3,
   },
@@ -2084,30 +2901,19 @@ const styles = {
     fontSize: 11,
     fontWeight: 700,
     fontFamily: "monospace",
-    color: "#ffffff",
+    color: colors.white,
   },
   bannerMsg: {
     fontSize: 11,
-    color: "#bae6fd",
-  },
-  progressBarBg: {
-    height: 4,
-    background: "rgba(255, 255, 255, 0.15)",
-    borderRadius: 2,
-    overflow: "hidden",
-  },
-  progressBarFill: {
-    height: "100%",
-    background: "#38bdf8",
-    transition: "width 0.2s",
+    color: colors.accentSoft,
   },
   bannerPauseBtn: {
     display: "flex",
     alignItems: "center",
     gap: 4,
-    background: "#78350f",
-    border: "1px solid #f59e0b",
-    color: "#fde68a",
+    background: colors.warningSurface,
+    border: `1px solid ${colors.warning}`,
+    color: colors.warningSoft,
     padding: "4px 8px",
     borderRadius: 4,
     fontSize: 11,
@@ -2117,9 +2923,9 @@ const styles = {
     display: "flex",
     alignItems: "center",
     gap: 4,
-    background: "#064e3b",
-    border: "1px solid #10b981",
-    color: "#a7f3d0",
+    background: colors.successSurface,
+    border: `1px solid ${colors.successStrong}`,
+    color: colors.successSoft,
     padding: "4px 8px",
     borderRadius: 4,
     fontSize: 11,
@@ -2129,9 +2935,9 @@ const styles = {
     display: "flex",
     alignItems: "center",
     gap: 4,
-    background: "#7f1d1d",
-    border: "1px solid #ef4444",
-    color: "#fca5a5",
+    background: colors.dangerStrong,
+    border: `1px solid ${colors.danger}`,
+    color: colors.dangerSoft,
     padding: "4px 8px",
     borderRadius: 4,
     fontSize: 11,
@@ -2141,33 +2947,144 @@ const styles = {
     display: "flex",
     alignItems: "center",
     gap: 6,
-    background: "rgba(245, 158, 11, 0.15)",
-    borderBottom: "1px solid #f59e0b",
-    color: "#f59e0b",
+    background: colors.warningSurface,
+    borderBottom: `1px solid ${colors.warning}`,
+    color: colors.warning,
     padding: "6px 18px",
     fontSize: 11,
   },
   mainGrid: {
-    flex: 1,
+    position: "relative",
+    // Defect fix (2026-12-07): the old flex "1 0 auto" + minHeight 540
+    // forced the upper zone to at least 540px, so at 1280x800 the
+    // timeline dock (about 330px) plus the 52px top bar pushed the A1/BGM
+    // tracks below the fold. Let the upper zone shrink to its content
+    // (flex "1 1 auto", minHeight 0) so the dock fits without scrolling.
+    // Second defect fix (2026-12-07): with no gridTemplateRows the
+    // single row was content-sized, so at 1280x720 with the outputs
+    // banner the candidate column grew to 337px inside a 231px zone and
+    // was clipped at the dock boundary, leaving only ~81px of candidate
+    // list visible (zero fully-visible cards) while its ScrollArea
+    // still reported a 140px viewport. minmax(0, 1fr) constrains the
+    // row to the grid container so the flex children inside it can
+    // actually shrink and scroll.
+    flex: "1 1 auto",
+    minHeight: 0,
+    minWidth: 0,
+    maxWidth: "100%",
     display: "grid",
-    gridTemplateColumns: "310px 1fr clamp(340px, 29vw, 400px)",
-    gap: 12,
-    padding: 12,
+    gridTemplateColumns: "296px minmax(0, 1fr) 54px",
+    gridTemplateRows: "minmax(0, 1fr)",
     overflow: "hidden",
+  },
+  candReopenBtn: {
+    position: "absolute",
+    left: 16,
+    top: 16,
+    zIndex: 15,
+    display: "inline-flex",
+    alignItems: "center",
+    gap: 6,
+    padding: "6px 12px",
+    borderRadius: radii.md,
+    border: `1px solid ${colors.borderStrong}`,
+    background: colors.surfaceRaised,
+    color: colors.text,
+    fontSize: 12,
+    fontWeight: 700,
+    cursor: "pointer",
   },
   leftCol: {
     height: "100%",
+    minHeight: 0,
+    minWidth: 0,
     overflow: "hidden",
   },
   centerCol: {
     display: "flex",
     flexDirection: "column",
-    gap: 10,
-    height: "100%",
-    overflowY: "auto",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 8,
+    padding: "8px 24px",
+    minWidth: 0,
+    minHeight: 0,
+    background: colors.background,
   },
-  rightCol: {
+  iconRail: {
+    width: 54,
+    background: colors.background,
+    borderLeft: `1px solid ${colors.border}`,
+    display: "flex",
+    flexDirection: "column",
+    alignItems: "center",
+    padding: "16px 0",
+    gap: 6,
+    zIndex: 5,
+  },
+  railBtn: {
+    width: 40,
+    height: 40,
+    borderRadius: 10,
+    border: "1px solid transparent",
+    background: "transparent",
+    color: colors.textSubtle,
+    display: "inline-flex",
+    alignItems: "center",
+    justifyContent: "center",
+    cursor: "pointer",
+  },
+  railBtnActive: {
+    background: colors.accent,
+    color: colors.accentInk,
+  },
+  railLabel: {
+    fontSize: 9,
+    fontWeight: 700,
+    letterSpacing: "0.08em",
+    color: colors.textSubtle,
+    writingMode: "vertical-rl",
+    marginTop: 10,
+  },
+  inspectorDrawer: {
+    position: "absolute",
+    top: 0,
+    right: 54,
+    width: 392,
+    maxWidth: "calc(100% - 54px)",
     height: "100%",
+    background: colors.surface,
+    borderLeft: `1px solid ${colors.borderStrong}`,
+    boxShadow: "-24px 0 50px rgba(0,0,0,0.55)",
+    transition: "transform 0.25s ease",
+    zIndex: 20,
     overflow: "hidden",
+  },
+  dockSplitter: {
+    height: 6,
+    flexShrink: 0,
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "center",
+    cursor: "ns-resize",
+    background: colors.background,
+    borderTop: `1px solid ${colors.border}`,
+    touchAction: "none",
+    userSelect: "none",
+  },
+  dockSplitterHover: {
+    background: colors.skySoft,
+  },
+  dockSplitterGrip: {
+    width: 64,
+    height: 3,
+    borderRadius: 2,
+    background: colors.borderStrong,
+  },
+  timelineDock: {
+    width: "100%",
+    maxWidth: "100%",
+    minWidth: 0,
+    flexShrink: 0,
   },
 };

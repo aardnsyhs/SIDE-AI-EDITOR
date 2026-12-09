@@ -1,6 +1,9 @@
 import React, { useState, useEffect } from 'react';
 import { Upload, FileVideo, CheckCircle, XCircle, AlertTriangle } from 'lucide-react';
 import { openFileDialog, probeVideo, importVod } from '../utils/electronClient';
+import Card from '../components/Card';
+import { Button } from '../components/ui/button';
+import { colors, radii, spacing, typography } from '../theme';
 
 function fmtSize(bytes) {
   if (bytes == null) return '--';
@@ -84,23 +87,54 @@ export default function ImportVod() {
     <div style={styles.page}>
       <header style={styles.header}>
         <h1 style={styles.h1}>Import VOD</h1>
+        <p style={styles.subtitle}>Add a local GTA V RP stream recording to your workspace library</p>
       </header>
 
       {/* Idle / file picker */}
       {(phase === 'idle' || phase === 'selecting') && (
         <div style={styles.dropZone}>
-          <FileVideo size={36} color="#2a2a2a" aria-hidden="true" />
+          <FileVideo size={40} color={colors.textMuted} aria-hidden="true" />
           <p style={styles.dropLabel}>Select a local video file to import</p>
           <p style={styles.dropSub}>MP4, MKV, MOV, AVI, WebM, TS and other FFmpeg-readable formats</p>
-          <button
+          <Button
+            type="button"
+            variant="default"
             style={styles.selectBtn}
+            className="h-auto leading-normal"
             onClick={handleSelectFile}
             disabled={phase === 'selecting'}
             aria-busy={phase === 'selecting'}
           >
-            <Upload size={14} aria-hidden="true" />
+            <Upload size={20} aria-hidden="true" />
             {phase === 'selecting' ? 'Opening...' : 'Choose File'}
-          </button>
+          </Button>
+        </div>
+      )}
+
+      {/* How import works (static guide, no logic) */}
+      {(phase === 'idle' || phase === 'selecting') && (
+        <div style={styles.steps} aria-label="How import works">
+          <div style={styles.step}>
+            <span style={styles.stepNum}>1</span>
+            <div>
+              <b style={styles.stepTitle}>Choose a file</b>
+              <span style={styles.stepText}>Pick a local GTA V RP recording from your disk.</span>
+            </div>
+          </div>
+          <div style={styles.step}>
+            <span style={styles.stepNum}>2</span>
+            <div>
+              <b style={styles.stepTitle}>Validate</b>
+              <span style={styles.stepText}>FFprobe reads format, duration, and codecs.</span>
+            </div>
+          </div>
+          <div style={styles.step}>
+            <span style={styles.stepNum}>3</span>
+            <div>
+              <b style={styles.stepTitle}>Import</b>
+              <span style={styles.stepText}>The file is copied into your library, ready to review.</span>
+            </div>
+          </div>
         </div>
       )}
 
@@ -111,9 +145,9 @@ export default function ImportVod() {
 
       {/* Ready to import - show file info + confirm */}
       {isReady && selectedFile && probedMeta && (
-        <div style={styles.infoCard}>
+        <Card style={styles.infoCard}>
           <div style={styles.infoHeader}>
-            <FileVideo size={18} color="#60a5fa" aria-hidden="true" />
+            <FileVideo size={16} color={colors.accentSoft} aria-hidden="true" />
             <span style={styles.infoFileName}>{selectedFile.fileName}</span>
           </div>
           <dl style={styles.metaGrid}>
@@ -131,12 +165,12 @@ export default function ImportVod() {
             )}
           </dl>
           <div style={styles.actions}>
-            <button style={styles.cancelBtn} onClick={reset}>Cancel</button>
-            <button style={styles.importBtn} onClick={handleImport}>
+            <Button type="button" variant="secondary" style={styles.cancelBtn} className="h-auto gap-1.5 leading-normal" onClick={reset}>Cancel</Button>
+            <Button type="button" variant="default" style={styles.importBtn} className="h-auto gap-1.5 leading-normal" onClick={handleImport}>
               Import to Library
-            </button>
+            </Button>
           </div>
-        </div>
+        </Card>
       )}
 
       {/* Importing */}
@@ -146,38 +180,38 @@ export default function ImportVod() {
 
       {/* Success */}
       {phase === 'done' && importedVod && (
-        <div style={styles.resultCard}>
-          <CheckCircle size={28} color="#4ade80" aria-hidden="true" />
+        <Card style={styles.resultCard}>
+          <CheckCircle size={28} color={colors.successSoft} aria-hidden="true" />
           <div>
             <p style={styles.resultTitle}>Import complete</p>
             <p style={styles.resultSub}>{importedVod.originalName} is now in your library.</p>
           </div>
-          <button style={styles.importBtn} onClick={reset}>Import another</button>
-        </div>
+          <Button type="button" variant="default" style={styles.importBtn} className="h-auto gap-1.5 leading-normal" onClick={reset}>Import another</Button>
+        </Card>
       )}
 
       {/* Duplicate */}
       {phase === 'duplicate' && importedVod && (
-        <div style={{ ...styles.resultCard, borderColor: '#854d0e' }}>
-          <AlertTriangle size={28} color="#facc15" aria-hidden="true" />
+        <Card style={{ ...styles.resultCard, borderColor: colors.warningSurface }}>
+          <AlertTriangle size={28} color={colors.warningSoft} aria-hidden="true" />
           <div>
             <p style={styles.resultTitle}>Already imported</p>
             <p style={styles.resultSub}>This file is already in the library as "{importedVod.originalName}".</p>
           </div>
-          <button style={styles.importBtn} onClick={reset}>OK</button>
-        </div>
+          <Button type="button" variant="default" style={styles.importBtn} className="h-auto gap-1.5 leading-normal" onClick={reset}>OK</Button>
+        </Card>
       )}
 
       {/* Error */}
       {phase === 'error' && (
-        <div style={{ ...styles.resultCard, borderColor: '#7f1d1d', background: '#0d0505' }}>
-          <XCircle size={28} color="#f87171" aria-hidden="true" />
+        <Card style={{ ...styles.resultCard, borderColor: colors.dangerStrong, background: colors.dangerSurface }}>
+          <XCircle size={28} color={colors.dangerSoft} aria-hidden="true" />
           <div>
             <p style={styles.resultTitle}>Import failed</p>
             <p style={styles.resultSub}>{errorMsg}</p>
           </div>
-          <button style={styles.cancelBtn} onClick={reset}>Dismiss</button>
-        </div>
+          <Button type="button" variant="secondary" style={styles.cancelBtn} className="h-auto gap-1.5 leading-normal" onClick={reset}>Dismiss</Button>
+        </Card>
       )}
     </div>
   );
@@ -205,58 +239,90 @@ function StatusCard({ title, subtitle, busy }) {
 }
 
 const styles = {
-  page: { padding: '28px 32px', display: 'flex', flexDirection: 'column', gap: 20, maxWidth: 640 },
+  page: { padding: '32px 32px 36px', display: 'flex', flexDirection: 'column', gap: 28, maxWidth: 1180, width: '100%', margin: '0 auto' },
   header: {},
-  h1: { fontSize: 20, fontWeight: 600, color: '#e5e5e5', letterSpacing: '-0.01em' },
+  h1: { ...typography.scale.h1, color: colors.text, margin: 0 },
+  subtitle: { fontSize: typography.sizes.base, color: colors.textMuted, margin: '4px 0 0', lineHeight: typography.lineHeights.normal },
 
   dropZone: {
-    border: '2px dashed #222', borderRadius: 10, padding: '48px 32px',
-    display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 12,
-    background: '#0d0d0d',
+    border: `1.5px dashed ${colors.borderStrong}`, borderRadius: radii.xl, padding: '64px 32px',
+    display: 'flex', flexDirection: 'column', alignItems: 'center', gap: spacing.md,
+    background: colors.surface,
   },
-  dropLabel: { fontSize: 15, color: '#888', fontWeight: 500 },
-  dropSub: { fontSize: 12, color: '#444', textAlign: 'center', maxWidth: 360 },
+  dropLabel: { fontSize: typography.sizes.lg, color: colors.text, fontWeight: typography.weights.semibold, margin: 0 },
+  dropSub: { fontSize: typography.sizes.base, color: colors.textMuted, textAlign: 'center', maxWidth: 420, lineHeight: typography.lineHeights.normal, margin: 0 },
   selectBtn: {
-    display: 'flex', alignItems: 'center', gap: 8,
-    background: '#1d4ed8', color: '#fff', border: 'none',
-    borderRadius: 6, padding: '9px 20px', fontSize: 13, fontWeight: 500, cursor: 'pointer', marginTop: 4,
+    display: 'flex', alignItems: 'center', gap: spacing.sm,
+    background: colors.accentHover, color: colors.accentInk, border: `1px solid ${colors.accentHover}`,
+    borderRadius: radii.md, padding: '9px 20px', fontSize: typography.sizes.base, fontWeight: typography.weights.semibold, cursor: 'pointer', marginTop: spacing.xs,
   },
 
+  steps: {
+    display: 'grid',
+    gridTemplateColumns: 'repeat(3, minmax(0, 1fr))',
+    gap: 16,
+  },
+  step: {
+    display: 'flex',
+    gap: 12,
+    alignItems: 'flex-start',
+    background: colors.surface,
+    border: `1px solid ${colors.border}`,
+    borderRadius: radii.lg,
+    padding: '16px 18px',
+  },
+  stepNum: {
+    width: 24,
+    height: 24,
+    flexShrink: 0,
+    borderRadius: '50%',
+    background: colors.accentSurface,
+    border: `1px solid ${colors.borderStrong}`,
+    color: colors.text,
+    fontSize: 12,
+    fontWeight: 700,
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  stepTitle: { fontSize: typography.sizes.base, fontWeight: typography.weights.semibold, color: colors.text, display: 'block' },
+  stepText: { fontSize: typography.sizes.sm, color: colors.textMuted, lineHeight: typography.lineHeights.normal, display: 'block', marginTop: 2 },
+
   infoCard: {
-    background: '#111', border: '1px solid #1f1f1f', borderRadius: 8, padding: '20px 24px',
-    display: 'flex', flexDirection: 'column', gap: 16,
+    background: colors.surface, border: `1px solid ${colors.border}`, borderRadius: radii.lg, padding: '20px 24px',
+    display: 'flex', flexDirection: 'column', gap: spacing.lg, maxWidth: 720,
   },
   infoHeader: { display: 'flex', alignItems: 'center', gap: 10 },
-  infoFileName: { fontSize: 14, fontWeight: 600, color: '#e5e5e5', wordBreak: 'break-all' },
-  metaGrid: { display: 'grid', gridTemplateColumns: 'auto 1fr', rowGap: 6, columnGap: 20 },
-  metaLabel: { fontSize: 12, color: '#555' },
-  metaValue: { fontSize: 12, color: '#aaa', fontVariantNumeric: 'tabular-nums' },
+  infoFileName: { fontSize: typography.sizes.md, fontWeight: typography.weights.semibold, color: colors.text, wordBreak: 'break-all' },
+  metaGrid: { display: 'grid', gridTemplateColumns: 'auto 1fr', rowGap: 8, columnGap: 24 },
+  metaLabel: { fontSize: typography.sizes.sm, color: colors.textMuted },
+  metaValue: { fontSize: typography.sizes.sm, color: colors.text, fontVariantNumeric: 'tabular-nums' },
   actions: { display: 'flex', gap: 10, justifyContent: 'flex-end', paddingTop: 4 },
   cancelBtn: {
-    background: 'transparent', border: '1px solid #2a2a2a', color: '#888',
-    borderRadius: 6, padding: '8px 16px', fontSize: 13, cursor: 'pointer',
+    background: colors.surfaceRaised, border: `1px solid ${colors.border}`, color: colors.textSecondary,
+    borderRadius: radii.md, padding: '8px 16px', fontSize: typography.sizes.base, cursor: 'pointer',
   },
   importBtn: {
-    background: '#1d4ed8', color: '#fff', border: 'none',
-    borderRadius: 6, padding: '8px 16px', fontSize: 13, fontWeight: 500, cursor: 'pointer',
+    background: colors.accentHover, color: colors.accentInk, border: `1px solid ${colors.accentHover}`,
+    borderRadius: radii.md, padding: '8px 16px', fontSize: typography.sizes.base, fontWeight: typography.weights.semibold, cursor: 'pointer',
   },
 
   resultCard: {
-    display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: 12,
-    background: '#0d1a0d', border: '1px solid #14532d', borderRadius: 8, padding: '24px',
+    display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: spacing.md,
+    background: colors.successSurface, border: `1px solid ${colors.successStrong}`, borderRadius: radii.lg, padding: '24px', maxWidth: 720,
   },
-  resultTitle: { fontSize: 15, fontWeight: 600, color: '#e5e5e5' },
-  resultSub: { fontSize: 13, color: '#888', marginTop: 2 },
+  resultTitle: { fontSize: typography.sizes.lg, fontWeight: typography.weights.semibold, color: colors.text },
+  resultSub: { fontSize: typography.sizes.base, color: colors.textMuted, marginTop: 2, lineHeight: typography.lineHeights.normal },
 
   statusCard: {
     display: 'flex', alignItems: 'center', gap: 14,
-    background: '#111', border: '1px solid #1f1f1f', borderRadius: 8, padding: '20px 24px',
+    background: colors.surface, border: `1px solid ${colors.border}`, borderRadius: 8, padding: '20px 24px', maxWidth: 720,
   },
-  statusTitle: { fontSize: 14, fontWeight: 600, color: '#e5e5e5' },
-  statusSub: { fontSize: 12, color: '#666', marginTop: 3 },
+  statusTitle: { fontSize: 14, fontWeight: 600, color: colors.text },
+  statusSub: { fontSize: 12, color: colors.textSubtle, marginTop: 3 },
   spinner: {
-    width: 20, height: 20, border: '2px solid #222',
-    borderTopColor: '#3b82f6', borderRadius: '50%',
+    width: 20, height: 20, border: `2px solid ${colors.border}`,
+    borderTopColor: colors.accentHover, borderRadius: '50%',
     animation: 'spin 0.8s linear infinite', flexShrink: 0,
   },
 };

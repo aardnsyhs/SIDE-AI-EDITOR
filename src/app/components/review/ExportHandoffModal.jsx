@@ -3,10 +3,18 @@ import {
   CheckCircle2,
   AlertCircle,
   FileCheck,
-  X,
   Download,
   Film,
 } from 'lucide-react';
+import { colors, shadows } from '../../theme';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '../ui/dialog';
 
 export default function ExportHandoffModal({
   isOpen,
@@ -20,8 +28,6 @@ export default function ExportHandoffModal({
   const [isExporting, setIsExporting] = useState(false);
   const [exportResult, setExportResult] = useState(null);
   const [errorMsg, setErrorMsg] = useState(null);
-
-  if (!isOpen) return null;
 
   const totalDuration = approvedCandidates.reduce(
     (sum, c) => sum + Math.max(0, c.trim_end_sec - c.trim_start_sec),
@@ -42,24 +48,30 @@ export default function ExportHandoffModal({
   };
 
   return (
-    <div style={styles.backdrop} role="dialog" aria-modal="true" aria-labelledby="modal-title">
-      <div style={styles.modalCard}>
-        {/* Modal Header */}
-        <div style={styles.header}>
-          <div style={styles.titleGroup}>
-            <FileCheck size={18} aria-hidden="true" style={{ color: '#38bdf8' }} />
-            <h3 id="modal-title" style={styles.title}>Export Renderer Handoff Contract</h3>
-          </div>
-          <button style={styles.closeBtn} onClick={onClose} aria-label="Close export dialog">
-            <X size={16} aria-hidden="true" />
-          </button>
-        </div>
+    <Dialog
+      open={isOpen}
+      onOpenChange={(open) => {
+        if (!open) onClose();
+      }}
+    >
+      <DialogContent className="max-w-[540px] gap-0 overflow-hidden p-0">
+        <DialogHeader
+          className="flex-row items-center justify-between space-y-0 pr-12 text-left"
+          style={styles.header}
+        >
+          <DialogTitle style={styles.title}>
+            <span style={styles.titleGroup}>
+              <FileCheck size={16} aria-hidden="true" style={{ color: colors.accent }} />
+              Export Renderer Handoff Contract
+            </span>
+          </DialogTitle>
+        </DialogHeader>
 
         {/* Modal Body */}
         <div style={styles.body}>
           {exportResult ? (
             <div style={styles.successState}>
-              <CheckCircle2 size={36} aria-hidden="true" style={{ color: '#22c55e' }} />
+              <CheckCircle2 size={36} aria-hidden="true" style={{ color: colors.success }} />
               <h4 style={styles.successHeading}>Handoff Contract Exported</h4>
               <p style={styles.successText}>
                 {exportResult.candidateCount || approvedCandidates.length} approved moments exported to:
@@ -71,10 +83,10 @@ export default function ExportHandoffModal({
             </div>
           ) : (
             <>
-              <p style={styles.description}>
+              <DialogDescription style={styles.description}>
                 Compiles approved roleplay moments into a validated handoff contract (`render_handoff.json`)
                 with exact trim boundaries, 9:16 portrait framing coordinates, and brand typography anchors.
-              </p>
+              </DialogDescription>
 
               {/* Summary Metrics */}
               <div style={styles.statsGrid}>
@@ -98,7 +110,7 @@ export default function ExportHandoffModal({
                 <ul style={styles.candidatesUl} role="list">
                   {approvedCandidates.map((c, idx) => (
                     <li key={c.id || idx} style={styles.candidateRow}>
-                      <Film size={12} aria-hidden="true" style={{ color: '#38bdf8' }} />
+                      <Film size={16} aria-hidden="true" style={{ color: colors.accent }} />
                       <span style={styles.candScenario}>{c.scenario}</span>
                       <span style={styles.candTimes}>
                         {c.trim_start_sec.toFixed(1)}s &rarr; {c.trim_end_sec.toFixed(1)}s ({Math.max(0, c.trim_end_sec - c.trim_start_sec).toFixed(1)}s)
@@ -114,22 +126,22 @@ export default function ExportHandoffModal({
               {/* Invariants Checklist */}
               <div style={styles.checklist}>
                 <div style={styles.checkItem}>
-                  <CheckCircle2 size={13} aria-hidden="true" style={{ color: '#22c55e' }} />
+                  <CheckCircle2 size={16} aria-hidden="true" style={{ color: colors.success }} />
                   <span>3-Band Layout: Top 460px, Center 1000px, Bottom 460px</span>
                 </div>
                 <div style={styles.checkItem}>
-                  <CheckCircle2 size={13} aria-hidden="true" style={{ color: '#22c55e' }} />
+                  <CheckCircle2 size={16} aria-hidden="true" style={{ color: colors.success }} />
                   <span>Brand Watermark: Montserrat Bold 38px at Y=428</span>
                 </div>
                 <div style={styles.checkItem}>
-                  <CheckCircle2 size={13} aria-hidden="true" style={{ color: '#22c55e' }} />
+                  <CheckCircle2 size={16} aria-hidden="true" style={{ color: colors.success }} />
                   <span>Brand Subtitles: Bungee Regular 54px at Y=1562</span>
                 </div>
               </div>
 
               {errorMsg && (
                 <div style={styles.errorBanner} role="alert">
-                  <AlertCircle size={15} aria-hidden="true" />
+                  <AlertCircle size={16} aria-hidden="true" />
                   <span>{errorMsg}</span>
                 </div>
               )}
@@ -138,7 +150,7 @@ export default function ExportHandoffModal({
         </div>
 
         {/* Modal Footer */}
-        <div style={styles.footer}>
+        <DialogFooter style={styles.footer}>
           {exportResult ? (
             <div style={{ display: 'flex', gap: 10, width: '100%', justifyContent: 'flex-end' }}>
               <button style={styles.cancelBtn} onClick={onClose}>
@@ -152,7 +164,7 @@ export default function ExportHandoffModal({
                     onStartRender();
                   }}
                 >
-                  <Film size={14} aria-hidden="true" />
+                  <Film size={16} aria-hidden="true" />
                   <span>Render Branded MP4s Now</span>
                 </button>
               )}
@@ -167,14 +179,14 @@ export default function ExportHandoffModal({
                 onClick={handleExport}
                 disabled={isExporting || approvedCandidates.length === 0}
               >
-                <Download size={14} aria-hidden="true" />
+                <Download size={16} aria-hidden="true" />
                 <span>{isExporting ? 'Exporting...' : 'Export Handoff Contract'}</span>
               </button>
             </>
           )}
-        </div>
-      </div>
-    </div>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   );
 }
 
@@ -195,8 +207,8 @@ const styles = {
   modalCard: {
     width: '90%',
     maxWidth: 540,
-    background: '#161618',
-    border: '1px solid #27272a',
+    background: colors.surface,
+    border: `1px solid ${colors.border}`,
     borderRadius: 8,
     boxShadow: '0 8px 30px rgba(0,0,0,0.8)',
     display: 'flex',
@@ -205,11 +217,11 @@ const styles = {
   },
   header: {
     padding: '14px 18px',
-    borderBottom: '1px solid #27272a',
+    borderBottom: `1px solid ${colors.border}`,
     display: 'flex',
     justifyContent: 'space-between',
     alignItems: 'center',
-    background: '#18181b',
+    background: colors.surfaceRaised,
   },
   titleGroup: {
     display: 'flex',
@@ -219,13 +231,13 @@ const styles = {
   title: {
     fontSize: 14,
     fontWeight: 700,
-    color: '#f4f4f5',
+    color: colors.text,
     margin: 0,
   },
   closeBtn: {
     background: 'transparent',
     border: 'none',
-    color: '#a1a1aa',
+    color: colors.textMuted,
     cursor: 'pointer',
     padding: 4,
   },
@@ -239,17 +251,17 @@ const styles = {
   },
   description: {
     fontSize: 12,
-    color: '#a1a1aa',
+    color: colors.textMuted,
     lineHeight: 1.4,
   },
   statsGrid: {
     display: 'grid',
     gridTemplateColumns: 'repeat(3, 1fr)',
     gap: 8,
-    background: '#111113',
+    background: colors.surface,
     padding: '10px 12px',
     borderRadius: 6,
-    border: '1px solid #27272a',
+    border: `1px solid ${colors.border}`,
   },
   statItem: {
     display: 'flex',
@@ -258,13 +270,14 @@ const styles = {
   },
   statLabel: {
     fontSize: 10,
-    color: '#71717a',
+    color: colors.textSubtle,
   },
   statValue: {
     fontSize: 13,
     fontWeight: 700,
-    color: '#38bdf8',
+    color: colors.accent,
     fontFamily: 'monospace',
+    fontVariantNumeric: 'tabular-nums',
   },
   previewList: {
     display: 'flex',
@@ -274,7 +287,7 @@ const styles = {
   previewHeading: {
     fontSize: 11,
     fontWeight: 700,
-    color: '#e4e4e7',
+    color: colors.text,
     margin: 0,
   },
   candidatesUl: {
@@ -289,23 +302,24 @@ const styles = {
     display: 'flex',
     alignItems: 'center',
     gap: 6,
-    background: '#1c1c1f',
+    background: colors.surfaceRaised,
     padding: '4px 8px',
     borderRadius: 4,
     fontSize: 11,
   },
   candScenario: {
     fontWeight: 600,
-    color: '#f4f4f5',
+    color: colors.text,
     minWidth: 100,
   },
   candTimes: {
-    color: '#a1a1aa',
+    color: colors.textMuted,
     fontFamily: 'monospace',
+    fontVariantNumeric: 'tabular-nums',
     flex: 1,
   },
   candCrop: {
-    color: '#71717a',
+    color: colors.textSubtle,
     fontSize: 10,
   },
   checklist: {
@@ -313,24 +327,24 @@ const styles = {
     flexDirection: 'column',
     gap: 4,
     padding: '8px 10px',
-    background: '#111113',
+    background: colors.surface,
     borderRadius: 6,
-    border: '1px solid #27272a',
+    border: `1px solid ${colors.border}`,
   },
   checkItem: {
     display: 'flex',
     alignItems: 'center',
     gap: 6,
     fontSize: 11,
-    color: '#a1a1aa',
+    color: colors.textMuted,
   },
   errorBanner: {
     display: 'flex',
     alignItems: 'center',
     gap: 6,
-    background: 'rgba(239, 68, 68, 0.15)',
-    border: '1px solid #ef4444',
-    color: '#ef4444',
+    background: colors.dangerSurface,
+    border: `1px solid ${colors.danger}`,
+    color: colors.danger,
     padding: '8px 10px',
     borderRadius: 6,
     fontSize: 12,
@@ -346,19 +360,19 @@ const styles = {
   successHeading: {
     fontSize: 15,
     fontWeight: 700,
-    color: '#f4f4f5',
+    color: colors.text,
     margin: 0,
   },
   successText: {
     fontSize: 12,
-    color: '#a1a1aa',
+    color: colors.textMuted,
   },
   pathCode: {
     fontSize: 11,
     fontFamily: 'monospace',
-    background: '#09090b',
-    border: '1px solid #27272a',
-    color: '#22c55e',
+    background: colors.background,
+    border: `1px solid ${colors.border}`,
+    color: colors.success,
     padding: '4px 8px',
     borderRadius: 4,
     maxWidth: '100%',
@@ -366,20 +380,20 @@ const styles = {
   },
   infoNote: {
     fontSize: 11,
-    color: '#71717a',
+    color: colors.textSubtle,
   },
   footer: {
     padding: '12px 18px',
-    borderTop: '1px solid #27272a',
+    borderTop: `1px solid ${colors.border}`,
     display: 'flex',
     justifyContent: 'flex-end',
     gap: 8,
-    background: '#18181b',
+    background: colors.surfaceRaised,
   },
   cancelBtn: {
-    background: '#27272a',
-    border: '1px solid #3f3f46',
-    color: '#f4f4f5',
+    background: colors.border,
+    border: `1px solid ${colors.borderStrong}`,
+    color: colors.text,
     padding: '6px 12px',
     borderRadius: 4,
     fontSize: 12,
@@ -389,9 +403,9 @@ const styles = {
     display: 'flex',
     alignItems: 'center',
     gap: 6,
-    background: '#0284c7',
-    border: '1px solid #38bdf8',
-    color: '#ffffff',
+    background: colors.accentHover,
+    border: `1px solid ${colors.accent}`,
+    color: colors.accentInk,
     padding: '6px 12px',
     borderRadius: 4,
     fontSize: 12,

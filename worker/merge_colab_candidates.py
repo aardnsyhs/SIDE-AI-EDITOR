@@ -17,7 +17,8 @@ What each slice ledger actually contains:
   * One candidate per slice, `candidate_id = colab-<JOB_ID>-001`.
 
 This script re-bases every time field by the slice's offset in the VOD and
-writes a single ledger the local review UI / render flow can load.
+writes a single ledger the local review UI / render flow can load. Word
+timings inside speech_segments are rebased by the same offset.
 
 Offset rule: slices are sorted by the `_NNN` suffix in their job_id
 (`<stem>_subslice_180s_001`, ...). A slice's offset is the *cumulative sum
@@ -94,6 +95,14 @@ def shift_candidate(cand: dict, offset: float, job_id: str) -> dict:
                 seg["start_sec"] = round(float(seg["start_sec"]) + offset, 3)
             if isinstance(seg.get("end_sec"), (int, float)):
                 seg["end_sec"] = round(float(seg["end_sec"]) + offset, 3)
+            # Word timings inside the segment are rebased by the same offset,
+            # so words stay VOD-absolute together with their segment.
+            for word in seg.get("words") or []:
+                if isinstance(word, dict):
+                    if isinstance(word.get("start_sec"), (int, float)):
+                        word["start_sec"] = round(float(word["start_sec"]) + offset, 3)
+                    if isinstance(word.get("end_sec"), (int, float)):
+                        word["end_sec"] = round(float(word["end_sec"]) + offset, 3)
     prov = c.setdefault("provenance", {})
     if isinstance(prov, dict):
         prov["slice_job_id"] = job_id

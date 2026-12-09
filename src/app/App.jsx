@@ -7,6 +7,7 @@ import ImportVod from './views/ImportVod';
 import Settings from './views/Settings';
 import HighlightReviewWorkspace from './views/HighlightReviewWorkspace';
 import { onMenuImportVod } from './utils/electronClient';
+import { colors } from './theme';
 
 function AppShell() {
   const navigate = useNavigate();
@@ -36,12 +37,15 @@ const styles = {
   shell: {
     display: 'flex',
     height: '100vh',
+    maxWidth: '100vw',
     overflow: 'hidden',
-    background: '#0a0a0a',
+    background: colors.background,
   },
   main: {
     flex: 1,
-    overflow: 'auto',
+    minWidth: 0,
+    overflowY: 'auto',
+    overflowX: 'hidden',
     display: 'flex',
     flexDirection: 'column',
   },

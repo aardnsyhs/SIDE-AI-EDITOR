@@ -54,4 +54,15 @@ contextBridge.exposeInMainWorld('electronAPI', {
     ipcRenderer.on('menu-import-vod', cb);
     return () => ipcRenderer.removeListener('menu-import-vod', cb);
   },
+
+  // Colab MCP OAuth & Remote Analysis
+  getColabAuthStatus: () => ipcRenderer.invoke('colab:get-auth-status'),
+  saveColabOAuthConfig: (params) => ipcRenderer.invoke('colab:save-oauth-config', params),
+  startColabOAuth: () => ipcRenderer.invoke('colab:start-oauth'),
+  getColabManualAuthUrl: () => ipcRenderer.invoke('colab:get-manual-auth-url'),
+  completeColabOAuthCode: (code) => ipcRenderer.invoke('colab:complete-oauth-code', { code }),
+  logoutColab: () => ipcRenderer.invoke('colab:logout'),
+  startColabAnalysis: (params) => ipcRenderer.invoke('colab:start-analysis', params),
+  cancelColabAnalysis: (jobId) => ipcRenderer.invoke('colab:cancel-analysis', { jobId }),
+  cleanupColabRuntime: () => ipcRenderer.invoke('colab:cleanup-runtime'),
 });

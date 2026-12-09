@@ -1,0 +1,107 @@
+{
+  "candidates": [
+    {
+      "actual_post_margin_sec": 140.0,
+      "actual_pre_margin_sec": 10.0,
+      "candidate_id": "colab-subslice_180s_001-001",
+      "concordance": "CONCORDANT",
+      "confidence": 0.8,
+      "core_end_sec": 40.0,
+      "core_start_sec": 10.0,
+      "notes": "",
+      "post_context_sec": 2.0,
+      "pre_context_sec": 3.0,
+      "provenance": {
+        "job_id": "subslice_180s_001",
+        "source": "colab-plane1-v2",
+        "vlm_model": "Qwen/Qwen2.5-VL-7B-Instruct",
+        "vlm_quantization": "4-bit",
+        "whisper_model": "openai/whisper-large-v3-turbo",
+        "worker_commit": "colab-transcript-import:0123456789abcdef0123456789abcdef01234567"
+      },
+      "ranking_score": 0.8,
+      "scenario": "CHARACTER_INTERACTION",
+      "speech_segments": [
+        {
+          "end_sec": 14.0,
+          "start_sec": 10.0,
+          "text": "Ini aku dokong orang gila",
+          "text_clean": "Ini aku dokong orang gila",
+          "words": [
+            {
+              "end_sec": 10.3,
+              "start_sec": 10.0,
+              "word": "Ini"
+            },
+            {
+              "end_sec": 10.6,
+              "start_sec": 10.35,
+              "word": "aku"
+            },
+            {
+              "end_sec": 11.0,
+              "start_sec": 10.65,
+              "word": "dokong"
+            },
+            {
+              "end_sec": 11.4,
+              "start_sec": 11.05,
+              "word": "orang"
+            },
+            {
+              "end_sec": 11.8,
+              "start_sec": 11.45,
+              "word": "gila"
+            }
+          ]
+        },
+        {
+          "end_sec": 24.0,
+          "start_sec": 20.0,
+          "text": "Lanjut lagi bro gas",
+          "text_clean": "Lanjut lagi bro gas",
+          "words": [
+            {
+              "end_sec": 20.4,
+              "start_sec": 20.0,
+              "word": "Lanjut"
+            },
+            {
+              "end_sec": 20.8,
+              "start_sec": 20.45,
+              "word": "lagi"
+            },
+            {
+              "end_sec": 21.2,
+              "start_sec": 20.85,
+              "word": "bro"
+            },
+            {
+              "end_sec": 21.6,
+              "start_sec": 21.25,
+              "word": "gas"
+            }
+          ]
+        }
+      ],
+      "status": "PENDING",
+      "suggested_crop_offset_x": 0.5,
+      "suggested_trim_in_sec": 10.0,
+      "suggested_trim_out_sec": 40.0,
+      "trigger_reason": "Qwen kategori=romantis skor_tertinggi=8.0/10; HUD=tidak ada bukti HUD",
+      "window_duration_sec": 180.0,
+      "window_end_sec": 180.0,
+      "window_start_sec": 0.0
+    }
+  ],
+  "generated_at": "2026-12-07T10:00:00Z",
+  "generator_version": "colab-plane1-v2",
+  "job_id": "subslice_180s_001",
+  "source_video": "/content/drive/MyDrive/subslice_180s.mp4",
+  "summary": {
+    "layak_render": true,
+    "total": 1
+  },
+  "total_duration_sec": 180.0,
+  "vod_id": "subslice_180s_001"
+}

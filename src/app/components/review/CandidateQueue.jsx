@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import {
   CheckCircle2,
   XCircle,
@@ -9,7 +9,25 @@ import {
   Swords,
   Users,
   Flame,
+  PanelLeftClose,
 } from 'lucide-react';
+import { colors } from '../../theme';
+import { Button } from '../ui/button';
+import { Card } from '../ui/card';
+import { Tabs, TabsList, TabsTrigger } from '../ui/tabs';
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '../ui/select';
+import { ScrollArea } from '../ui/scroll-area';
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from '../ui/tooltip';
 
 function fmtTime(sec) {
   if (sec == null || isNaN(sec)) return '00:00';
@@ -41,6 +59,11 @@ export default function CandidateQueue({
   selectedCandidateId = null,
   onSelectCandidate,
   onUpdateStatus,
+  onCollapse = null,
+  // Reports the ids currently visible after filter/sort, in display
+  // order, so keyboard review shortcuts move through what the user
+  // actually sees, not the unfiltered list.
+  onVisibleCandidatesChange,
 }) {
   const [scenarioFilter, setScenarioFilter] = useState('ALL');
   const [statusFilter, setStatusFilter] = useState('ALL');
@@ -69,69 +92,101 @@ export default function CandidateQueue({
       });
   }, [candidates, scenarioFilter, statusFilter, sortBy]);
 
+  useEffect(() => {
+    if (onVisibleCandidatesChange) {
+      onVisibleCandidatesChange(filteredCandidates.map((c) => c.id));
+    }
+  }, [filteredCandidates, onVisibleCandidatesChange]);
+
   return (
     <div style={styles.container}>
       {/* Header with summary count */}
       <div style={styles.header}>
         <div style={styles.titleRow}>
           <h2 style={styles.title}>Candidate Moments</h2>
-          <span style={styles.statsBadge}>
-            {approvedCount} Approved / {candidates.length} Total
-          </span>
+          <div style={styles.titleRight}>
+            <span style={styles.statsBadge}>
+              {approvedCount} Approved / {candidates.length}
+            </span>
+            {onCollapse && (
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <button
+                    type="button"
+                    style={styles.collapseBtn}
+                    onClick={onCollapse}
+                    title="Collapse panel kandidat"
+                    aria-label="Collapse panel kandidat"
+                  >
+                    <PanelLeftClose size={16} aria-hidden="true" />
+                  </button>
+                </TooltipTrigger>
+                <TooltipContent>Collapse panel kandidat</TooltipContent>
+              </Tooltip>
+            )}
+          </div>
         </div>
 
         {/* Status Filter Tabs */}
-        <div style={styles.tabsRow}>
-          {['ALL', 'PENDING', 'APPROVED', 'REJECTED'].map((st) => (
-            <button
-              key={st}
-              style={{
-                ...styles.tabBtn,
-                ...(statusFilter === st ? styles.activeTabBtn : {}),
-              }}
-              onClick={() => setStatusFilter(st)}
-              aria-label={`Filter by status ${st}`}
-            >
-              {st}
-              {st === 'PENDING' && ` (${pendingCount})`}
-              {st === 'APPROVED' && ` (${approvedCount})`}
-              {st === 'REJECTED' && ` (${rejectedCount})`}
-            </button>
-          ))}
-        </div>
+        <Tabs value={statusFilter} onValueChange={setStatusFilter}>
+          <TabsList className="w-full p-0.5" aria-label="Filter candidates by status">
+            <TabsTrigger value="ALL" className="flex-1 px-1 py-1 text-[10px]" aria-label="Filter by status ALL">
+              ALL
+            </TabsTrigger>
+            <TabsTrigger value="PENDING" className="flex-1 px-1 py-1 text-[10px]" aria-label="Filter by status PENDING">
+              PENDING ({pendingCount})
+            </TabsTrigger>
+            <TabsTrigger value="APPROVED" className="flex-1 px-1 py-1 text-[10px]" aria-label="Filter by status APPROVED">
+              APPROVED ({approvedCount})
+            </TabsTrigger>
+            <TabsTrigger value="REJECTED" className="flex-1 px-1 py-1 text-[10px]" aria-label="Filter by status REJECTED">
+              REJECTED ({rejectedCount})
+            </TabsTrigger>
+          </TabsList>
+        </Tabs>
 
         {/* Scenario Filter and Sort Row */}
         <div style={styles.subFilterRow}>
-          <select
-            value={scenarioFilter}
-            onChange={(e) => setScenarioFilter(e.target.value)}
-            style={styles.selectInput}
-            aria-label="Filter by scenario type"
-          >
-            <option value="ALL">All Scenarios</option>
-            <option value="VEHICLE_PURSUIT">Vehicle Pursuit</option>
-            <option value="COMBAT">Combat</option>
-            <option value="POLICE_ENCOUNTER">Police Encounter</option>
-            <option value="CONFRONTATION">Confrontation</option>
-            <option value="GROUP_INTERACTION">Group Interaction</option>
-          </select>
+          <div style={{ flex: 1, minWidth: 0 }}>
+            <Select value={scenarioFilter} onValueChange={setScenarioFilter}>
+              <SelectTrigger className="h-6 text-[11px]" aria-label="Filter by scenario type">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="ALL">All Scenarios</SelectItem>
+                <SelectItem value="VEHICLE_PURSUIT">Vehicle Pursuit</SelectItem>
+                <SelectItem value="COMBAT">Combat</SelectItem>
+                <SelectItem value="POLICE_ENCOUNTER">Police Encounter</SelectItem>
+                <SelectItem value="CONFRONTATION">Confrontation</SelectItem>
+                <SelectItem value="GROUP_INTERACTION">Group Interaction</SelectItem>
+              </SelectContent>
+            </Select>
+          </div>
 
-          <select
-            value={sortBy}
-            onChange={(e) => setSortBy(e.target.value)}
-            style={styles.selectInput}
-            aria-label="Sort candidates by"
-          >
-            <option value="TIME_ASC">Time (Ascending)</option>
-            <option value="TIME_DESC">Time (Descending)</option>
-            <option value="CONF_DESC">Confidence (High to Low)</option>
-            <option value="DUR_DESC">Duration (Longest First)</option>
-          </select>
+          <div style={{ flex: 1, minWidth: 0 }}>
+            <Select value={sortBy} onValueChange={setSortBy}>
+              <SelectTrigger className="h-6 text-[11px]" aria-label="Sort candidates by">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="TIME_ASC">Time (Ascending)</SelectItem>
+                <SelectItem value="TIME_DESC">Time (Descending)</SelectItem>
+                <SelectItem value="CONF_DESC">Confidence (High to Low)</SelectItem>
+                <SelectItem value="DUR_DESC">Duration (Longest First)</SelectItem>
+              </SelectContent>
+            </Select>
+          </div>
         </div>
       </div>
 
       {/* Candidate Cards List */}
-      <div style={styles.listContainer} role="feed" aria-label="Highlight candidate moments">
+      <div
+        style={{ ...styles.listContainer, overflow: 'hidden', padding: 0 }}
+        role="feed"
+        aria-label="Highlight candidate moments"
+      >
+        <ScrollArea className="h-full w-full">
+          <div style={{ padding: '6px 10px', display: 'flex', flexDirection: 'column', gap: 6 }}>
         {filteredCandidates.length === 0 ? (
           <div style={styles.empty}>
             <p style={styles.emptyText}>No candidates match the selected filters.</p>
@@ -145,7 +200,7 @@ export default function CandidateQueue({
             const isRejected = cand.status === 'REJECTED';
 
             return (
-              <div
+              <Card
                 key={cand.id}
                 style={{
                   ...styles.card,
@@ -157,8 +212,13 @@ export default function CandidateQueue({
                 role="article"
                 aria-label={`${cand.scenario} moment at ${fmtTime(cand.trim_start_sec)}`}
                 tabIndex={0}
+                // Enter selects the card. Space is deliberately NOT handled
+                // here: the MasterPlayer window listener toggles
+                // play/pause on Space, and handling it here too
+                // re-selected the card (and seeked) on the same press.
+                // Letting it bubble gives exactly one action per press.
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter' || e.key === ' ') {
+                  if (e.key === 'Enter') {
                     e.preventDefault();
                     onSelectCandidate && onSelectCandidate(cand);
                   }
@@ -167,7 +227,7 @@ export default function CandidateQueue({
                 {/* Card Top Row: Scenario and Confidence */}
                 <div style={styles.cardTop}>
                   <div style={styles.scenarioGroup}>
-                    <Icon size={14} aria-hidden="true" style={styles.scenarioIcon} />
+                    <Icon size={16} aria-hidden="true" style={styles.scenarioIcon} />
                     <span style={styles.scenarioName}>{cand.scenario}</span>
                   </div>
 
@@ -179,7 +239,7 @@ export default function CandidateQueue({
                 {/* Card Middle: Time bounds and duration */}
                 <div style={styles.cardMid}>
                   <div style={styles.timeSpan}>
-                    <Clock size={12} aria-hidden="true" style={styles.timeIcon} />
+                    <Clock size={16} aria-hidden="true" style={styles.timeIcon} />
                     <span>{fmtTime(cand.trim_start_sec)} - {fmtTime(cand.trim_end_sec)}</span>
                   </div>
 
@@ -202,7 +262,10 @@ export default function CandidateQueue({
                   </span>
 
                   <div style={styles.actionsGroup}>
-                    <button
+                    <Button
+                      variant={isApproved ? 'default' : 'secondary'}
+                      size="sm"
+                      className="h-6"
                       style={{
                         ...styles.actionBtn,
                         ...(isApproved ? styles.approvedBtnActive : styles.approveBtn),
@@ -211,14 +274,17 @@ export default function CandidateQueue({
                         e.stopPropagation();
                         onUpdateStatus && onUpdateStatus(cand.id, isApproved ? 'PENDING' : 'APPROVED');
                       }}
-                      title={isApproved ? 'Mark as Pending' : 'Approve for Rendering'}
+                      title={isApproved ? 'Mark as Pending (A)' : 'Approve for Rendering (A)'}
                       aria-label={`Approve ${cand.scenario} moment`}
                     >
-                      <CheckCircle2 size={14} aria-hidden="true" />
+                      <CheckCircle2 size={16} aria-hidden="true" />
                       <span>{isApproved ? 'Approved' : 'Approve'}</span>
-                    </button>
+                    </Button>
 
-                    <button
+                    <Button
+                      variant={isRejected ? 'default' : 'secondary'}
+                      size="sm"
+                      className="h-6"
                       style={{
                         ...styles.actionBtn,
                         ...(isRejected ? styles.rejectedBtnActive : styles.rejectBtn),
@@ -227,18 +293,29 @@ export default function CandidateQueue({
                         e.stopPropagation();
                         onUpdateStatus && onUpdateStatus(cand.id, isRejected ? 'PENDING' : 'REJECTED');
                       }}
-                      title={isRejected ? 'Mark as Pending' : 'Reject moment'}
+                      title={isRejected ? 'Mark as Pending (R)' : 'Reject moment (R)'}
                       aria-label={`Reject ${cand.scenario} moment`}
                     >
-                      <XCircle size={14} aria-hidden="true" />
+                      <XCircle size={16} aria-hidden="true" />
                       <span>{isRejected ? 'Rejected' : 'Reject'}</span>
-                    </button>
+                    </Button>
                   </div>
                 </div>
-              </div>
+              </Card>
             );
           })
         )}
+          </div>
+        </ScrollArea>
+      </div>
+
+      {/* Keyboard review shortcuts (see HighlightReviewWorkspace).
+          Two lines at 296px column width: the full text is kept (the
+          interaction harness asserts on "pilih kandidat"), so this
+          footer is 2 lines tall and the card/dock compaction below
+          budgets for it. */}
+      <div style={styles.shortcutHint} aria-label="Keyboard shortcuts for candidate review">
+        <span>&#8593; &#8595; pilih kandidat &middot; A setujui &middot; R tolak &middot; Spasi putar/jeda</span>
       </div>
     </div>
   );
@@ -248,52 +325,72 @@ const styles = {
   container: {
     display: 'flex',
     flexDirection: 'column',
-    background: '#111113',
-    border: '1px solid #27272a',
-    borderRadius: 8,
+    background: colors.surface,
+    borderRight: `1px solid ${colors.borderStrong}`,
     height: '100%',
+    minWidth: 0,
     overflow: 'hidden',
   },
   header: {
-    padding: '12px 14px',
-    borderBottom: '1px solid #27272a',
+    padding: '8px 12px',
+    borderBottom: `1px solid ${colors.border}`,
     display: 'flex',
     flexDirection: 'column',
-    gap: 10,
-    background: '#161618',
+    gap: 5,
+    background: colors.surface,
   },
   titleRow: {
     display: 'flex',
     justifyContent: 'space-between',
     alignItems: 'center',
+    gap: 8,
+  },
+  titleRight: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: 6,
+    flexShrink: 0,
+  },
+  collapseBtn: {
+    width: 26,
+    height: 26,
+    borderRadius: 6,
+    border: `1px solid ${colors.border}`,
+    background: colors.surfaceRaised,
+    color: colors.textMuted,
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    cursor: 'pointer',
+    flexShrink: 0,
   },
   title: {
     fontSize: 14,
     fontWeight: 700,
-    color: '#f4f4f5',
+    color: colors.text,
     margin: 0,
   },
   statsBadge: {
     fontSize: 11,
     fontFamily: 'monospace',
-    color: '#38bdf8',
-    background: '#082f49',
+    color: colors.accent,
+    background: colors.accentSurface,
     padding: '2px 6px',
     borderRadius: 4,
-    border: '1px solid #0284c7',
+    border: `1px solid ${colors.accentHover}`,
   },
   tabsRow: {
     display: 'flex',
     borderRadius: 4,
     overflow: 'hidden',
-    border: '1px solid #27272a',
+    border: `1px solid ${colors.border}`,
   },
   tabBtn: {
     flex: 1,
-    background: '#18181b',
+    background: colors.surfaceRaised,
     border: 'none',
-    borderRight: '1px solid #27272a',
-    color: '#a1a1aa',
+    borderRight: `1px solid ${colors.border}`,
+    color: colors.textMuted,
     padding: '4px 6px',
     fontSize: 10,
     fontWeight: 600,
@@ -301,8 +398,8 @@ const styles = {
     textAlign: 'center',
   },
   activeTabBtn: {
-    background: '#0284c7',
-    color: '#ffffff',
+    background: colors.accentHover,
+    color: colors.accentInk,
   },
   subFilterRow: {
     display: 'flex',
@@ -310,52 +407,90 @@ const styles = {
   },
   selectInput: {
     flex: 1,
-    background: '#1c1c1f',
-    border: '1px solid #27272a',
+    background: colors.surfaceRaised,
+    border: `1px solid ${colors.border}`,
     borderRadius: 4,
-    color: '#e4e4e7',
+    color: colors.text,
     fontSize: 11,
     padding: '4px 6px',
     outline: 'none',
   },
   listContainer: {
     flex: 1,
+    minHeight: 0,
     overflowY: 'auto',
-    padding: '10px 12px',
+    padding: '8px 10px',
     display: 'flex',
     flexDirection: 'column',
-    gap: 8,
+    gap: 6,
   },
   empty: {
     padding: 24,
     textAlign: 'center',
   },
   emptyText: {
-    color: '#71717a',
+    color: colors.textSubtle,
     fontSize: 12,
   },
+  shortcutHint: {
+    padding: '5px 10px',
+    borderTop: `1px solid ${colors.border}`,
+    background: colors.surface,
+    color: colors.textSubtle,
+    fontSize: 11,
+    fontWeight: 600,
+    letterSpacing: '0.02em',
+    lineHeight: 1.4,
+    textAlign: 'center',
+    flexShrink: 0,
+  },
+  // All border longhands are fully atomic (per-side width/style/color):
+  // React treats borderWidth/borderStyle/borderColor as shorthands for
+  // their side-specific longhands, so mixing them with borderLeft*
+  // fired the "don't mix shorthand and non-shorthand" warning and made
+  // React drop borderLeftWidth/borderColor on rerenders (the approved /
+  // rejected left border lost its color whenever the card was not
+  // selected). Atomic longhands keep every state deterministic.
   card: {
-    background: '#18181b',
-    border: '1px solid #27272a',
+    background: colors.surfaceRaised,
+    borderTopWidth: 1,
+    borderRightWidth: 1,
+    borderBottomWidth: 1,
+    borderLeftWidth: 1,
+    borderTopStyle: 'solid',
+    borderRightStyle: 'solid',
+    borderBottomStyle: 'solid',
+    borderLeftStyle: 'solid',
+    borderTopColor: colors.border,
+    borderRightColor: colors.border,
+    borderBottomColor: colors.border,
+    borderLeftColor: colors.border,
     borderRadius: 6,
-    padding: '10px 12px',
+    padding: '6px 10px',
     display: 'flex',
     flexDirection: 'column',
-    gap: 6,
+    gap: 2,
     cursor: 'pointer',
     transition: 'border-color 0.15s, background 0.15s',
   },
   selectedCard: {
-    borderColor: '#38bdf8',
-    background: '#13212e',
+    borderTopColor: colors.accent,
+    borderRightColor: colors.accent,
+    borderBottomColor: colors.accent,
+    borderLeftColor: colors.accent,
+    background: colors.surfaceTint,
     boxShadow: '0 0 8px rgba(56, 189, 248, 0.25)',
   },
   approvedCard: {
-    borderLeft: '3px solid #22c55e',
+    borderLeftWidth: 3,
+    borderLeftStyle: 'solid',
+    borderLeftColor: colors.success,
   },
   rejectedCard: {
     opacity: 0.6,
-    borderLeft: '3px solid #ef4444',
+    borderLeftWidth: 3,
+    borderLeftStyle: 'solid',
+    borderLeftColor: colors.danger,
   },
   cardTop: {
     display: 'flex',
@@ -368,21 +503,23 @@ const styles = {
     gap: 6,
   },
   scenarioIcon: {
-    color: '#38bdf8',
+    color: colors.accent,
   },
   scenarioName: {
-    fontSize: 12,
-    fontWeight: 700,
-    color: '#f4f4f5',
-    letterSpacing: '0.02em',
+    fontSize: 13,
+    fontWeight: 600,
+    color: colors.text,
+    letterSpacing: '-0.01em',
+    lineHeight: 1.3,
   },
   confidenceScore: {
     fontSize: 11,
     fontFamily: 'monospace',
+    fontVariantNumeric: 'tabular-nums',
     fontWeight: 700,
-    color: '#22c55e',
-    background: '#052e16',
-    border: '1px solid #14532d',
+    color: colors.success,
+    background: colors.successSurface,
+    border: `1px solid ${colors.successSurface}`,
     padding: '1px 5px',
     borderRadius: 3,
   },
@@ -396,25 +533,28 @@ const styles = {
     alignItems: 'center',
     gap: 4,
     fontSize: 11,
-    color: '#a1a1aa',
+    color: colors.textMuted,
     fontFamily: 'monospace',
+    fontVariantNumeric: 'tabular-nums',
   },
   timeIcon: {
-    color: '#71717a',
+    color: colors.textSubtle,
   },
   durationBadge: {
     fontSize: 11,
     fontFamily: 'monospace',
-    color: '#f4f4f5',
-    background: '#27272a',
+    fontVariantNumeric: 'tabular-nums',
+    color: colors.text,
+    background: colors.border,
     padding: '1px 5px',
     borderRadius: 3,
   },
   speechSnippet: {
-    fontSize: 11,
+    fontSize: 12,
     fontStyle: 'italic',
-    color: '#d4d4d8',
-    margin: '2px 0',
+    color: colors.textSecondary,
+    lineHeight: 1.35,
+    margin: '0',
     whiteSpace: 'nowrap',
     overflow: 'hidden',
     textOverflow: 'ellipsis',
@@ -423,15 +563,17 @@ const styles = {
     display: 'flex',
     justifyContent: 'space-between',
     alignItems: 'center',
-    marginTop: 2,
-    paddingTop: 6,
-    borderTop: '1px solid #27272a',
+    marginTop: 0,
+    paddingTop: 4,
+    borderTop: `1px solid ${colors.border}`,
   },
   concordanceBadge: {
-    fontSize: 9,
+    fontSize: 10,
     fontFamily: 'monospace',
-    color: '#a1a1aa',
+    fontVariantNumeric: 'tabular-nums',
+    color: colors.textMuted,
     letterSpacing: '0.04em',
+    lineHeight: 1.4,
   },
   actionsGroup: {
     display: 'flex',
@@ -446,26 +588,49 @@ const styles = {
     fontSize: 10,
     fontWeight: 600,
     cursor: 'pointer',
-    border: '1px solid transparent',
+    borderTopWidth: 1,
+    borderRightWidth: 1,
+    borderBottomWidth: 1,
+    borderLeftWidth: 1,
+    borderTopStyle: 'solid',
+    borderRightStyle: 'solid',
+    borderBottomStyle: 'solid',
+    borderLeftStyle: 'solid',
+    borderTopColor: 'transparent',
+    borderRightColor: 'transparent',
+    borderBottomColor: 'transparent',
+    borderLeftColor: 'transparent',
   },
   approveBtn: {
-    background: '#1c1c1f',
-    color: '#a1a1aa',
-    borderColor: '#27272a',
+    background: colors.surfaceRaised,
+    color: colors.textMuted,
+    borderTopColor: colors.border,
+    borderRightColor: colors.border,
+    borderBottomColor: colors.border,
+    borderLeftColor: colors.border,
   },
   approvedBtnActive: {
-    background: '#15803d',
-    color: '#ffffff',
-    borderColor: '#22c55e',
+    background: colors.successStrong,
+    color: colors.accentInk,
+    borderTopColor: colors.success,
+    borderRightColor: colors.success,
+    borderBottomColor: colors.success,
+    borderLeftColor: colors.success,
   },
   rejectBtn: {
-    background: '#1c1c1f',
-    color: '#a1a1aa',
-    borderColor: '#27272a',
+    background: colors.surfaceRaised,
+    color: colors.textMuted,
+    borderTopColor: colors.border,
+    borderRightColor: colors.border,
+    borderBottomColor: colors.border,
+    borderLeftColor: colors.border,
   },
   rejectedBtnActive: {
-    background: '#b91c1c',
-    color: '#ffffff',
-    borderColor: '#ef4444',
+    background: colors.dangerStrong,
+    color: colors.white,
+    borderTopColor: colors.danger,
+    borderRightColor: colors.danger,
+    borderBottomColor: colors.danger,
+    borderLeftColor: colors.danger,
   },
 };

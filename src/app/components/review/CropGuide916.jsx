@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import layoutConfig from '../../../../config/layout.json';
 import typographyConfig from '../../../../config/typography.json';
+import { colors } from '../../theme';
 import bungeeRegularUrl from '../../../../assets/fonts/Bungee-Regular.ttf';
 import montserratBoldUrl from '../../../../assets/fonts/Montserrat-Bold.ttf';
 
@@ -18,6 +19,14 @@ export default function CropGuide916({
 }) {
   const cropWindowRef = useRef(null);
   const [cropHeightPx, setCropHeightPx] = useState(0);
+  const [cropWidthPx, setCropWidthPx] = useState(0);
+  // Crop drag state (2026-12-07): dragging the 9:16 window moves Crop X
+  // directly. dragRef tracks the in-progress drag; justDraggedRef tells
+  // the click handler a drag just ended, so the drag does not also fire
+  // the viewport click-to-play. Plain clicks (under 4px of movement) are
+  // not drags and fall through to the viewport click handler.
+  const dragRef = useRef(null);
+  const justDraggedRef = useRef(false);
 
   useEffect(() => {
     const el = cropWindowRef.current;
@@ -27,6 +36,7 @@ export default function CropGuide916({
       const rect = el.getBoundingClientRect();
       if (rect && rect.height > 0) {
         setCropHeightPx(rect.height);
+        if (rect.width > 0) setCropWidthPx(rect.width);
       }
     };
 
@@ -56,7 +66,16 @@ export default function CropGuide916({
   const bottomBandPct = (bands.bottom_blur.height / canvas.height) * 100;
 
   // Fallback scale ~0.16 handles pre-layout / SSR frames before ResizeObserver measures height.
-  const previewScale = cropHeightPx > 0 ? cropHeightPx / canvas.height : 0.16;
+  // The scale fits the 1080x1920 stage inside the crop window on BOTH axes.
+  // Sizing from height alone assumed the crop is always exactly 9:16, but the
+  // upper zone can flex-shrink the viewport in height (width stays 16:9), so
+  // the crop is squeezed and a height-only scale left the stage narrower than
+  // the crop. The stage is centred horizontally below, so the centred
+  // subtitle and watermark no longer shift left by (cropWidth - stageWidth) / 2.
+  const previewScale =
+    cropWidthPx > 0 && cropHeightPx > 0
+      ? Math.min(cropWidthPx / canvas.width, cropHeightPx / canvas.height)
+      : 0.16;
 
   const subtitleText =
     activeSubtitleCard && typeof activeSubtitleCard.text === 'string'
@@ -73,6 +92,57 @@ export default function CropGuide916({
 
   const subtitleSafeWidth = canvas.width - (2 * subCfg.safe_margin_x_px);
   const effectiveMaxWidth = Math.min(subCfg.max_width_px, subtitleSafeWidth);
+
+  // Drag the crop window horizontally to change Crop X. The window's left
+  // edge is leftPct = cropOffsetX * maxLeftPct of the viewport width, so a
+  // horizontal pointer move maps back through the same formula the slider
+  // uses. Pointer capture keeps the drag alive outside the window; the
+  // pointerdown default is deliberately NOT prevented, because cancelling
+  // pointerdown would also cancel the click a plain (non-drag) press
+  // needs to reach the viewport click-to-play handler.
+  const handleCropPointerDown = (e) => {
+    if (!onChangeCropOffsetX) return;
+    if (e.button !== undefined && e.button !== 0) return;
+    const viewportWidth =
+      cropWindowRef.current?.parentElement?.getBoundingClientRect().width || 0;
+    if (viewportWidth <= 0) return;
+    dragRef.current = {
+      startX: e.clientX,
+      startOffset: cropOffsetX,
+      viewportWidth,
+      moved: false,
+    };
+    e.currentTarget.setPointerCapture?.(e.pointerId);
+  };
+
+  const handleCropPointerMove = (e) => {
+    const drag = dragRef.current;
+    if (!drag || !onChangeCropOffsetX) return;
+    const dx = e.clientX - drag.startX;
+    if (Math.abs(dx) > 4) drag.moved = true;
+    if (!drag.moved) return;
+    const next =
+      drag.startOffset +
+      ((dx / drag.viewportWidth) * 100) / maxLeftPct;
+    onChangeCropOffsetX(Math.max(0, Math.min(1, next)));
+  };
+
+  const endCropDrag = (e) => {
+    const drag = dragRef.current;
+    if (!drag) return;
+    dragRef.current = null;
+    justDraggedRef.current = drag.moved;
+    if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+  };
+
+  const handleCropClick = (e) => {
+    if (justDraggedRef.current) {
+      justDraggedRef.current = false;
+      e.stopPropagation();
+    }
+  };
 
   return (
     <div style={styles.overlayContainer}>
@@ -96,14 +166,35 @@ export default function CropGuide916({
       {/* Left shaded letterbox */}
       <div style={{ ...styles.shade, left: 0, width: `${leftPct}%` }} aria-hidden="true" />
 
-      {/* 9:16 Crop Window */}
+      {/* 9:16 Crop Window (draggable: horizontal drag moves Crop X) */}
       <div
         ref={cropWindowRef}
         data-testid="crop-window-916"
+        data-crop-drag="true"
+        title="Drag to move the 9:16 crop (or use the Crop X slider)"
+        onPointerDown={handleCropPointerDown}
+        onPointerMove={handleCropPointerMove}
+        onPointerUp={endCropDrag}
+        onPointerCancel={endCropDrag}
+        onLostPointerCapture={endCropDrag}
+        onClick={handleCropClick}
+        // The window contains text labels (band markers, subtitle,
+        // watermark). Without this, the first drag selects that text, and
+        // the next drag starting on the selection fires a native text
+        // dragstart, which cancels the pointer stream mid-drag (verified
+        // in Playwright: drag 2 died after one step with pointercancel).
+        // userSelect none stops the selection from forming; onDragStart is
+        // a second line of defence.
+        onDragStart={(e) => e.preventDefault()}
         style={{
           ...styles.cropWindow,
           left: `${leftPct}%`,
           width: `${PORTRAIT_WIDTH_PCT}%`,
+          pointerEvents: 'auto',
+          cursor: 'ew-resize',
+          touchAction: 'none',
+          userSelect: 'none',
+          WebkitUserSelect: 'none',
         }}
       >
         {showGuides && (
@@ -128,7 +219,7 @@ export default function CropGuide916({
           style={{
             position: 'absolute',
             top: 0,
-            left: 0,
+            left: Math.max(0, (cropWidthPx - canvas.width * previewScale) / 2),
             width: canvas.width,
             height: canvas.height,
             transform: `scale(${previewScale})`,
@@ -227,8 +318,10 @@ const styles = {
     position: 'absolute',
     top: 0,
     bottom: 0,
-    borderLeft: '2px solid rgba(56, 189, 248, 0.8)',
-    borderRight: '2px solid rgba(56, 189, 248, 0.8)',
+    // Thinner guide lines (2026-12-07): 1px at 0.55 reads as a guide,
+    // not a frame, on the 150% DPI Windows screen. Geometry unchanged.
+    borderLeft: `1px solid ${colors.skyBorder}`,
+    borderRight: `1px solid ${colors.skyBorder}`,
     boxShadow: '0 0 20px rgba(0, 0, 0, 0.8)',
     overflow: 'hidden',
   },
@@ -264,7 +357,7 @@ const styles = {
   centerLabel: {
     fontSize: 10,
     fontFamily: 'monospace',
-    color: 'rgba(56, 189, 248, 0.8)',
+    color: colors.skyBorder,
     letterSpacing: '0.06em',
     fontWeight: 600,
   },

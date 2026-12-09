@@ -1,0 +1,211 @@
+"use strict";
+
+const { Client } = require("@modelcontextprotocol/sdk/client/index.js");
+const {
+  StreamableHTTPClientTransport,
+} = require("@modelcontextprotocol/sdk/client/streamableHttp.js");
+
+const COLAB_MCP_ENDPOINT = "https://colaboratory.googleapis.com/mcp";
+const ALLOWED_TOOLS = Object.freeze([
+  "list_runtime_specs",
+  "list_runtimes",
+  "list_sessions",
+  "create_runtime",
+  "create_session",
+  "execute_code",
+  "get_runtime",
+  "delete_session",
+  "delete_runtime",
+]);
+
+class ColabMcpError extends Error {
+  constructor(code, message, options) {
+    super(message, options);
+    this.name = "ColabMcpError";
+    this.code = code;
+  }
+}
+
+function classifyColabError(errOrText) {
+  const msg = String(
+    (errOrText && (errOrText.message || errOrText.error)) || errOrText || "",
+  );
+  const upper = msg.toUpperCase();
+  if (
+    upper.includes("FAILED_PRECONDITION") ||
+    upper.includes("QUOTA") ||
+    upper.includes("CAPACITY") ||
+    upper.includes("NO GPU")
+  ) {
+    return new ColabMcpError(
+      "FAILED_PRECONDITION",
+      msg || "No Colab T4 capacity or quota exhausted.",
+    );
+  }
+  if (upper.includes("RESOURCE_EXHAUSTED") || upper.includes("429") || upper.includes("RATE LIMIT")) {
+    return new ColabMcpError(
+      "RESOURCE_EXHAUSTED",
+      msg || "Colab API rate limit reached.",
+    );
+  }
+  if (upper.includes("DEADLINE_EXCEEDED") || upper.includes("504") || upper.includes("TIMEOUT")) {
+    return new ColabMcpError(
+      "DEADLINE_EXCEEDED",
+      msg || "Colab execution call timed out (DEADLINE_EXCEEDED).",
+    );
+  }
+  if (
+    upper.includes("UNAUTHENTICATED") ||
+    upper.includes("401") ||
+    upper.includes("TOKEN_EXPIRED") ||
+    upper.includes("INVALID_CREDENTIALS")
+  ) {
+    return new ColabMcpError(
+      "TOKEN_EXPIRED",
+      msg || "Colab authentication token expired.",
+    );
+  }
+  if (
+    upper.includes("OOM") ||
+    upper.includes("OUT OF MEMORY") ||
+    upper.includes("KERNEL") ||
+    upper.includes("SESSION NOT FOUND") ||
+    upper.includes("RUNTIME CRASH") ||
+    upper.includes("SIGKILL")
+  ) {
+    return new ColabMcpError(
+      "RUNTIME_CRASH",
+      msg || "Colab runtime crashed or ran out of RAM.",
+    );
+  }
+  return new ColabMcpError("COLAB_MCP_ERROR", msg || "Colab MCP call failed.");
+}
+
+function parseToolResult(result) {
+  if (!result) return null;
+  if (result.structuredContent !== undefined) {
+    if (result.isError) {
+      throw classifyColabError(JSON.stringify(result.structuredContent));
+    }
+    return result.structuredContent;
+  }
+  const textParts = Array.isArray(result.content)
+    ? result.content
+        .filter((item) => item && item.type === "text" && typeof item.text === "string")
+        .map((item) => item.text)
+    : [];
+  const joined = textParts.join("\n").trim();
+  if (result.isError) {
+    throw classifyColabError(joined || "Colab MCP tool returned an error.");
+  }
+  if (!joined) return {};
+  try {
+    return JSON.parse(joined);
+  } catch {
+    return { text: joined };
+  }
+}
+
+/**
+ * Create a scoped MCP client for Google Colab (Streamable HTTP, v1beta tool surface).
+ */
+function createColabMcpClient(opts = {}) {
+  const endpoint = opts.endpoint || COLAB_MCP_ENDPOINT;
+  const getAccessToken = opts.getAccessToken;
+  const clientFactory =
+    opts.clientFactory ||
+    (() => new Client({ name: "side-ai-editor", version: "1.0.0" }));
+  const transportFactory =
+    opts.transportFactory ||
+    ((url, requestInit) => new StreamableHTTPClientTransport(url, { requestInit }));
+
+  let activeClient = null;
+  let activeTransport = null;
+  let activeToken = null;
+
+  async function ensureConnected(forceReconnect = false) {
+    if (typeof getAccessToken !== "function") {
+      throw new ColabMcpError("TOKEN_EXPIRED", "Missing OAuth access token provider.");
+    }
+    const token = await getAccessToken(forceReconnect);
+    if (activeClient && !forceReconnect && token === activeToken) {
+      return activeClient;
+    }
+    await close();
+    const transport = transportFactory(new URL(endpoint), {
+      headers: {
+        Authorization: `Bearer ${token}`,
+      },
+    });
+    const client = clientFactory();
+    await client.connect(transport);
+    activeClient = client;
+    activeTransport = transport;
+    activeToken = token;
+    return client;
+  }
+
+  async function callTool(name, args = {}) {
+    if (!ALLOWED_TOOLS.includes(name)) {
+      throw new ColabMcpError("DISALLOWED_TOOL", `Tool not in Colab spec allowlist: ${name}`);
+    }
+    try {
+      const client = await ensureConnected(false);
+      const raw = await client.callTool({ name, arguments: args });
+      return parseToolResult(raw);
+    } catch (err) {
+      const classified = err instanceof ColabMcpError ? err : classifyColabError(err);
+      if (classified.code === "TOKEN_EXPIRED") {
+        // Refresh token and reconnect once before propagating TOKEN_EXPIRED.
+        const client = await ensureConnected(true);
+        const retryRaw = await client.callTool({ name, arguments: args });
+        return parseToolResult(retryRaw);
+      }
+      throw classified;
+    }
+  }
+
+  async function close() {
+    if (activeTransport && typeof activeTransport.close === "function") {
+      try {
+        await activeTransport.close();
+      } catch {
+        // ignore close errors
+      }
+    }
+    if (activeClient && typeof activeClient.close === "function") {
+      try {
+        await activeClient.close();
+      } catch {
+        // ignore close errors
+      }
+    }
+    activeClient = null;
+    activeTransport = null;
+    activeToken = null;
+  }
+
+  return {
+    COLAB_MCP_ENDPOINT: endpoint,
+    ALLOWED_TOOLS,
+    callTool,
+    close,
+    listRuntimeSpecs: () => callTool("list_runtime_specs", {}),
+    listRuntimes: () => callTool("list_runtimes", {}),
+    listSessions: (args) => callTool("list_sessions", args),
+    createRuntime: (args) => callTool("create_runtime", args),
+    getRuntime: (args) => callTool("get_runtime", args),
+    deleteRuntime: (args) => callTool("delete_runtime", args),
+    createSession: (args) => callTool("create_session", args),
+    deleteSession: (args) => callTool("delete_session", args),
+    executeCode: (args) => callTool("execute_code", args),
+  };
+}
+
+module.exports = {
+  COLAB_MCP_ENDPOINT,
+  ALLOWED_TOOLS,
+  ColabMcpError,
+  classifyColabError,
+  createColabMcpClient,
+};

@@ -1,13 +1,28 @@
 import React, { useState, useEffect, useCallback } from "react";
 import { useNavigate } from "react-router-dom";
-import { RefreshCw, Trash2, AlertCircle, Film } from "lucide-react";
+import { RefreshCw, Trash2, AlertCircle, Film, Upload } from "lucide-react";
 import MediaPlaceholder from "../components/MediaPlaceholder";
 import StatusBadge from "../components/StatusBadge";
+import Card from "../components/Card";
+import { Button } from "../components/ui/button";
+import EmptyState from "../components/EmptyState";
+import { Skeleton } from "../components/ui/skeleton";
 import {
   listVods,
   getThumbnailData,
   deleteVodRecord,
 } from "../utils/electronClient";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "../components/ui/alert-dialog";
+import { colors, radii, shadows, spacing, typography } from '../theme';
 
 function fmt(seconds) {
   if (seconds == null) return "--:--";
@@ -40,6 +55,9 @@ function fmtDate(iso) {
 function VodCard({ vod, onDelete }) {
   const [thumb, setThumb] = useState(null);
   const [deleting, setDeleting] = useState(false);
+  const [confirmOpen, setConfirmOpen] = useState(false);
+  const [deleteError, setDeleteError] = useState(null);
+  const [hovered, setHovered] = useState(false);
   const navigate = useNavigate();
 
   useEffect(() => {
@@ -57,25 +75,33 @@ function VodCard({ vod, onDelete }) {
     };
   }, [vod.id, vod.hasThumbnail]);
 
+  // Destructive confirm lives in an AlertDialog (replaces window.confirm);
+  // a failed delete stays visible as a persistent inline error in the card
+  // (replaces window.alert) so the failure is not lost when a dialog closes.
   async function handleDelete() {
-    if (
-      !window.confirm(
-        `Remove "${vod.originalName}" from the library? The stored copy will be deleted.`,
-      )
-    )
-      return;
+    setDeleteError(null);
     setDeleting(true);
     try {
       await deleteVodRecord(vod.id);
       onDelete(vod.id);
     } catch (e) {
-      alert(`Delete failed: ${e.message}`);
+      setDeleteError(`Delete failed: ${e.message}`);
       setDeleting(false);
     }
   }
 
   return (
-    <article style={styles.card} aria-label={vod.originalName}>
+    <>
+    <Card
+      as="article"
+      style={{
+        ...styles.card,
+        ...(hovered ? styles.cardHover : {}),
+      }}
+      onMouseEnter={() => setHovered(true)}
+      onMouseLeave={() => setHovered(false)}
+      aria-label={vod.originalName}
+    >
       <div style={styles.cardThumb}>
         {thumb ? (
           <img
@@ -88,43 +114,31 @@ function VodCard({ vod, onDelete }) {
         ) : (
           <MediaPlaceholder size={160} />
         )}
+        <span style={styles.durBadge}>{fmt(vod.meta?.duration)}</span>
       </div>
       <div style={styles.cardBody}>
         <p style={styles.cardName} title={vod.originalName}>
           {vod.originalName}
         </p>
-        <dl style={styles.meta}>
-          <MetaRow label="Duration" value={fmt(vod.meta?.duration)} />
-          <MetaRow
-            label="Resolution"
-            value={
-              vod.meta?.width && vod.meta?.height
-                ? `${vod.meta.width}x${vod.meta.height}`
-                : "--"
-            }
-          />
-          <MetaRow
-            label="Frame rate"
-            value={vod.meta?.fps ? `${vod.meta.fps} fps` : "--"}
-          />
-          <MetaRow label="Codec" value={vod.meta?.videoCodec || "--"} />
-          <MetaRow
-            label="Audio"
-            value={
-              vod.meta?.audioCodec
-                ? `${vod.meta.audioCodec}${vod.meta.audioChannels ? ` (${vod.meta.audioChannels}ch)` : ""}`
-                : "None"
-            }
-          />
-          <MetaRow label="File size" value={fmtSize(vod.meta?.fileSize)} />
-          <MetaRow label="Imported" value={fmtDate(vod.importedAt)} />
-        </dl>
+        <span style={styles.cardMeta}>
+          {vod.meta?.width && vod.meta?.height
+            ? `${vod.meta.width}x${vod.meta.height}`
+            : "--"}
+          {` \u00b7 `}
+          {vod.meta?.fps ? `${vod.meta.fps} fps` : "--"}
+          {` \u00b7 `}
+          {fmtSize(vod.meta?.fileSize)}
+        </span>
+        <span style={styles.cardSub}>
+          Imported {fmtDate(vod.importedAt)} &middot;{" "}
+          {vod.analysisJobs?.length || 0} job
+          {(vod.analysisJobs?.length || 0) === 1 ? "" : "s"}
+        </span>
         {vod.analysisJobs?.length > 0 && (
           <div
             style={styles.jobs}
             aria-label={`Analysis jobs for ${vod.originalName}`}
           >
-            <p style={styles.jobsHeading}>Analysis jobs</p>
             {vod.analysisJobs.map((job) => (
               <button
                 key={job.jobId}
@@ -138,11 +152,11 @@ function VodCard({ vod, onDelete }) {
               >
                 <span>
                   {job.status}
-                  {job.needsRecovery ? " · Recovery needed" : ""}
+                  {job.needsRecovery ? " \u00b7 Recovery needed" : ""}
                 </span>
                 <span style={styles.jobMeta}>
                   {job.updatedAt ? fmtDate(job.updatedAt) : "Date unavailable"}
-                  {job.hasCandidateResults ? "" : " · Results unavailable"}
+                  {job.hasCandidateResults ? "" : " \u00b7 Results unavailable"}
                 </span>
               </button>
             ))}
@@ -151,44 +165,64 @@ function VodCard({ vod, onDelete }) {
         <div style={styles.cardFooter}>
           <StatusBadge status={vod.status} />
           <div style={styles.footerActions}>
-            <button
+            <Button
+              type="button"
+              variant="default"
+              size="sm"
               style={styles.reviewBtn}
+              className="h-auto leading-normal"
               onClick={() =>
                 navigate(`/review?vodId=${encodeURIComponent(vod.id)}`)
               }
               aria-label={`Review highlights for ${vod.originalName}`}
             >
-              <Film size={13} aria-hidden="true" />
+              <Film size={16} aria-hidden="true" />
               Review
-            </button>
-            <button
+            </Button>
+            <Button
+              type="button"
+              variant="danger"
+              size="sm"
               style={styles.deleteBtn}
-              onClick={handleDelete}
+              className="h-auto leading-normal"
+              onClick={() => setConfirmOpen(true)}
               disabled={deleting}
               aria-label={`Remove ${vod.originalName}`}
             >
-              <Trash2 size={13} aria-hidden="true" />
+              <Trash2 size={16} aria-hidden="true" />
               {deleting ? "Removing..." : "Remove"}
-            </button>
+            </Button>
           </div>
         </div>
+        {deleteError && (
+          <p style={styles.deleteError} role="alert">
+            {deleteError}
+          </p>
+        )}
       </div>
-    </article>
-  );
-}
-
-function MetaRow({ label, value }) {
-  return (
-    <div style={styles.metaRow}>
-      <dt style={styles.metaLabel}>{label}</dt>
-      <dd style={styles.metaValue}>{value}</dd>
-    </div>
+    </Card>
+    <AlertDialog open={confirmOpen} onOpenChange={setConfirmOpen}>
+      <AlertDialogContent>
+        <AlertDialogHeader>
+          <AlertDialogTitle>Remove this VOD?</AlertDialogTitle>
+          <AlertDialogDescription>
+            {`Remove "${vod.originalName}" from the library? The stored copy will be deleted.`}
+          </AlertDialogDescription>
+        </AlertDialogHeader>
+        <AlertDialogFooter>
+          <AlertDialogCancel>Cancel</AlertDialogCancel>
+          <AlertDialogAction onClick={handleDelete}>Remove</AlertDialogAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
+    </>
   );
 }
 
 export default function Library() {
   const [vods, setVods] = useState(null);
   const [error, setError] = useState(null);
+  const navigate = useNavigate();
 
   const load = useCallback(() => {
     setError(null);
@@ -211,31 +245,75 @@ export default function Library() {
   return (
     <div style={styles.page}>
       <header style={styles.header}>
-        <h1 style={styles.h1}>VOD Library</h1>
-        <button
-          style={styles.refreshBtn}
-          onClick={load}
-          aria-label="Refresh library"
-        >
-          <RefreshCw size={14} aria-hidden="true" />
-          Refresh
-        </button>
+        <div>
+          <h1 style={styles.h1}>VOD Library</h1>
+          <p style={styles.subtitle}>Manage imported GTA V RP recordings and analysis jobs</p>
+        </div>
+        <div style={styles.headerActions}>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            style={styles.refreshBtn}
+            className="h-auto leading-normal"
+            onClick={load}
+            aria-label="Refresh library"
+          >
+            <RefreshCw size={16} aria-hidden="true" />
+            Refresh
+          </Button>
+          <Button
+            type="button"
+            variant="default"
+            size="sm"
+            className="h-[30px] px-2.5 font-semibold gap-1.5 border border-primary"
+            onClick={() => navigate("/import")}
+          >
+            <Upload size={16} aria-hidden="true" />
+            Import VOD
+          </Button>
+        </div>
       </header>
 
       {error && (
         <div style={styles.errorBanner} role="alert">
-          <AlertCircle size={15} aria-hidden="true" />
+          <AlertCircle size={16} aria-hidden="true" />
           <span>Failed to load library: {error}</span>
         </div>
       )}
 
-      {vods === null && <p style={styles.loading}>Loading library...</p>}
+      {vods === null && (
+        <ul style={styles.grid} role="list" aria-label="Loading library">
+          {[0, 1, 2].map((i) => (
+            <li key={i}>
+              <div style={styles.card}>
+                <Skeleton className="aspect-video w-full rounded-none" />
+                <div style={{ padding: "14px 16px", display: "flex", flexDirection: "column", gap: 8 }}>
+                  <Skeleton className="h-4 w-3/4" />
+                  <Skeleton className="h-3 w-1/2" />
+                  <Skeleton className="h-3 w-2/3" />
+                </div>
+              </div>
+            </li>
+          ))}
+        </ul>
+      )}
 
       {vods !== null && vods.length === 0 && !error && (
-        <div style={styles.empty}>
-          <p style={styles.emptyHeading}>No VODs in library</p>
-          <p style={styles.emptyText}>Use Import VOD to add footage.</p>
-        </div>
+        <Card style={styles.emptyCard}>
+          <EmptyState
+            icon={Film}
+            title="No VODs in library"
+            description="Use Import VOD to add footage."
+            style={styles.empty}
+            action={
+              <Button type="button" variant="default" className="h-[39px] font-semibold gap-1.5 border border-primary" onClick={() => navigate("/import")}>
+                <Upload size={16} aria-hidden="true" />
+                Import VOD
+              </Button>
+            }
+          />
+        </Card>
       )}
 
       {vods !== null && vods.length > 0 && (
@@ -253,29 +331,43 @@ export default function Library() {
 
 const styles = {
   page: {
-    padding: "28px 32px",
+    padding: "32px 32px 36px",
     display: "flex",
     flexDirection: "column",
-    gap: 20,
+    gap: 28,
+    maxWidth: 1180,
+    width: "100%",
+    margin: "0 auto",
   },
   header: {
     display: "flex",
     alignItems: "center",
     justifyContent: "space-between",
+    gap: spacing.lg,
+  },
+  headerActions: {
+    display: "flex",
+    alignItems: "center",
+    gap: spacing.sm,
   },
   h1: {
-    fontSize: 20,
-    fontWeight: 600,
-    color: "#e5e5e5",
-    letterSpacing: "-0.01em",
+    ...typography.scale.h1,
+    color: colors.text,
+    margin: 0,
+  },
+  subtitle: {
+    fontSize: typography.sizes.base,
+    color: colors.textMuted,
+    margin: "4px 0 0",
+    lineHeight: typography.lineHeights.normal,
   },
   refreshBtn: {
     display: "flex",
     alignItems: "center",
     gap: 6,
     background: "transparent",
-    border: "1px solid #2a2a2a",
-    color: "#888",
+    border: `1px solid ${colors.border}`,
+    color: colors.textMuted,
     borderRadius: 6,
     padding: "6px 12px",
     fontSize: 12,
@@ -285,75 +377,104 @@ const styles = {
     display: "flex",
     alignItems: "center",
     gap: 8,
-    background: "#450a0a",
-    color: "#f87171",
-    border: "1px solid #7f1d1d",
+    background: colors.dangerSurface,
+    color: colors.dangerSoft,
+    border: `1px solid ${colors.dangerStrong}`,
     borderRadius: 6,
     padding: "10px 14px",
     fontSize: 13,
   },
-  loading: { fontSize: 13, color: "#555", padding: "20px 0" },
+  emptyCard: {
+    background: colors.surface,
+    border: `1px solid ${colors.border}`,
+    borderRadius: radii.xl,
+    padding: "32px 28px",
+  },
   empty: {
     display: "flex",
     flexDirection: "column",
-    gap: 6,
-    padding: "40px 0",
-    alignItems: "center",
+    gap: 10,
+    padding: "8px 0",
+    alignItems: "flex-start",
   },
-  emptyHeading: { fontSize: 15, color: "#666", fontWeight: 500 },
-  emptyText: { fontSize: 13, color: "#444" },
+  emptyHeading: { ...typography.scale.title, color: colors.textSubtle },
+  emptyText: { fontSize: 13, color: colors.textSubtle },
   grid: {
     listStyle: "none",
     display: "grid",
-    gridTemplateColumns: "repeat(auto-fill, minmax(280px, 1fr))",
+    gridTemplateColumns: "repeat(auto-fill, minmax(300px, 1fr))",
     gap: 16,
   },
   card: {
-    background: "#111",
-    border: "1px solid #1f1f1f",
-    borderRadius: 8,
+    background: colors.surface,
+    border: `1px solid ${colors.border}`,
+    borderRadius: radii.lg,
+    padding: 0,
     overflow: "hidden",
     display: "flex",
     flexDirection: "column",
+    height: "100%",
+    transition: "border-color 0.15s, box-shadow 0.15s",
+  },
+  cardHover: {
+    borderColor: colors.borderStrong,
+    boxShadow: shadows.md,
   },
   cardThumb: {
-    background: "#0d0d0d",
+    position: "relative",
+    aspectRatio: "16 / 9",
+    background: colors.background,
     display: "flex",
     justifyContent: "center",
     alignItems: "center",
     padding: 0,
+    overflow: "hidden",
   },
   thumbImg: {
+    position: "absolute",
+    inset: 0,
     width: "100%",
-    height: "auto",
+    height: "100%",
     display: "block",
     objectFit: "cover",
-    aspectRatio: "16/9",
+  },
+  durBadge: {
+    position: "absolute",
+    right: 8,
+    bottom: 8,
+    background: "rgba(0, 0, 0, 0.78)",
+    fontSize: 11,
+    fontWeight: 700,
+    fontFamily: typography.monoFamily,
+    fontVariantNumeric: 'tabular-nums',
+    padding: "3px 7px",
+    borderRadius: radii.sm,
+    color: colors.text,
   },
   cardBody: {
-    padding: "12px 14px",
+    padding: "14px 16px",
     display: "flex",
     flexDirection: "column",
-    gap: 10,
+    gap: 5,
     flex: 1,
   },
   cardName: {
-    fontSize: 13,
-    fontWeight: 600,
-    color: "#e5e5e5",
+    ...typography.scale.title,
+    color: colors.text,
     overflow: "hidden",
     textOverflow: "ellipsis",
     whiteSpace: "nowrap",
   },
-  meta: { display: "flex", flexDirection: "column", gap: 4 },
-  metaRow: { display: "flex", justifyContent: "space-between", gap: 8 },
-  metaLabel: { fontSize: 11, color: "#555", flexShrink: 0 },
-  metaValue: {
-    fontSize: 11,
-    color: "#888",
-    textAlign: "right",
-    fontVariantNumeric: "tabular-nums",
-    wordBreak: "break-word",
+  cardMeta: {
+    color: colors.textMuted,
+    ...typography.scale.control,
+    display: "block",
+  },
+  cardSub: {
+    color: colors.textSubtle,
+    ...typography.scale.control,
+    fontWeight: 400,
+    display: "block",
   },
   jobs: {
     display: "flex",
@@ -361,16 +482,16 @@ const styles = {
     gap: 4,
     maxHeight: 128,
     overflowY: "auto",
+    marginTop: 5,
   },
-  jobsHeading: { fontSize: 11, color: "#999", fontWeight: 600 },
   jobBtn: {
     display: "flex",
     alignItems: "center",
     justifyContent: "space-between",
     gap: 8,
-    background: "#171717",
-    border: "1px solid #303030",
-    color: "#ddd",
+    background: colors.surface,
+    border: `1px solid ${colors.border}`,
+    color: colors.text,
     borderRadius: 4,
     minHeight: 32,
     padding: "5px 8px",
@@ -379,7 +500,7 @@ const styles = {
     textAlign: "left",
   },
   jobMeta: {
-    color: "#999",
+    color: colors.textMuted,
     textAlign: "right",
     overflow: "hidden",
     textOverflow: "ellipsis",
@@ -396,9 +517,9 @@ const styles = {
     display: "flex",
     alignItems: "center",
     gap: 5,
-    background: "#0284c7",
-    border: "1px solid #38bdf8",
-    color: "#ffffff",
+    background: colors.accentHover,
+    border: `1px solid ${colors.accent}`,
+    color: colors.accentInk,
     borderRadius: 4,
     padding: "4px 8px",
     fontSize: 11,
@@ -410,11 +531,17 @@ const styles = {
     alignItems: "center",
     gap: 5,
     background: "transparent",
-    border: "1px solid #2a2a2a",
-    color: "#666",
+    border: `1px solid ${colors.border}`,
+    color: colors.textSubtle,
     borderRadius: 4,
     padding: "4px 8px",
     fontSize: 11,
     cursor: "pointer",
+  },
+  deleteError: {
+    color: colors.dangerSoft,
+    fontSize: 12,
+    padding: "0 16px 12px",
+    margin: 0,
   },
 };

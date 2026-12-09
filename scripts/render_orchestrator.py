@@ -896,6 +896,8 @@ def create_ass_subtitle_file(
     watermark_text: str | None,
     duration_sec: float,
     ass_path: str,
+    hook_text: str | None = None,
+    hook_duration_sec: float = _typography_utils.TECH_01_HOOK_WINDOW_SEC,
 ) -> None:
     """
     Generates an Advanced SubStation Alpha (.ass) subtitle file derived directly
@@ -910,6 +912,8 @@ def create_ass_subtitle_file(
         ass_path,
         layout=layout,
         typo=typo,
+        hook_text=hook_text,
+        hook_duration_sec=hook_duration_sec,
         font_resolver=resolve_font_file_path,
         scale_reader=read_ttf_libass_scale_factor,
         color_converter=css_color_to_ass,
@@ -1306,13 +1310,16 @@ def render_candidate(
 
         encoder = probe_hardware_encoder(preference=encoder_pref)
         subtitle_cards = resolve_subtitle_cards(candidate, trim_start, trim_end)
+        hook_text = candidate.get("hook_text") or None
         composited = False
 
         if engine != "remotion":
             # Fused Single-Pass FFmpeg Path: eliminates intermediate base/visual MP4 passes & file I/O
             render_mode = "fused_single_pass"
             t0 = time.perf_counter()
-            create_ass_subtitle_file(subtitle_cards, watermark_text, duration, ass_path)
+            create_ass_subtitle_file(
+                subtitle_cards, watermark_text, duration, ass_path, hook_text=hook_text
+            )
             t_ass_gen = time.perf_counter() - t0
 
             emit("BASE_VIDEO_RENDER", 35)
@@ -1361,7 +1368,9 @@ def render_candidate(
             if not composited:
                 render_mode = "staged_remotion_fallback_ass"
                 t_ass0 = time.perf_counter()
-                create_ass_subtitle_file(subtitle_cards, watermark_text, duration, ass_path)
+                create_ass_subtitle_file(
+                    subtitle_cards, watermark_text, duration, ass_path, hook_text=hook_text
+                )
                 t_ass_gen = time.perf_counter() - t_ass0
 
                 t_typo0 = time.perf_counter()

@@ -17,6 +17,9 @@ if os.path.normcase(_BASE_DIR_STR) not in {
     sys.path.insert(0, _BASE_DIR_STR)
 
 _config_loader: Any = importlib.import_module("scripts.config_loader")
+_library_manager: Any = importlib.import_module("scripts.intelligence.library_manager")
+TECH_01_HOOK_WINDOW_SEC: float = float(_library_manager.TECH_01_HOOK_WINDOW_SEC)
+TECH_01_HOOK_MAX_LINES: int = int(_library_manager.TECH_01_HOOK_MAX_LINES)
 
 CSS_WATERMARK_LETTER_SPACING_EM = 0.08
 LIBASS_EXTERIOR_STROKE_SCALE = 0.5
@@ -604,6 +607,8 @@ def _render_ass_document(
     *,
     layout: dict[str, Any],
     typo: dict[str, Any],
+    hook_text: str | None = None,
+    hook_duration_sec: float = TECH_01_HOOK_WINDOW_SEC,
     font_resolver: Callable[..., Path] | None = None,
     scale_reader: Callable[[Path], float] | None = None,
     color_converter: Callable[..., str] | None = None,
@@ -663,7 +668,13 @@ def _render_ass_document(
     wm_center_y = int(round(wm_cfg["anchor_y"]))
 
     center_x = play_res_x // 2
+    center_y = play_res_y // 2
     resolved_wm_text = watermark_text if watermark_text else wm_cfg["text"]
+    hook_font_px = float(sub_cfg["font_size_px"]) * 1.35
+    hook_font_size = round(hook_font_px * sub_scale, 2)
+    hook_outline_width = round(max(3.5, sub_outline_width * 1.25), 2)
+    hook_measure_width = build_measurer(sub_font_path, hook_font_px)
+    hook_line_pitch_px = hook_font_px * float(sub_cfg["line_height"])
 
     header = f"""[Script Info]
 Title: SIDE TikTok Vertical Master
@@ -677,6 +688,7 @@ PlayResY: {play_res_y}
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
 Style: Watermark,{wm_cfg["font_family"]},{wm_font_size:g},{wm_primary},&H00000000,&H00000000,&H00000000,{wm_bold},0,0,0,100,100,{wm_spacing:g},0,1,0,{wm_shadow_dist},5,{sub_margin_x},{sub_margin_x},0,1
 Style: Subtitle,{sub_cfg["font_family"]},{sub_font_size:g},{sub_primary},&H00000000,{sub_outline_color},{sub_back_color},0,0,0,0,100,100,0,0,1,{sub_outline_width:g},{sub_shadow_dist:g},5,{sub_margin_x},{sub_margin_x},0,1
+Style: Hook,{sub_cfg["font_family"]},{hook_font_size:g},&H00FFFFFF,&H00000000,&H00000000,{sub_back_color},-1,0,0,0,100,100,0,0,1,{hook_outline_width:g},{sub_shadow_dist:g},5,{sub_margin_x},{sub_margin_x},0,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -692,9 +704,34 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         f"Dialogue: 0,0:00:00.00,{wm_end_str},Watermark,,0,0,0,,{{\\pos({center_x},{wm_center_y})}}{resolved_wm_text}\n",
     ]
 
+    clean_hook = hook_text.strip().upper() if isinstance(hook_text, str) and hook_text.strip() else ""
+    active_hook_window = 0.0
+    if clean_hook and hook_duration_sec > 0 and duration_sec > 0:
+        active_hook_window = min(duration_sec, float(hook_duration_sec))
+        hk_h = int(active_hook_window // 3600)
+        hk_m = int((active_hook_window % 3600) // 60)
+        hk_s = active_hook_window % 60
+        hk_end_str = f"{hk_h:01d}:{hk_m:02d}:{hk_s:05.2f}"
+        hook_lines = wrap_lines(clean_hook, hook_measure_width, sub_effective_max_width)[
+            :TECH_01_HOOK_MAX_LINES
+        ]
+        hook_line_count = len(hook_lines)
+        for line_idx, line_text in enumerate(hook_lines):
+            if not line_text:
+                continue
+            line_y = round(
+                center_y + (line_idx - (hook_line_count - 1) / 2.0) * hook_line_pitch_px, 1
+            )
+            lines.append(
+                f"Dialogue: 2,0:00:00.00,{hk_end_str},Hook,,0,0,0,,{{\\pos({center_x},{line_y:g})}}{line_text}\n"
+            )
+
     for card in subtitles:
         s_sec = card["startFrame"] / 60.0
         e_sec = card["endFrame"] / 60.0
+        # Suppress normal subtitle cards that start during the active 0-1.5s hook window
+        if active_hook_window > 0 and s_sec < active_hook_window:
+            continue
 
         s_h, s_m, s_s = int(s_sec // 3600), int((s_sec % 3600) // 60), s_sec % 60
         e_h, e_m, e_s = int(e_sec // 3600), int((e_sec % 3600) // 60), e_sec % 60
@@ -726,6 +763,8 @@ def create_ass_subtitle_file(
     watermark_text: str | None,
     duration_sec: float,
     ass_path: str,
+    hook_text: str | None = None,
+    hook_duration_sec: float = TECH_01_HOOK_WINDOW_SEC,
 ) -> None:
     """
     Generates an Advanced SubStation Alpha (.ass) subtitle file derived directly
@@ -740,6 +779,8 @@ def create_ass_subtitle_file(
         ass_path,
         layout=layout,
         typo=typo,
+        hook_text=hook_text,
+        hook_duration_sec=hook_duration_sec,
         font_resolver=resolve_font_file_path,
         scale_reader=read_ttf_libass_scale_factor,
         color_converter=css_color_to_ass,

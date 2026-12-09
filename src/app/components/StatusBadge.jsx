@@ -1,32 +1,44 @@
 import React from 'react';
+import { colors, typography } from '../theme';
 
 const BADGE = {
-  imported: { label: 'Imported', bg: '#14532d', color: '#4ade80' },
-  error: { label: 'Error', bg: '#450a0a', color: '#f87171' },
-  pending: { label: 'Pending', bg: '#1c1917', color: '#a8a29e' },
+  imported: { label: 'Imported', dot: colors.statusDotReady },
+  error: { label: 'Error', dot: colors.statusDotError },
+  pending: { label: 'Pending', dot: colors.textMuted },
 };
 
 export default function StatusBadge({ status }) {
   const cfg = BADGE[status] || BADGE.pending;
   return (
     <span
-      style={{ ...styles.badge, background: cfg.bg, color: cfg.color }}
+      style={styles.badge}
       role="status"
       aria-label={`Status: ${cfg.label}`}
     >
-      {cfg.label}
+      <span style={{ ...styles.dot, background: cfg.dot }} aria-hidden="true" />
+      <span>{cfg.label}</span>
     </span>
   );
 }
 
 const styles = {
   badge: {
-    display: 'inline-block',
-    padding: '2px 7px',
-    borderRadius: 3,
-    fontSize: 10,
-    fontWeight: 600,
-    letterSpacing: '0.04em',
-    textTransform: 'uppercase',
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 6,
+    padding: '2px 8px',
+    borderRadius: 9999,
+    border: `1px solid ${colors.border}`,
+    background: colors.surfaceRaised,
+    color: colors.textSecondary,
+    ...typography.scale.micro,
+    fontSize: typography.sizes.xs,
+    letterSpacing: '0.03em',
+  },
+  dot: {
+    width: 6,
+    height: 6,
+    borderRadius: '50%',
+    flexShrink: 0,
   },
 };

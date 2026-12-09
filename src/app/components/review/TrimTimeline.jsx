@@ -1,10 +1,11 @@
-import React, { useRef, useCallback } from "react";
+import React, { useRef, useState, useCallback, useMemo } from "react";
 import { RotateCcw, ArrowLeftToLine, ArrowRightToLine } from "lucide-react";
 import {
   clampTrimRange,
   MAX_CLIP_SEC,
   MIN_CLIP_SEC,
 } from "../../utils/trimUtils";
+import { colors } from '../../theme';
 
 function fmtTime(sec) {
   if (sec == null || isNaN(sec)) return "00:00.00";
@@ -12,6 +13,39 @@ function fmtTime(sec) {
   const s = Math.floor(sec % 60);
   const ms = Math.floor((sec % 1) * 100);
   return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}.${String(ms).padStart(2, "0")}`;
+}
+
+// Deterministic waveform pattern (TrimTimeline.jsx, waveformBars, line 35).
+// VERIFIED by grep (2026-12-07): no real audio peak or sample data exists
+// anywhere in src/app. The only "peak" in the codebase is EvidenceInspector's
+// peak_score, a candidate scoring value, not audio samples, and TrimTimeline
+// receives only time bounds, a label, and bgmApplied. So this renders a
+// stable, deterministic bar pattern seeded from the clip identity, NOT
+// measured audio. It is labelled illustrative in the UI (title attributes on
+// both waveform layers) and must never be presented as measured peaks.
+function hashSeed(str) {
+  let h = 2166136261;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+
+function waveformBars(seed, count) {
+  let state = hashSeed(seed) || 1;
+  const bars = [];
+  for (let i = 0; i < count; i++) {
+    // mulberry32 step, deterministic across renders for the same seed.
+    state = (state + 0x6d2b79f5) | 0;
+    let t = state;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    const r = ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    const env = 0.55 + 0.45 * Math.abs(Math.sin(i / 8));
+    bars.push(Math.max(0.12, Math.min(1, (0.2 + 0.8 * r) * env)));
+  }
+  return bars;
 }
 
 export default function TrimTimeline({
@@ -24,31 +58,38 @@ export default function TrimTimeline({
   onTrimChange,
   onSeek,
   onResetTrim,
+  candidateLabel = "Timeline",
+  bgmApplied = false,
 }) {
   const trackRef = useRef(null);
   const dragRef = useRef(null);
+  // Hover time tooltip (2026-12-07): {x, w, sec} while the pointer is
+  // over the Context Zoom Window strip. pointerEvents none, so it can
+  // never intercept clicks or drags; it is hidden while a trim handle
+  // is being dragged.
+  const [hover, setHover] = useState(null);
   const duration = Math.max(0, trimEndSec - trimStartSec);
   const minDuration = Math.min(MIN_CLIP_SEC, Math.max(0, totalDurationSec));
   const maxDuration = Math.min(MAX_CLIP_SEC, Math.max(0, totalDurationSec));
 
   // Platform duration classification badge
-  let badgeColor = "#ef4444"; // Red
+  let badgeColor = colors.danger; // Red
   let badgeText =
     totalDurationSec < MIN_CLIP_SEC
       ? `Source shorter than ${MIN_CLIP_SEC}s minimum`
       : `Out of Bounds (<${MIN_CLIP_SEC}s or >${MAX_CLIP_SEC}s)`;
   if (duration >= 20.0 && duration <= 60.0) {
-    badgeColor = "#22c55e"; // Green
+    badgeColor = colors.success; // Green
     badgeText = "Optimal TikTok / Shorts (20s - 60s)";
   } else if (duration > 60.0 && duration <= 90.0) {
-    badgeColor = "#f59e0b"; // Amber
+    badgeColor = colors.warning; // Amber
     badgeText = "Acceptable Long-Form (60s - 90s)";
   } else if (
     totalDurationSec >= MIN_CLIP_SEC &&
     duration >= MIN_CLIP_SEC &&
     duration < 20.0
   ) {
-    badgeColor = "#f59e0b";
+    badgeColor = colors.warning;
     badgeText = "Short Clip (10s - 20s)";
   }
 
@@ -72,6 +113,25 @@ export default function TrimTimeline({
   const trimEndPct = getPct(trimEndSec);
   const playheadPct = getPct(currentSec);
 
+  // Illustrative waveform bars, deterministic per clip (see waveformBars).
+  // Same clip and same view window always produce the same bars.
+  const zoomWave = useMemo(
+    () =>
+      waveformBars(
+        `zoom:${candidateLabel}:${totalDurationSec}:${viewStart.toFixed(2)}-${viewEnd.toFixed(2)}`,
+        96,
+      ),
+    [candidateLabel, totalDurationSec, viewStart, viewEnd],
+  );
+  const audioWave = useMemo(
+    () =>
+      waveformBars(
+        `a1:${candidateLabel}:${trimStartSec.toFixed(2)}-${trimEndSec.toFixed(2)}`,
+        64,
+      ),
+    [candidateLabel, trimStartSec, trimEndSec],
+  );
+
   const handleTrackClick = useCallback(
     (e) => {
       if (!trackRef.current || !onSeek) return;
@@ -83,6 +143,22 @@ export default function TrimTimeline({
     },
     [viewStart, viewSpan, onSeek],
   );
+
+  // Hover position on the zoom strip, converted to a time with the same
+  // mapping as click-to-seek. Hidden while a trim handle is dragged so
+  // the tooltip never fights the drag.
+  const handleTrackPointerMove = (e) => {
+    if (!trackRef.current) return;
+    if (dragRef.current) {
+      setHover(null);
+      return;
+    }
+    const rect = trackRef.current.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const x = e.clientX - rect.left;
+    const ratio = Math.max(0, Math.min(1, x / rect.width));
+    setHover({ x, w: rect.width, sec: viewStart + ratio * viewSpan });
+  };
 
   const handlePointerDown = (edge) => (e) => {
     if (!onTrimChange) return;
@@ -246,7 +322,7 @@ export default function TrimTimeline({
             title="Set In-point to current playhead position"
             aria-label="Set In-point to current playhead"
           >
-            <ArrowLeftToLine size={13} aria-hidden="true" />
+            <ArrowLeftToLine size={16} aria-hidden="true" />
             Set In
           </button>
           <button
@@ -255,7 +331,7 @@ export default function TrimTimeline({
             title="Set Out-point to current playhead position"
             aria-label="Set Out-point to current playhead"
           >
-            <ArrowRightToLine size={13} aria-hidden="true" />
+            <ArrowRightToLine size={16} aria-hidden="true" />
             Set Out
           </button>
           <button
@@ -264,7 +340,7 @@ export default function TrimTimeline({
             title="Reset trim bounds to original AI detection interval"
             aria-label="Reset trim to AI bounds"
           >
-            <RotateCcw size={13} aria-hidden="true" />
+            <RotateCcw size={16} aria-hidden="true" />
             Reset AI
           </button>
         </div>
@@ -275,6 +351,8 @@ export default function TrimTimeline({
         ref={trackRef}
         style={styles.timelineTrack}
         onClick={handleTrackClick}
+        onPointerMove={handleTrackPointerMove}
+        onPointerLeave={() => setHover(null)}
         onKeyDown={(e) => {
           if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
           e.preventDefault();
@@ -307,6 +385,21 @@ export default function TrimTimeline({
             width: `${Math.max(0, trimEndPct - trimStartPct)}%`,
           }}
         />
+
+        {/* Illustrative waveform in the Context Zoom Window strip.
+            Deterministic pattern, not measured audio peaks. */}
+        <div
+          style={styles.waveformStrip}
+          aria-hidden="true"
+          title="Illustrative waveform pattern, not measured audio peaks"
+        >
+          {zoomWave.map((h, i) => (
+            <span
+              key={i}
+              style={{ ...styles.waveformBar, height: `${Math.round(h * 100)}%` }}
+            />
+          ))}
+        </div>
 
         {/* Trim In Handle */}
         <div
@@ -341,6 +434,20 @@ export default function TrimTimeline({
             left: `${playheadPct}%`,
           }}
         />
+
+        {/* Hover time tooltip (same time format as the timecodes) */}
+        {hover && (
+          <div
+            data-testid="timeline-hover-tooltip"
+            aria-hidden="true"
+            style={{
+              ...styles.hoverTooltip,
+              left: `${Math.max(34, Math.min(hover.x, hover.w - 34))}px`,
+            }}
+          >
+            {fmtTime(hover.sec)}
+          </div>
+        )}
       </div>
 
       <div style={styles.footerRow}>
@@ -348,19 +455,87 @@ export default function TrimTimeline({
         <span style={styles.muted}>Context Zoom Window</span>
         <span style={styles.muted}>{fmtTime(viewEnd)}</span>
       </div>
+
+      {/* Timecode Ruler & Multi-Track Lanes (V1 / A1 / BGM) */}
+      <div style={styles.ruler} aria-hidden="true">
+        {[0, 0.25, 0.5, 0.75, 1].map((frac) => (
+          <span key={frac}>{fmtTime(viewStart + frac * (viewEnd - viewStart))}</span>
+        ))}
+      </div>
+      <div style={styles.trackRow}>
+        <div style={styles.trackLabel}>V1</div>
+        <div style={styles.trackLane}>
+          <div
+            style={{
+              ...styles.clipBlock,
+              ...styles.clipVideo,
+              left: `${trimStartPct}%`,
+              width: `${Math.max(2, trimEndPct - trimStartPct)}%`,
+            }}
+          >
+            {candidateLabel} &middot; 9:16 crop &middot; {fmtTime(trimStartSec)}-{fmtTime(trimEndSec)}
+          </div>
+        </div>
+      </div>
+      <div style={styles.trackRow}>
+        <div style={styles.trackLabel}>A1</div>
+        <div style={styles.trackLane}>
+          <div
+            style={{
+              ...styles.clipBlock,
+              ...styles.clipAudio,
+              left: `${trimStartPct}%`,
+              width: `${Math.max(2, trimEndPct - trimStartPct)}%`,
+            }}
+            title="Illustrative waveform pattern, not measured audio peaks"
+          >
+            <div
+              style={styles.waveformStripAudio}
+              aria-hidden="true"
+              title="Illustrative waveform pattern, not measured audio peaks"
+            >
+              {audioWave.map((h, i) => (
+                <span
+                  key={i}
+                  style={{ ...styles.waveformBarAudio, height: `${Math.round(h * 100)}%` }}
+                />
+              ))}
+            </div>
+            <span style={styles.clipLabel}>
+              Game audio &middot; dialogue + waveform
+            </span>
+          </div>
+        </div>
+      </div>
+      <div style={styles.trackRow}>
+        <div style={styles.trackLabel}>BGM</div>
+        <div style={styles.trackLane}>
+          <div
+            style={{
+              ...styles.clipBlock,
+              ...styles.clipBgm,
+              left: `${trimStartPct}%`,
+              width: `${Math.max(2, trimEndPct - trimStartPct)}%`,
+            }}
+          >
+            {bgmApplied ? "BGM ducked mix" : "Optional BGM track (none selected)"}
+          </div>
+        </div>
+      </div>
     </div>
   );
 }
 
 const styles = {
   container: {
-    background: "#161618",
-    border: "1px solid #27272a",
-    borderRadius: 8,
-    padding: "12px 16px",
+    background: colors.background,
+    borderTop: `1px solid ${colors.borderStrong}`,
+    padding: "6px 24px 8px",
     display: "flex",
     flexDirection: "column",
-    gap: 10,
+    gap: 3,
+    width: "100%",
+    minWidth: 0,
   },
   headerRow: {
     display: "flex",
@@ -376,22 +551,28 @@ const styles = {
   },
   label: {
     fontSize: 11,
-    color: "#a1a1aa",
+    fontWeight: 600,
+    letterSpacing: "0.05em",
+    textTransform: "uppercase",
+    lineHeight: 1.4,
+    color: colors.textMuted,
     fontFamily: "sans-serif",
   },
   timecode: {
     fontSize: 12,
     fontFamily: "monospace",
-    color: "#e4e4e7",
-    background: "#27272a",
+    fontVariantNumeric: "tabular-nums",
+    color: colors.text,
+    background: colors.border,
     padding: "2px 6px",
     borderRadius: 4,
   },
   playheadTimecode: {
     fontSize: 12,
     fontFamily: "monospace",
-    color: "#38bdf8",
-    background: "#0c4a6e",
+    fontVariantNumeric: "tabular-nums",
+    color: colors.accent,
+    background: colors.accentSurface,
     padding: "2px 6px",
     borderRadius: 4,
     fontWeight: 600,
@@ -406,7 +587,7 @@ const styles = {
     padding: "3px 8px",
     borderRadius: 4,
     border: "1px solid",
-    background: "#18181b",
+    background: colors.surfaceRaised,
   },
   buttonGroup: {
     display: "flex",
@@ -417,9 +598,9 @@ const styles = {
     display: "flex",
     alignItems: "center",
     gap: 4,
-    background: "#27272a",
-    border: "1px solid #3f3f46",
-    color: "#f4f4f5",
+    background: colors.border,
+    border: `1px solid ${colors.borderStrong}`,
+    color: colors.text,
     padding: "4px 8px",
     borderRadius: 4,
     fontSize: 11,
@@ -428,30 +609,30 @@ const styles = {
   },
   timelineTrack: {
     position: "relative",
-    height: 38,
-    background: "#09090b",
-    border: "1px solid #3f3f46",
-    borderRadius: 6,
+    height: 48,
+    background: colors.surface,
+    border: `1px solid ${colors.borderStrong}`,
+    borderRadius: 8,
     cursor: "pointer",
     overflow: "hidden",
   },
   originalAiZone: {
     position: "absolute",
-    top: 6,
-    bottom: 6,
-    background: "rgba(59, 130, 246, 0.25)",
-    borderLeft: "1px dashed #60a5fa",
-    borderRight: "1px dashed #60a5fa",
+    top: 8,
+    bottom: 8,
+    background: "rgba(255, 255, 255, 0.12)",
+    borderLeft: `1px dashed ${colors.textMuted}`,
+    borderRight: `1px dashed ${colors.textMuted}`,
     borderRadius: 2,
     pointerEvents: "none",
   },
   activeTrimZone: {
     position: "absolute",
-    top: 4,
-    bottom: 4,
-    background: "rgba(14, 165, 233, 0.55)",
-    border: "1px solid #38bdf8",
-    borderRadius: 3,
+    top: 6,
+    bottom: 6,
+    background: "rgba(255, 255, 255, 0.28)",
+    border: `1px solid ${colors.accent}`,
+    borderRadius: 4,
     pointerEvents: "none",
   },
   handle: {
@@ -459,8 +640,8 @@ const styles = {
     top: 0,
     bottom: 0,
     width: 14,
-    background: "#38bdf8",
-    color: "#000000",
+    background: colors.accent,
+    color: colors.black,
     display: "flex",
     alignItems: "center",
     justifyContent: "center",
@@ -489,10 +670,25 @@ const styles = {
     top: 0,
     bottom: 0,
     width: 2,
-    background: "#f43f5e",
-    boxShadow: "0 0 4px #f43f5e",
+    background: colors.white,
     pointerEvents: "none",
     zIndex: 5,
+  },
+  hoverTooltip: {
+    position: "absolute",
+    top: 4,
+    transform: "translateX(-50%)",
+    background: colors.background,
+    border: `1px solid ${colors.borderStrong}`,
+    borderRadius: 4,
+    padding: "2px 6px",
+    fontSize: 11,
+    fontFamily: "monospace",
+    fontVariantNumeric: "tabular-nums",
+    color: colors.text,
+    pointerEvents: "none",
+    whiteSpace: "nowrap",
+    zIndex: 6,
   },
   footerRow: {
     display: "flex",
@@ -501,7 +697,121 @@ const styles = {
   },
   muted: {
     fontSize: 10,
-    color: "#71717a",
+    color: colors.textSubtle,
     fontFamily: "monospace",
+    fontVariantNumeric: "tabular-nums",
+  },
+  ruler: {
+    display: "flex",
+    justifyContent: "space-between",
+    fontSize: 10.5,
+    color: colors.textSubtle,
+    fontFamily: "monospace",
+    fontVariantNumeric: "tabular-nums",
+    padding: "2px 2px 0",
+  },
+  trackRow: {
+    display: "grid",
+    gridTemplateColumns: "44px minmax(0, 1fr)",
+    gap: 12,
+    alignItems: "center",
+  },
+  trackLabel: {
+    fontSize: 11,
+    fontWeight: 800,
+    color: colors.textMuted,
+    textAlign: "center",
+    background: colors.surfaceTint,
+    borderRadius: 6,
+    padding: "5px 0",
+  },
+  trackLane: {
+    // Recessed well: sunken surface sits below the page background so the
+    // lanes read as grooves the clips sit in, not flat panels.
+    background: colors.surfaceSunken,
+    border: `1px solid ${colors.border}`,
+    borderRadius: 8,
+    height: 30,
+    position: "relative",
+    overflow: "hidden",
+  },
+  clipBlock: {
+    position: "absolute",
+    top: 3,
+    bottom: 3,
+    borderRadius: 6,
+    fontSize: 11,
+    fontWeight: 700,
+    padding: "4px 10px",
+    whiteSpace: "nowrap",
+    overflow: "hidden",
+    textOverflow: "ellipsis",
+    display: "flex",
+    alignItems: "center",
+  },
+  clipVideo: {
+    background: colors.trackVideo,
+    border: `1px solid ${colors.accent}`,
+    color: colors.white,
+  },
+  clipAudio: {
+    background: colors.trackAudio,
+    border: `1px solid ${colors.borderStrong}`,
+    color: colors.textSecondary,
+  },
+  clipBgm: {
+    background: colors.trackBgm,
+    border: `1px solid ${colors.border}`,
+    color: colors.textMuted,
+  },
+  clipLabel: {
+    position: "relative",
+    zIndex: 1,
+    whiteSpace: "nowrap",
+    overflow: "hidden",
+    textOverflow: "ellipsis",
+    // Defect fix (2026-12-07): the label used to sit directly on top of
+    // the tall waveform bars at the left edge of the A1 clip, which made
+    // it unreadable. A solid chip keeps the text legible while the
+    // waveform stays visible around and behind it.
+    background: colors.background,
+    border: `1px solid ${colors.borderStrong}`,
+    borderRadius: 4,
+    padding: "2px 6px",
+  },
+  waveformStrip: {
+    position: "absolute",
+    left: 2,
+    right: 2,
+    bottom: 4,
+    height: 40,
+    display: "flex",
+    alignItems: "flex-end",
+    gap: 1,
+    pointerEvents: "none",
+    zIndex: 2,
+  },
+  waveformBar: {
+    flex: "1 1 0",
+    minWidth: 1,
+    background: "rgba(255, 255, 255, 0.35)",
+    borderRadius: 1,
+  },
+  waveformStripAudio: {
+    position: "absolute",
+    left: 8,
+    right: 8,
+    bottom: 4,
+    height: 24,
+    display: "flex",
+    alignItems: "flex-end",
+    gap: 1,
+    pointerEvents: "none",
+  },
+  waveformBarAudio: {
+    flex: "1 1 0",
+    minWidth: 1,
+    background: "rgba(255, 255, 255, 0.45)",
+    borderRadius: 1,
   },
 };
