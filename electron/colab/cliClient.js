@@ -1,10 +1,19 @@
 "use strict";
 
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
 const { spawn: spawnDefault } = require("child_process");
 const { ColabMcpError, classifyColabError } = require("./mcpClient");
 
 const WSL_PATH_PREAMBLE =
   'export PATH="$HOME/.local/bin:$HOME/.venv/colab-cli/bin:/usr/local/bin:$PATH"';
+
+// Chunk size for uploadChunked. The Colab Contents API is unreliable above
+// ~100 MB in a single request (field reports) with an effective limit around
+// ~384 MiB, so a 317 MB VOD fails as one upload. 24 MiB matches the chunk
+// size the MCP backend already proved against the same API.
+const DEFAULT_CHUNK_BYTES = 24 * 1024 * 1024;
 
 const PINNED_COLAB_PACKAGES = Object.freeze([
   "transformers==4.57.1",
@@ -101,6 +110,66 @@ function classifyCliError(text, exitCode) {
   }
 
   return classifyColabError(raw || `colab exited with code ${exitCode}`);
+}
+
+/**
+ * Plan a chunked upload: split a file of fileSizeBytes into chunkBytes-sized
+ * parts. Returns [{index, start, end, size}] with end exclusive, empty for a
+ * zero-byte file. Pure math, no I/O, so tests can assert exact part counts
+ * (a 317 MiB file at 24 MiB chunks is 14 parts).
+ */
+function planUploadChunks(fileSizeBytes, chunkBytes) {
+  if (!Number.isInteger(fileSizeBytes) || fileSizeBytes < 0) {
+    throw new Error("fileSizeBytes must be a non-negative integer");
+  }
+  if (!Number.isInteger(chunkBytes) || chunkBytes <= 0) {
+    throw new Error("chunkBytes must be a positive integer");
+  }
+  const parts = [];
+  for (let start = 0; start < fileSizeBytes; start += chunkBytes) {
+    const end = Math.min(start + chunkBytes, fileSizeBytes);
+    parts.push({ index: parts.length, start, end, size: end - start });
+  }
+  return parts;
+}
+
+/**
+ * Remote path of one chunk part. Zero-padded to the width of partCount so
+ * lexicographic order matches upload order (part01, part02, ... part14).
+ */
+function partRemotePath(remotePath, index, partCount) {
+  const width = String(Math.max(partCount, 1)).length;
+  return `${remotePath}.part${String(index + 1).padStart(width, "0")}`;
+}
+
+/**
+ * Python snippet that reassembles chunk parts into the target file on the
+ * runtime: copies each part in 1 MiB blocks, verifies the reassembled byte
+ * count equals expectedSize (raises ValueError on mismatch), then deletes
+ * the part files.
+ */
+function buildReassembleCode({ targetPath, partPaths, expectedSize }) {
+  const lines = [
+    "import os",
+    `target = ${JSON.stringify(targetPath)}`,
+    `parts = ${JSON.stringify(partPaths)}`,
+    `expected = ${Number(expectedSize)}`,
+    "with open(target, 'wb') as out:",
+    "    for p in parts:",
+    "        with open(p, 'rb') as src:",
+    "            while True:",
+    "                b = src.read(1024 * 1024)",
+    "                if not b:",
+    "                    break",
+    "                out.write(b)",
+    "actual = os.path.getsize(target)",
+    "if actual != expected:",
+    "    raise ValueError(f'reassembled size mismatch: got {actual}, expected {expected}')",
+    "for p in parts:",
+    "    os.remove(p)",
+    "print(f'REASSEMBLED {target} {actual} bytes from {len(parts)} parts')",
+  ];
+  return lines.join("\n");
 }
 
 /**
@@ -221,6 +290,89 @@ function createColabCliClient(opts = {}) {
     });
   }
 
+  /**
+   * Upload a file that may exceed the Contents API single-request limit.
+   * Files at most chunkBytes take the existing single `upload` path
+   * unchanged. Larger files are split locally with a read stream (the whole
+   * file is never loaded into memory), uploaded part by part, then
+   * reassembled on the runtime by a Python snippet that verifies the byte
+   * count and deletes the parts. Local temp parts are removed on success
+   * and on failure (best-effort). Each part gets its own 300s timeout, so
+   * the overall call has no single timeout that a 317 MB file could trip.
+   */
+  async function uploadChunked(
+    sessionName,
+    localWinPath,
+    remotePath,
+    {
+      chunkBytes = DEFAULT_CHUNK_BYTES,
+      timeoutMsPerChunk = 300_000,
+      onProgress = null,
+      onChild = null,
+    } = {},
+  ) {
+    const size = fs.statSync(localWinPath).size;
+    const plan = planUploadChunks(size, chunkBytes);
+    if (plan.length <= 1) {
+      return await upload(sessionName, localWinPath, remotePath, {
+        timeoutMs: timeoutMsPerChunk,
+        onChild,
+      });
+    }
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-colab-upload-"));
+    try {
+      const partLocalPaths = [];
+      const partSizes = [];
+      const stream = fs.createReadStream(localWinPath, { highWaterMark: chunkBytes });
+      let index = 0;
+      for await (const chunk of stream) {
+        const partLocal = path.join(tmpDir, `part${String(index + 1).padStart(4, "0")}`);
+        fs.writeFileSync(partLocal, chunk);
+        partLocalPaths.push(partLocal);
+        partSizes.push(chunk.length);
+        index += 1;
+      }
+
+      const partRemotePaths = partLocalPaths.map((_p, i) =>
+        partRemotePath(remotePath, i, partLocalPaths.length),
+      );
+      let uploadedBytes = 0;
+      for (let i = 0; i < partLocalPaths.length; i += 1) {
+        await upload(sessionName, partLocalPaths[i], partRemotePaths[i], {
+          timeoutMs: timeoutMsPerChunk,
+          onChild,
+        });
+        uploadedBytes += partSizes[i];
+        if (typeof onProgress === "function") {
+          onProgress({
+            uploadedBytes,
+            totalBytes: size,
+            chunkIndex: i,
+            chunkCount: partLocalPaths.length,
+          });
+        }
+      }
+
+      await execCode(
+        sessionName,
+        buildReassembleCode({
+          targetPath: remotePath,
+          partPaths: partRemotePaths,
+          expectedSize: size,
+        }),
+        { timeoutMs: 120_000, onChild },
+      );
+      return { chunked: true, chunkCount: partLocalPaths.length, totalBytes: size };
+    } finally {
+      try {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      } catch {
+        // Best-effort temp cleanup; the OS temp dir reclaims leftovers.
+      }
+    }
+  }
+
   async function download(sessionName, remotePath, localWinPath, { timeoutMs = 120_000, onChild = null } = {}) {
     const wslLocal = toWslPath(localWinPath);
     return await runColab(["download", "-s", sessionName, remotePath, wslLocal], {
@@ -274,6 +426,7 @@ function createColabCliClient(opts = {}) {
     checkCliVersion,
     newSession,
     upload,
+    uploadChunked,
     download,
     install,
     execCode,
@@ -287,9 +440,13 @@ function createColabCliClient(opts = {}) {
 
 module.exports = {
   PINNED_COLAB_PACKAGES,
+  DEFAULT_CHUNK_BYTES,
   toWslPath,
   sanitizeSessionName,
   shellQuote,
   classifyCliError,
+  planUploadChunks,
+  partRemotePath,
+  buildReassembleCode,
   createColabCliClient,
 };

@@ -58,6 +58,20 @@ function registerColabIpc(ctx) {
     return backend;
   }
 
+  // Duration prober for the shared VOD_TOO_LONG guard: ffprobe via the main
+  // process context, parsed with parseProbedMeta. Returns seconds or null.
+  // When the context does not provide ffprobe (tests), the guard fails
+  // closed on unknown durations instead of uploading blindly.
+  const probeDurationSec =
+    typeof ctx.ffprobeExec === "function" && typeof ctx.parseProbedMeta === "function"
+      ? async (vodPath) => {
+          const meta = ctx.parseProbedMeta(await ctx.ffprobeExec(vodPath));
+          return typeof meta.duration === "number" && Number.isFinite(meta.duration)
+            ? meta.duration
+            : null;
+        }
+      : null;
+
   const oauth =
     ctx.colabOAuth ||
     createColabOAuthManager({
@@ -84,6 +98,7 @@ function registerColabIpc(ctx) {
       paths,
       sendToRenderer,
       log,
+      probeDurationSec,
     });
 
   const cli = ctx.colabCli || createColabCliClient({});
@@ -95,6 +110,7 @@ function registerColabIpc(ctx) {
       paths,
       sendToRenderer,
       log,
+      probeDurationSec,
     });
 
   ipcMain.handle("colab:get-backend", async () => {

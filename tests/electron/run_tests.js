@@ -7030,6 +7030,7 @@ test("Colab CLI (WSL2): toWslPath, sanitizeSessionName, classifyCliError, cliRun
       cliStages.push(["new", s]);
     },
     upload: async (s, _local, remote) => cliStages.push(["upload", s, remote]),
+    uploadChunked: async (s, _local, remote) => cliStages.push(["upload", s, remote]),
     install: async (s) => cliStages.push(["install", s]),
     execCode: async (s) => cliStages.push(["exec", s]),
     download: async (s, remote, localDest) => {
@@ -7171,6 +7172,7 @@ test("Colab CLI (WSL2) audit fixes: M1 stale poll fail-fast, M2 signal sentinel,
       checkCliVersion: async () => ({ installed: true, version: "0.8.1" }),
       newSession: async () => {},
       upload: async () => {},
+      uploadChunked: async () => {},
       install: async () => {},
       execCode: async () => {},
       download: async (_s, remote, dest) => {
@@ -7233,7 +7235,7 @@ test("Colab CLI (WSL2) F1: cancel during in-flight CLI rejection returns CANCELE
       checkWslAvailable: async () => ({ available: true }),
       checkCliVersion: async () => ({ installed: true, version: "0.8.1" }),
       newSession: async () => {},
-      upload: () =>
+      uploadChunked: () =>
         new Promise((_resolve, reject) => {
           rejectUpload = reject;
           global.__f1ResolveStart();
@@ -7264,6 +7266,343 @@ test("Colab CLI (WSL2) F1: cancel during in-flight CLI rejection returns CANCELE
   assert.strictEqual(events.some((e) => e.event === "error"), false);
 
   delete global.__f1ResolveStart;
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test("Colab CLI (WSL2) chunked upload: plan, part naming, reassembly code, single-path small file, multi-part upload, failure cleanup", async () => {
+  const {
+    DEFAULT_CHUNK_BYTES,
+    planUploadChunks,
+    partRemotePath,
+    buildReassembleCode,
+    createColabCliClient,
+  } = require("../../electron/colab/cliClient");
+  const { EventEmitter } = require("events");
+
+  // 1. planUploadChunks math
+  const mib = 1024 * 1024;
+  assert.strictEqual(DEFAULT_CHUNK_BYTES, 24 * mib);
+  const plan317 = planUploadChunks(317 * mib, 24 * mib);
+  assert.strictEqual(plan317.length, 14);
+  assert.strictEqual(plan317[0].size, 24 * mib);
+  assert.strictEqual(plan317[13].size, 5 * mib);
+  assert.strictEqual(plan317[13].end, 317 * mib);
+  assert.deepStrictEqual(
+    planUploadChunks(48 * mib, 24 * mib).map((p) => p.size),
+    [24 * mib, 24 * mib],
+  );
+  assert.strictEqual(planUploadChunks(5, 24 * mib).length, 1);
+  assert.deepStrictEqual(planUploadChunks(0, 24 * mib), []);
+  assert.throws(() => planUploadChunks(100, 0), /positive integer/);
+  assert.throws(() => planUploadChunks(-1, 24 * mib), /non-negative integer/);
+
+  // 2. partRemotePath zero-padding
+  assert.strictEqual(partRemotePath("/content/clip.mp4", 0, 14), "/content/clip.mp4.part01");
+  assert.strictEqual(partRemotePath("/content/clip.mp4", 13, 14), "/content/clip.mp4.part14");
+  assert.strictEqual(partRemotePath("/content/clip.mp4", 0, 1), "/content/clip.mp4.part1");
+
+  // 3. buildReassembleCode content
+  const code = buildReassembleCode({
+    targetPath: "/content/clip.mp4",
+    partPaths: ["/content/clip.mp4.part01", "/content/clip.mp4.part02"],
+    expectedSize: 100,
+  });
+  assert.ok(code.includes('target = "/content/clip.mp4"'));
+  assert.ok(code.includes('"/content/clip.mp4.part01"'));
+  assert.ok(code.includes("expected = 100"));
+  assert.ok(code.includes("if actual != expected:"));
+  assert.ok(code.includes("raise ValueError"));
+  assert.ok(code.includes("os.remove(p)"));
+
+  // 4. Mocked wsl.exe spawn capturing every call + stdin
+  function buildMockClient({ failUploadAt = -1, failExec = false } = {}) {
+    const calls = [];
+    let uploadCount = 0;
+    const client = createColabCliClient({
+      spawn: (exe, args) => {
+        assert.strictEqual(exe, "wsl.exe");
+        const cmd = args[3] || "";
+        const call = { cmd, stdin: "" };
+        calls.push(call);
+        const proc = new EventEmitter();
+        proc.stdin = {
+          write: (text) => {
+            call.stdin += String(text);
+          },
+          end: () => {},
+        };
+        proc.stdout = new EventEmitter();
+        proc.stderr = new EventEmitter();
+        proc.kill = () => {};
+        setImmediate(() => {
+          const isUpload = cmd.includes("colab 'upload'");
+          const isExec = cmd.includes("colab 'exec'");
+          if (isUpload) {
+            uploadCount += 1;
+            if (uploadCount === failUploadAt) {
+              proc.stderr.emit("data", "400 Client Error: Bad Request");
+              proc.emit("close", 1);
+              return;
+            }
+          }
+          if (isExec && failExec) {
+            proc.stderr.emit("data", "ValueError: reassembled size mismatch");
+            proc.emit("close", 1);
+            return;
+          }
+          proc.emit("close", 0);
+        });
+        return proc;
+      },
+    });
+    return { client, calls };
+  }
+
+  function listUploadTmpDirs() {
+    return fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith("side-colab-upload-"));
+  }
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-colab-chunked-"));
+  const baselineTmpDirs = listUploadTmpDirs();
+
+  // 5. Small file takes the single-upload path unchanged
+  const smallPath = path.join(tmpDir, "small.mp4");
+  fs.writeFileSync(smallPath, Buffer.from("abcde"));
+  const small = buildMockClient();
+  await small.client.uploadChunked("side-job-1", smallPath, "/content/small.mp4");
+  assert.strictEqual(small.calls.length, 1);
+  assert.ok(small.calls[0].cmd.includes("colab 'upload'"));
+  assert.ok(small.calls[0].cmd.includes("'/content/small.mp4'"));
+  assert.deepStrictEqual(listUploadTmpDirs(), baselineTmpDirs);
+
+  // 6. Multi-part upload: 100-byte file at 24-byte chunks is 5 parts + reassembly
+  const bigPath = path.join(tmpDir, "big.mp4");
+  fs.writeFileSync(bigPath, Buffer.alloc(100, 0x61));
+  const big = buildMockClient();
+  const progress = [];
+  const result = await big.client.uploadChunked("side-job-1", bigPath, "/content/big.mp4", {
+    chunkBytes: 24,
+    onProgress: (p) => progress.push(p),
+  });
+  assert.deepStrictEqual(result, { chunked: true, chunkCount: 5, totalBytes: 100 });
+  const uploadCalls = big.calls.filter((c) => c.cmd.includes("colab 'upload'"));
+  const execCalls = big.calls.filter((c) => c.cmd.includes("colab 'exec'"));
+  assert.strictEqual(uploadCalls.length, 5);
+  assert.strictEqual(execCalls.length, 1);
+  assert.ok(uploadCalls[0].cmd.includes("'/content/big.mp4.part1'"));
+  assert.ok(uploadCalls[4].cmd.includes("'/content/big.mp4.part5'"));
+  const reassembleStdin = execCalls[0].stdin;
+  assert.ok(reassembleStdin.includes('target = "/content/big.mp4"'));
+  assert.ok(reassembleStdin.includes("expected = 100"));
+  assert.ok(reassembleStdin.includes('"/content/big.mp4.part1"'));
+  assert.ok(reassembleStdin.includes('"/content/big.mp4.part5"'));
+  assert.strictEqual(progress.length, 5);
+  assert.strictEqual(progress[4].uploadedBytes, 100);
+  assert.strictEqual(progress[4].totalBytes, 100);
+  assert.strictEqual(progress[4].chunkCount, 5);
+  assert.deepStrictEqual(listUploadTmpDirs(), baselineTmpDirs);
+
+  // 7. Failure on chunk 2 rejects and cleans up the temp dir
+  const failing = buildMockClient({ failUploadAt: 2 });
+  await assert.rejects(
+    () =>
+      failing.client.uploadChunked("side-job-1", bigPath, "/content/big.mp4", {
+        chunkBytes: 24,
+      }),
+    /Bad Request|exited with code 1/,
+  );
+  assert.deepStrictEqual(listUploadTmpDirs(), baselineTmpDirs);
+
+  // 8. Reassembly exec failure rejects (byte-count mismatch path)
+  const badReassemble = buildMockClient({ failExec: true });
+  await assert.rejects(
+    () =>
+      badReassemble.client.uploadChunked("side-job-1", bigPath, "/content/big.mp4", {
+        chunkBytes: 24,
+      }),
+    /mismatch|exited with code 1/,
+  );
+  assert.deepStrictEqual(listUploadTmpDirs(), baselineTmpDirs);
+
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test("Colab CLI (WSL2) fail-closed duration guard: resolveSliceDurationSec and runner-level rejection/probe", async () => {
+  const { resolveSliceDurationSec } = require("../../electron/colab/colabRunner");
+  const { createColabCliRunner } = require("../../electron/colab/cliRunner");
+  const { EventEmitter } = require("events");
+
+  // 1. Known durations pass or reject at the 600s limit
+  assert.strictEqual(
+    await resolveSliceDurationSec({
+      vodPath: "D:\\clip.mp4",
+      durationSec: 120,
+      probeDurationSec: null,
+    }),
+    120,
+  );
+  assert.strictEqual(
+    await resolveSliceDurationSec({
+      vodPath: "D:\\clip.mp4",
+      durationSec: 600,
+      probeDurationSec: null,
+    }),
+    600,
+  );
+  await assert.rejects(
+    () =>
+      resolveSliceDurationSec({
+        vodPath: "D:\\clip.mp4",
+        durationSec: 601,
+        probeDurationSec: null,
+      }),
+    (err) => err.code === "VOD_TOO_LONG",
+  );
+
+  // 2. Unknown duration: probe resolves it
+  assert.strictEqual(
+    await resolveSliceDurationSec({
+      vodPath: "D:\\clip.mp4",
+      durationSec: undefined,
+      probeDurationSec: async () => 180,
+    }),
+    180,
+  );
+  await assert.rejects(
+    () =>
+      resolveSliceDurationSec({
+        vodPath: "D:\\clip.mp4",
+        durationSec: undefined,
+        probeDurationSec: async () => 900,
+      }),
+    (err) => err.code === "VOD_TOO_LONG",
+  );
+
+  // 3. Unknown duration: probe fails, returns nothing, or is absent -> fail closed
+  await assert.rejects(
+    () =>
+      resolveSliceDurationSec({
+        vodPath: "D:\\clip.mp4",
+        durationSec: undefined,
+        probeDurationSec: async () => {
+          throw new Error("ffprobe boom");
+        },
+      }),
+    (err) => err.code === "VOD_TOO_LONG" && /ffprobe boom/.test(err.message),
+  );
+  await assert.rejects(
+    () =>
+      resolveSliceDurationSec({
+        vodPath: "D:\\clip.mp4",
+        durationSec: undefined,
+        probeDurationSec: async () => null,
+      }),
+    (err) => err.code === "VOD_TOO_LONG",
+  );
+  await assert.rejects(
+    () =>
+      resolveSliceDurationSec({
+        vodPath: "D:\\clip.mp4",
+        durationSec: undefined,
+        probeDurationSec: null,
+      }),
+    (err) => err.code === "VOD_TOO_LONG",
+  );
+
+  // 4. Runner level: unknown duration with no prober rejects before any CLI call
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-colab-guard-"));
+  const vodPath = path.join(tmpDir, "slice.mp4");
+  fs.writeFileSync(vodPath, Buffer.from("mp4"));
+  let cliCalls = 0;
+  const countingCli = {
+    checkWslAvailable: async () => {
+      cliCalls += 1;
+      return { available: true };
+    },
+    checkCliVersion: async () => {
+      cliCalls += 1;
+      return { installed: true, version: "0.8.1" };
+    },
+    newSession: async () => {
+      cliCalls += 1;
+    },
+    uploadChunked: async () => {
+      cliCalls += 1;
+    },
+    install: async () => {
+      cliCalls += 1;
+    },
+    execCode: async () => {
+      cliCalls += 1;
+    },
+    download: async () => {
+      cliCalls += 1;
+    },
+    stop: async () => {
+      cliCalls += 1;
+    },
+  };
+  const guardedRunner = createColabCliRunner({
+    cli: countingCli,
+    paths: { ANALYSIS_CACHE_DIR: tmpDir, REPO_ROOT: path.resolve(__dirname, "../..") },
+    sendToRenderer: () => {},
+    sleepFn: async () => {},
+  });
+  await assert.rejects(
+    () => guardedRunner.startColabJob({ vodId: "vod_guard", vodPath }),
+    (err) => err.code === "VOD_TOO_LONG",
+  );
+  assert.strictEqual(cliCalls, 0);
+
+  // 5. Runner level: unknown duration with a prober returning 120s proceeds
+  const events = [];
+  const probeRunner = createColabCliRunner({
+    cli: {
+      checkWslAvailable: async () => ({ available: true }),
+      checkCliVersion: async () => ({ installed: true, version: "0.8.1" }),
+      newSession: async () => {},
+      uploadChunked: async () => {},
+      install: async () => {},
+      execCode: async () => {},
+      download: async (_s, remote, localDest) => {
+        fs.mkdirSync(path.dirname(localDest), { recursive: true });
+        if (remote.endsWith("progress.json")) {
+          fs.writeFileSync(
+            localDest,
+            JSON.stringify({ stage: "done", percent: 100, message: "Done" }),
+          );
+        } else {
+          fs.writeFileSync(localDest, "{}");
+        }
+      },
+      stop: async () => {},
+    },
+    paths: {
+      ANALYSIS_CACHE_DIR: tmpDir,
+      REPO_ROOT: path.resolve(__dirname, "../.."),
+      VENV_INTEL_PYTHON: process.execPath,
+    },
+    sendToRenderer: (_ch, msg) => events.push(msg),
+    sleepFn: async () => {},
+    pollIntervalMs: 1,
+    notebookCommit: "bac12611",
+    probeDurationSec: async () => 120,
+    spawn: (_exe, _args) => {
+      const proc = new EventEmitter();
+      proc.stdout = new EventEmitter();
+      proc.stderr = new EventEmitter();
+      setImmediate(() => proc.emit("close", 0));
+      return proc;
+    },
+  });
+  const { ok } = await probeRunner.startColabJob({ vodId: "vod_probe", vodPath });
+  assert.strictEqual(ok, true);
+  for (let i = 0; i < 40; i++) {
+    if (events.some((e) => e.event === "complete" || e.event === "error")) break;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  assert.ok(events.some((e) => e.event === "complete" && e.data.backend === "cli-wsl"));
+
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 

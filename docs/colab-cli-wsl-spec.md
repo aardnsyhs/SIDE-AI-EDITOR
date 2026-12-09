@@ -144,6 +144,19 @@ jobIds contain `_`, replace with `-`).
    NOTE: `colab exec -f file.py` reads the script LOCALLY and transmits its
    content to the VM — the pipeline script does NOT need uploading, only the
    slice video does.
+   Chunked upload (added 2026-12-09 after a live 400 on a 317 MB file):
+   `colab upload` sends the whole file base64-encoded in one JSON body
+   (~423 MB for 317 MB), and the Contents API is unreliable above ~100 MB
+   (effective limit ~384 MiB). Files over 24 MiB are split locally with a
+   read stream into 24 MiB parts (`<name>.partNN`), uploaded one by one
+   (300s per part), then reassembled on the runtime by a Python snippet
+   that verifies the reassembled byte count and deletes the parts. Files
+   at most 24 MiB take the single-upload path unchanged. Local temp parts
+   are removed on success and on failure.
+   Duration guard (same round, fail closed): the VOD_TOO_LONG check rejects
+   when the duration is unknown and ffprobe cannot determine it, instead of
+   letting an unbounded file reach upload. Both runners share
+   `resolveSliceDurationSec` in `colabRunner.js`.
 3. Install deps: `colab install -s side-<jobId> -r <requirements>` if a
    requirements file exists for the worker, else `colab install -s
    side-<jobId> transformers==4.57.1 accelerate==1.10.0 bitsandbytes==0.48.0

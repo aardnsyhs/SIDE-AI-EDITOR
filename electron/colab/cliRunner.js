@@ -5,7 +5,7 @@ const path = require("path");
 const { spawn: spawnDefault } = require("child_process");
 const { ColabMcpError } = require("./mcpClient");
 const {
-  MAX_COLAB_SLICE_DURATION_SEC,
+  resolveSliceDurationSec,
   resolveNotebookCommit,
   buildErrorHint,
   writeColabCheckpoint,
@@ -149,8 +149,17 @@ function createColabCliRunner(opts) {
         percent: 20,
         message: `CLI (WSL): uploading ${remoteVideoName} to /content/...`,
       });
-      await cli.upload(sessionName, vodPath, `/content/${remoteVideoName}`, {
+      await cli.uploadChunked(sessionName, vodPath, `/content/${remoteVideoName}`, {
         onChild: trackChild,
+        onProgress: ({ uploadedBytes, totalBytes }) => {
+          const mb = (n) => (n / 1024 / 1024).toFixed(1);
+          emitProgress(jobId, vodId, {
+            stage: "COLAB_UPLOADING",
+            status: "RUNNING",
+            percent: 20 + Math.floor((uploadedBytes / totalBytes) * 9),
+            message: `CLI (WSL): uploading ${remoteVideoName} (${mb(uploadedBytes)} / ${mb(totalBytes)} MB)...`,
+          });
+        },
       });
       if (cancelState.canceled) return { canceled: true };
 
@@ -335,16 +344,11 @@ function createColabCliRunner(opts) {
     if (!fsApi.existsSync(vodPath)) {
       throw new Error(`VOD file not found: ${vodPath}`);
     }
-    if (
-      typeof durationSec === "number" &&
-      Number.isFinite(durationSec) &&
-      durationSec > MAX_COLAB_SLICE_DURATION_SEC
-    ) {
-      throw new ColabMcpError(
-        "VOD_TOO_LONG",
-        `VOD duration (${Math.round(durationSec)}s) exceeds Colab slice limit (${MAX_COLAB_SLICE_DURATION_SEC}s).`,
-      );
-    }
+    await resolveSliceDurationSec({
+      vodPath,
+      durationSec,
+      probeDurationSec: opts.probeDurationSec,
+    });
 
     const ts = Date.now();
     const jobId = `job_${vodId}_${ts.toString(36)}`;

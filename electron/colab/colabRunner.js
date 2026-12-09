@@ -9,6 +9,48 @@ const { ColabMcpError, classifyColabError } = require("./mcpClient");
 // In-app Colab analysis targets short or pre-sliced VODs (e.g. 180s slices).
 const MAX_COLAB_SLICE_DURATION_SEC = 600;
 
+/**
+ * Resolve the VOD duration for the slice-limit guard, shared by the MCP and
+ * CLI runners. Fail closed: an unknown duration rejects with VOD_TOO_LONG
+ * instead of letting an unbounded file reach upload (a 317 MB full VOD
+ * failed live on 2026-12-09 exactly because the old guard passed unknown
+ * durations through). When durationSec is unknown, probeDurationSec (an
+ * ffprobe wrapper returning seconds or null) is tried first; a probe that
+ * fails or returns nothing still rejects.
+ */
+async function resolveSliceDurationSec({ vodPath, durationSec, probeDurationSec }) {
+  const known =
+    typeof durationSec === "number" && Number.isFinite(durationSec) ? durationSec : null;
+  let resolved = known;
+  if (resolved === null) {
+    let probeError = null;
+    try {
+      if (typeof probeDurationSec === "function") {
+        const probed = await probeDurationSec(vodPath);
+        if (typeof probed === "number" && Number.isFinite(probed)) {
+          resolved = probed;
+        }
+      }
+    } catch (err) {
+      probeError = err;
+    }
+    if (resolved === null) {
+      const detail = probeError ? ` ffprobe probe failed: ${probeError.message}` : "";
+      throw new ColabMcpError(
+        "VOD_TOO_LONG",
+        `Could not determine VOD duration for ${path.basename(vodPath)}.${detail} Pre-slice to at most ${MAX_COLAB_SLICE_DURATION_SEC}s (180s recommended) or use Local Fallback.`,
+      );
+    }
+  }
+  if (resolved > MAX_COLAB_SLICE_DURATION_SEC) {
+    throw new ColabMcpError(
+      "VOD_TOO_LONG",
+      `VOD duration (${Math.round(resolved)}s) exceeds Colab slice limit (${MAX_COLAB_SLICE_DURATION_SEC}s). Use pre-sliced <= 180s clips or Local Fallback.`,
+    );
+  }
+  return resolved;
+}
+
 function resolveNotebookCommit(repoRoot, explicitCommit) {
   if (explicitCommit && String(explicitCommit).trim()) {
     return String(explicitCommit).trim();
@@ -425,16 +467,11 @@ function createColabAnalysisRunner(opts) {
     if (!fsApi.existsSync(vodPath)) {
       throw new Error(`VOD file not found: ${vodPath}`);
     }
-    if (
-      typeof durationSec === "number" &&
-      Number.isFinite(durationSec) &&
-      durationSec > MAX_COLAB_SLICE_DURATION_SEC
-    ) {
-      throw new ColabMcpError(
-        "VOD_TOO_LONG",
-        `VOD duration (${Math.round(durationSec)}s) exceeds Colab slice limit (${MAX_COLAB_SLICE_DURATION_SEC}s). Use pre-sliced <= 180s clips or Local Fallback.`,
-      );
-    }
+    await resolveSliceDurationSec({
+      vodPath,
+      durationSec,
+      probeDurationSec: opts.probeDurationSec,
+    });
 
     const ts = Date.now();
     const jobId = `job_${vodId}_${ts.toString(36)}`;
@@ -562,6 +599,7 @@ function createColabAnalysisRunner(opts) {
 
 module.exports = {
   MAX_COLAB_SLICE_DURATION_SEC,
+  resolveSliceDurationSec,
   resolveNotebookCommit,
   buildErrorHint,
   writeColabCheckpoint,
