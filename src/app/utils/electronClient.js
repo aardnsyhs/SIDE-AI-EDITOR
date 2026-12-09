@@ -1314,6 +1314,46 @@ function createElectronClient(options = {}) {
           return res;
         },
       }),
+
+    getColabBackend: () =>
+      invokeValidated("getColabBackend", [], {
+        allowMissing: true,
+        fallback: () => ({ backend: "mcp" }),
+        validate: (res) => {
+          if (!isPlainObject(res) || !isNonEmptyString(res.backend))
+            failMalformed("getColabBackend", "expected { backend }");
+          return res;
+        },
+      }),
+
+    setColabBackend: (backend) =>
+      invokeValidated("setColabBackend", [backend], {
+        validate: (res) => {
+          if (!isPlainObject(res) || !isNonEmptyString(res.backend))
+            failMalformed("setColabBackend", "expected { backend }");
+          return res;
+        },
+      }),
+
+    getColabCliStatus: () =>
+      invokeValidated("getColabCliStatus", [], {
+        allowMissing: true,
+        fallback: () => ({ wslAvailable: false, installed: false, version: null }),
+        validate: (res) => {
+          if (!isPlainObject(res))
+            failMalformed("getColabCliStatus", "expected CLI status object");
+          return res;
+        },
+      }),
+
+    logoutColabCli: () =>
+      invokeValidated("logoutColabCli", [], {
+        validate: (res) => {
+          if (!isPlainObject(res) || res.ok !== true)
+            failMalformed("logoutColabCli", "expected { ok: true }");
+          return res;
+        },
+      }),
   };
 }
 

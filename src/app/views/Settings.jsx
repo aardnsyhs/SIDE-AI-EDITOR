@@ -7,6 +7,10 @@ import {
   getColabManualAuthUrl,
   completeColabOAuthCode,
   logoutColab,
+  getColabBackend,
+  setColabBackend,
+  getColabCliStatus,
+  logoutColabCli,
 } from '../utils/electronClient';
 import Card from '../components/Card';
 import SectionHeader from '../components/SectionHeader';
@@ -15,6 +19,8 @@ import { colors, radii, spacing, typography } from '../theme';
 export default function Settings() {
   const [info, setInfo] = useState(null);
   const [error, setError] = useState(null);
+  const [colabBackend, setColabBackendState] = useState('mcp');
+  const [cliStatus, setCliStatus] = useState(null);
   const [colabStatus, setColabStatus] = useState(null);
   const [clientId, setClientId] = useState('');
   const [clientSecret, setClientSecret] = useState('');
@@ -41,6 +47,16 @@ export default function Settings() {
           setColabStatus(st);
           if (st.clientId) setClientId(st.clientId);
         }
+      })
+      .catch(() => {});
+    getColabBackend()
+      .then((res) => {
+        if (active && res?.backend) setColabBackendState(res.backend);
+      })
+      .catch(() => {});
+    getColabCliStatus()
+      .then((res) => {
+        if (active && res) setCliStatus(res);
       })
       .catch(() => {});
     return () => {
@@ -122,6 +138,55 @@ export default function Settings() {
     }
   };
 
+  const handleBackendChange = async (nextBackend) => {
+    setColabBusy(true);
+    setColabMsg(null);
+    try {
+      const res = await setColabBackend(nextBackend);
+      setColabBackendState(res.backend);
+      if (res.backend === 'cli-wsl') {
+        const st = await getColabCliStatus();
+        setCliStatus(st);
+      }
+      setColabMsg(`Colab backend set to ${res.backend}.`);
+    } catch (err) {
+      setColabMsg(err.message);
+    } finally {
+      setColabBusy(false);
+    }
+  };
+
+  const handleRefreshCliStatus = async () => {
+    setColabBusy(true);
+    setColabMsg(null);
+    try {
+      const st = await getColabCliStatus();
+      setCliStatus(st);
+    } catch (err) {
+      setColabMsg(err.message);
+    } finally {
+      setColabBusy(false);
+    }
+  };
+
+  const handleCliLogout = async () => {
+    if (!window.confirm('Sign out of google-colab-cli in WSL2 (colab logout)?')) {
+      return;
+    }
+    setColabBusy(true);
+    setColabMsg(null);
+    try {
+      await logoutColabCli();
+      const st = await getColabCliStatus();
+      setCliStatus(st);
+      setColabMsg('Signed out from Colab CLI in WSL2.');
+    } catch (err) {
+      setColabMsg(err.message);
+    } finally {
+      setColabBusy(false);
+    }
+  };
+
   return (
     <div style={styles.page}>
       <header style={styles.header}>
@@ -169,8 +234,54 @@ export default function Settings() {
         </p>
       </section>
       <section style={styles.section} aria-labelledby="sec-colab">
-        <h2 style={styles.sectionLabel} id="sec-colab">Google Colab MCP</h2>
+        <SectionHeader id="sec-colab" title="Google Colab Worker" style={{ marginBottom: 0 }} />
         <div style={{ ...styles.card, padding: '14px 16px', gap: 12 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
+            <label style={styles.rowLabel} htmlFor="colab-backend-select">
+              Colab Backend
+            </label>
+            <select
+              id="colab-backend-select"
+              value={colabBackend}
+              disabled={colabBusy}
+              onChange={(e) => handleBackendChange(e.target.value)}
+              style={styles.input}
+            >
+              <option value="mcp">MCP (Cloud API)</option>
+              <option value="cli-wsl">CLI via WSL2 (google-colab-cli)</option>
+            </select>
+          </div>
+
+          {colabBackend === 'cli-wsl' ? (
+            <>
+              <InfoRow
+                label="WSL2 & CLI Status"
+                value={
+                  cliStatus == null
+                    ? 'Checking...'
+                    : !cliStatus.wslAvailable
+                      ? 'WSL2 unavailable'
+                      : cliStatus.installed
+                        ? `Version ${cliStatus.version || 'installed'}`
+                        : 'not installed'
+                }
+                highlight={cliStatus?.installed ? 'ok' : cliStatus ? 'error' : null}
+              />
+              {cliStatus?.usageText && (
+                <p style={{ ...styles.note, ...styles.mono }}>{cliStatus.usageText}</p>
+              )}
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                <button type="button" disabled={colabBusy} onClick={handleRefreshCliStatus} style={styles.btn}>
+                  Refresh CLI Status
+                </button>
+                <button type="button" disabled={colabBusy || !cliStatus?.installed} onClick={handleCliLogout} style={styles.btn}>
+                  Sign Out (colab logout)
+                </button>
+              </div>
+              {colabMsg && <p style={styles.note}>{colabMsg}</p>}
+            </>
+          ) : (
+            <>
           <InfoRow
             label="Connection Status"
             value={
@@ -260,9 +371,13 @@ export default function Settings() {
           )}
 
           {colabMsg && <p style={styles.note}>{colabMsg}</p>}
+            </>
+          )}
         </div>
         <p style={styles.note}>
-          Requires a Google Cloud project with the Colaboratory API enabled and scope https://www.googleapis.com/auth/colaboratory. Tokens are stored encrypted via Electron safeStorage.
+          {colabBackend === 'cli-wsl'
+            ? 'Runs google-colab-cli inside WSL2 (no Cloud billing required). Requires uv + keyrings.alt keyring setup and browser login via colab new in WSL.'
+            : 'Requires a Google Cloud project with the Colaboratory API enabled and scope https://www.googleapis.com/auth/colaboratory. Tokens are stored encrypted via Electron safeStorage.'}
         </p>
       </section>
     </div>

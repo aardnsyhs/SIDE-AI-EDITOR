@@ -65,4 +65,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   startColabAnalysis: (params) => ipcRenderer.invoke('colab:start-analysis', params),
   cancelColabAnalysis: (jobId) => ipcRenderer.invoke('colab:cancel-analysis', { jobId }),
   cleanupColabRuntime: () => ipcRenderer.invoke('colab:cleanup-runtime'),
+  getColabBackend: () => ipcRenderer.invoke('colab:get-backend'),
+  setColabBackend: (backend) => ipcRenderer.invoke('colab:set-backend', { backend }),
+  getColabCliStatus: () => ipcRenderer.invoke('colab:get-cli-status'),
+  logoutColabCli: () => ipcRenderer.invoke('colab:cli-logout'),
 });

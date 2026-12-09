@@ -481,8 +481,37 @@ Catatan: yang di dalam <...> di atas adalah placeholder, BUKAN nilai yang harus 
         return vlm_processor.decode(out_ids, skip_special_tokens=True).strip()
 
     raw_output = _generate_qwen(messages, max_new_tokens=600)
-
-    qwen = extract_json(raw_output)
+    try:
+        qwen = extract_json(raw_output)
+    except (ValueError, json.JSONDecodeError):
+        # Clean trailing commas and missing commas between object keys before retrying
+        cleaned_raw = re.sub(r",\s*([}\]])", r"\1", raw_output)
+        cleaned_raw = re.sub(r'([}\]"0-9]|true|false|null)\s*\n(\s*")', r'\1,\n\2', cleaned_raw)
+        try:
+            qwen = extract_json(cleaned_raw)
+        except (ValueError, json.JSONDecodeError):
+            retry_msgs = messages + [
+                {"role": "assistant", "content": [{"type": "text", "text": raw_output}]},
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": "Outputmu bukan JSON valid (kurang koma antar field). Balas HANYA objek JSON valid tanpa teks lain.",
+                        }
+                    ],
+                },
+            ]
+            t_in = vlm_processor.apply_chat_template(retry_msgs, tokenize=False, add_generation_prompt=True)
+            imgs, vids = process_vision_info(retry_msgs)
+            inp = vlm_processor(
+                text=[t_in], images=imgs, videos=vids, padding=True, return_tensors="pt"
+            ).to("cuda")
+            gen_ids = vlm_model.generate(**inp, max_new_tokens=600, do_sample=True, temperature=0.2)
+            raw_output = vlm_processor.decode(gen_ids[0, inp.input_ids.shape[1] :], skip_special_tokens=True).strip()
+            cleaned_retry = re.sub(r",\s*([}\]])", r"\1", raw_output)
+            cleaned_retry = re.sub(r'([}\]"0-9]|true|false|null)\s*\n(\s*")', r'\1,\n\2', cleaned_retry)
+            qwen = extract_json(cleaned_retry)
     qwen["skor"] = {k: float(v) for k, v in qwen["skor"].items()}
     if isinstance(qwen["layak_render"], str):
         qwen["layak_render"] = qwen["layak_render"].strip().lower() in {"true", "1", "ya", "yes"}

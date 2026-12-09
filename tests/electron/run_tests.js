@@ -4755,7 +4755,7 @@ test("Block 4E-4: main.js exports compatibility, 26-channel 1:1 IPC mapping, and
     ].map((m) => m[1]);
     assert.strictEqual(
       invokeMatches.length,
-      35,
+      39,
       `Expected 26 preload channels, got ${invokeMatches.length}`,
     );
     assert.deepStrictEqual(duplicateChannels, []);
@@ -5572,8 +5572,12 @@ test("Block 4E-6: electron-api.d.ts, preload.js, and electronClient cover all 30
     "startColabAnalysis",
     "cancelColabAnalysis",
     "cleanupColabRuntime",
+    "getColabBackend",
+    "setColabBackend",
+    "getColabCliStatus",
+    "logoutColabCli",
   ];
-  assert.strictEqual(expectedPreloadProps.length, 39);
+  assert.strictEqual(expectedPreloadProps.length, 43);
 
   // Extract exposed keys from contextBridge.exposeInMainWorld('electronAPI', { ... })
   const bridgeBlockMatch = preloadSrc.match(
@@ -6954,6 +6958,160 @@ test("TECH-01-HOOK-ANCHOR: synthesizer, persistence, and EvidenceInspector carry
     );
     assert.ok(html.includes("Select a candidate") === false);
   });
+});
+
+test("Colab CLI (WSL2): toWslPath, sanitizeSessionName, classifyCliError, cliRunner, and colabIpc backend switch", async () => {
+  const {
+    toWslPath,
+    sanitizeSessionName,
+    classifyCliError,
+    createColabCliClient,
+  } = require("../../electron/colab/cliClient");
+  const { createColabCliRunner } = require("../../electron/colab/cliRunner");
+  const { registerColabIpc } = require("../../electron/ipc/colabIpc");
+  const { EventEmitter } = require("events");
+
+  // 1. WSL path translation
+  assert.strictEqual(toWslPath("C:\\Users\\Ardiansyah\\clip.mp4"), "/mnt/c/Users/Ardiansyah/clip.mp4");
+  assert.strictEqual(toWslPath("D:\\SIDE-AI-EDITOR\\My Slice 01\\subslice_180s.mp4"), "/mnt/d/SIDE-AI-EDITOR/My Slice 01/subslice_180s.mp4");
+  assert.strictEqual(toWslPath("/mnt/d/already/wsl.mp4"), "/mnt/d/already/wsl.mp4");
+
+  // 2. Session name sanitization
+  assert.strictEqual(sanitizeSessionName("job_vod_123_abc"), "side-job-vod-123-abc");
+
+  // 3. Error classification
+  assert.strictEqual(classifyCliError("zsh:1: command not found: colab", 127).code, "CLI_NOT_INSTALLED");
+  assert.strictEqual(classifyCliError("wsl.exe ENOENT", -1).code, "WSL_MISSING");
+  const loginErr = classifyCliError("Please open https://accounts.google.com/o/oauth2/auth?foo=1 to authenticate", 1);
+  assert.strictEqual(loginErr.code, "CLI_NOT_LOGGED_IN");
+  assert.strictEqual(loginErr.loginUrl, "https://accounts.google.com/o/oauth2/auth?foo=1");
+  assert.strictEqual(classifyCliError("FAILED_PRECONDITION: no GPU capacity", 1).code, "FAILED_PRECONDITION");
+  assert.strictEqual(classifyCliError("RESOURCE_EXHAUSTED 429", 1).code, "RESOURCE_EXHAUSTED");
+
+  // 4. cliClient command building via mocked wsl.exe spawn
+  const wslCalls = [];
+  const client = createColabCliClient({
+    spawn: (exe, args) => {
+      assert.strictEqual(exe, "wsl.exe");
+      wslCalls.push(args);
+      const proc = new EventEmitter();
+      proc.stdin = { write: () => {}, end: () => {} };
+      proc.stdout = new EventEmitter();
+      proc.stderr = new EventEmitter();
+      setImmediate(() => {
+        if (args.join(" ").includes("version")) {
+          proc.stdout.emit("data", "Version: 0.8.1\n");
+        }
+        proc.emit("close", 0);
+      });
+      return proc;
+    },
+  });
+  const ver = await client.checkCliVersion();
+  assert.strictEqual(ver.installed, true);
+  assert.strictEqual(ver.version, "0.8.1");
+  await client.upload("side-job-1", "D:\\clips\\my clip.mp4", "/content/my clip.mp4");
+  const uploadCmd = wslCalls[wslCalls.length - 1][3];
+  assert.ok(uploadCmd.includes("'/mnt/d/clips/my clip.mp4'"));
+
+  // 5. cliRunner full mocked lifecycle + cleanup
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-colab-cli-"));
+  const vodPath = path.join(tmpDir, "fresh_slice.mp4");
+  fs.writeFileSync(vodPath, Buffer.from("mp4"));
+
+  const cliStages = [];
+  const events = [];
+  const spawned = [];
+  const fakeCli = {
+    checkWslAvailable: async () => ({ available: true }),
+    checkCliVersion: async () => ({ installed: true, version: "0.8.1" }),
+    newSession: async (s, optsArg) => {
+      assert.ok(optsArg.timeoutMs >= 600_000, "new timeout must be >= 10 minutes");
+      cliStages.push(["new", s]);
+    },
+    upload: async (s, _local, remote) => cliStages.push(["upload", s, remote]),
+    install: async (s) => cliStages.push(["install", s]),
+    execCode: async (s) => cliStages.push(["exec", s]),
+    download: async (s, remote, localDest) => {
+      cliStages.push(["download", s, remote]);
+      fs.mkdirSync(path.dirname(localDest), { recursive: true });
+      if (remote.endsWith("progress.json")) {
+        fs.writeFileSync(localDest, JSON.stringify({ stage: "done", percent: 100, message: "Done" }));
+      } else {
+        fs.writeFileSync(localDest, "{}");
+      }
+    },
+    stop: async (s) => cliStages.push(["stop", s]),
+  };
+
+  const cliRunner = createColabCliRunner({
+    cli: fakeCli,
+    paths: {
+      ANALYSIS_CACHE_DIR: tmpDir,
+      REPO_ROOT: path.resolve(__dirname, "../.."),
+      VENV_INTEL_PYTHON: process.execPath,
+    },
+    sendToRenderer: (_ch, msg) => events.push(msg),
+    sleepFn: async () => {},
+    pollIntervalMs: 1,
+    notebookCommit: "bac12611",
+    spawn: (_exe, args) => {
+      spawned.push(path.basename(args[0]));
+      const proc = new EventEmitter();
+      proc.stdout = new EventEmitter();
+      proc.stderr = new EventEmitter();
+      setImmediate(() => proc.emit("close", 0));
+      return proc;
+    },
+  });
+
+  const { ok, jobId } = await cliRunner.startColabJob({
+    vodId: "vod_fresh",
+    vodPath,
+    durationSec: 120,
+  });
+  assert.strictEqual(ok, true);
+  for (let i = 0; i < 40; i++) {
+    if (events.some((e) => e.event === "complete" || e.event === "error")) break;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  assert.ok(events.some((e) => e.event === "complete" && e.data.backend === "cli-wsl"));
+  assert.deepStrictEqual(spawned, ["merge_colab_candidates.py", "import_colab_transcript.py"]);
+  assert.ok(cliStages.some((x) => x[0] === "stop" && x[1] === sanitizeSessionName(jobId)));
+
+  // 6. colabIpc backend switch (default mcp -> cli-wsl -> mcp)
+  const handlers = new Map();
+  let mcpStarted = 0;
+  let cliStarted = 0;
+  registerColabIpc({
+    ipcMain: { handle: (ch, fn) => handlers.set(ch, fn) },
+    paths: { DATA_DIR: tmpDir },
+    colabOAuth: { getAuthStatus: () => ({ configured: false }) },
+    colabMcp: {},
+    colabRuntimeManager: { cleanupAll: async () => {} },
+    colabRunner: {
+      startColabJob: async () => { mcpStarted += 1; return { ok: true, jobId: "job_mcp" }; },
+      cancelColabJob: () => ({ ok: false }),
+    },
+    colabCli: fakeCli,
+    colabCliRunner: {
+      startColabJob: async () => { cliStarted += 1; return { ok: true, jobId: "job_cli" }; },
+      cancelColabJob: () => ({ ok: false }),
+      cleanupAll: async () => {},
+    },
+  });
+  assert.deepStrictEqual(await handlers.get("colab:get-backend")(), { backend: "mcp" });
+  await handlers.get("colab:start-analysis")(null, {});
+  assert.strictEqual(mcpStarted, 1);
+  assert.strictEqual(cliStarted, 0);
+
+  await handlers.get("colab:set-backend")(null, { backend: "cli-wsl" });
+  assert.deepStrictEqual(await handlers.get("colab:get-backend")(), { backend: "cli-wsl" });
+  await handlers.get("colab:start-analysis")(null, {});
+  assert.strictEqual(mcpStarted, 1);
+  assert.strictEqual(cliStarted, 1);
+
+  fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
 // Summary runner

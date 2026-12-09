@@ -384,6 +384,10 @@ export interface ElectronAPI {
   startColabAnalysis(params: StartAnalysisParams): Promise<{ ok: boolean; jobId: string }>;
   cancelColabAnalysis(jobId: string): Promise<{ ok: boolean; error?: string }>;
   cleanupColabRuntime(): Promise<{ ok: boolean }>;
+  getColabBackend(): Promise<{ backend: 'mcp' | 'cli-wsl' }>;
+  setColabBackend(backend: 'mcp' | 'cli-wsl'): Promise<{ backend: 'mcp' | 'cli-wsl' }>;
+  getColabCliStatus(): Promise<Record<string, unknown>>;
+  logoutColabCli(): Promise<{ ok: boolean }>;
 }
 
 declare global {
