@@ -494,7 +494,11 @@ if (app && typeof app.whenReady === 'function') {
     registerReviewIpc(ctx);
     registerRenderIpc(ctx);
     const colabCtrl = registerColabIpc(ctx);
-    colabRuntimeCleanup = () => colabCtrl.runtimeManager.cleanupAll(colabCtrl.mcp).catch(() => {});
+    colabRuntimeCleanup = () =>
+      Promise.allSettled([
+        colabCtrl.runtimeManager.cleanupAll(colabCtrl.mcp),
+        colabCtrl.cliRunner.cleanupAll(),
+      ]);
     createWindow();
   });
 

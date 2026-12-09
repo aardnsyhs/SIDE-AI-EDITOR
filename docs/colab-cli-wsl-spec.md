@@ -1,0 +1,234 @@
+# Colab CLI via WSL2 — Implementation Spec for SIDE-AI-EDITOR
+
+Status: DRAFT 2026-12-09. Premise test (Section 1) must pass on Mazino's Windows
+machine before any code is written. This spec is the fallback for the hosted MCP
+path, which is blocked: `CreateRuntime` fails 100% with `PERMISSION_DENIED`
+("The caller does not have permission") because the hosted MCP endpoint requires
+a billed Cloud quota project, and Mazino will not attach billing.
+
+## 0. Why the CLI path
+
+- The official `google-colab-cli` talks to Colab as the user (same backend as the
+  browser notebook), not through the Cloud API project. Field report
+  (blog.maz.tools): the same account that got 403 on the hosted MCP endpoint
+  creates T4 runtimes fine via the CLI, with no billed Cloud project.
+- Official README (googlecolab/google-colab-cli, verified 2026-12-09):
+  "Platform support: the Colab CLI currently supports Linux and macOS only.
+  Windows is not supported at this time."
+- Mazino's machine has WSL2. Therefore the CLI runs inside WSL2 and the Electron
+  app spawns it via `wsl.exe`. That is the whole workaround.
+
+## 1. Premise test (manual, in WSL — must pass first)
+
+Run inside WSL (Ubuntu) on Mazino's Windows machine, signed in as
+hoky230726@gmail.com:
+
+```bash
+# Install FIRST with uv (README-recommended). Plain `pip install` fails on
+# Ubuntu 24.04+ with PEP 668 `externally-managed-environment` — do NOT use
+# --break-system-packages.
+curl -LsSf https://astral.sh/uv/install.sh | sh
+source ~/.bashrc   # or close and reopen the WSL terminal
+uv tool install google-colab-cli
+colab version  # prints e.g. "Version: 0.8.1" (verified 2026-12-09);
+               # this CLI has NO --version flag, use the `version` subcommand
+colab -h       # lists commands (verified 0.8.1: new, exec, run, upload,
+               # download, install, status, sessions, stop, usage,
+               # drivemount, url, skill, logout, ssh, repl, edit, ls, rm,
+               # restart-kernel, log, pay, update, readme, help)
+
+# KEYRING FIX (required in WSL, do this BEFORE first login): WSL has no OS
+# keyring backend, so the CLI cannot save the OAuth token and asks to sign in
+# again on every command. Fix: install keyrings.alt INTO the CLI's uv tool
+# env, and point keyring at its plaintext file backend.
+uv tool install --force --with keyrings.alt google-colab-cli
+mkdir -p ~/.config/python_keyring
+printf '[backend]\ndefault-keyring = keyrings.alt.file.PlaintextKeyring\n' \
+  > ~/.config/python_keyring/keyringrc.cfg
+# Note: the token is then stored as a plaintext file in WSL home. Acceptable
+# on a personal machine (same risk level as the CLI's own session file), but
+# the app must never copy, log, or upload that file.
+# Fallbacks if uv is unavailable: `pipx install google-colab-cli` (then
+# `pipx ensurepath`), or a venv: python3 -m venv ~/.venv/colab-cli &&
+# ~/.venv/colab-cli/bin/pip install google-colab-cli (binary then lives at
+# ~/.venv/colab-cli/bin/colab — record the path, the app needs it).
+colab new -s test --gpu T4   # first run triggers browser OAuth login; the
+                             # browser opens on Windows, complete it there
+colab status -s test         # expect T4, GPU RAM ~15 GB
+echo 'print("hello from T4")' | colab exec -s test
+colab upload -s test <local-file> /content/test.bin
+colab download -s test /content/test.bin <local-out>
+colab stop -s test
+```
+
+Pass criteria: T4 session allocates, exec returns output, upload/download
+round-trip works, stop releases the runtime. If login fails, or `new --gpu T4`
+fails, STOP and report the exact error — do not build the integration.
+Verified 2026-12-09 ~17:02: `colab new -s test --gpu T4` → `[colab] Session
+READY.` — T4 allocation works via the CLI with no billed Cloud project. The
+keyring warning above was hit on that same run and is fixed by the keyring
+step; it did not block session creation.
+PREMISE PASSED 4/4, 2026-12-09 ~17:14: status shows T4/IDLE, exec returns
+`hello from T4`, upload + download round-trip verified (`premise-test`
+survived the trip), stop terminates the session. Session creation took
+4m 51s. Integration build is authorized to proceed from this spec.
+
+## 2. Architecture
+
+- Keep the MCP code (`electron/colab/mcpClient.js`, `runtimeManager.js`,
+  `colabRunner.js`, `oauth.js`) intact. Do NOT delete or refactor it.
+- Add a second backend behind the same job interface:
+  - `electron/colab/cliClient.js` — spawns the CLI through WSL, builds commands,
+    parses stdout/stderr/exit codes. No MCP, no OAuth PKCE, no Cloud project.
+  - `electron/colab/cliRunner.js` — mirrors `colabRunner.js` stages
+    (provision → upload → install deps → execute → poll → download → merge →
+    import → cleanup) using `cliClient.js`.
+  - `electron/ipc/colabIpc.js` — add a Settings-selectable backend:
+    `colab_backend: "mcp" | "cli-wsl"`. Default stays `"mcp"` until the CLI path
+    passes the end-to-end acceptance test (Section 7). The existing
+    "Analisis di Colab" button uses the selected backend.
+- The merge/import stage is UNCHANGED: reuse `worker/merge_colab_candidates.py`
+  and `worker/import_colab_transcript.py` exactly as `colabRunner.js` calls
+  them (no `--force`; same precedence guard). Only the remote-execution half
+  changes.
+
+## 3. WSL spawning and path translation
+
+- Spawn via `wsl.exe` (same `child_process.spawn` pattern as `runPythonWorker`
+  in `colabRunner.js`). All CLI invocations go through WSL; never call a
+  Windows `colab.exe` (it does not exist / is unsupported).
+- Path translation (unit-test this): Windows `C:\Users\...\file.mp4` becomes
+  `/mnt/c/Users/.../file.mp4` inside WSL. Drive letters lowercase, backslashes
+  to slashes. Job dirs, slice paths, pipeline script path, and download targets
+  all pass through this translation.
+- CLI state lives in WSL home: `~/.config/colab-cli/sessions.json`
+  (session names + tokens). The app must never assume Windows paths for CLI
+  state.
+- Detect WSL availability at startup of a CLI job: run `wsl.exe --status`
+  (or `wsl.exe -l -v`) and fail with a clear message if WSL is missing.
+  Detect CLI availability: `wsl.exe colab version` (no --version flag exists); if missing, show the
+  install command from Section 1 instead of failing cryptically.
+
+## 4. Auth
+
+- The CLI manages its own OAuth (browser login on first use, token stored in
+  WSL). The app's existing OAuth (PKCE loopback, `oauth.js`, safeStorage) is
+  NOT reused for the CLI backend and must not be mixed with it.
+- Token persistence in WSL requires the keyring fix from Section 1
+  (keyrings.alt + keyringrc.cfg); without it the CLI asks to sign in again on
+  every command. The app assumes the user has run that one-time fix in WSL;
+  it must never read, copy, or log the token file itself.
+- The app must detect "CLI not logged in" (CLI prints a login URL / exits
+  non-zero with an auth error) and surface a guided action: open the login URL
+  (or instruct the user to run `colab new` once in a WSL terminal) and retry.
+  Never paste or store the user's CLI token in the app; the CLI owns it.
+- Account must be hoky230726@gmail.com — the account holding the Colab T4
+  quota / Drive notebook. If `colab usage` shows a different account, stop and
+  tell the user to run `colab logout` + login again in WSL.
+
+## 5. Job flow (CLI backend)
+
+Session name: `side-<jobId>` (sanitize: lowercase alphanumerics + `-` only;
+jobIds contain `_`, replace with `-`).
+
+1. `colab new -s side-<jobId> --gpu T4` — provision. Fail closed on
+   non-zero exit. Map "no capacity / quota" output to FAILED_PRECONDITION,
+   rate-limit output to RESOURCE_EXHAUSTED (same taxonomy as `mcpClient.js`
+   `classifyColabError`). PROVISIONING TAKES ~5 MINUTES (verified 2026-12-09:
+   `colab new -s test --gpu T4` took 4m 51s before printing Session READY).
+   The spawn timeout for `new` must be at least 10 minutes; do NOT treat a
+   slow `new` as hung.
+2. `colab upload -s side-<jobId> <slice.mp4> /content/<slice.mp4>`.
+   Syntax verified against the official 0.8.1 PyPI docs:
+   `colab upload [-s NAME] LOCAL REMOTE`, `colab download [-s NAME] REMOTE LOCAL`.
+   NOTE: `colab exec -f file.py` reads the script LOCALLY and transmits its
+   content to the VM — the pipeline script does NOT need uploading, only the
+   slice video does.
+3. Install deps: `colab install -s side-<jobId> -r <requirements>` if a
+   requirements file exists for the worker, else `colab install -s
+   side-<jobId> transformers==4.57.1 accelerate==1.10.0 bitsandbytes==0.48.0
+   qwen-vl-utils==0.0.11 opencv-python-headless==4.10.0.84`. (`install` uses
+   uv, falls back to pip; accepts `-r FILE` or package names — verified in
+   the 0.8.1 docs.) Reuse the exact pins from the notebook cell 2.
+4. Execute `worker/colab_pipeline.py` on the runtime. OPEN QUESTIONS the
+   builder must resolve by running `colab exec --help` / `colab run --help`
+   on the machine (do not guess):
+   - Does `colab exec -f file.py` forward CLI args to the script? If not,
+     pass the pipeline arguments (video path, job id, output dir,
+     NOTEBOOK_COMMIT) via env vars (`--env KEY=VALUE`) or a small generated
+     driver script uploaded alongside. (Known: `colab run SCRIPT [ARGS...]`
+     DOES forward args — verified in the 0.8.1 docs — but `run` provisions a
+     fresh VM and releases it, so it does not fit the upload + poll flow.)
+   - What is the `exec` timeout behavior (`--timeout SEC`)? The pipeline run
+     takes 10+ minutes (model download + Whisper + Qwen). If `exec` cannot
+     stay attached that long, run the pipeline detached in background
+     (nohup / `%%bash` background) and poll instead of holding the call.
+   - The pipeline writes `progress.json` and `.done`. Poll by downloading
+     `progress.json` every ~30s (`colab download`) and parsing it, same
+     progress stages/percents as the MCP path. Stop polling on `.done`
+     present or on a terminal error in `progress.json`.
+   - `colab exec` reads the file locally and transmits its content — confirm
+     the working directory on the VM is `/content` (README says so) and use
+     absolute `/content/...` paths everywhere.
+5. Download outputs: `candidates.json`, `whisper.json`, `qwen_raw.json`,
+   `.done` (and `progress.json`) from `/content/...` into
+   `<jobDir>/colab_jobs/<slice>/` (same layout the merge step expects).
+6. Merge + import: call the two Python workers exactly as `colabRunner.js`
+   does. No `--force`.
+7. Cleanup: `colab stop -s side-<jobId>` on success, failure, cancel, and app
+   quit (best-effort, bounded, same pattern as the MCP idle cleanup).
+   Never leave a T4 session running after the job ends.
+
+## 6. UI and errors
+
+- Settings → Colab section: add backend selector (MCP / CLI via WSL) + CLI
+  status line (`colab version` output or "not installed / not logged in")
+  + the same Sign Out / connection status affordances, scoped to the CLI
+  backend (sign-out = `colab logout` in WSL, with confirmation).
+- Progress streaming reuses the existing stages/percents; add a stage note
+  naming the backend ("CLI (WSL)") so logs make clear which path ran.
+- Error mapping: reuse the `classifyColabError` taxonomy. New case:
+  CLI-not-installed / WSL-missing / not-logged-in must surface as a guided
+  action (install/login command), not as a generic COLAB_MCP_ERROR.
+- Cancel wiring: cancelling stops the CLI exec (kill the spawned `wsl.exe`
+  child) and runs `colab stop`.
+
+## 7. Tests and acceptance
+
+- Unit tests (run in Linux VM, no Windows needed): WSL path translation
+  (drive letters, spaces, backslashes), CLI command building per job stage,
+  stdout/stderr/exit-code parsing, error classification mapping. Mock `spawn`.
+- Do NOT claim Windows verification from Linux. Windows checks are manual, on
+  Mazino's machine, by Antigravity:
+  1. Premise test (Section 1) passes.
+  2. End-to-end on a FRESH slice ≤600s (NOT the already-imported 180s slice
+     job `job_vod_1796792427526_7gfbx0_mxfntsao` — the importer refuses
+     re-import without `--force`): candidate appears in Highlight Review as
+     PENDING with subtitle cards and a Qwen-drafted `hook_text`.
+  3. Cancel mid-run stops the session; retry after a failed run works;
+     `colab sessions` shows no leftover `side-*` session after success,
+     failure, and quit.
+  4. The MCP backend still works unchanged (regression: existing tests pass,
+     `colabIpc` backend switch does not alter the MCP flow).
+- Known unknowns to record in the implementation report (do not silently
+  decide): `exec` arg-forwarding, `exec` timeout limit, upload size limits
+  for slices, exact CLI version pinned/tested (record `colab version` output;
+  verified 0.8.1 on 2026-12-09). Note two commands the builder should
+  evaluate but the spec does not require: `colab run` (fresh VM + run script
+  + release — one-shot, no upload/poll step, so it does NOT fit the
+  slice-upload + progress-poll flow) and `colab drivemount` (mount Drive on
+  the VM — a possible alternative to uploading slices, untested).
+
+## 8. Risks
+
+- The CLI is officially Linux/macOS-only; the WSL route is a workaround, not
+  a supported configuration. A future CLI release may break WSL usage or
+  change commands — pin the tested version and record it.
+- Two Colab backends to maintain (MCP + CLI). If the CLI path proves stable,
+  a later decision can deprecate the MCP backend; do not deprecate it in this
+  change.
+- OAuth tokens live in WSL, outside the app's safeStorage. The app never
+  reads, copies, or logs them.
+- `colab exec` long-run behavior is unverified; if it cannot hold a 10+ min
+  run, the background-execution + polling design (Section 5 step 4) is
+  mandatory, not optional.
