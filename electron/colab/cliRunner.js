@@ -188,6 +188,7 @@ function createColabCliRunner(opts) {
       });
       await cli.execCode(sessionName, launchCode, {
         execTimeoutSec: 0,
+        timeoutMs: 600_000,
         onChild: trackChild,
       });
 
@@ -309,6 +310,7 @@ function createColabCliRunner(opts) {
 
       return { canceled: false, sessionName };
     } catch (err) {
+      if (cancelState.canceled) return { canceled: true };
       try {
         await cli.download(
           sessionName,

@@ -64,5 +64,11 @@ def test_repair_garbage_still_raises() -> None:
 
 def test_notebook_cell6_synced_with_repair() -> None:
     nb = json.loads(Path("worker/SIDE-AI-EDITOR-Colab-v2.ipynb").read_text(encoding="utf-8"))
+    cell5_src = "".join(nb["cells"][5]["source"])
     cell6_src = "".join(nb["cells"][6]["source"])
+    assert "repetition_penalty=1.15" in cell5_src
+    assert "max_new_tokens=1200" in cell5_src
+    assert "max_new_tokens=600" not in cell5_src
     assert "repair_and_parse_qwen_json" in cell6_src
+    assert "repetition_penalty=1.15" in cell6_src
+    assert "max_new_tokens=600" not in cell6_src

@@ -118,30 +118,21 @@ function registerColabIpc(ctx) {
     }
     const ver = await cli.checkCliVersion();
     let usageText = "";
-    let accountEmail = null;
-    let accountMismatch = false;
     if (ver.installed) {
       try {
         const u = await cli.usage();
         usageText = (u.stdout || "").trim();
-        const emailMatch = usageText.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/);
-        if (emailMatch) {
-          accountEmail = emailMatch[0];
-          accountMismatch = accountEmail.toLowerCase() !== "hoky230726@gmail.com";
-        }
       } catch {
         usageText = "";
       }
     }
+    // Note: google-colab-cli 0.8.1 `colab usage` omits the signed-in email; verify hoky230726@gmail.com manually in WSL.
     return {
       wslAvailable: true,
       installed: ver.installed,
       version: ver.version,
       raw: ver.raw || "",
       usageText,
-      accountEmail,
-      accountMismatch,
-      expectedAccount: "hoky230726@gmail.com",
       error: ver.error || null,
     };
   });

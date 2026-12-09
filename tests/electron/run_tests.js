@@ -7214,6 +7214,59 @@ test("Colab CLI (WSL2) audit fixes: M1 stale poll fail-fast, M2 signal sentinel,
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
+test("Colab CLI (WSL2) F1: cancel during in-flight CLI rejection returns CANCELED without pipeline.log download", async () => {
+  const { createColabCliRunner } = require("../../electron/colab/cliRunner");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-colab-f1-"));
+  const vodPath = path.join(tmpDir, "slice.mp4");
+  fs.writeFileSync(vodPath, Buffer.from("mp4"));
+
+  const events = [];
+  let downloadCalls = 0;
+  let rejectUpload;
+  const uploadStarted = new Promise((resolve) => {
+    var _resolveStart = resolve;
+    global.__f1ResolveStart = _resolveStart;
+  });
+
+  const runner = createColabCliRunner({
+    cli: {
+      checkWslAvailable: async () => ({ available: true }),
+      checkCliVersion: async () => ({ installed: true, version: "0.8.1" }),
+      newSession: async () => {},
+      upload: () =>
+        new Promise((_resolve, reject) => {
+          rejectUpload = reject;
+          global.__f1ResolveStart();
+        }),
+      download: async () => {
+        downloadCalls += 1;
+      },
+      stop: async () => {},
+    },
+    paths: { ANALYSIS_CACHE_DIR: tmpDir, REPO_ROOT: path.resolve(__dirname, "../..") },
+    sendToRenderer: (_ch, msg) => events.push(msg),
+    sleepFn: async () => {},
+  });
+
+  const { jobId } = await runner.startColabJob({ vodId: "vod_f1", vodPath, durationSec: 15 });
+  await uploadStarted;
+  runner.cancelColabJob(jobId);
+  rejectUpload(new Error("killed by cancel"));
+
+  for (let i = 0; i < 40; i++) {
+    if (events.some((e) => e.event === "canceled" || e.event === "error")) break;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  const cp = JSON.parse(fs.readFileSync(path.join(tmpDir, jobId, "checkpoint.json"), "utf8"));
+  assert.strictEqual(cp.status, "CANCELED");
+  assert.strictEqual(downloadCalls, 0);
+  assert.ok(events.some((e) => e.event === "canceled"));
+  assert.strictEqual(events.some((e) => e.event === "error"), false);
+
+  delete global.__f1ResolveStart;
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
 // Summary runner
 (async () => {
   let passed = 0;
