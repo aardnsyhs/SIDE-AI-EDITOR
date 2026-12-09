@@ -507,11 +507,15 @@ def build_review_state(
                 "imported with empty subtitle cards"
             )
         provenance = _transcript_provenance(cand, merged, imported_at)
+        raw_hook = cand.get("hook_text")
+        hook_text = str(raw_hook).strip() if isinstance(raw_hook, str) else ""
         if candidate_id in entries:
             entry = dict(entries[candidate_id])
             entry["subtitle_cards"] = cards
             entry["transcript_source"] = TRANSCRIPT_SOURCE
             entry["provenance"] = provenance
+            if not entry.get("hook_text"):
+                entry["hook_text"] = hook_text
             updated += 1
         else:
             win_start = float(cand["window_start_sec"])
@@ -525,6 +529,7 @@ def build_review_state(
                 "trim_end_sec": float(trim_out) if trim_out is not None else win_end,
                 "crop_offset_x": float(crop) if crop is not None else 0.5,
                 "notes": str(cand.get("notes") or ""),
+                "hook_text": hook_text,
                 "subtitle_cards": cards,
                 "transcript_source": TRANSCRIPT_SOURCE,
                 "provenance": provenance,

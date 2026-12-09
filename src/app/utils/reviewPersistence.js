@@ -12,6 +12,7 @@ function buildReviewStatePayload(jobId, candidates) {
       trim_end_sec: c.trim_end_sec,
       crop_offset_x: c.crop_offset_x,
       notes: c.notes,
+      hook_text: c.hook_text || '',
       ...(c.has_custom_subtitles ? { subtitle_cards: cloneSubtitleCards(c.subtitle_cards || []) } : {}),
     };
   }
@@ -180,6 +181,7 @@ function mergeLoadedCandidatesWithLocalEdits(freshCandidates, currentCandidates,
       trim_end_sec: local.trim_end_sec,
       crop_offset_x: local.crop_offset_x,
       notes: local.notes,
+      hook_text: local.hook_text || '',
       subtitle_cards: cloneSubtitleCards(local.subtitle_cards || []),
       has_custom_subtitles: Boolean(local.has_custom_subtitles),
     };

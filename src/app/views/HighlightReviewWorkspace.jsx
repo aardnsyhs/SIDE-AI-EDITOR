@@ -721,6 +721,18 @@ export default function HighlightReviewWorkspace() {
     );
   };
 
+  // Update 1.5s opening hook text
+  const handleUpdateHookText = (hook_text) => {
+    if (!selectedCandidateId) return;
+    applyCandidatesUpdate(
+      (prev) =>
+        prev.map((c) =>
+          c.id === selectedCandidateId ? { ...c, hook_text } : c,
+        ),
+      selectedCandidateId,
+    );
+  };
+
   // Update editable subtitle cards for a candidate without touching immutable speech_segments
   const handleUpdateSubtitleCards = useCallback(
     (candidateId, nextCards, hasCustomSubtitles = true) => {
@@ -905,6 +917,7 @@ export default function HighlightReviewWorkspace() {
         speech_segments: c.speech_segments || [],
         acoustic_events: c.acoustic_events || [],
         notes: c.notes || "",
+        hook_text: c.hook_text || "",
       })),
     };
 
@@ -1737,6 +1750,7 @@ export default function HighlightReviewWorkspace() {
             totalDurationSec={selectedVod?.meta?.duration || null}
             onSeek={handleSeek}
             onUpdateNotes={handleUpdateNotes}
+            onUpdateHookText={handleUpdateHookText}
             onUpdateSubtitleCards={handleUpdateSubtitleCards}
             subtitleSaveState={subtitleSaveState}
             registerDraftFlush={registerDraftFlush}

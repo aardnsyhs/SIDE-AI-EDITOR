@@ -4550,6 +4550,7 @@ test("Stage 4C.1 regression: createMediaProtocolHandler serves 200, 206 Partial 
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
+
 test("Stage 4D regression: Electron structured logger and hardened timeout/error-handling guards", () => {
   const { createLogger } = require("../../electron/review_helpers");
   const repoRoot = path.resolve(__dirname, "..", "..");
@@ -6589,6 +6590,7 @@ test("Colab MCP: OAuth safeStorage encryption, token refresh, and TOKEN_EXPIRED 
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
+
 test("Colab MCP: runtimeManager matches runtimeSpec.accelerator===T4, checks list_sessions, chunks uploads, and cleans up", async () => {
   const { createColabRuntimeManager } = require("../../electron/colab/runtimeManager");
   const { classifyColabError } = require("../../electron/colab/mcpClient");
@@ -6720,6 +6722,7 @@ test("Colab MCP: runtimeManager matches runtimeSpec.accelerator===T4, checks lis
   assert.deepStrictEqual(deleted.sort(), ["runtimes/rt-t4-1", "runtimes/rt-t4-new"]);
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
+
 
 test("Colab MCP: colabRunner enforces live MCP wire shapes, PIPELINE_TIMEOUT, VOD_TOO_LONG, and listAnalysisJobs discovery", async () => {
   const { createColabAnalysisRunner } = require("../../electron/colab/colabRunner");
@@ -6883,6 +6886,74 @@ test("Colab MCP: colabRunner enforces live MCP wire shapes, PIPELINE_TIMEOUT, VO
   );
 
   fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+
+test("TECH-01-HOOK-ANCHOR: synthesizer, persistence, and EvidenceInspector carry and edit hook_text", () => {
+  const { synthesizeCandidates } = require("../../src/app/utils/candidateSynthesizer");
+  const { createReviewPersistenceController } = require("../../src/app/utils/reviewPersistence");
+  const EvidenceInspector = loadJsxComponentForTest(
+    "../../src/app/components/review/EvidenceInspector.jsx",
+  );
+
+  const synth = synthesizeCandidates(
+    null,
+    null,
+    null,
+    {
+      job_id: "job_hook_1",
+      candidates: {
+        "colab-slice-001": {
+          status: "PENDING",
+          trim_start_sec: 1,
+          trim_end_sec: 20,
+          crop_offset_x: 0.5,
+          hook_text: "UDAH SAMA-SAMA SUKA TAPI NGGAK ADA KEPASTIAN?",
+        },
+      },
+    },
+    {
+      candidates: [
+        {
+          candidate_id: "colab-slice-001",
+          scenario: "CONFRONTATION",
+          ranking_score: 0.9,
+          core_start_sec: 1,
+          core_end_sec: 20,
+          window_start_sec: 0,
+          window_end_sec: 30,
+          speech_segments: [],
+        },
+      ],
+    },
+  );
+  assert.strictEqual(
+    synth[0].hook_text,
+    "UDAH SAMA-SAMA SUKA TAPI NGGAK ADA KEPASTIAN?",
+  );
+
+  let savedPayload = null;
+  const persistence = createReviewPersistenceController({
+    saveFn: async (_jobId, payload) => {
+      savedPayload = payload;
+      return { ok: true };
+    },
+  });
+  persistence.scheduleSave("job_hook_1", synth, "colab-slice-001");
+  return persistence.flush("job_hook_1").then(() => {
+    assert.strictEqual(
+      savedPayload.candidates["colab-slice-001"].hook_text,
+      "UDAH SAMA-SAMA SUKA TAPI NGGAK ADA KEPASTIAN?",
+    );
+    const html = renderToStaticMarkup(
+      React.createElement(EvidenceInspector, {
+        candidate: synth[0],
+        onUpdateNotes: () => {},
+        onUpdateHookText: () => {},
+      }),
+    );
+    assert.ok(html.includes("Select a candidate") === false);
+  });
 });
 
 // Summary runner

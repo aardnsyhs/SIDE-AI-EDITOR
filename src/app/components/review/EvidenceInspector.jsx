@@ -24,6 +24,7 @@ export default function EvidenceInspector({
   totalDurationSec = null,
   onSeek,
   onUpdateNotes,
+  onUpdateHookText,
   onUpdateSubtitleCards,
   subtitleSaveState = { status: 'IDLE', error: null },
   registerDraftFlush,
@@ -266,9 +267,20 @@ export default function EvidenceInspector({
           </div>
         )}
 
-        {/* Tab 4: Editor Notes */}
+        {/* Tab 4: Editor Notes & 1.5s Hook */}
         {activeTab === 'NOTES' && (
           <div style={styles.tabContent}>
+            <label htmlFor="hook-text-input" style={styles.notesLabel}>
+              Opening Hook Text (0-1.5s, max ~10 words):
+            </label>
+            <textarea
+              id="hook-text-input"
+              style={{ ...styles.notesArea, marginBottom: 12 }}
+              value={candidate.hook_text || ''}
+              onChange={(e) => onUpdateHookText && onUpdateHookText(e.target.value)}
+              placeholder="e.g. UDAH SAMA-SAMA SUKA TAPI NGGAK ADA KEPASTIAN?"
+              rows={2}
+            />
             <label htmlFor="editor-notes-input" style={styles.notesLabel}>
               Clip Annotations & Production Notes:
             </label>

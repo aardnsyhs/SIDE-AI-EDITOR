@@ -115,6 +115,61 @@ def build_speech_segments(seq):
     return segments
 
 
+HOOK_MAX_WORDS = 10
+
+
+def build_hook_prompt(transcript: str, visual_summary: str) -> str:
+    return (
+        "Buat SATU kalimat hook pembuka (1,5 detik pertama) untuk klip TikTok GTA V Roleplay ini.\n"
+        "Aturan wajib:\n"
+        "- Satu pertanyaan provokatif atau pernyataan ketegangan yang merangkum drama inti klip.\n"
+        "- Maksimal 10 kata, dalam Bahasa Indonesia sesuai dialog klip.\n"
+        "- Ambil HANYA dari transkrip & ringkasan visual di bawah; JANGAN menulis ulang transkrip atau mengarang fakta.\n"
+        "- Balas HANYA teks hook-nya saja tanpa tanda kutip atau penjelasan lain.\n\n"
+        f"Ringkasan visual: {visual_summary}\n"
+        f"Transkrip: {transcript}\n"
+    )
+
+
+def normalize_hook_text(raw: str, max_words: int = HOOK_MAX_WORDS) -> str:
+    if not isinstance(raw, str):
+        return ""
+    cleaned = re.sub(r"\s+", " ", raw.replace("\r", " ").replace("\n", " ")).strip()
+    cleaned = cleaned.strip('"\'` ')
+    if not cleaned:
+        return ""
+    words = cleaned.split(" ")
+    if len(words) > max_words:
+        cleaned = " ".join(words[:max_words])
+    return cleaned
+
+
+def draft_hook_text(
+    transcript: str,
+    visual_summary: str,
+    generate_fn,
+    frames=None,
+) -> str:
+    """Draft a short 1.5s hook_text via Qwen without touching transcript, timings, or scores."""
+    prompt = build_hook_prompt(transcript, visual_summary)
+    content = []
+    if frames:
+        content.append({"type": "image", "image": frames[0]})
+    content.append({"type": "text", "text": prompt})
+    messages = [
+        {
+            "role": "system",
+            "content": [{"type": "text", "text": "Kamu adalah editor hook TikTok @side.ox. Jawab singkat dan tajam."}],
+        },
+        {"role": "user", "content": content},
+    ]
+    try:
+        raw = generate_fn(messages, max_new_tokens=64)
+        return normalize_hook_text(raw)
+    except Exception:
+        return ""
+
+
 def extract_json(raw: str) -> dict:
     if not raw or not raw.strip():
         raise ValueError("Output Qwen kosong.")
@@ -415,14 +470,17 @@ Catatan: yang di dalam <...> di atas adalah placeholder, BUKAN nilai yang harus 
         {"role": "system", "content": [{"type": "text", "text": system_prompt}]},
         {"role": "user", "content": content},
     ]
-    text_input = vlm_processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
-    image_inputs, video_inputs = process_vision_info(messages)
-    inputs = vlm_processor(
-        text=[text_input], images=image_inputs, videos=video_inputs, padding=True, return_tensors="pt"
-    ).to("cuda")
-    generated_ids = vlm_model.generate(**inputs, max_new_tokens=600, do_sample=False)
-    output_ids = generated_ids[0, inputs.input_ids.shape[1] :]
-    raw_output = vlm_processor.decode(output_ids, skip_special_tokens=True).strip()
+    def _generate_qwen(msgs, max_new_tokens=600):
+        t_in = vlm_processor.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
+        imgs, vids = process_vision_info(msgs)
+        inp = vlm_processor(
+            text=[t_in], images=imgs, videos=vids, padding=True, return_tensors="pt"
+        ).to("cuda")
+        gen_ids = vlm_model.generate(**inp, max_new_tokens=max_new_tokens, do_sample=False)
+        out_ids = gen_ids[0, inp.input_ids.shape[1] :]
+        return vlm_processor.decode(out_ids, skip_special_tokens=True).strip()
+
+    raw_output = _generate_qwen(messages, max_new_tokens=600)
 
     qwen = extract_json(raw_output)
     qwen["skor"] = {k: float(v) for k, v in qwen["skor"].items()}
@@ -503,8 +561,11 @@ Catatan: yang di dalam <...> di atas adalah placeholder, BUKAN nilai yang harus 
             clean["words"] = [{**w, "word": apply_proper_nouns(w["word"])} for w in s["words"]]
         speech_segments_clean.append(clean)
 
+    hook_text = draft_hook_text(transkrip_penuh, qwen["ringkasan_visual"], _generate_qwen, frames=frames)
+
     candidate = {
         "candidate_id": f"colab-{job_id}-001",
+        "hook_text": hook_text,
         "scenario": scenario,
         "ranking_score": ranking_score,
         "confidence": confidence,

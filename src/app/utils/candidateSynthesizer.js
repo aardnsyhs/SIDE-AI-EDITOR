@@ -125,6 +125,7 @@ function synthesizeCandidates(
         crop_offset_x: userReview.crop_offset_x ?? c.suggested_crop_offset_x ?? c.crop_offset_x ?? 0.50,
         status: userReview.status || c.status || 'PENDING',
         notes: userReview.notes || c.notes || '',
+        hook_text: typeof userReview.hook_text === 'string' ? userReview.hook_text : (c.hook_text || ''),
 
         // Evidence and explainability
         trigger_reason: c.trigger_reason || '',
@@ -181,6 +182,7 @@ function synthesizeCandidates(
         crop_offset_x: userReview.crop_offset_x ?? 0.50,
         status: userReview.status || 'PENDING',
         notes: userReview.notes || '',
+        hook_text: typeof userReview.hook_text === 'string' ? userReview.hook_text : '',
         speech_summary: m.speech_summary || '',
         speech_segments: relatedSpeech,
         acoustic_events: relatedAcoustics,
@@ -232,6 +234,7 @@ function synthesizeCandidates(
         crop_offset_x: userReview.crop_offset_x ?? 0.50,
         status: userReview.status || 'PENDING',
         notes: userReview.notes || '',
+        hook_text: typeof userReview.hook_text === 'string' ? userReview.hook_text : '',
         speech_segments: relatedSpeech,
         acoustic_events: relatedAcoustics,
         subtitle_cards: subtitleState.subtitle_cards,

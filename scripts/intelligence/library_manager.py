@@ -17,6 +17,10 @@ if str(BASE_DIR) not in sys.path:
 from typing import List, Dict, Any, Optional
 from datetime import datetime, timezone
 
+TECH_01_HOOK_ANCHOR_ID = "TECH-01-HOOK-ANCHOR"
+TECH_01_HOOK_WINDOW_SEC = 1.5
+TECH_01_HOOK_MAX_LINES = 3
+
 
 def clean_text(val: Optional[str]) -> str:
     """Sanitize strings to ensure zero em dashes or en dashes."""
