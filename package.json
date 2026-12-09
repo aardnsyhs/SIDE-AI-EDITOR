@@ -23,6 +23,7 @@
     "check": "npm run lint && npm run typecheck && npm run py:format:check && npm run py:lint && npm run py:typecheck"
   },
   "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
     "@remotion/captions": "^4.0.0",
     "@remotion/cli": "^4.0.0",
     "react": "^18.2.0",

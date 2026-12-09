@@ -4693,7 +4693,12 @@ test("Block 4E-4: main.js exports compatibility, 26-channel 1:1 IPC mapping, and
     },
     Menu: { buildFromTemplate: () => ({}), setApplicationMenu: () => {} },
     protocol: { registerSchemesAsPrivileged: () => {}, handle: () => true },
-    shell: { showItemInFolder: () => {}, openPath: async () => "" },
+    shell: { showItemInFolder: () => {}, openPath: async () => "", openExternal: async () => {} },
+    safeStorage: {
+      isEncryptionAvailable: () => true,
+      encryptString: (s) => Buffer.from(s, "utf8"),
+      decryptString: (b) => b.toString("utf8"),
+    },
   };
 
   const mainPath = require.resolve("../../electron/main");
@@ -4711,12 +4716,14 @@ test("Block 4E-4: main.js exports compatibility, 26-channel 1:1 IPC mapping, and
     const { registerAnalysisIpc } = require("../../electron/ipc/analysisIpc");
     const { registerReviewIpc } = require("../../electron/ipc/reviewIpc");
     const { registerRenderIpc } = require("../../electron/ipc/renderIpc");
+    const { registerColabIpc } = require("../../electron/ipc/colabIpc");
 
     const ctx = mainExports.createIpcContext({ ipcMain: mockIpcMain });
     registerVodIpc(ctx);
     registerAnalysisIpc(ctx);
     registerReviewIpc(ctx);
     registerRenderIpc(ctx);
+    registerColabIpc(ctx);
 
     for (const key of [
       "assertSafeJobId",
@@ -4747,7 +4754,7 @@ test("Block 4E-4: main.js exports compatibility, 26-channel 1:1 IPC mapping, and
     ].map((m) => m[1]);
     assert.strictEqual(
       invokeMatches.length,
-      26,
+      35,
       `Expected 26 preload channels, got ${invokeMatches.length}`,
     );
     assert.deepStrictEqual(duplicateChannels, []);
@@ -5555,8 +5562,17 @@ test("Block 4E-6: electron-api.d.ts, preload.js, and electronClient cover all 30
     "onRenderEvent",
     "onAnalysisEvent",
     "onMenuImportVod",
+    "getColabAuthStatus",
+    "saveColabOAuthConfig",
+    "startColabOAuth",
+    "getColabManualAuthUrl",
+    "completeColabOAuthCode",
+    "logoutColab",
+    "startColabAnalysis",
+    "cancelColabAnalysis",
+    "cleanupColabRuntime",
   ];
-  assert.strictEqual(expectedPreloadProps.length, 30);
+  assert.strictEqual(expectedPreloadProps.length, 39);
 
   // Extract exposed keys from contextBridge.exposeInMainWorld('electronAPI', { ... })
   const bridgeBlockMatch = preloadSrc.match(
@@ -6499,6 +6515,248 @@ test("Stage 4F Phase 2: smoke_runner QA verdict (B1/B2/B3), real-profile guard, 
       /Windows-only/,
     );
   }
+});
+
+test("Colab MCP: OAuth safeStorage encryption, token refresh, and TOKEN_EXPIRED failure", async () => {
+  const { createColabOAuthManager, ColabAuthError } = require("../../electron/colab/oauth");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-colab-oauth-"));
+  const fakeSafeStorage = {
+    isEncryptionAvailable: () => true,
+    encryptString: (s) => Buffer.from("ENC:" + Buffer.from(s, "utf8").toString("base64"), "utf8"),
+    decryptString: (b) => {
+      const raw = b.toString("utf8");
+      assert.ok(raw.startsWith("ENC:"));
+      return Buffer.from(raw.slice(4), "base64").toString("utf8");
+    },
+  };
+
+  let refreshMode = "ok";
+  const oauth = createColabOAuthManager({
+    userDataDir: tmpDir,
+    safeStorage: fakeSafeStorage,
+    fetchFn: async (_url, init) => {
+      const body = String(init.body || "");
+      if (body.includes("grant_type=authorization_code")) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              access_token: "access_1",
+              refresh_token: "refresh_1",
+              expires_in: 3600,
+            }),
+        };
+      }
+      if (refreshMode === "fail") {
+        return {
+          ok: false,
+          status: 400,
+          text: async () => JSON.stringify({ error: "invalid_grant" }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            access_token: "access_refreshed",
+            expires_in: 3600,
+          }),
+      };
+    },
+  });
+
+  oauth.saveOAuthConfig({ clientId: "client-123.apps.googleusercontent.com" });
+  const { authUrl } = oauth.createManualAuthSession();
+  assert.ok(authUrl.includes("scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcolaboratory"));
+  const status = await oauth.completeManualCode("code_abc");
+  assert.strictEqual(status.authenticated, true);
+
+  // Verify token is encrypted on disk (not plaintext)
+  const rawDisk = fs.readFileSync(path.join(tmpDir, "colab-auth.enc"), "utf8");
+  assert.ok(!rawDisk.includes("access_1"));
+  assert.ok(!rawDisk.includes("refresh_1"));
+
+  assert.strictEqual(await oauth.getValidAccessToken(false), "access_1");
+  assert.strictEqual(await oauth.getValidAccessToken(true), "access_refreshed");
+
+  refreshMode = "fail";
+  await assert.rejects(
+    () => oauth.getValidAccessToken(true),
+    (err) => err instanceof ColabAuthError && err.code === "TOKEN_EXPIRED",
+  );
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test("Colab MCP: runtimeManager reuses idle T4, transfers via Contents/files API, and cleans up", async () => {
+  const { createColabRuntimeManager } = require("../../electron/colab/runtimeManager");
+  const { classifyColabError } = require("../../electron/colab/mcpClient");
+  assert.strictEqual(classifyColabError("FAILED_PRECONDITION: quota exceeded").code, "FAILED_PRECONDITION");
+  assert.strictEqual(classifyColabError("RESOURCE_EXHAUSTED 429").code, "RESOURCE_EXHAUSTED");
+  assert.strictEqual(classifyColabError("DEADLINE_EXCEEDED").code, "DEADLINE_EXCEEDED");
+  assert.strictEqual(classifyColabError("Out of memory SIGKILL").code, "RUNTIME_CRASH");
+
+  const deleted = [];
+  const fakeMcp = {
+    listRuntimes: async () => ({
+      runtimes: [
+        {
+          name: "rt-t4-idle",
+          accelerator: "NVIDIA_TESLA_T4",
+          state: "RUNNING",
+          connectionInfo: { url: "https://rt.example", token: "tok_old" },
+        },
+      ],
+    }),
+    getRuntime: async () => ({
+      name: "rt-t4-idle",
+      connectionInfo: { url: "https://rt.example", token: "tok_fresh" },
+    }),
+    deleteRuntime: async ({ runtimeName }) => {
+      deleted.push(runtimeName);
+      return {};
+    },
+  };
+
+  const requests = [];
+  const rm = createColabRuntimeManager({
+    fetchFn: async (url, init) => {
+      requests.push({ url, method: init.method, token: init.headers["X-Colab-Runtime-Proxy-Token"] });
+      if (init.headers["X-Colab-Runtime-Proxy-Token"] === "tok_old") {
+        return { ok: false, status: 401, text: async () => "expired" };
+      }
+      return {
+        ok: true,
+        status: 200,
+        arrayBuffer: async () => Buffer.from('{"ok":true}', "utf8"),
+        text: async () => "{}",
+      };
+    },
+  });
+
+  const rt = await rm.ensureT4Runtime(fakeMcp);
+  assert.strictEqual(rt.reused, true);
+  assert.strictEqual(rt.runtimeName, "rt-t4-idle");
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-colab-rm-"));
+  const upFile = path.join(tmpDir, "slice.mp4");
+  const downFile = path.join(tmpDir, "candidates.json");
+  fs.writeFileSync(upFile, Buffer.from("mp4bytes"));
+
+  const conn2 = await rm.uploadFileToRuntime(
+    rt.connectionInfo,
+    "slice.mp4",
+    upFile,
+    () => rm.refreshConnectionInfo(fakeMcp, rt.runtimeName),
+  );
+  assert.strictEqual(conn2.token, "tok_fresh");
+  assert.strictEqual(requests[0].method, "PUT");
+  assert.ok(requests[0].url.endsWith("/api/contents/content/slice.mp4"));
+
+  await rm.downloadFileFromRuntime(conn2, "output/candidates.json", downFile);
+  assert.strictEqual(fs.readFileSync(downFile, "utf8"), '{"ok":true}');
+
+  await rm.cleanupAll(fakeMcp);
+  assert.deepStrictEqual(deleted, ["rt-t4-idle"]);
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test("Colab MCP: colabRunner orchestrates upload, background poll, download, merge+import spawn, and crash recovery", async () => {
+  const { createColabAnalysisRunner } = require("../../electron/colab/colabRunner");
+  const { ColabMcpError } = require("../../electron/colab/mcpClient");
+  const { EventEmitter } = require("events");
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-colab-runner-"));
+  const vodPath = path.join(tmpDir, "subslice_180s.mp4");
+  fs.writeFileSync(vodPath, Buffer.from("video"));
+
+  const events = [];
+  const spawned = [];
+  let execCalls = 0;
+  let createAttempts = 0;
+
+  const fakeMcp = {
+    createSession: async () => ({ sessionId: "sess_1" }),
+    deleteSession: async () => ({}),
+    executeCode: async ({ code }) => {
+      execCalls += 1;
+      if (execCalls === 1 && code.includes("subprocess.Popen")) {
+        throw new ColabMcpError("RUNTIME_CRASH", "kernel died OOM");
+      }
+      if (code.includes("progress.json")) {
+        return {
+          stdout: JSON.stringify({
+            done: true,
+            progress: { stage: "done", percent: 100, message: "Done" },
+          }),
+        };
+      }
+      return { stdout: "LAUNCHED pid=123" };
+    },
+  };
+
+  const fakeRm = {
+    ensureT4Runtime: async () => {
+      createAttempts += 1;
+      return {
+        runtimeName: `rt_${createAttempts}`,
+        connectionInfo: { url: "https://rt.example", token: "tok" },
+      };
+    },
+    refreshConnectionInfo: async () => ({ url: "https://rt.example", token: "tok" }),
+    uploadFileToRuntime: async (c) => c,
+    downloadFileFromRuntime: async (c, _remote, dest) => {
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      fs.writeFileSync(dest, "{}");
+      return c;
+    },
+    scheduleIdleCleanup: () => {},
+  };
+
+  const runner = createColabAnalysisRunner({
+    oauth: { getValidAccessToken: async () => "tok" },
+    mcp: fakeMcp,
+    runtimeManager: fakeRm,
+    paths: {
+      ANALYSIS_CACHE_DIR: tmpDir,
+      REPO_ROOT: path.resolve(__dirname, "../.."),
+      VENV_INTEL_PYTHON: process.execPath,
+    },
+    sendToRenderer: (_ch, msg) => events.push(msg),
+    sleepFn: async () => {},
+    pollIntervalMs: 1,
+    notebookCommit: "6ec21baa",
+    spawn: (exe, args) => {
+      spawned.push({ exe, script: path.basename(args[0]) });
+      const proc = new EventEmitter();
+      proc.stdout = new EventEmitter();
+      proc.stderr = new EventEmitter();
+      setImmediate(() => proc.emit("close", 0));
+      return proc;
+    },
+  });
+
+  const { ok, jobId } = await runner.startColabJob({
+    vodId: "vod_180s",
+    vodPath,
+  });
+  assert.strictEqual(ok, true);
+  assert.ok(jobId.startsWith("job_vod_180s_"));
+
+  // Wait for async runner completion
+  for (let i = 0; i < 40; i++) {
+    if (events.some((e) => e.event === "complete" || e.event === "error")) break;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+
+  assert.strictEqual(createAttempts, 2); // 1st crashed OOM, recreated runtime once
+  assert.deepStrictEqual(
+    spawned.map((s) => s.script),
+    ["merge_colab_candidates.py", "import_colab_transcript.py"],
+  );
+  assert.ok(events.some((e) => e.event === "complete" && e.data.status === "COMPLETED"));
+  fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
 // Summary runner

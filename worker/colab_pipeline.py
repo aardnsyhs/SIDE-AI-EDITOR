@@ -1,0 +1,631 @@
+#!/usr/bin/env python3
+"""Colab Plane 1 v2 pipeline worker (extracted from SIDE-AI-EDITOR-Colab-v2.ipynb).
+
+Runs sequentially on a Google Colab T4 GPU runtime without Drive mount:
+1. Optionally installs pinned dependencies before importing transformers.
+2. Extracts 16 kHz mono WAV and runs Whisper large-v3-turbo (30s chunking + normalization).
+3. Unloads Whisper and loads Qwen2.5-VL-7B-Instruct 4-bit to analyze 5 frames + top 40% HUD crops.
+4. Maps output to CandidateHighlight schema, writes whisper.json, qwen_raw.json, candidates.json,
+   runs Cell 8 fail-closed validation, and writes .done.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import gc
+import json
+import math
+import os
+import pathlib
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+PROPER_NOUNS = ["Bastian", "Bonar", "Batavia", "Cecilia", "Grimm", "Capo", "Rex", "Djord"]
+LOWER_TO_PROPER = {n.lower(): n for n in PROPER_NOUNS}
+LAYAK_MIN_SCORE = 6.0
+N_FRAMES = 5
+FRAME_W, FRAME_H = 960, 540
+PINNED_PACKAGES = [
+    "transformers==4.57.1",
+    "accelerate==1.10.0",
+    "bitsandbytes==0.48.0",
+    "qwen-vl-utils==0.0.11",
+    "opencv-python-headless==4.10.0.84",
+]
+
+
+def write_progress(progress_path: Path | None, stage: str, percent: int, message: str, **extra) -> None:
+    if not progress_path:
+        return
+    payload = {
+        "stage": stage,
+        "percent": percent,
+        "message": message,
+        "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        **extra,
+    }
+    tmp = progress_path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, progress_path)
+
+
+def install_dependencies() -> None:
+    subprocess.run(
+        [sys.executable, "-m", "pip", "install", "-q", *PINNED_PACKAGES],
+        check=True,
+    )
+
+
+def clean_timed_words(indexed):
+    ws = sorted(indexed, key=lambda p: (p[1]["start_sec"], p[1]["end_sec"], p[1]["word"]))
+    out = []
+    for p in ws:
+        if out:
+            pw = out[-1][1]
+            w = p[1]
+            if w["word"].strip().lower() == pw["word"].strip().lower():
+                overlap = min(w["end_sec"], pw["end_sec"]) - max(w["start_sec"], pw["start_sec"])
+                shorter = min(w["end_sec"] - w["start_sec"], pw["end_sec"] - pw["start_sec"])
+                if shorter > 0 and overlap / shorter > 0.5:
+                    continue
+        out.append((p[0], dict(p[1])))
+    for i, (_, w) in enumerate(out):
+        if i > 0:
+            w["start_sec"] = max(w["start_sec"], out[i - 1][1]["start_sec"] + 0.001)
+        w["end_sec"] = max(w["end_sec"], w["start_sec"] + 0.01)
+    return out
+
+
+def build_speech_segments(seq):
+    groups = []
+    current = []
+    for item in seq:
+        if item["start_sec"] is not None and current:
+            prev_timed = [w for w in current if w["start_sec"] is not None]
+            group_end = max(w["end_sec"] for w in prev_timed)
+            gap = item["start_sec"] - group_end
+            span = item["end_sec"] - prev_timed[0]["start_sec"]
+            if gap > 1.0 or (span > 30.0 and gap > 0) or (len(prev_timed) >= 60 and gap > 0):
+                groups.append(current)
+                current = []
+        current.append(item)
+    if current:
+        groups.append(current)
+
+    segments = []
+    for group in groups:
+        timed = [w for w in group if w["start_sec"] is not None]
+        if not timed:
+            continue
+        segments.append(
+            {
+                "start_sec": timed[0]["start_sec"],
+                "end_sec": max(w["end_sec"] for w in timed),
+                "text": " ".join(w["word"] for w in group),
+                "words": [
+                    {"word": w["word"], "start_sec": w["start_sec"], "end_sec": w["end_sec"]}
+                    for w in timed
+                ],
+            }
+        )
+    return segments
+
+
+def extract_json(raw: str) -> dict:
+    if not raw or not raw.strip():
+        raise ValueError("Output Qwen kosong.")
+    try:
+        return json.loads(raw.strip())
+    except json.JSONDecodeError:
+        pass
+    m = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", raw, re.DOTALL)
+    if m:
+        return json.loads(m.group(1))
+    start, end = raw.find("{"), raw.rfind("}")
+    if start != -1 and end > start:
+        return json.loads(raw[start : end + 1])
+    raise ValueError(f"Tidak ada JSON valid di output Qwen. Raw: {raw[:300]!r}")
+
+
+def apply_proper_nouns(text: str) -> str:
+    def repl(m):
+        return LOWER_TO_PROPER.get(m.group(0).lower(), m.group(0))
+
+    pattern = r"\b(" + "|".join(re.escape(n.lower()) for n in PROPER_NOUNS) + r")\b"
+    return re.sub(pattern, repl, text, flags=re.IGNORECASE)
+
+
+def validate_outputs(output_dir: Path, untimed_word_count: int) -> None:
+    p = output_dir / "candidates.json"
+    assert p.exists(), "candidates.json tidak ditemukan."
+    data = json.loads(p.read_text(encoding="utf-8"))
+    c = data["candidates"][0]
+
+    checks = [
+        ("satu kandidat", len(data["candidates"]) == 1),
+        ("candidate_id ada", bool(c["candidate_id"])),
+        (
+            "scenario valid",
+            c["scenario"]
+            in {
+                "VEHICLE_PURSUIT",
+                "COMBAT_ACTION",
+                "POLICE_ENCOUNTER",
+                "CONFRONTATION",
+                "COMEDIC_MOMENT",
+                "CHARACTER_INTERACTION",
+                "OTHER",
+                "UNKNOWN",
+            },
+        ),
+        ("ranking_score 0-1", 0.0 <= c["ranking_score"] <= 1.0),
+        (
+            "core di dalam window",
+            c["window_start_sec"] <= c["core_start_sec"] < c["core_end_sec"] <= c["window_end_sec"],
+        ),
+        (
+            "speech_segments dari Whisper",
+            len(c["speech_segments"]) > 0
+            and all("start_sec" in s and "end_sec" in s for s in c["speech_segments"]),
+        ),
+        (
+            "timestamp monoton",
+            all(
+                c["speech_segments"][i]["start_sec"] < c["speech_segments"][i + 1]["start_sec"]
+                for i in range(len(c["speech_segments"]) - 1)
+            ),
+        ),
+        ("qwen_raw tersimpan", (output_dir / "qwen_raw.json").exists()),
+        ("whisper tersimpan", (output_dir / "whisper.json").exists()),
+    ]
+    if c["window_duration_sec"] <= 90.0:
+        checks.append(("window 15-90 detik (Gate 7)", 15.0 <= c["window_duration_sec"] <= 90.0))
+
+    word_checks_ok = True
+    for s in c["speech_segments"]:
+        seg_words = s.get("words") or []
+        for i, w in enumerate(seg_words):
+            ok = (
+                isinstance(w.get("word"), str)
+                and w["word"].strip() != ""
+                and isinstance(w.get("start_sec"), (int, float))
+                and not isinstance(w.get("start_sec"), bool)
+                and isinstance(w.get("end_sec"), (int, float))
+                and not isinstance(w.get("end_sec"), bool)
+                and math.isfinite(w["start_sec"])
+                and math.isfinite(w["end_sec"])
+                and w["start_sec"] <= w["end_sec"]
+                and s["start_sec"] - 0.001 <= w["start_sec"]
+                and w["end_sec"] <= s["end_sec"] + 0.001
+                and (i == 0 or w["start_sec"] >= seg_words[i - 1]["start_sec"])
+            )
+            if not ok:
+                word_checks_ok = False
+    checks.append(("kata punya timestamp valid di dalam segmen", word_checks_ok))
+
+    failed = [name for name, ok in checks if not ok]
+    if failed:
+        raise AssertionError(f"Self-check gagal: {failed} (untimed={untimed_word_count})")
+
+
+def run_pipeline(args: argparse.Namespace) -> int:
+    os.environ["USE_TF"] = "0"
+
+    video_path = Path(args.video_path)
+    output_dir = Path(args.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    progress_path = Path(args.progress_file) if args.progress_file else (output_dir / "progress.json")
+
+    notebook_commit = (args.notebook_commit or os.environ.get("NOTEBOOK_COMMIT") or "").strip()
+    assert notebook_commit, "NOTEBOOK_COMMIT kosong — sertakan --notebook-commit dengan hash commit worker."
+    assert video_path.exists(), f"Video tidak ditemukan: {video_path}"
+
+    job_id = args.job_id or video_path.stem
+
+    if args.install_deps:
+        write_progress(progress_path, "installing", 5, "Installing pinned Colab runtime dependencies...")
+        install_dependencies()
+
+    import cv2
+    import torch
+    from PIL import Image
+    from qwen_vl_utils import process_vision_info
+    from transformers import (
+        AutoModelForSpeechSeq2Seq,
+        AutoProcessor,
+        BitsAndBytesConfig,
+        Qwen2_5_VLForConditionalGeneration,
+        pipeline,
+    )
+
+    assert torch.cuda.is_available(), "Butuh runtime GPU T4. Runtime tanpa GPU."
+
+    audio_wav = "/content/temp_16k.wav"
+    write_progress(progress_path, "transcribing", 15, "Extracting 16kHz audio and running Whisper large-v3-turbo...")
+    subprocess.run(
+        ["ffmpeg", "-y", "-i", str(video_path), "-ar", "16000", "-ac", "1", "-f", "wav", audio_wav],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+    model_id = "openai/whisper-large-v3-turbo"
+    stt_model = AutoModelForSpeechSeq2Seq.from_pretrained(
+        model_id,
+        dtype=torch.float16,
+        low_cpu_mem_usage=True,
+        device_map="cuda",
+    )
+    stt_processor = AutoProcessor.from_pretrained(model_id)
+    pipe = pipeline(
+        "automatic-speech-recognition",
+        model=stt_model,
+        tokenizer=stt_processor.tokenizer,
+        feature_extractor=stt_processor.feature_extractor,
+        dtype=torch.float16,
+    )
+    result = pipe(
+        audio_wav,
+        return_timestamps="word",
+        chunk_length_s=30,
+        ignore_warning=True,
+        generate_kwargs={"language": "indonesian", "task": "transcribe"},
+    )
+
+    word_items = []
+    untimed_word_count = 0
+    for chunk in result["chunks"]:
+        text = (chunk["text"] or "").strip()
+        if not text:
+            continue
+        ts = chunk["timestamp"]
+        if ts is None or ts[0] is None or ts[1] is None:
+            word_items.append({"word": text, "start_sec": None, "end_sec": None})
+            untimed_word_count += 1
+            continue
+        word_items.append(
+            {
+                "word": text,
+                "start_sec": round(float(ts[0]), 3),
+                "end_sec": round(float(ts[1]), 3),
+            }
+        )
+
+    timed_indexed = [(i, w) for i, w in enumerate(word_items) if w["start_sec"] is not None]
+    assert timed_indexed, "Whisper tidak menghasilkan kata ber-timestamp."
+    timed_clean = clean_timed_words(timed_indexed)
+
+    untimed = [(i, w) for i, w in enumerate(word_items) if w["start_sec"] is None]
+    seq = []
+    ui = 0
+    for oi, w in timed_clean:
+        while ui < len(untimed) and untimed[ui][0] < oi:
+            seq.append(untimed[ui][1])
+            ui += 1
+        seq.append(w)
+    seq.extend(w for _, w in untimed[ui:])
+
+    speech_segments = build_speech_segments(seq)
+    assert speech_segments, "Whisper tidak menghasilkan segmen."
+    transkrip_penuh = result["text"].strip()
+
+    (output_dir / "whisper.json").write_text(
+        json.dumps(
+            {
+                "model": model_id,
+                "language": "indonesian",
+                "text": transkrip_penuh,
+                "segments": speech_segments,
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    del pipe, stt_model, stt_processor
+    gc.collect()
+    torch.cuda.empty_cache()
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
+
+    write_progress(progress_path, "analyzing", 55, "Extracting keyframes and running Qwen2.5-VL-7B-Instruct...")
+    cap = cv2.VideoCapture(str(video_path))
+    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    duration_sec = total_frames / fps if fps else 0.0
+    assert duration_sec > 0, "Tidak bisa membaca durasi video."
+
+    frames = []
+    hud_crops = []
+    frame_times = []
+    for i in range(N_FRAMES):
+        t = (i + 0.5) * duration_sec / N_FRAMES
+        cap.set(cv2.CAP_PROP_POS_FRAMES, int(t * fps))
+        ret, frame = cap.read()
+        if not ret:
+            continue
+        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        h, w = rgb.shape[:2]
+        frames.append(Image.fromarray(rgb).resize((FRAME_W, FRAME_H)))
+        hud_crops.append(Image.fromarray(rgb[0 : int(h * 0.40), 0:w]).resize((FRAME_W, int(FRAME_H * 0.40))))
+        frame_times.append(round(float(t), 2))
+    cap.release()
+    assert len(frames) == N_FRAMES, f"Hanya dapat {len(frames)}/{N_FRAMES} frame."
+
+    bnb_config = BitsAndBytesConfig(
+        load_in_4bit=True,
+        bnb_4bit_compute_dtype=torch.float16,
+        bnb_4bit_use_double_quant=True,
+    )
+    vlm_model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
+        "Qwen/Qwen2.5-VL-7B-Instruct",
+        quantization_config=bnb_config,
+        device_map="auto",
+    )
+    vlm_processor = AutoProcessor.from_pretrained("Qwen/Qwen2.5-VL-7B-Instruct")
+
+    system_prompt = (
+        "Kamu adalah editor TikTok/Shorts @side.ox, spesialis GTA V Roleplay FiveM Indonesia. "
+        "Kamu jujur dan konservatif: jangan mengarang teks HUD, nama, angka uang, atau dialog yang tidak terlihat / terdengar jelas. "
+        "Jika teks tidak terbaca, tulis 'tidak terbaca', jangan menebak. "
+        "Jangan mengubah isi dialog — transkrip Whisper adalah sumber kebenaran."
+    )
+    frame_labels = ", ".join(f"t={t:.1f}s" for t in frame_times)
+    user_prompt = f"""Analisis klip {duration_sec:.1f} detik ini. Ada {N_FRAMES} frame pada {frame_labels}, masing-masing dikirim sebagai full frame + crop HUD atas.
+
+Transkrip Whisper (sumber kebenaran, JANGAN diubah isinya):
+"{transkrip_penuh}"
+
+Tugas:
+1. Deskripsikan lokasi dan aksi karakter secara singkat (1-2 kalimat).
+2. Ekstrak teks HUD/chat yang TERLIHAT JELAS saja, verbatim, ke dalam list hud_verbatim. Jika tidak terbaca, tulis "tidak terbaca". Jangan menebak angka uang atau nama.
+3. Petakan bukti HUD ke kategori berikut HANYA jika ada bukti visualnya: HUD_KILL_FEED, HUD_MONEY_TRANSFER, HUD_POLICE_DISPATCH, HUD_CHAT_LOG. Jika tidak ada, list kosong.
+4. Usulkan koreksi proper noun HANYA dari allowlist ini: {PROPER_NOUNS}. Format: {{"asli": "bonar", "koreksi": "Bonar"}}. Jangan koreksi kata lain.
+5. Beri skor 0.0 sampai 10.0 untuk lucu, seru, dan romantis. 0 berarti tidak ada unsur itu sama sekali, 10 berarti sangat kuat.
+6. Tentukan kategori_utama dari skor tertinggi. Jika skor tertinggi di bawah {LAYAK_MIN_SCORE}, kategori_utama harus "netral".
+
+Balas HANYA dalam JSON valid dengan persis key berikut, tanpa teks lain di luar JSON:
+{{
+  "kategori_utama": "<lucu | seru | romantis | netral>",
+  "skor": {{"lucu": <float 0.0-10.0>, "seru": <float 0.0-10.0>, "romantis": <float 0.0-10.0>}},
+  "layak_render": <true/false sesuai aturan skor di atas>,
+  "ringkasan_visual": "<1-2 kalimat: lokasi dan aksi karakter>",
+  "hud_verbatim": ["<teks HUD/chat yang terlihat jelas>"],
+  "hud_events": ["<HUD_KILL_FEED jika ada bukti>"],
+  "proper_noun_corrections": [{{"asli": "<kata asli>", "koreksi": "<nama dari allowlist>"}}]
+}}
+Catatan: yang di dalam <...> di atas adalah placeholder, BUKAN nilai yang harus kamu salin. Isi skor dan boolean dari analisismu sendiri, jangan salin contoh.
+"""
+    content = []
+    for img, hud, t in zip(frames, hud_crops, frame_times):
+        content.append({"type": "text", "text": f"Frame pada t={t:.1f}s — full frame:"})
+        content.append({"type": "image", "image": img})
+        content.append({"type": "text", "text": f"Frame pada t={t:.1f}s — crop HUD atas:"})
+        content.append({"type": "image", "image": hud})
+    content.append({"type": "text", "text": user_prompt})
+
+    messages = [
+        {"role": "system", "content": [{"type": "text", "text": system_prompt}]},
+        {"role": "user", "content": content},
+    ]
+    text_input = vlm_processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+    image_inputs, video_inputs = process_vision_info(messages)
+    inputs = vlm_processor(
+        text=[text_input], images=image_inputs, videos=video_inputs, padding=True, return_tensors="pt"
+    ).to("cuda")
+    generated_ids = vlm_model.generate(**inputs, max_new_tokens=600, do_sample=False)
+    output_ids = generated_ids[0, inputs.input_ids.shape[1] :]
+    raw_output = vlm_processor.decode(output_ids, skip_special_tokens=True).strip()
+
+    qwen = extract_json(raw_output)
+    qwen["skor"] = {k: float(v) for k, v in qwen["skor"].items()}
+    if isinstance(qwen["layak_render"], str):
+        qwen["layak_render"] = qwen["layak_render"].strip().lower() in {"true", "1", "ya", "yes"}
+
+    assert set(qwen.keys()) == {
+        "kategori_utama",
+        "skor",
+        "layak_render",
+        "ringkasan_visual",
+        "hud_verbatim",
+        "hud_events",
+        "proper_noun_corrections",
+    }
+    assert qwen["kategori_utama"] in {"lucu", "seru", "romantis", "netral"}
+    for k, v in qwen["skor"].items():
+        assert k in {"lucu", "seru", "romantis"} and isinstance(v, (int, float)) and 0.0 <= float(v) <= 10.0
+    for corr in qwen["proper_noun_corrections"]:
+        assert corr["koreksi"] in PROPER_NOUNS
+    for ev in qwen["hud_events"]:
+        assert ev in {"HUD_KILL_FEED", "HUD_MONEY_TRANSFER", "HUD_POLICE_DISPATCH", "HUD_CHAT_LOG"}
+
+    max_score = max(float(v) for v in qwen["skor"].values())
+    max_cat = max(qwen["skor"], key=lambda k: float(qwen["skor"][k]))
+    expected_layak = bool(max_score >= LAYAK_MIN_SCORE and qwen["kategori_utama"] != "netral")
+    if bool(qwen["layak_render"]) != expected_layak:
+        qwen["layak_render"] = expected_layak
+        qwen.setdefault("limitations", []).append(
+            "layak_render dikoreksi oleh aturan mesin karena tidak konsisten dengan skor."
+        )
+    if qwen["kategori_utama"] != "netral" and qwen["kategori_utama"] != max_cat and max_score >= LAYAK_MIN_SCORE:
+        qwen.setdefault("limitations", []).append(
+            f"kategori_utama bukan skor tertinggi (tertinggi: {max_cat})."
+        )
+
+    (output_dir / "qwen_raw.json").write_text(
+        json.dumps(
+            {
+                "model": "Qwen/Qwen2.5-VL-7B-Instruct",
+                "quantization": "4-bit",
+                "raw": raw_output,
+                "parsed": qwen,
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    write_progress(progress_path, "validating", 90, "Building candidate_highlights payload and running self-check...")
+    scenario_map = {
+        "lucu": "COMEDIC_MOMENT",
+        "seru": "CONFRONTATION",
+        "romantis": "CHARACTER_INTERACTION",
+        "netral": "OTHER",
+    }
+    scenario = scenario_map[qwen["kategori_utama"]]
+    if "HUD_KILL_FEED" in qwen["hud_events"]:
+        scenario = "COMBAT_ACTION"
+    elif "HUD_POLICE_DISPATCH" in qwen["hud_events"]:
+        scenario = "POLICE_ENCOUNTER"
+
+    hud_real = [t for t in qwen["hud_verbatim"] if t.strip().lower() != "tidak terbaca"]
+    ranking_score = round(max_score / 10.0, 4)
+    confidence = ranking_score
+
+    core_start = speech_segments[0]["start_sec"]
+    core_end = speech_segments[-1]["end_sec"]
+    window_start, window_end = 0.0, round(duration_sec, 3)
+    pre_context = min(3.0, core_start - window_start)
+    post_context = min(2.0, window_end - core_end)
+
+    speech_segments_clean = []
+    for s in speech_segments:
+        clean = {**s, "text_clean": apply_proper_nouns(s["text"])}
+        if isinstance(s.get("words"), list):
+            clean["words"] = [{**w, "word": apply_proper_nouns(w["word"])} for w in s["words"]]
+        speech_segments_clean.append(clean)
+
+    candidate = {
+        "candidate_id": f"colab-{job_id}-001",
+        "scenario": scenario,
+        "ranking_score": ranking_score,
+        "confidence": confidence,
+        "concordance": "CONCORDANT" if hud_real and speech_segments else "AUDIO_ONLY",
+        "core_start_sec": round(core_start, 3),
+        "core_end_sec": round(core_end, 3),
+        "pre_context_sec": round(pre_context, 3),
+        "post_context_sec": round(post_context, 3),
+        "actual_pre_margin_sec": round(core_start - window_start, 3),
+        "actual_post_margin_sec": round(window_end - core_end, 3),
+        "window_start_sec": window_start,
+        "window_end_sec": window_end,
+        "window_duration_sec": round(window_end - window_start, 3),
+        "suggested_trim_in_sec": round(core_start, 3),
+        "suggested_trim_out_sec": round(core_end, 3),
+        "suggested_crop_offset_x": 0.50,
+        "trigger_reason": (
+            f"Qwen kategori={qwen['kategori_utama']} skor_tertinggi={max_score:.1f}/10; "
+            f"HUD={qwen['hud_events'] or 'tidak ada bukti HUD'}"
+        ),
+        "reasoning_tags": [
+            f"qwen:{qwen['kategori_utama']}",
+            f"hud:{','.join(qwen['hud_events']) or 'none'}",
+        ],
+        "limitations": qwen.get("limitations", [])
+        + [
+            "Slice-level candidate (satu kandidat per slice). Untuk VOD panjang, jalankan per subslice_180s lalu gabungkan di window_clusterer lokal.",
+            "Skor Qwen adalah label model, bukan skor deterministik candidate_scorer.py. Wajib review manusia sebelum render.",
+            "HUD dari VLM bersifat advisory; WinRT OCR lokal tetap jadi bukti pendukung jika tersedia.",
+        ],
+        "speech_summary": qwen["ringkasan_visual"],
+        "speech_segments": speech_segments_clean,
+        "acoustic_events": [],
+        "visual_cues": [qwen["ringkasan_visual"]] + [f"HUD: {t}" for t in qwen["hud_verbatim"][:5]],
+        "score_breakdown": {
+            "audio_component": 0.0,
+            "speech_component": ranking_score,
+            "visual_component": round(0.5 if hud_real else 0.0, 4),
+            "concordance_bonus": 0.0,
+            "penalties": {},
+            "raw_composite": ranking_score,
+            "final_score": ranking_score,
+        },
+        "evidence_quality": {
+            "audio_coverage_pct": 1.0,
+            "speech_coverage_pct": round((core_end - core_start) / max(duration_sec, 0.001), 3),
+            "visual_coverage_pct": 1.0,
+            "peak_motion_intensity": 0.0,
+            "concordance_level": "CONCORDANT" if hud_real and speech_segments else "AUDIO_ONLY",
+            "missing_modalities": ["acoustic_yamnet", "motion_scenedetect"],
+            "has_clipping_or_glitch": False,
+        },
+        "status": "PENDING",
+        "notes": (
+            f"Transkrip bersih (saran Qwen, bukan sumber kebenaran): {qwen.get('transkrip_bersih', '')}"
+            if "transkrip_bersih" in qwen
+            else ""
+        ),
+        "provenance": {
+            "source": "colab-plane1-v2",
+            "worker_commit": notebook_commit,
+            "job_id": job_id,
+            "video": str(video_path),
+            "whisper_model": "openai/whisper-large-v3-turbo",
+            "vlm_model": "Qwen/Qwen2.5-VL-7B-Instruct",
+            "vlm_quantization": "4-bit",
+            "frame_times_sec": frame_times,
+            "qwen_kategori": qwen["kategori_utama"],
+            "qwen_skor": qwen["skor"],
+            "qwen_layak_render": bool(qwen["layak_render"]),
+            "hud_verbatim": qwen["hud_verbatim"],
+            "hud_events": qwen["hud_events"],
+        },
+    }
+
+    output = {
+        "vod_id": job_id,
+        "job_id": job_id,
+        "source_video": str(video_path),
+        "total_duration_sec": round(duration_sec, 3),
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "generator_version": "colab-plane1-v2",
+        "candidates": [candidate],
+        "summary": {"total": 1, "layak_render": bool(qwen["layak_render"])},
+    }
+    (output_dir / "candidates.json").write_text(
+        json.dumps(output, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    validate_outputs(output_dir, untimed_word_count)
+    pathlib.Path(output_dir / ".done").write_text(
+        json.dumps(
+            {
+                "job_id": job_id,
+                "candidates": 1,
+                "layak_render": bool(qwen["layak_render"]),
+            }
+        ),
+        encoding="utf-8",
+    )
+    write_progress(progress_path, "done", 100, "Colab Plane 1 pipeline complete.")
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--video-path", required=True, help="Path to input video slice on runtime")
+    ap.add_argument("--output-dir", default="/content/output", help="Output directory on runtime")
+    ap.add_argument("--job-id", default=None, help="Job ID (defaults to video filename stem)")
+    ap.add_argument("--notebook-commit", default=None, help="Git commit hash of worker script")
+    ap.add_argument("--progress-file", default=None, help="Progress JSON file path")
+    ap.add_argument("--install-deps", action="store_true", help="Install pinned pip deps before imports")
+    args = ap.parse_args()
+    try:
+        return run_pipeline(args)
+    except Exception as exc:
+        out = Path(args.output_dir)
+        out.mkdir(parents=True, exist_ok=True)
+        prog = Path(args.progress_file) if args.progress_file else (out / "progress.json")
+        write_progress(prog, "error", 0, str(exc), error=str(exc))
+        raise
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -52,6 +52,8 @@ import {
   startAnalysis,
   pauseAnalysis,
   cancelAnalysis,
+  startColabAnalysis,
+  cancelColabAnalysis,
   selectBgmFile,
   startRender,
   cancelRender,
@@ -406,6 +408,8 @@ export default function HighlightReviewWorkspace() {
   const [analysisStage, setAnalysisStage] = useState("");
   const [analysisMessage, setAnalysisMessage] = useState("");
   const [analysisStatus, setAnalysisStatus] = useState("IDLE");
+  const [analysisSource, setAnalysisSource] = useState("local");
+  const [colabErrorInfo, setColabErrorInfo] = useState(null);
 
   // Render Execution Controls
   const [renderEngine, setRenderEngine] = useState(DEFAULT_UI_RENDER_ENGINE);
@@ -507,6 +511,14 @@ export default function HighlightReviewWorkspace() {
         setIsAnalyzing(false);
         setAnalysisStatus("FAILED");
         setAnalysisStage("FAILED");
+        if (msg.data?.source === "colab") {
+          setColabErrorInfo({
+            code: msg.data.errorCode || "COLAB_MCP_ERROR",
+            message: msg.data.message || "Colab MCP error",
+            retryable: msg.data.retryable !== false,
+            fallbackHint: msg.data.fallbackHint || "",
+          });
+        }
         setError(msg.data?.message || "Worker error");
       }
     });
@@ -910,6 +922,8 @@ export default function HighlightReviewWorkspace() {
     }
     setIsAnalyzing(true);
     setAnalysisStatus("RUNNING");
+    setAnalysisSource("local");
+    setColabErrorInfo(null);
     setAnalysisPercent(0);
     setAnalysisStage("PREPARING");
     setAnalysisMessage("Starting analysis worker...");
@@ -989,6 +1003,39 @@ export default function HighlightReviewWorkspace() {
     }
   };
 
+  // Start Colab MCP GPU analysis for currently selected VOD
+  const handleStartColabAnalysis = async () => {
+    if (!selectedVod) return;
+    try {
+      await flushPendingEditsBeforeAction({ throwOnDraftError: true });
+    } catch (err) {
+      setError(`Could not save edits before starting Colab analysis: ${err.message}`);
+      return;
+    }
+    setIsAnalyzing(true);
+    setAnalysisStatus("RUNNING");
+    setAnalysisSource("colab");
+    setColabErrorInfo(null);
+    setAnalysisPercent(5);
+    setAnalysisStage("COLAB_CONNECTING");
+    setAnalysisMessage("Connecting to Google Colab MCP...");
+    setError(null);
+    try {
+      const res = await startColabAnalysis({
+        vodId: selectedVod.id,
+        vodPath: selectedVod.storedPath,
+        durationSec: selectedVod.meta?.duration || 0,
+      });
+      activeJobIdRef.current = res.jobId;
+      activeJobVodIdRef.current = selectedVod.id;
+      setActiveJobId(res.jobId);
+    } catch (err) {
+      setIsAnalyzing(false);
+      setAnalysisStatus("FAILED");
+      setError(`Colab analysis failed to start: ${err.message}`);
+    }
+  };
+
   // Cancel currently running or paused analysis job
   const handleCancelAnalysis = async () => {
     if (!activeJobId) return;
@@ -997,7 +1044,10 @@ export default function HighlightReviewWorkspace() {
     setAnalysisStage("CANCELING");
     setAnalysisMessage("Canceling analysis...");
     try {
-      const res = await cancelAnalysis(activeJobId);
+      const res =
+        analysisSource === "colab"
+          ? await cancelColabAnalysis(activeJobId)
+          : await cancelAnalysis(activeJobId);
       if (!res.ok) {
         setError(res.error || "Failed to cancel analysis");
         setAnalysisStage(prevStage);
@@ -1206,18 +1256,30 @@ export default function HighlightReviewWorkspace() {
               </button>
             </div>
           ) : (
-            <button
-              style={styles.runAnalysisBtn}
-              onClick={handleStartAnalysis}
-              disabled={!selectedVod}
-              title="Run AI highlight analysis on selected VOD"
-              aria-label="Run AI highlight analysis"
-            >
-              <Sparkles size={14} aria-hidden="true" />
-              <span>
-                {candidates.length > 0 ? "Re-analyze VOD" : "Run AI Analysis"}
-              </span>
-            </button>
+            <>
+              <button
+                style={styles.runAnalysisBtn}
+                onClick={handleStartColabAnalysis}
+                disabled={!selectedVod}
+                title="Run Whisper large-v3-turbo + Qwen2.5-VL on Google Colab T4 via MCP"
+                aria-label="Analyze in Colab"
+              >
+                <Sparkles size={14} aria-hidden="true" />
+                <span>Analisis di Colab</span>
+              </button>
+              <button
+                style={styles.runAnalysisBtn}
+                onClick={handleStartAnalysis}
+                disabled={!selectedVod}
+                title="Run local CPU Plane 1 fallback analysis on selected VOD"
+                aria-label="Run AI highlight analysis"
+              >
+                <Sparkles size={14} aria-hidden="true" />
+                <span>
+                  {candidates.length > 0 ? "Re-analyze Local" : "Local Fallback"}
+                </span>
+              </button>
+            </>
           )}
 
           <button
@@ -1594,7 +1656,28 @@ export default function HighlightReviewWorkspace() {
       {error && (
         <div style={styles.errorAlert} role="alert">
           <AlertCircle size={15} aria-hidden="true" />
-          <span>{error}</span>
+          <span style={{ flex: 1 }}>
+            {error}
+            {colabErrorInfo?.fallbackHint ? ` (${colabErrorInfo.fallbackHint})` : ""}
+          </span>
+          {colabErrorInfo?.retryable && (
+            <button
+              type="button"
+              onClick={handleStartColabAnalysis}
+              style={styles.retryBtn}
+            >
+              Retry Colab
+            </button>
+          )}
+          {colabErrorInfo?.code === "TOKEN_EXPIRED" && (
+            <button
+              type="button"
+              onClick={() => navigate("/settings")}
+              style={styles.retryBtn}
+            >
+              Open Settings
+            </button>
+          )}
         </div>
       )}
 
@@ -2018,6 +2101,17 @@ const styles = {
     color: "#ef4444",
     padding: "8px 18px",
     fontSize: 12,
+  },
+  retryBtn: {
+    background: "#7f1d1d",
+    border: "1px solid #ef4444",
+    color: "#ffffff",
+    borderRadius: 4,
+    padding: "3px 10px",
+    fontSize: 11,
+    fontWeight: 600,
+    cursor: "pointer",
+    flexShrink: 0,
   },
   analysisBanner: {
     display: "flex",

@@ -374,6 +374,16 @@ export interface ElectronAPI {
   onRenderEvent(cb: (msg: RenderEventPayload) => void): ElectronUnsubscribe;
   onAnalysisEvent(cb: (msg: AnalysisEventPayload) => void): ElectronUnsubscribe;
   onMenuImportVod(cb: (event: MenuImportVodEvent) => void): ElectronUnsubscribe;
+
+  getColabAuthStatus(): Promise<Record<string, unknown>>;
+  saveColabOAuthConfig(params: { clientId: string; clientSecret?: string }): Promise<Record<string, unknown>>;
+  startColabOAuth(): Promise<Record<string, unknown>>;
+  getColabManualAuthUrl(): Promise<{ authUrl: string }>;
+  completeColabOAuthCode(code: string): Promise<Record<string, unknown>>;
+  logoutColab(): Promise<Record<string, unknown>>;
+  startColabAnalysis(params: StartAnalysisParams): Promise<{ ok: boolean; jobId: string }>;
+  cancelColabAnalysis(jobId: string): Promise<{ ok: boolean; error?: string }>;
+  cleanupColabRuntime(): Promise<{ ok: boolean }>;
 }
 
 declare global {

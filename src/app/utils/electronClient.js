@@ -1227,6 +1227,93 @@ function createElectronClient(options = {}) {
     onRenderEvent: (cb) => subscribe("onRenderEvent", cb),
     onAnalysisEvent: (cb) => subscribe("onAnalysisEvent", cb),
     onMenuImportVod: (cb) => subscribe("onMenuImportVod", cb),
+
+    getColabAuthStatus: () =>
+      invokeValidated("getColabAuthStatus", [], {
+        allowMissing: true,
+        fallback: () => ({
+          configured: false,
+          authenticated: false,
+          safeStorageAvailable: false,
+        }),
+        validate: (res) => {
+          if (!isPlainObject(res))
+            failMalformed("getColabAuthStatus", "expected auth status object");
+          return res;
+        },
+      }),
+
+    saveColabOAuthConfig: (params) =>
+      invokeValidated("saveColabOAuthConfig", [params], {
+        validate: (res) => {
+          if (!isPlainObject(res))
+            failMalformed("saveColabOAuthConfig", "expected auth status object");
+          return res;
+        },
+      }),
+
+    startColabOAuth: () =>
+      invokeValidated("startColabOAuth", [], {
+        validate: (res) => {
+          if (!isPlainObject(res))
+            failMalformed("startColabOAuth", "expected auth status object");
+          return res;
+        },
+      }),
+
+    getColabManualAuthUrl: () =>
+      invokeValidated("getColabManualAuthUrl", [], {
+        validate: (res) => {
+          if (!isPlainObject(res) || !isNonEmptyString(res.authUrl))
+            failMalformed("getColabManualAuthUrl", "expected { authUrl }");
+          return res;
+        },
+      }),
+
+    completeColabOAuthCode: (code) =>
+      invokeValidated("completeColabOAuthCode", [code], {
+        validate: (res) => {
+          if (!isPlainObject(res))
+            failMalformed("completeColabOAuthCode", "expected auth status object");
+          return res;
+        },
+      }),
+
+    logoutColab: () =>
+      invokeValidated("logoutColab", [], {
+        validate: (res) => {
+          if (!isPlainObject(res))
+            failMalformed("logoutColab", "expected auth status object");
+          return res;
+        },
+      }),
+
+    startColabAnalysis: (params) =>
+      invokeValidated("startColabAnalysis", [params], {
+        validate: (res) => {
+          if (!isPlainObject(res) || res.ok !== true || !isNonEmptyString(res.jobId))
+            failMalformed("startColabAnalysis", "expected { ok: true, jobId }");
+          return res;
+        },
+      }),
+
+    cancelColabAnalysis: (jobId) =>
+      invokeValidated("cancelColabAnalysis", [jobId], {
+        validate: (res) => {
+          if (!isPlainObject(res) || typeof res.ok !== "boolean")
+            failMalformed("cancelColabAnalysis", "expected { ok: boolean }");
+          return res;
+        },
+      }),
+
+    cleanupColabRuntime: () =>
+      invokeValidated("cleanupColabRuntime", [], {
+        validate: (res) => {
+          if (!isPlainObject(res) || res.ok !== true)
+            failMalformed("cleanupColabRuntime", "expected { ok: true }");
+          return res;
+        },
+      }),
   };
 }
 

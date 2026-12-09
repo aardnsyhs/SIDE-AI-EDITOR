@@ -1,6 +1,6 @@
 'use strict';
 
-const { app, BrowserWindow, ipcMain, dialog, Menu, protocol, shell } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, Menu, protocol, shell, safeStorage } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
@@ -28,6 +28,9 @@ const { registerVodIpc } = require('./ipc/vodIpc');
 const { registerAnalysisIpc } = require('./ipc/analysisIpc');
 const { registerReviewIpc } = require('./ipc/reviewIpc');
 const { registerRenderIpc } = require('./ipc/renderIpc');
+const { registerColabIpc } = require('./ipc/colabIpc');
+
+let colabRuntimeCleanup = null;
 
 const log = createLogger('main');
 
@@ -324,6 +327,7 @@ function createIpcContext(overrides = {}) {
     ipcMain: overrides.ipcMain || ipcMain,
     dialog: overrides.dialog || dialog,
     shell: overrides.shell || shell,
+    safeStorage: overrides.safeStorage || safeStorage,
     app: overrides.app || app,
     fs: overrides.fs || fs,
     path: overrides.path || path,
@@ -489,6 +493,8 @@ if (app && typeof app.whenReady === 'function') {
     registerAnalysisIpc(ctx);
     registerReviewIpc(ctx);
     registerRenderIpc(ctx);
+    const colabCtrl = registerColabIpc(ctx);
+    colabRuntimeCleanup = () => colabCtrl.runtimeManager.cleanupAll(colabCtrl.mcp).catch(() => {});
     createWindow();
   });
 
@@ -499,10 +505,12 @@ if (app && typeof app.whenReady === 'function') {
 
   app.on('before-quit', () => {
     registry.terminateAll();
+    if (colabRuntimeCleanup) colabRuntimeCleanup();
   });
 
   app.on('will-quit', () => {
     registry.terminateAll();
+    if (colabRuntimeCleanup) colabRuntimeCleanup();
   });
 
   app.on('activate', () => {

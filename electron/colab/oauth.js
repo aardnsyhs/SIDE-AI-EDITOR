@@ -1,0 +1,470 @@
+"use strict";
+
+const crypto = require("crypto");
+const fs = require("fs");
+const http = require("http");
+const path = require("path");
+
+const COLAB_SCOPE = "https://www.googleapis.com/auth/colaboratory";
+const GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth";
+const GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token";
+const MANUAL_REDIRECT_URI = "http://127.0.0.1:1/callback";
+
+class ColabAuthError extends Error {
+  constructor(code, message, options) {
+    super(message, options);
+    this.name = "ColabAuthError";
+    this.code = code;
+  }
+}
+
+function base64Url(buf) {
+  return buf
+    .toString("base64")
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
+    .replace(/=+$/g, "");
+}
+
+function createPkcePair() {
+  const verifier = base64Url(crypto.randomBytes(32));
+  const challenge = base64Url(
+    crypto.createHash("sha256").update(verifier).digest(),
+  );
+  return { verifier, challenge };
+}
+
+/**
+ * Create Google OAuth manager with Electron safeStorage-backed token persistence.
+ * Tokens are encrypted at rest and never written in plaintext or logged.
+ */
+function createColabOAuthManager(opts = {}) {
+  const userDataDir = opts.userDataDir;
+  const authFilePath = path.join(userDataDir, "colab-auth.enc");
+  const safeStorage = opts.safeStorage;
+  const fetchFn = opts.fetchFn || globalThis.fetch;
+  const openExternal = opts.openExternal;
+  const fsApi = opts.fs || fs;
+
+  let pendingPkce = null;
+
+  function assertSafeStorage() {
+    if (!safeStorage || !safeStorage.isEncryptionAvailable()) {
+      throw new ColabAuthError(
+        "SAFE_STORAGE_UNAVAILABLE",
+        "OS credential encryption (Electron safeStorage) is unavailable.",
+      );
+    }
+  }
+
+  function readStore() {
+    if (!fsApi.existsSync(authFilePath)) return {};
+    assertSafeStorage();
+    const raw = fsApi.readFileSync(authFilePath);
+    if (!raw || raw.length === 0) return {};
+    const plain = safeStorage.decryptString(raw);
+    const parsed = JSON.parse(plain);
+    return parsed && typeof parsed === "object" ? parsed : {};
+  }
+
+  function writeStore(data) {
+    assertSafeStorage();
+    fsApi.mkdirSync(path.dirname(authFilePath), { recursive: true });
+    const encrypted = safeStorage.encryptString(JSON.stringify(data));
+    const tmpPath = `${authFilePath}.tmp`;
+    fsApi.writeFileSync(tmpPath, encrypted);
+    fsApi.renameSync(tmpPath, authFilePath);
+  }
+
+  function saveOAuthConfig({ clientId, clientSecret }) {
+    const cleanId = typeof clientId === "string" ? clientId.trim() : "";
+    const cleanSecret =
+      typeof clientSecret === "string" ? clientSecret.trim() : "";
+    if (!cleanId) {
+      throw new ColabAuthError(
+        "INVALID_OAUTH_CONFIG",
+        "Google OAuth Client ID is required.",
+      );
+    }
+    const store = readStore();
+    writeStore({
+      ...store,
+      clientId: cleanId,
+      clientSecret: cleanSecret,
+    });
+    return getAuthStatus();
+  }
+
+  function getAuthStatus() {
+    let store = {};
+    let storageAvailable = Boolean(
+      safeStorage && safeStorage.isEncryptionAvailable(),
+    );
+    try {
+      if (storageAvailable) store = readStore();
+    } catch {
+      store = {};
+    }
+    const hasClientConfig = Boolean(store.clientId);
+    const hasRefreshToken = Boolean(store.refreshToken);
+    const hasAccessToken = Boolean(store.accessToken);
+    const expired = Boolean(
+      store.expiresAt && Date.now() >= Number(store.expiresAt) - 60_000,
+    );
+    return {
+      configured: hasClientConfig,
+      clientId: store.clientId || "",
+      hasClientSecret: Boolean(store.clientSecret),
+      authenticated: Boolean(hasRefreshToken || (hasAccessToken && !expired)),
+      tokenExpired: Boolean(hasAccessToken && expired && !hasRefreshToken),
+      expiresAt: store.expiresAt || null,
+      safeStorageAvailable: storageAvailable,
+    };
+  }
+
+  function buildAuthUrl({ clientId, redirectUri, challenge, state }) {
+    const url = new URL(GOOGLE_AUTH_URL);
+    url.searchParams.set("client_id", clientId);
+    url.searchParams.set("redirect_uri", redirectUri);
+    url.searchParams.set("response_type", "code");
+    url.searchParams.set("scope", COLAB_SCOPE);
+    url.searchParams.set("access_type", "offline");
+    url.searchParams.set("prompt", "consent");
+    url.searchParams.set("code_challenge", challenge);
+    url.searchParams.set("code_challenge_method", "S256");
+    if (state) url.searchParams.set("state", state);
+    return url.toString();
+  }
+
+  async function exchangeTokenRequest(bodyParams) {
+    const res = await fetchFn(GOOGLE_TOKEN_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams(bodyParams).toString(),
+    });
+    const text = await res.text();
+    let json;
+    try {
+      json = JSON.parse(text);
+    } catch {
+      json = { error: text };
+    }
+    if (!res.ok || json.error) {
+      const code =
+        json.error === "invalid_grant" ? "TOKEN_EXPIRED" : "OAUTH_EXCHANGE_FAILED";
+      throw new ColabAuthError(
+        code,
+        `Google OAuth token error: ${json.error_description || json.error || res.status}`,
+      );
+    }
+    return json;
+  }
+
+  function persistTokenResponse(tokenJson) {
+    const store = readStore();
+    const expiresInSec = Number(tokenJson.expires_in || 3600);
+    const updated = {
+      ...store,
+      accessToken: tokenJson.access_token,
+      refreshToken: tokenJson.refresh_token || store.refreshToken || "",
+      expiresAt: Date.now() + expiresInSec * 1000,
+    };
+    writeStore(updated);
+    return updated;
+  }
+
+  /**
+   * Prepare manual OAuth URL (fallback when loopback redirect is blocked).
+   */
+  function createManualAuthSession() {
+    const store = readStore();
+    if (!store.clientId) {
+      throw new ColabAuthError(
+        "NOT_CONFIGURED",
+        "Configure Google OAuth Client ID in Settings first.",
+      );
+    }
+    const { verifier, challenge } = createPkcePair();
+    const state = base64Url(crypto.randomBytes(16));
+    pendingPkce = {
+      verifier,
+      state,
+      redirectUri: MANUAL_REDIRECT_URI,
+      createdAt: Date.now(),
+    };
+    const authUrl = buildAuthUrl({
+      clientId: store.clientId,
+      redirectUri: MANUAL_REDIRECT_URI,
+      challenge,
+      state,
+    });
+    return { authUrl };
+  }
+
+  async function completeManualCode(rawInput) {
+    const store = readStore();
+    if (!store.clientId) {
+      throw new ColabAuthError(
+        "NOT_CONFIGURED",
+        "Configure Google OAuth Client ID in Settings first.",
+      );
+    }
+    if (!pendingPkce) {
+      throw new ColabAuthError(
+        "OAUTH_STATE_MISSING",
+        "No pending manual OAuth request. Start Google sign-in first.",
+      );
+    }
+    const trimmed = typeof rawInput === "string" ? rawInput.trim() : "";
+    let code = trimmed;
+    if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
+      const parsed = new URL(trimmed);
+      code = parsed.searchParams.get("code") || "";
+    }
+    if (!code) {
+      throw new ColabAuthError(
+        "INVALID_AUTH_CODE",
+        "Paste the authorization code or callback URL from Google.",
+      );
+    }
+    const params = {
+      client_id: store.clientId,
+      code,
+      code_verifier: pendingPkce.verifier,
+      redirect_uri: pendingPkce.redirectUri,
+      grant_type: "authorization_code",
+    };
+    if (store.clientSecret) params.client_secret = store.clientSecret;
+    const tokens = await exchangeTokenRequest(params);
+    pendingPkce = null;
+    persistTokenResponse(tokens);
+    return getAuthStatus();
+  }
+
+  /**
+   * Start interactive Google OAuth loopback flow on http://127.0.0.1:<port>/callback.
+   */
+  async function startInteractiveAuth({ timeoutMs = 180_000 } = {}) {
+    const store = readStore();
+    if (!store.clientId) {
+      throw new ColabAuthError(
+        "NOT_CONFIGURED",
+        "Configure Google OAuth Client ID in Settings first.",
+      );
+    }
+
+    const { verifier, challenge } = createPkcePair();
+    const state = base64Url(crypto.randomBytes(16));
+
+    return await new Promise((resolve, reject) => {
+      let settled = false;
+      const server = http.createServer(async (req, res) => {
+        try {
+          const reqUrl = new URL(req.url, "http://127.0.0.1");
+          if (reqUrl.pathname !== "/callback") {
+            res.writeHead(404);
+            res.end("Not found");
+            return;
+          }
+          const errParam = reqUrl.searchParams.get("error");
+          const code = reqUrl.searchParams.get("code");
+          const returnedState = reqUrl.searchParams.get("state");
+          if (errParam) {
+            res.writeHead(400, { "Content-Type": "text/html; charset=utf-8" });
+            res.end("<h3>Google sign-in failed. You can close this tab.</h3>");
+            cleanup();
+            if (!settled) {
+              settled = true;
+              reject(
+                new ColabAuthError(
+                  "OAUTH_DENIED",
+                  `Google sign-in denied: ${errParam}`,
+                ),
+              );
+            }
+            return;
+          }
+          if (!code || returnedState !== state) {
+            res.writeHead(400, { "Content-Type": "text/html; charset=utf-8" });
+            res.end("<h3>Invalid OAuth callback state.</h3>");
+            cleanup();
+            if (!settled) {
+              settled = true;
+              reject(
+                new ColabAuthError(
+                  "INVALID_OAUTH_CALLBACK",
+                  "OAuth callback missing code or state mismatch.",
+                ),
+              );
+            }
+            return;
+          }
+
+          const addr = server.address();
+          const redirectUri = `http://127.0.0.1:${addr.port}/callback`;
+          const params = {
+            client_id: store.clientId,
+            code,
+            code_verifier: verifier,
+            redirect_uri: redirectUri,
+            grant_type: "authorization_code",
+          };
+          if (store.clientSecret) params.client_secret = store.clientSecret;
+
+          const tokens = await exchangeTokenRequest(params);
+          persistTokenResponse(tokens);
+          pendingPkce = null;
+
+          res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+          res.end(
+            "<h3>SIDE AI Editor connected to Google Colab. You may close this tab.</h3>",
+          );
+          cleanup();
+          if (!settled) {
+            settled = true;
+            resolve(getAuthStatus());
+          }
+        } catch (err) {
+          cleanup();
+          if (!settled) {
+            settled = true;
+            reject(err);
+          }
+        }
+      });
+
+      const timer = setTimeout(() => {
+        cleanup();
+        if (!settled) {
+          settled = true;
+          reject(
+            new ColabAuthError(
+              "OAUTH_TIMEOUT",
+              "Google sign-in timed out. Use manual code fallback if loopback is blocked.",
+            ),
+          );
+        }
+      }, timeoutMs);
+
+      function cleanup() {
+        clearTimeout(timer);
+        try {
+          server.close();
+        } catch {
+          // ignore
+        }
+      }
+
+      server.on("error", (err) => {
+        cleanup();
+        if (!settled) {
+          settled = true;
+          reject(
+            new ColabAuthError(
+              "LOOPBACK_BLOCKED",
+              `Loopback OAuth listener failed (${err.message}). Use manual code fallback.`,
+              { cause: err },
+            ),
+          );
+        }
+      });
+
+      server.listen(0, "127.0.0.1", () => {
+        const addr = server.address();
+        const redirectUri = `http://127.0.0.1:${addr.port}/callback`;
+        pendingPkce = {
+          verifier,
+          state,
+          redirectUri,
+          createdAt: Date.now(),
+        };
+        const authUrl = buildAuthUrl({
+          clientId: store.clientId,
+          redirectUri,
+          challenge,
+          state,
+        });
+        if (typeof openExternal === "function") {
+          Promise.resolve(openExternal(authUrl)).catch(() => {});
+        }
+      });
+    });
+  }
+
+  /**
+   * Return a valid access token, refreshing automatically when expired.
+   */
+  async function getValidAccessToken(forceRefresh = false) {
+    const store = readStore();
+    if (!store.clientId) {
+      throw new ColabAuthError(
+        "NOT_CONFIGURED",
+        "Google OAuth Client ID is not configured.",
+      );
+    }
+    const stillValid =
+      !forceRefresh &&
+      store.accessToken &&
+      store.expiresAt &&
+      Date.now() < Number(store.expiresAt) - 60_000;
+    if (stillValid) return store.accessToken;
+
+    if (!store.refreshToken) {
+      throw new ColabAuthError(
+        "TOKEN_EXPIRED",
+        "Google Colab token expired. Please sign in again.",
+      );
+    }
+
+    const params = {
+      client_id: store.clientId,
+      refresh_token: store.refreshToken,
+      grant_type: "refresh_token",
+    };
+    if (store.clientSecret) params.client_secret = store.clientSecret;
+
+    try {
+      const tokens = await exchangeTokenRequest(params);
+      const updated = persistTokenResponse(tokens);
+      return updated.accessToken;
+    } catch (err) {
+      writeStore({
+        ...store,
+        accessToken: "",
+        expiresAt: 0,
+      });
+      throw new ColabAuthError(
+        "TOKEN_EXPIRED",
+        "Google Colab session expired and refresh failed. Please sign in again.",
+        { cause: err },
+      );
+    }
+  }
+
+  function logout() {
+    const store = readStore();
+    writeStore({
+      clientId: store.clientId || "",
+      clientSecret: store.clientSecret || "",
+    });
+    pendingPkce = null;
+    return getAuthStatus();
+  }
+
+  return {
+    COLAB_SCOPE,
+    saveOAuthConfig,
+    getAuthStatus,
+    createManualAuthSession,
+    completeManualCode,
+    startInteractiveAuth,
+    getValidAccessToken,
+    logout,
+  };
+}
+
+module.exports = {
+  COLAB_SCOPE,
+  ColabAuthError,
+  createColabOAuthManager,
+};
