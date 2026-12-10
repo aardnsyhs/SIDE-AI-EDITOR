@@ -263,3 +263,54 @@ jobIds contain `_`, replace with `-`).
 - `colab exec` long-run behavior is unverified; if it cannot hold a 10+ min
   run, the background-execution + polling design (Section 5 step 4) is
   mandatory, not optional.
+
+## 9. Fix round notes (2026-12-10, Electron side)
+
+Contract with the pipeline: `progress.json` carries `heartbeat_at`
+(ISO-8601 UTC), refreshed at least every 60s even during quiet Qwen
+inference. The Electron runners only arm the staleness check after the
+first heartbeat is observed; old progress files without `heartbeat_at`
+keep the old behavior and never trip.
+
+- M3: both runners fail with `PIPELINE_TIMEOUT` when downloads/polls
+  keep succeeding but no heartbeat update and no percent/stage/message
+  change is observed for over 300s. A `.done` marker wins over
+  staleness. The clock uses local observation time, never the remote
+  timestamp, so clock skew cannot trip it.
+- M4: the MCP pipeline launch is attempted once. On a deadline or
+  rate-limit error the runner probes session state first (read-only
+  probe of `/content/output`) and relaunches only when the probe proves
+  nothing is running; when the probe proves the pipeline is running it
+  proceeds to polling. Idempotent reads (polls, probes) still retry.
+- m6: a timed-out or cancelled WSL call also kills the `colab` process
+  inside WSL with targeted `pkill -f <session-name>` (never
+  `wsl --terminate`), then verifies via the `colab sessions` listing.
+  Cleanup failure never masks the original timeout/cancel error. Live
+  WSL behavior is unverified in the Linux VM.
+- m16: on `RUNTIME_CRASH` mid-poll or mid-download, the MCP runner
+  probes the session; when the runtime is alive and holds outputs it
+  resumes polling / re-downloads only, with at most 2 poll resumes.
+  Any doubt restarts the whole pipeline from scratch.
+- m7: the `KERNEL` error pattern now matches only specific kernel
+  failure phrasing (died/crashed/restarted, no kernel, connection lost,
+  failed, disconnected, dead kernel). New mappings: `HTTP_403`,
+  `HTTP_500`, `HTTP_502`, `HTTP_503`, `DISK_FULL` (ENOSPC / no space
+  left), `CONNECTION_RESET` (ECONNRESET / socket hang up),
+  `PERMISSION_DENIED` (EACCES / permission denied), each with a
+  distinct hint.
+- m8: quit now waits up to 30s for Colab session stops (the old 4s
+  budget raced quit), then logs and quits anyway so a hung cleanup
+  never blocks exit. See `electron/quitCleanup.js`.
+- m9: chunked upload splits by the explicit byte offsets in
+  `planUploadChunks` (fs reads at exact `[start, end)`), not stream
+  chunk boundaries. 24 MiB chunks, part naming, reassembly
+  verification, and best-effort part deletion are unchanged.
+- m20: both logout flows are blocked in the main process while any
+  Colab job is active (checked on both runners, not renderer state),
+  with a message telling the user to wait or cancel first.
+- Stale RUNNING: `listAnalysisJobs` reconciles at read time. A
+  `RUNNING` checkpoint with no live runner job reads as `UNKNOWN`
+  with a recovery notice; it is never silently `FAILED` or
+  `COMPLETED`, and the checkpoint file is not rewritten by the read.
+  Liveness comes from the local worker registry and both Colab
+  runners, wired in `main.js` as `ctx.isAnalysisJobLive`.

@@ -28,6 +28,9 @@ Rules (PRD Section 3.3.1, AGENTS.md Section 7):
     file is never trusted.
   * Each candidate records model name, quantization and the worker
     script commit hash (``provenance.worker_commit`` is required).
+    ``provenance.snapshot_commit`` (pushed snapshot SHA, or None) and
+    ``provenance.commit_provenance`` (``snapshot`` or ``local-head``)
+    carry through with it.
   * No result means no candidates. There is no silent fallback to a
     different pipeline, and this script never touches
     ``vod-registry.json``.
@@ -429,14 +432,32 @@ def resolve_vod_id(
 def _transcript_provenance(
     cand: dict[str, Any], merged: dict[str, Any], imported_at: str
 ) -> dict[str, Any]:
-    """Per-candidate transcript provenance (Colab source, kept auditable)."""
+    """Per-candidate transcript provenance (Colab source, kept auditable).
+
+    Commit provenance carries through explicitly: notebook_commit (local
+    HEAD, same value as the required worker_commit), snapshot_commit (the
+    pushed snapshot SHA, or None when the run never supplied one), and
+    commit_provenance ("snapshot" only when a snapshot SHA is present,
+    else "local-head"). Ledgers written before the snapshot fields existed
+    get snapshot_commit None and the local-head label, never a snapshot
+    claim they cannot support.
+    """
     provenance = dict(cand.get("provenance") or {})
+    snapshot_commit = provenance.get("snapshot_commit")
+    if not isinstance(snapshot_commit, str) or not snapshot_commit.strip():
+        snapshot_commit = None
+    commit_provenance = provenance.get("commit_provenance")
+    if commit_provenance not in ("snapshot", "local-head"):
+        commit_provenance = "snapshot" if snapshot_commit else "local-head"
     provenance.update(
         {
             "transcript_source": TRANSCRIPT_SOURCE,
             "transcript_model": TRANSCRIPT_MODEL,
             "transcript_quantization": TRANSCRIPT_QUANTIZATION,
             "worker_commit": provenance.get("worker_commit"),
+            "notebook_commit": provenance.get("notebook_commit") or provenance.get("worker_commit"),
+            "snapshot_commit": snapshot_commit,
+            "commit_provenance": commit_provenance,
             "slice_job_id": provenance.get("slice_job_id"),
             "slice_offset_sec": provenance.get("slice_offset_sec"),
             "merged_job_id": merged.get("job_id"),

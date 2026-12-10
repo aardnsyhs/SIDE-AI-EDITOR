@@ -24,6 +24,10 @@ const {
   buildRenderWorkerEnv,
 } = require('./review_helpers');
 const { createProcessRegistry } = require('./process_registry');
+const {
+  createQuitCleanupHandler,
+  DEFAULT_QUIT_CLEANUP_TIMEOUT_MS,
+} = require('./quitCleanup');
 const { registerVodIpc } = require('./ipc/vodIpc');
 const { registerAnalysisIpc } = require('./ipc/analysisIpc');
 const { registerReviewIpc } = require('./ipc/reviewIpc');
@@ -494,6 +498,29 @@ if (app && typeof app.whenReady === 'function') {
     registerReviewIpc(ctx);
     registerRenderIpc(ctx);
     const colabCtrl = registerColabIpc(ctx);
+    // Stale RUNNING reconciliation: list-vods reads live state from the
+    // local worker registry and both Colab runners, so a RUNNING
+    // checkpoint with no live job reads as UNKNOWN after an app restart
+    // instead of showing RUNNING forever. Wired here (after all IPC
+    // modules register) and read at call time by vodIpc.
+    ctx.isAnalysisJobLive = (jobId) => {
+      try {
+        const worker = registry.getWorker(jobId);
+        if (worker && registry.isProcessLive(worker)) return true;
+      } catch {
+        // Fall through to the Colab runners.
+      }
+      for (const runner of [colabCtrl.cliRunner, colabCtrl.runner]) {
+        if (runner && typeof runner.isJobActive === "function") {
+          try {
+            if (runner.isJobActive(jobId)) return true;
+          } catch {
+            // A runner probe failure means "not proven live": keep checking.
+          }
+        }
+      }
+      return false;
+    };
     colabRuntimeCleanup = () =>
       Promise.allSettled([
         colabCtrl.runtimeManager.cleanupAll(colabCtrl.mcp),
@@ -507,19 +534,21 @@ if (app && typeof app.whenReady === 'function') {
     if (process.platform !== 'darwin') app.quit();
   });
 
-  let quitCleanupDone = false;
+  // Quit waits for Colab session stops (m8): `colab stop` can take seconds
+  // per session and runtimeManager cleanup runs sequentially, so the old
+  // 4s budget raced quit and left sessions behind. The handler below
+  // waits up to DEFAULT_QUIT_CLEANUP_TIMEOUT_MS (30s), then logs and
+  // quits anyway so a hung cleanup never blocks exit forever.
+  const handleColabQuitCleanup = createQuitCleanupHandler({
+    cleanupFn: () =>
+      colabRuntimeCleanup ? colabRuntimeCleanup() : Promise.resolve(),
+    quitFn: () => app.quit(),
+    timeoutMs: DEFAULT_QUIT_CLEANUP_TIMEOUT_MS,
+    log,
+  });
   app.on('before-quit', (e) => {
     registry.terminateAll();
-    if (colabRuntimeCleanup && !quitCleanupDone) {
-      e.preventDefault();
-      quitCleanupDone = true;
-      Promise.race([
-        colabRuntimeCleanup(),
-        new Promise((r) => setTimeout(r, 4000)),
-      ]).finally(() => {
-        app.quit();
-      });
-    }
+    handleColabQuitCleanup(e);
   });
 
   app.on('will-quit', () => {

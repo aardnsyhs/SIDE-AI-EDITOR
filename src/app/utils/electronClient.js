@@ -1407,8 +1407,15 @@ function createElectronClient(options = {}) {
     logoutColabCli: () =>
       invokeValidated("logoutColabCli", [], {
         validate: (res) => {
-          if (!isPlainObject(res) || res.ok !== true)
-            failMalformed("logoutColabCli", "expected { ok: true }");
+          if (!isPlainObject(res) || typeof res.ok !== "boolean")
+            failMalformed("logoutColabCli", "expected { ok: boolean }");
+          // m20: a logout blocked by a running job returns
+          // { ok: false, blocked: true, ... } instead of { ok: true }.
+          if (res.ok !== true && res.blocked !== true)
+            failMalformed(
+              "logoutColabCli",
+              "expected { ok: true } or a blocked logout",
+            );
           return res;
         },
       }),

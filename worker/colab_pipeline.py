@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import functools
 import gc
 import json
 import math
@@ -22,6 +23,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -43,19 +45,150 @@ PINNED_PACKAGES = [
 ]
 
 
-def write_progress(progress_path: Path | None, stage: str, percent: int, message: str, **extra) -> None:
+HEARTBEAT_INTERVAL_SEC = 30.0
+# One lock for every progress.json write (write_progress and the heartbeat
+# refresh) so a heartbeat refresh can never clobber a newer stage write.
+_PROGRESS_LOCK = threading.Lock()
+
+
+def _utc_now_iso() -> str:
+    """Current UTC time as a Z-suffixed ISO-8601 string (matches progress.json)."""
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def write_progress(
+    progress_path: Path | None, stage: str, percent: int, message: str, **extra
+) -> None:
     if not progress_path:
         return
+    now = _utc_now_iso()
     payload = {
         "stage": stage,
         "percent": percent,
         "message": message,
-        "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "updated_at": now,
         **extra,
+        # Fresh on every write: a live pipeline proves it is alive even
+        # between stage changes (Qwen inference is quiet for ~9 minutes).
+        "heartbeat_at": now,
     }
-    tmp = progress_path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-    os.replace(tmp, progress_path)
+    with _PROGRESS_LOCK:
+        tmp = progress_path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, progress_path)
+
+
+class ProgressHeartbeat:
+    """Daemon thread refreshing heartbeat_at in progress.json.
+
+    A poller watching updated_at alone cannot tell a live-but-quiet
+    pipeline (Qwen inference runs ~9 minutes without a write_progress
+    call) from a dead one, so this thread rewrites progress.json with a
+    fresh heartbeat_at every interval while a stage runs. It is a daemon
+    thread (never blocks process exit), logs write failures instead of
+    raising, and stops promptly on completion or error.
+    """
+
+    def __init__(self, progress_path: Path, interval_sec: float = HEARTBEAT_INTERVAL_SEC) -> None:
+        self._progress_path = progress_path
+        self._interval_sec = max(float(interval_sec), 0.01)
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._thread = threading.Thread(target=self._run, name="colab-heartbeat", daemon=True)
+        self._thread.start()
+
+    @property
+    def is_running(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def _run(self) -> None:
+        while not self._stop_event.wait(self._interval_sec):
+            try:
+                self.refresh()
+            except Exception as exc:  # heartbeat must never crash the pipeline
+                print(f"[heartbeat] write failed: {exc}")
+
+    def refresh(self) -> None:
+        """Rewrite progress.json with a fresh heartbeat_at, keeping other fields.
+
+        Tolerates a missing file (nothing written yet), malformed JSON, and
+        an old payload without heartbeat_at: none of those raise.
+        """
+        with _PROGRESS_LOCK:
+            try:
+                current = json.loads(self._progress_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                return
+            if not isinstance(current, dict):
+                return
+            current["heartbeat_at"] = _utc_now_iso()
+            tmp = self._progress_path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(current, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, self._progress_path)
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        thread, self._thread = self._thread, None
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=self._interval_sec + 5.0)
+
+
+def _progress_path_for(args: argparse.Namespace) -> Path:
+    """Progress file for a parsed CLI invocation (same rule as run_pipeline)."""
+    if getattr(args, "progress_file", None):
+        return Path(args.progress_file)
+    return Path(args.output_dir) / "progress.json"
+
+
+def _with_heartbeat(fn):
+    """Start the progress heartbeat around a pipeline run; stop it on exit.
+
+    The finally stops the thread cleanly on both completion and error, so
+    a later write_progress (for example main()'s error write) is the last
+    word on the file. The thread is a daemon, so even a hard failure path
+    that skipped the finally could never block process exit.
+    """
+
+    @functools.wraps(fn)
+    def wrapper(args: argparse.Namespace):
+        heartbeat = ProgressHeartbeat(_progress_path_for(args))
+        heartbeat.start()
+        try:
+            return fn(args)
+        finally:
+            heartbeat.stop()
+
+    return wrapper
+
+
+def resolve_snapshot_commit(args: argparse.Namespace) -> str | None:
+    """Snapshot SHA of the pushed worker, from --snapshot-commit or env.
+
+    Returns None when neither is supplied: the run is then local-head only
+    and must be labeled as such, never presented as a verified snapshot.
+    """
+    raw = (
+        getattr(args, "snapshot_commit", None) or os.environ.get("SNAPSHOT_COMMIT") or ""
+    ).strip()
+    return raw or None
+
+
+def resolve_commit_provenance(notebook_commit: str, snapshot_commit: str | None) -> dict:
+    """Commit provenance fields for the output manifest.
+
+    snapshot_commit is None and the label is "local-head" unless a snapshot
+    SHA was supplied; the label is only "snapshot" when one is present.
+    """
+    snap = (snapshot_commit or "").strip() or None
+    return {
+        "notebook_commit": notebook_commit,
+        "snapshot_commit": snap,
+        "commit_provenance": "snapshot" if snap else "local-head",
+    }
 
 
 def install_dependencies() -> None:
@@ -373,6 +506,7 @@ def fill_missing_frames(
     )
 
 
+@_with_heartbeat
 def run_pipeline(args: argparse.Namespace) -> int:
     os.environ["USE_TF"] = "0"
 
@@ -383,6 +517,8 @@ def run_pipeline(args: argparse.Namespace) -> int:
 
     notebook_commit = (args.notebook_commit or os.environ.get("NOTEBOOK_COMMIT") or "").strip()
     assert notebook_commit, "NOTEBOOK_COMMIT kosong — sertakan --notebook-commit dengan hash commit worker."
+    snapshot_commit = resolve_snapshot_commit(args)
+    commit_provenance = resolve_commit_provenance(notebook_commit, snapshot_commit)
     assert video_path.exists(), f"Video tidak ditemukan: {video_path}"
 
     job_id = args.job_id or video_path.stem
@@ -757,6 +893,11 @@ Catatan: yang di dalam <...> di atas adalah placeholder, BUKAN nilai yang harus 
         "provenance": {
             "source": "colab-plane1-v2",
             "worker_commit": notebook_commit,
+            # worker_commit is the required field (importer validates it);
+            # notebook_commit is the same value under its explicit name.
+            # snapshot_commit is only set when the operator supplied the
+            # pushed snapshot SHA; otherwise provenance is local-head only.
+            **commit_provenance,
             "job_id": job_id,
             "video": str(video_path),
             "whisper_model": "openai/whisper-large-v3-turbo",
@@ -795,7 +936,15 @@ Catatan: yang di dalam <...> di atas adalah placeholder, BUKAN nilai yang harus 
         ),
         encoding="utf-8",
     )
-    write_progress(progress_path, "done", 100, "Colab Plane 1 pipeline complete.")
+    write_progress(
+        progress_path,
+        "done",
+        100,
+        "Colab Plane 1 pipeline complete.",
+        notebook_commit=notebook_commit,
+        snapshot_commit=snapshot_commit,
+        commit_provenance=commit_provenance["commit_provenance"],
+    )
     return 0
 
 
@@ -805,6 +954,15 @@ def main() -> int:
     ap.add_argument("--output-dir", default="/content/output", help="Output directory on runtime")
     ap.add_argument("--job-id", default=None, help="Job ID (defaults to video filename stem)")
     ap.add_argument("--notebook-commit", default=None, help="Git commit hash of worker script")
+    ap.add_argument(
+        "--snapshot-commit",
+        default=None,
+        help=(
+            "SHA of the pushed worker snapshot (worker/colab_pipeline.py as "
+            "executed). Also read from SNAPSHOT_COMMIT. When absent, provenance "
+            "is recorded as local-head only, never as a verified snapshot."
+        ),
+    )
     ap.add_argument("--progress-file", default=None, help="Progress JSON file path")
     ap.add_argument("--install-deps", action="store_true", help="Install pinned pip deps before imports")
     args = ap.parse_args()

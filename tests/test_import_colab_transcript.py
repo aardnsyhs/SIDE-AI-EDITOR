@@ -502,3 +502,58 @@ def test_run_skips_local_analysis_when_colab_transcript_present(tmp_path: Path, 
     assert not (job_dir / "checkpoint.json").exists()
     assert not (job_dir / "audio_16k.wav").exists()
     assert not (job_dir / "candidate_highlights.json").exists()
+
+
+# ---------------------------------------------------------------------------
+# m17: snapshot commit provenance carries through the import
+# ---------------------------------------------------------------------------
+
+
+def _ledger_with_snapshot_provenance() -> dict[str, Any]:
+    merged = _load_fixture(MERGED_FIXTURE)
+    for cand in merged["candidates"]:
+        prov = cand["provenance"]
+        prov["notebook_commit"] = prov["worker_commit"]
+        prov["snapshot_commit"] = "snapsha0123456789abcdef0123456789abcdef0123"
+        prov["commit_provenance"] = "snapshot"
+    return merged
+
+
+def test_import_carries_snapshot_provenance_through(tmp_path: Path) -> None:
+    job_dir = _make_job_dir(tmp_path)
+    merged_path = tmp_path / "merged-snapshot.json"
+    merged_path.write_text(
+        json.dumps(_ledger_with_snapshot_provenance(), ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    assert importer.main([str(merged_path), "--job-dir", str(job_dir)]) == 0
+
+    highlights = json.loads((job_dir / "candidate_highlights.json").read_text(encoding="utf-8"))
+    review = json.loads((job_dir / "review_state.json").read_text(encoding="utf-8"))
+    for cand in highlights["candidates"]:
+        prov = cand["provenance"]
+        assert prov["snapshot_commit"] == "snapsha0123456789abcdef0123456789abcdef0123"
+        assert prov["commit_provenance"] == "snapshot"
+        assert prov["notebook_commit"] == prov["worker_commit"]
+    for entry in review["candidates"].values():
+        prov = entry["provenance"]
+        assert prov["snapshot_commit"] == "snapsha0123456789abcdef0123456789abcdef0123"
+        assert prov["commit_provenance"] == "snapshot"
+
+
+def test_import_labels_legacy_ledger_local_head(tmp_path: Path) -> None:
+    # The fixture predates the snapshot fields: no snapshot SHA was ever
+    # recorded, so the import must label it local-head, never snapshot.
+    job_dir = _make_job_dir(tmp_path)
+    assert importer.main([str(MERGED_FIXTURE), "--job-dir", str(job_dir)]) == 0
+
+    highlights = json.loads((job_dir / "candidate_highlights.json").read_text(encoding="utf-8"))
+    review = json.loads((job_dir / "review_state.json").read_text(encoding="utf-8"))
+    for cand in highlights["candidates"]:
+        prov = cand["provenance"]
+        assert prov["snapshot_commit"] is None
+        assert prov["commit_provenance"] == "local-head"
+        assert prov["notebook_commit"] == prov["worker_commit"]
+    for entry in review["candidates"].values():
+        assert entry["provenance"]["snapshot_commit"] is None
+        assert entry["provenance"]["commit_provenance"] == "local-head"

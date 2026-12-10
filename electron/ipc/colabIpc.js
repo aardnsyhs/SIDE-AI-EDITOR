@@ -101,7 +101,7 @@ function registerColabIpc(ctx) {
       probeDurationSec,
     });
 
-  const cli = ctx.colabCli || createColabCliClient({});
+  const cli = ctx.colabCli || createColabCliClient({ log });
 
   const cliRunner =
     ctx.colabCliRunner ||
@@ -153,7 +153,36 @@ function registerColabIpc(ctx) {
     };
   });
 
+  // m20: a logout must never silently kill a running Colab job. Both
+  // runners are checked in the main process (not renderer state, so a
+  // stale renderer cannot bypass it). Blocked, with a clear message, is
+  // the chosen behavior: no confirmation dance, the user waits or
+  // cancels the job first. Runners without getAnyActiveJob (older mocks)
+  // report no job rather than blocking every logout.
+  function findActiveColabJob() {
+    return (
+      (typeof cliRunner.getAnyActiveJob === "function" &&
+        cliRunner.getAnyActiveJob()) ||
+      (typeof runner.getAnyActiveJob === "function" &&
+        runner.getAnyActiveJob()) ||
+      null
+    );
+  }
+
+  function buildLogoutBlocked(active) {
+    return {
+      ok: false,
+      blocked: true,
+      jobId: active.jobId,
+      vodId: active.vodId,
+      backend: active.backend,
+      message: `A Colab job is still running (job ${active.jobId}, ${active.backend}). Wait for it to finish or cancel it first, then sign out.`,
+    };
+  }
+
   ipcMain.handle("colab:cli-logout", async () => {
+    const active = findActiveColabJob();
+    if (active) return buildLogoutBlocked(active);
     await cliRunner.cleanupAll();
     await cli.logout();
     return { ok: true };
@@ -182,6 +211,8 @@ function registerColabIpc(ctx) {
   });
 
   ipcMain.handle("colab:logout", async () => {
+    const active = findActiveColabJob();
+    if (active) return buildLogoutBlocked(active);
     await runtimeManager.cleanupAll(mcp);
     return oauth.logout();
   });

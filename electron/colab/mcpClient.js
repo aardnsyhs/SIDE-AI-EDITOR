@@ -66,10 +66,20 @@ function classifyColabError(errOrText) {
       msg || "Colab authentication token expired.",
     );
   }
+  // Kernel failures only match specific kernel-death phrasing. A bare
+  // "KERNEL" mention (a filename, a log line, a config key) is not a
+  // runtime crash: the old pattern matched any message containing KERNEL.
   if (
     upper.includes("OOM") ||
     upper.includes("OUT OF MEMORY") ||
-    upper.includes("KERNEL") ||
+    upper.includes("KERNEL DIED") ||
+    upper.includes("KERNEL CRASHED") ||
+    upper.includes("KERNEL RESTARTED") ||
+    upper.includes("DEAD KERNEL") ||
+    upper.includes("NO KERNEL") ||
+    upper.includes("KERNEL CONNECTION LOST") ||
+    upper.includes("KERNEL FAILED") ||
+    upper.includes("KERNEL DISCONNECTED") ||
     upper.includes("SESSION NOT FOUND") ||
     upper.includes("RUNTIME CRASH") ||
     upper.includes("SIGKILL")
@@ -77,6 +87,54 @@ function classifyColabError(errOrText) {
     return new ColabMcpError(
       "RUNTIME_CRASH",
       msg || "Colab runtime crashed or ran out of RAM.",
+    );
+  }
+  // Transport / HTTP failures, each with a distinct code so the UI can
+  // tell the user whether to retry, re-authenticate, or free disk space.
+  if (
+    upper.includes("NO SPACE LEFT ON DEVICE") ||
+    upper.includes("ENOSPC") ||
+    upper.includes("DISK FULL")
+  ) {
+    return new ColabMcpError(
+      "DISK_FULL",
+      msg || "No space left on device.",
+    );
+  }
+  if (upper.includes("ECONNRESET") || upper.includes("SOCKET HANG UP")) {
+    return new ColabMcpError(
+      "CONNECTION_RESET",
+      msg || "Connection to Colab was reset.",
+    );
+  }
+  if (upper.includes("EACCES") || upper.includes("PERMISSION DENIED")) {
+    return new ColabMcpError(
+      "PERMISSION_DENIED",
+      msg || "Permission denied.",
+    );
+  }
+  if (/\b403\b/.test(msg) || upper.includes("FORBIDDEN")) {
+    return new ColabMcpError(
+      "HTTP_403",
+      msg || "Colab request forbidden (HTTP 403).",
+    );
+  }
+  if (/\b500\b/.test(msg) || upper.includes("INTERNAL SERVER ERROR")) {
+    return new ColabMcpError(
+      "HTTP_500",
+      msg || "Colab server error (HTTP 500).",
+    );
+  }
+  if (/\b502\b/.test(msg) || upper.includes("BAD GATEWAY")) {
+    return new ColabMcpError(
+      "HTTP_502",
+      msg || "Colab bad gateway (HTTP 502).",
+    );
+  }
+  if (/\b503\b/.test(msg) || upper.includes("SERVICE UNAVAILABLE")) {
+    return new ColabMcpError(
+      "HTTP_503",
+      msg || "Colab service unavailable (HTTP 503).",
     );
   }
   return new ColabMcpError("COLAB_MCP_ERROR", msg || "Colab MCP call failed.");

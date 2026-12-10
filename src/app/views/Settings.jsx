@@ -129,6 +129,11 @@ export default function Settings() {
     setColabMsg(null);
     try {
       const res = await logoutColab();
+      // m20: the main process blocks logout while a Colab job runs.
+      if (res && res.blocked) {
+        setColabMsg(res.message || 'A Colab job is still running. Wait for it to finish or cancel it first, then sign out.');
+        return;
+      }
       setColabStatus(res);
       setColabMsg('Signed out from Google Colab MCP.');
     } catch (err) {
@@ -176,7 +181,12 @@ export default function Settings() {
     setColabBusy(true);
     setColabMsg(null);
     try {
-      await logoutColabCli();
+      const res = await logoutColabCli();
+      // m20: the main process blocks logout while a Colab job runs.
+      if (res && res.blocked) {
+        setColabMsg(res.message || 'A Colab job is still running. Wait for it to finish or cancel it first, then sign out.');
+        return;
+      }
       const st = await getColabCliStatus();
       setCliStatus(st);
       setColabMsg('Signed out from Colab CLI in WSL2.');

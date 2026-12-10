@@ -19,6 +19,10 @@ function listAnalysisJobs({
   path = pathDefault,
   cacheDir,
   vodId,
+  // Optional liveness probe (jobId) => boolean, wired by main.js from the
+  // local worker registry and both Colab runners. When absent, RUNNING is
+  // reported as-is (old behavior): the function cannot know liveness.
+  isJobLive,
 } = {}) {
   if (
     typeof cacheDir !== "string" ||
@@ -63,17 +67,46 @@ function listAnalysisJobs({
       const updatedAt = checkpointValid
         ? checkpoint.updated_at || checkpoint.created_at || null
         : workerArgs.updated_at || null;
+      let status =
+        checkpointValid && typeof checkpoint.status === "string"
+          ? checkpoint.status
+          : "UNKNOWN";
+      let errorMessage =
+        checkpoint && typeof checkpoint.error_message === "string"
+          ? checkpoint.error_message
+          : null;
+      let needsRecovery = !checkpointValid;
+      // Stale RUNNING after app restart: a checkpoint that says RUNNING
+      // with no live runner job must not keep showing RUNNING forever.
+      // Reconciled at read time, never persisted back: a list call must
+      // not mutate checkpoints (the runner may still be about to write
+      // COMPLETED/FAILED), and the UNKNOWN derivation is deterministic
+      // from live state at read time. Never silently FAILED or
+      // COMPLETED: UNKNOWN with a recovery notice, matching the
+      // Highlight Review UNKNOWN notice.
+      if (status === "RUNNING" && typeof isJobLive === "function") {
+        let live;
+        try {
+          live = isJobLive(entry.name) === true;
+        } catch {
+          live = false;
+        }
+        if (!live) {
+          status = "UNKNOWN";
+          needsRecovery = true;
+          errorMessage =
+            errorMessage ||
+            "This job was still marked RUNNING when the app restarted, but no live analysis job was found for it. Its outcome is unknown: start a new analysis to replace it.";
+        }
+      }
       return {
         jobId: entry.name,
-        status:
-          checkpointValid && typeof checkpoint.status === "string"
-            ? checkpoint.status
-            : "UNKNOWN",
+        status,
         updatedAt: typeof updatedAt === "string" ? updatedAt : null,
         hasCandidateResults: fs.existsSync(
           path.join(jobDir, "candidate_highlights.json"),
         ),
-        needsRecovery: !checkpointValid,
+        needsRecovery,
         source:
           checkpoint && typeof checkpoint.source === "string"
             ? checkpoint.source
@@ -82,10 +115,7 @@ function listAnalysisJobs({
           checkpoint && typeof checkpoint.backend === "string"
             ? checkpoint.backend
             : null,
-        errorMessage:
-          checkpoint && typeof checkpoint.error_message === "string"
-            ? checkpoint.error_message
-            : null,
+        errorMessage,
       };
     })
     .filter(Boolean)
@@ -303,6 +333,9 @@ function registerVodIpc(ctx) {
         path,
         cacheDir: paths.ANALYSIS_CACHE_DIR,
         vodId: v.id,
+        // Read at call time: main.js wires this after all IPC modules
+        // register, so a RUNNING checkpoint with no live job reads UNKNOWN.
+        isJobLive: ctx.isAnalysisJobLive,
       }),
     }));
   });

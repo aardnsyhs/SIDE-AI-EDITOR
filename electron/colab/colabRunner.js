@@ -105,6 +105,44 @@ function buildErrorHint(code) {
         fallbackHint:
           "Colab pipeline timed out waiting for .done marker. Retry or check runtime logs.",
       };
+    case "DISK_FULL":
+      return {
+        retryable: false,
+        fallbackHint:
+          "The Colab runtime (or local disk) ran out of space. Free space or use a smaller slice, then retry.",
+      };
+    case "CONNECTION_RESET":
+      return {
+        retryable: true,
+        fallbackHint:
+          "Connection to Colab was reset. Retry; the runtime may still be alive.",
+      };
+    case "PERMISSION_DENIED":
+      return {
+        retryable: false,
+        fallbackHint:
+          "Permission denied by Colab or the filesystem. Check the Google account and file permissions, then retry.",
+      };
+    case "HTTP_403":
+      return {
+        retryable: false,
+        fallbackHint:
+          "Colab denied the request (HTTP 403). Check the Google account permissions and sign in again.",
+      };
+    case "HTTP_500":
+    case "HTTP_502":
+    case "HTTP_503":
+      return {
+        retryable: true,
+        fallbackHint:
+          `Colab server error (${code.replace("HTTP_", "HTTP ")}). Wait a moment and retry.`,
+      };
+    case "LAUNCH_UNKNOWN":
+      return {
+        retryable: true,
+        fallbackHint:
+          "The Colab launch timed out and the session state could not be verified. Check the runtime before retrying so the pipeline is not started twice.",
+      };
     case "VOD_TOO_LONG":
       return {
         retryable: false,
@@ -138,6 +176,125 @@ function writeColabCheckpoint(fsApi, jobDir, data) {
   fsApi.mkdirSync(jobDir, { recursive: true });
   fsApi.writeFileSync(tmpPath, JSON.stringify(payload, null, 2), "utf8");
   fsApi.renameSync(tmpPath, checkpointPath);
+}
+
+/**
+ * Pipeline heartbeat staleness (M3). The pipeline writes `heartbeat_at`
+ * (ISO-8601 UTC) into progress.json at least every 60s, even during quiet
+ * Qwen inference. This tracker watches for a heartbeat update OR any
+ * percent/stage/message change; if neither has been observed for longer
+ * than staleAfterMs while polls keep succeeding, the pipeline is dead
+ * even though the transport is fine. Old progress.json files without
+ * heartbeat_at are tolerated: the tracker only arms after the first
+ * heartbeat is observed, so older pipeline versions keep old behavior.
+ * The clock uses local observation time, never the remote timestamp, so
+ * clock skew between the Colab runtime and this machine cannot trip it.
+ */
+const PIPELINE_STALE_AFTER_MS = 300_000;
+
+function createHeartbeatTracker({ nowFn, staleAfterMs } = {}) {
+  const now = typeof nowFn === "function" ? nowFn : () => Date.now();
+  const limit =
+    Number.isFinite(staleAfterMs) && staleAfterMs > 0
+      ? staleAfterMs
+      : PIPELINE_STALE_AFTER_MS;
+  let everSawHeartbeat = false;
+  let lastHeartbeatValue = null;
+  let lastSignature = null;
+  let lastActivityMs = null;
+
+  function observe(prog) {
+    if (!prog || typeof prog !== "object") return;
+    const at = now();
+    if (typeof prog.heartbeat_at === "string" && prog.heartbeat_at) {
+      // An unparseable value carries no timing info: ignore it rather
+      // than arming the tracker on garbage.
+      if (Number.isFinite(Date.parse(prog.heartbeat_at))) {
+        if (prog.heartbeat_at !== lastHeartbeatValue) {
+          everSawHeartbeat = true;
+          lastHeartbeatValue = prog.heartbeat_at;
+          lastActivityMs = at;
+        }
+      }
+    }
+    const signature = `${prog.stage || ""}|${prog.percent ?? ""}|${prog.message || ""}`;
+    if (signature !== lastSignature) {
+      lastSignature = signature;
+      lastActivityMs = at;
+    }
+  }
+
+  function check() {
+    if (!everSawHeartbeat || lastActivityMs === null) {
+      return { stale: false, idleMs: 0, minutes: 0 };
+    }
+    const idleMs = now() - lastActivityMs;
+    if (idleMs > limit) {
+      return { stale: true, idleMs, minutes: Math.floor(idleMs / 60_000) };
+    }
+    return { stale: false, idleMs, minutes: 0 };
+  }
+
+  return { observe, check, PIPELINE_STALE_AFTER_MS: limit };
+}
+
+/**
+ * Read-only probe of a live MCP session: does the runtime still answer,
+ * and which pipeline outputs exist on it? A successful probe proves the
+ * session is alive; a RUNTIME_CRASH / session-not-found failure proves it
+ * is dead; any other failure leaves aliveness unknown (null) so callers
+ * stay conservative and restart from scratch rather than resume blindly.
+ */
+const PROBE_PIPELINE_STATE_CODE = [
+  "import json, pathlib",
+  "out = pathlib.Path('/content/output')",
+  "names = ['progress.json', '.done', 'candidates.json', 'whisper.json', 'qwen_raw.json']",
+  "exists = {n: (out / n).exists() for n in names}",
+  "prog = {}",
+  "try:",
+  "    prog = json.loads((out / 'progress.json').read_text())",
+  "except Exception:",
+  "    prog = {}",
+  "print(json.dumps({'exists': exists, 'progress': prog}))",
+].join("\n");
+
+async function probeMcpPipelineState(mcp, { session }) {
+  let raw;
+  try {
+    raw = await mcp.executeCode({ session, code: PROBE_PIPELINE_STATE_CODE });
+  } catch (err) {
+    const classified = err instanceof ColabMcpError ? err : classifyColabError(err);
+    if (classified.code === "RUNTIME_CRASH") {
+      return { alive: false, hasOutputs: false, progressExists: false, done: false, progress: {} };
+    }
+    return { alive: null, hasOutputs: false, progressExists: false, done: false, progress: {} };
+  }
+  let parsed;
+  try {
+    const txt = extractStdoutText(raw).trim();
+    parsed = JSON.parse(txt.split(/\r?\n/).pop() || "{}");
+  } catch {
+    parsed = null;
+  }
+  if (!parsed || typeof parsed !== "object") {
+    return { alive: null, hasOutputs: false, progressExists: false, done: false, progress: {} };
+  }
+  const exists = (parsed.exists && typeof parsed.exists === "object") ? parsed.exists : {};
+  const progressExists = exists["progress.json"] === true;
+  const done = exists[".done"] === true;
+  const hasOutputs =
+    progressExists ||
+    done ||
+    exists["candidates.json"] === true ||
+    exists["whisper.json"] === true ||
+    exists["qwen_raw.json"] === true;
+  return {
+    alive: true,
+    hasOutputs,
+    progressExists,
+    done,
+    progress: (parsed.progress && typeof parsed.progress === "object") ? parsed.progress : {},
+  };
 }
 
 /**
@@ -272,7 +429,10 @@ function createColabAnalysisRunner(opts) {
     }
   }
 
-  async function executeWithDeadlineReattach(mcpClient, { session, code }) {
+  // Idempotent reads only (polls, probes): safe to retry on rate-limit and
+  // to re-attach after a deadline, because re-running a read has no side
+  // effects on the pipeline.
+  async function executeReadWithRetry(mcpClient, { session, code }) {
     const executionId = crypto.randomUUID();
     try {
       return await callWithRateLimitRetry(() =>
@@ -286,6 +446,53 @@ function createColabAnalysisRunner(opts) {
         );
       }
       throw classified;
+    }
+  }
+
+  // The pipeline launch is side-effecting (it spawns the background
+  // pipeline with subprocess.Popen), so it must never be retried blindly:
+  // a deadline or rate-limit error leaves the server state unknown, and a
+  // resend could start the pipeline twice. Single attempt only; on an
+  // ambiguous error, probe the session first and relaunch only when the
+  // probe proves nothing is running.
+  async function executeLaunchOnce(mcpClient, { session, code }) {
+    const executionId = crypto.randomUUID();
+    try {
+      return await mcpClient.executeCode({ session, code, executionId });
+    } catch (err) {
+      const classified = err instanceof ColabMcpError ? err : classifyColabError(err);
+      // Only deadline and rate-limit errors are ambiguous: the server may
+      // or may not have run the launch. Definite failures (RUNTIME_CRASH,
+      // TOKEN_EXPIRED, ...) propagate immediately to the caller's handling.
+      if (
+        classified.code !== "DEADLINE_EXCEEDED" &&
+        classified.code !== "RESOURCE_EXHAUSTED"
+      ) {
+        throw classified;
+      }
+      let state;
+      try {
+        state = await probeMcpPipelineState(mcpClient, { session });
+      } catch {
+        state = { alive: null };
+      }
+      if (state.alive === true && state.progressExists) {
+        // The launch landed and the pipeline already wrote progress.json.
+        // Do not resend: proceed to polling the running pipeline.
+        return { launchedElsewhere: true, probe: state };
+      }
+      if (state.alive === true && !state.hasOutputs) {
+        // The probe proves nothing is running: one careful relaunch is safe.
+        return await mcpClient.executeCode({
+          session,
+          code,
+          executionId: crypto.randomUUID(),
+        });
+      }
+      throw new ColabMcpError(
+        "LAUNCH_UNKNOWN",
+        `Colab launch ${classified.code === "DEADLINE_EXCEEDED" ? "timed out" : `failed (${classified.code})`} and the session state could not be verified (${classified.message}). The pipeline was not relaunched: check the runtime before retrying so it is not started twice.`,
+      );
     }
   }
 
@@ -381,7 +588,7 @@ function createColabAnalysisRunner(opts) {
         "print(f'LAUNCHED pid={p.pid}')",
       ].join("\n");
 
-      await executeWithDeadlineReattach(mcp, {
+      await executeLaunchOnce(mcp, {
         session: sessionName,
         code: cmd,
       });
@@ -390,6 +597,15 @@ function createColabAnalysisRunner(opts) {
       // 720 polls x 5s = 60 min, matching the CLI runner's 120 x 30s cap
       // for the same workload.
       const maxPolls = opts.maxPolls || 720;
+      const heartbeat = createHeartbeatTracker({
+        nowFn: opts.nowFn,
+        staleAfterMs: opts.heartbeatStaleAfterMs,
+      });
+      // Stage-aware resume (m16): a RUNTIME_CRASH mid-poll does not mean
+      // the outputs are gone. At most 2 resumes per job; each resume only
+      // continues polling the same session, never relaunches the pipeline.
+      const MAX_POLL_RESUMES = 2;
+      let pollResumes = 0;
       let pipelineDone = false;
       // The last pre-poll emit is 20% (upload) but the first polled pipeline
       // percent is 15% (transcribing), so clamp polled percents to never go
@@ -409,10 +625,33 @@ function createColabAnalysisRunner(opts) {
           "print(json.dumps({'done': done, 'progress': prog}))",
         ].join("\n");
 
-        const pollRes = await executeWithDeadlineReattach(mcp, {
-          session: sessionName,
-          code: pollCode,
-        });
+        let pollRes;
+        try {
+          pollRes = await executeReadWithRetry(mcp, {
+            session: sessionName,
+            code: pollCode,
+          });
+        } catch (pollErr) {
+          const classified =
+            pollErr instanceof ColabMcpError ? pollErr : classifyColabError(pollErr);
+          if (classified.code === "RUNTIME_CRASH" && pollResumes < MAX_POLL_RESUMES) {
+            const state = await probeMcpPipelineState(mcp, {
+              session: sessionName,
+            }).catch(() => ({ alive: null }));
+            if (state.alive === true && state.hasOutputs) {
+              pollResumes += 1;
+              if (log && typeof log.warn === "function") {
+                log.warn("colab_mcp_poll_resume", {
+                  jobId,
+                  vodId,
+                  resume: pollResumes,
+                });
+              }
+              continue;
+            }
+          }
+          throw classified;
+        }
 
         let parsed = null;
         try {
@@ -426,6 +665,24 @@ function createColabAnalysisRunner(opts) {
         const prog = (parsed && parsed.progress) || {};
         if (prog.stage === "error") {
           throw classifyColabError(prog.error || prog.message || "Colab worker failed.");
+        }
+        heartbeat.observe(prog);
+        // A .done marker wins over staleness: a pipeline that finished
+        // after a quiet gap completed, it did not die.
+        if (parsed && parsed.done) {
+          pipelineDone = true;
+          break;
+        }
+        // The poll round-trip succeeded but the pipeline has neither
+        // updated its heartbeat nor changed percent/stage/message for
+        // over 5 minutes: it stopped responding. Fail fast instead of
+        // polling a dead pipeline until maxPolls.
+        const staleness = heartbeat.check();
+        if (staleness.stale) {
+          throw new ColabMcpError(
+            "PIPELINE_TIMEOUT",
+            `Colab pipeline stopped responding: no heartbeat for ${staleness.minutes} minute${staleness.minutes === 1 ? "" : "s"} and no progress change while polling kept succeeding. Retry the analysis to start a fresh runtime.`,
+          );
         }
         if (prog.stage) {
           const rawPercent = Number(prog.percent);
@@ -443,10 +700,6 @@ function createColabAnalysisRunner(opts) {
             percent: clampedPercent,
             message: prog.message || `Colab stage: ${prog.stage}`,
           });
-        }
-        if (parsed && parsed.done) {
-          pipelineDone = true;
-          break;
         }
       }
 
@@ -466,13 +719,42 @@ function createColabAnalysisRunner(opts) {
 
       const sliceOutputDir = path.join(jobDir, "colab_jobs", jobId, "output");
       fsApi.mkdirSync(sliceOutputDir, { recursive: true });
-      for (const fileName of ["candidates.json", "whisper.json", "qwen_raw.json", ".done"]) {
-        activeConn = await runtimeManager.downloadFileFromRuntime(
-          activeConn,
-          `output/${fileName}`,
-          path.join(sliceOutputDir, fileName),
-          refreshConn,
-        );
+      // Stage-aware retry (m16): a RUNTIME_CRASH while downloading does
+      // not mean the outputs are gone. Probe first; when the runtime is
+      // alive and holds outputs, re-download only (the download stage)
+      // instead of restarting the whole pipeline. A dead session throws
+      // and the caller's RUNTIME_CRASH handling restarts from scratch.
+      const downloadFiles = ["candidates.json", "whisper.json", "qwen_raw.json", ".done"];
+      let downloadResumed = false;
+      for (let downloadAttempt = 0; downloadAttempt < 2; downloadAttempt += 1) {
+        try {
+          for (const fileName of downloadFiles) {
+            activeConn = await runtimeManager.downloadFileFromRuntime(
+              activeConn,
+              `output/${fileName}`,
+              path.join(sliceOutputDir, fileName),
+              refreshConn,
+            );
+          }
+          break;
+        } catch (dlErr) {
+          const classified =
+            dlErr instanceof ColabMcpError ? dlErr : classifyColabError(dlErr);
+          if (classified.code !== "RUNTIME_CRASH" || downloadResumed) {
+            throw classified;
+          }
+          const state = await probeMcpPipelineState(mcp, {
+            session: sessionName,
+          }).catch(() => ({ alive: null }));
+          if (state.alive === true && state.hasOutputs) {
+            downloadResumed = true;
+            if (log && typeof log.warn === "function") {
+              log.warn("colab_mcp_download_resume", { jobId, vodId });
+            }
+            continue;
+          }
+          throw classified;
+        }
       }
 
       emitProgress(jobId, vodId, {
@@ -669,6 +951,21 @@ function createColabAnalysisRunner(opts) {
     return null;
   }
 
+  // Any live job regardless of VOD, for the logout guard and the stale
+  // RUNNING reconciliation (colabIpc / vodIpc read this, not renderer state).
+  function getAnyActiveJob() {
+    for (const [jobId, state] of activeJobs.entries()) {
+      if (state) return { jobId, vodId: state.vodId, backend: "mcp" };
+    }
+    return null;
+  }
+
+  // Per-job liveness for the stale RUNNING reconciliation: is THIS job
+  // (not just any job) still running in this runner?
+  function isJobActive(jobId) {
+    return activeJobs.has(jobId);
+  }
+
   function cancelColabJob(jobId) {
     const state = activeJobs.get(jobId);
     if (!state) return { ok: false, error: "No active Colab job with that ID" };
@@ -688,12 +985,18 @@ function createColabAnalysisRunner(opts) {
     startColabJob,
     cancelColabJob,
     getActiveJobForVod,
+    getAnyActiveJob,
+    isJobActive,
     runPythonWorker,
   };
 }
 
 module.exports = {
   MAX_COLAB_SLICE_DURATION_SEC,
+  PIPELINE_STALE_AFTER_MS,
+  createHeartbeatTracker,
+  PROBE_PIPELINE_STATE_CODE,
+  probeMcpPipelineState,
   resolveSliceDurationSec,
   resolveNotebookCommit,
   buildErrorHint,

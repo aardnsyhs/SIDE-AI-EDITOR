@@ -180,8 +180,67 @@ function buildReassembleCode({ targetPath, partPaths, expectedSize }) {
  */
 function createColabCliClient(opts = {}) {
   const spawnFn = opts.spawn || spawnDefault;
+  const log = opts.log || null;
+  // Bound for the in-WSL orphan kill after a timeout (m6): short enough
+  // that quit/cancel never waits long on a dead WSL, long enough for a
+  // pkill plus a `colab sessions` verification listing.
+  const killTimeoutMs =
+    Number.isFinite(opts.killTimeoutMs) && opts.killTimeoutMs > 0
+      ? opts.killTimeoutMs
+      : 15_000;
 
-  function runWslCommand(wslArgs, { stdinText = null, timeoutMs = 120_000, onChild = null } = {}) {
+  function logAt(level, msg, data) {
+    if (log && typeof log[level] === "function") log[level](msg, data);
+  }
+
+  // m6: kill the `colab` process for one session inside WSL. Targeted
+  // pkill by the unique session name (side-job-...), never `wsl
+  // --terminate`, so other sessions and the distro are untouched. After
+  // the kill, verify via the existing `colab sessions` listing and log
+  // the result. Never throws: cleanup failure must never mask the
+  // timeout/cancel error that triggered it.
+  async function killSessionProcesses(sessionName) {
+    if (!sessionName) return { attempted: false };
+    let killResult;
+    try {
+      killResult = await runWslCommand(
+        ["-e", "bash", "-c", `pkill -f ${shellQuote(sessionName)} || true`],
+        { timeoutMs: killTimeoutMs },
+      );
+    } catch (err) {
+      logAt("warn", "colab_wsl_orphan_kill_failed", {
+        sessionName,
+        error: err.message,
+      });
+      return { attempted: true, killed: false, error: err.message };
+    }
+    let sessionsOutput = null;
+    try {
+      const listed = await sessions();
+      sessionsOutput = (listed.stdout || "").trim();
+    } catch (err) {
+      logAt("warn", "colab_wsl_orphan_verify_failed", {
+        sessionName,
+        error: err.message,
+      });
+    }
+    const leftover =
+      typeof sessionsOutput === "string" && sessionsOutput.includes(sessionName);
+    logAt("debug", "colab_wsl_orphan_kill", {
+      sessionName,
+      killCode: killResult.code,
+      leftover,
+    });
+    return {
+      attempted: true,
+      killed: true,
+      killCode: killResult.code,
+      leftover,
+      sessionsOutput,
+    };
+  }
+
+  function runWslCommand(wslArgs, { stdinText = null, timeoutMs = 120_000, onChild = null, killSessionName = null } = {}) {
     return new Promise((resolve, reject) => {
       const proc = spawnFn("wsl.exe", wslArgs, {
         stdio: ["pipe", "pipe", "pipe"],
@@ -203,12 +262,25 @@ function createColabCliClient(opts = {}) {
               } catch {
                 // ignore kill error
               }
-              reject(
-                new ColabMcpError(
-                  "DEADLINE_EXCEEDED",
-                  `WSL colab command timed out after ${Math.round(timeoutMs / 1000)}s.`,
-                ),
-              );
+              // Killing wsl.exe does not kill the `colab` process inside
+              // WSL, so it would linger as an orphan. Kill it in-WSL and
+              // verify, then reject with the ORIGINAL timeout error:
+              // cleanup failure must never mask the timeout.
+              (async () => {
+                if (killSessionName) {
+                  try {
+                    await killSessionProcesses(killSessionName);
+                  } catch {
+                    // ignore: the timeout below is the error that matters
+                  }
+                }
+                reject(
+                  new ColabMcpError(
+                    "DEADLINE_EXCEEDED",
+                    `WSL colab command timed out after ${Math.round(timeoutMs / 1000)}s.`,
+                  ),
+                );
+              })();
             }, timeoutMs)
           : null;
 
@@ -244,7 +316,15 @@ function createColabCliClient(opts = {}) {
 
   async function runColab(colabArgs, optsRun = {}) {
     const cmdLine = `${WSL_PATH_PREAMBLE}; colab ${colabArgs.map(shellQuote).join(" ")}`;
-    const res = await runWslCommand(["-e", "bash", "-c", cmdLine], optsRun);
+    // The -s session name identifies the in-WSL process to kill if this
+    // call times out (m6): pkill targets that name only.
+    const sIdx = colabArgs.indexOf("-s");
+    const killSessionName =
+      sIdx >= 0 && colabArgs[sIdx + 1] ? String(colabArgs[sIdx + 1]) : null;
+    const res = await runWslCommand(["-e", "bash", "-c", cmdLine], {
+      ...optsRun,
+      killSessionName: optsRun.killSessionName || killSessionName,
+    });
     if (res.code !== 0) {
       throw classifyCliError(`${res.stderr}\n${res.stdout}`, res.code);
     }
@@ -307,12 +387,13 @@ function createColabCliClient(opts = {}) {
   /**
    * Upload a file that may exceed the Contents API single-request limit.
    * Files at most chunkBytes take the existing single `upload` path
-   * unchanged. Larger files are split locally with a read stream (the whole
-   * file is never loaded into memory), uploaded part by part, then
-   * reassembled on the runtime by a Python snippet that verifies the byte
-   * count and deletes the parts. Local temp parts are removed on success
-   * and on failure (best-effort). Each part gets its own 300s timeout, so
-   * the overall call has no single timeout that a 317 MB file could trip.
+   * unchanged. Larger files are split locally by the explicit byte
+   * offsets in planUploadChunks (the whole file is never loaded into
+   * memory), uploaded part by part, then reassembled on the runtime by a
+   * Python snippet that verifies the byte count and deletes the parts.
+   * Local temp parts are removed on success and on failure (best-effort).
+   * Each part gets its own 300s timeout, so the overall call has no single
+   * timeout that a 317 MB file could trip.
    */
   async function uploadChunked(
     sessionName,
@@ -338,14 +419,35 @@ function createColabCliClient(opts = {}) {
     try {
       const partLocalPaths = [];
       const partSizes = [];
-      const stream = fs.createReadStream(localWinPath, { highWaterMark: chunkBytes });
-      let index = 0;
-      for await (const chunk of stream) {
-        const partLocal = path.join(tmpDir, `part${String(index + 1).padStart(4, "0")}`);
-        fs.writeFileSync(partLocal, chunk);
-        partLocalPaths.push(partLocal);
-        partSizes.push(chunk.length);
-        index += 1;
+      // Split by the explicit byte offsets in the plan (m9): each part is
+      // read with fs.readSync at its exact [start, end), never by stream
+      // chunk boundaries, so part contents are exact even if a stream
+      // delivers short reads.
+      const fd = fs.openSync(localWinPath, "r");
+      try {
+        for (const part of plan) {
+          const buf = Buffer.allocUnsafe(part.size);
+          let read = 0;
+          while (read < part.size) {
+            const n = fs.readSync(fd, buf, read, part.size - read, part.start + read);
+            if (n === 0) {
+              throw new Error(
+                `Short read splitting ${localWinPath} at offset ${part.start + read}: expected ${part.size} bytes, got ${read}.`,
+              );
+            }
+            read += n;
+          }
+          const partLocal = path.join(tmpDir, `part${String(part.index + 1).padStart(4, "0")}`);
+          fs.writeFileSync(partLocal, buf);
+          partLocalPaths.push(partLocal);
+          partSizes.push(part.size);
+        }
+      } finally {
+        try {
+          fs.closeSync(fd);
+        } catch {
+          // ignore close error: the parts are already written
+        }
       }
 
       const partRemotePaths = partLocalPaths.map((_p, i) =>
@@ -449,6 +551,7 @@ function createColabCliClient(opts = {}) {
     usage,
     logout,
     runColab,
+    killSessionProcesses,
   };
 }
 

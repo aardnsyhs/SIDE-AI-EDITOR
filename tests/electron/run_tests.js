@@ -8107,6 +8107,944 @@ test("listAnalysisJobs surfaces source, backend, and errorMessage from the check
   fs.rmSync(cacheDir, { recursive: true, force: true });
 });
 
+test("Colab M3 heartbeat staleness (CLI): stale heartbeat with successful downloads fails PIPELINE_TIMEOUT; fresh heartbeat, percent change, and missing heartbeat_at do not trip", async () => {
+  const { createColabCliRunner } = require("../../electron/colab/cliRunner");
+  const { EventEmitter } = require("events");
+
+  async function runHeartbeatScenario(mode) {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-colab-hb-"));
+    const vodPath = path.join(tmpDir, "slice.mp4");
+    fs.writeFileSync(vodPath, Buffer.from("mp4"));
+    const events = [];
+    // Fake clock: each poll sleep advances it 30s, so staleness is
+    // deterministic without waiting real minutes.
+    let nowMs = 1_000_000;
+    let pollCount = 0;
+    const runner = createColabCliRunner({
+      cli: {
+        checkWslAvailable: async () => ({ available: true }),
+        checkCliVersion: async () => ({ installed: true, version: "0.8.1" }),
+        newSession: async () => {},
+        upload: async () => {},
+        uploadChunked: async () => {},
+        install: async () => {},
+        execCode: async () => {},
+        download: async (_s, remote, dest) => {
+          if (remote.endsWith("pipeline.log")) {
+            fs.writeFileSync(dest, "log");
+            return;
+          }
+          pollCount += 1;
+          fs.mkdirSync(path.dirname(dest), { recursive: true });
+          if (mode === "stale") {
+            fs.writeFileSync(dest, JSON.stringify({
+              stage: "analyzing", percent: 55, message: "Analyzing",
+              heartbeat_at: "2026-12-10T11:00:00Z",
+            }));
+          } else if (mode === "fresh") {
+            const prog = pollCount >= 4
+              ? { stage: "done", percent: 100, message: "Done", heartbeat_at: new Date(nowMs).toISOString() }
+              : { stage: "analyzing", percent: 55, message: "Analyzing", heartbeat_at: new Date(nowMs).toISOString() };
+            fs.writeFileSync(dest, JSON.stringify(prog));
+          } else if (mode === "percent-change") {
+            const prog = pollCount >= 4
+              ? { stage: "done", percent: 100, message: "Done", heartbeat_at: "2026-12-10T11:00:00Z" }
+              : { stage: "analyzing", percent: 50 + pollCount, message: "Analyzing", heartbeat_at: "2026-12-10T11:00:00Z" };
+            fs.writeFileSync(dest, JSON.stringify(prog));
+          } else {
+            // missing: no heartbeat_at at all, identical progress each poll
+            fs.writeFileSync(dest, JSON.stringify({ stage: "analyzing", percent: 55, message: "Analyzing" }));
+          }
+        },
+        stop: async () => {},
+      },
+      paths: {
+        ANALYSIS_CACHE_DIR: tmpDir,
+        REPO_ROOT: path.resolve(__dirname, "../.."),
+        VENV_INTEL_PYTHON: process.execPath,
+      },
+      sendToRenderer: (_ch, msg) => events.push(msg),
+      sleepFn: async () => { nowMs += 30_000; },
+      pollIntervalMs: 1,
+      maxPolls: mode === "missing" ? 3 : 50,
+      maxConsecutiveDownloadFailures: 3,
+      nowFn: () => nowMs,
+      heartbeatStaleAfterMs: 60_000,
+      spawn: (_exe, _args) => {
+        const proc = new EventEmitter();
+        proc.stdout = new EventEmitter();
+        proc.stderr = new EventEmitter();
+        setImmediate(() => proc.emit("close", 0));
+        return proc;
+      },
+    });
+    const { jobId } = await runner.startColabJob({ vodId: "vod_hb", vodPath, durationSec: 120 });
+    for (let i = 0; i < 40; i++) {
+      if (events.some((e) => e.event === "error" || e.event === "complete")) break;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    const result = { events, pollCount, jobId };
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    return result;
+  }
+
+  // Stale: identical progress + identical heartbeat for 90s of polls.
+  const stale = await runHeartbeatScenario("stale");
+  const staleErr = stale.events.find((e) => e.event === "error");
+  assert.ok(staleErr, "expected an error event for the stale heartbeat");
+  assert.strictEqual(staleErr.data.errorCode, "PIPELINE_TIMEOUT");
+  assert.ok(staleErr.data.error.includes("no heartbeat for 1 minute"));
+  assert.ok(staleErr.data.error.includes("no progress change"));
+  assert.strictEqual(stale.pollCount, 4, "1 arming poll + 3 polls to exceed 60s idle");
+
+  // Fresh: heartbeat advances every poll, job completes.
+  const fresh = await runHeartbeatScenario("fresh");
+  assert.ok(fresh.events.some((e) => e.event === "complete"), "fresh heartbeat must not trip");
+  assert.ok(!fresh.events.some((e) => e.event === "error"));
+
+  // Percent change resets the clock even with a frozen heartbeat_at.
+  const changing = await runHeartbeatScenario("percent-change");
+  assert.ok(changing.events.some((e) => e.event === "complete"), "percent change must reset the staleness clock");
+  assert.ok(!changing.events.some((e) => e.event === "error"));
+
+  // Missing heartbeat_at: the tracker never arms, so the job fails only
+  // on the plain maxPolls timeout, never on the heartbeat message.
+  const missing = await runHeartbeatScenario("missing");
+  const missingErr = missing.events.find((e) => e.event === "error");
+  assert.ok(missingErr, "expected an error event for the missing-heartbeat run");
+  assert.strictEqual(missingErr.data.errorCode, "PIPELINE_TIMEOUT");
+  assert.ok(missingErr.data.error.includes("did not finish within 3 polls"));
+  assert.ok(!missingErr.data.error.includes("no heartbeat"));
+});
+
+test("Colab M3 heartbeat staleness (MCP): stale heartbeat fails PIPELINE_TIMEOUT, a job without heartbeat_at still completes", async () => {
+  const { createColabAnalysisRunner } = require("../../electron/colab/colabRunner");
+  const { EventEmitter } = require("events");
+
+  async function runMcpHeartbeat(mode) {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-colab-hb-mcp-"));
+    const vodPath = path.join(tmpDir, "slice.mp4");
+    fs.writeFileSync(vodPath, Buffer.from("video"));
+    const events = [];
+    let nowMs = 1_000_000;
+    let pollCount = 0;
+    const fakeRm = {
+      ensureT4Runtime: async () => ({
+        runtimeName: "runtimes/rt_hb",
+        connectionInfo: { url: "https://rt.example", token: "tok" },
+      }),
+      refreshConnectionInfo: async () => ({ url: "https://rt.example", token: "tok" }),
+      uploadFileToRuntime: async (c) => c,
+      downloadFileFromRuntime: async (c, _remote, dest) => {
+        fs.mkdirSync(path.dirname(dest), { recursive: true });
+        fs.writeFileSync(dest, "{}");
+        return c;
+      },
+      scheduleIdleCleanup: () => {},
+    };
+    const runner = createColabAnalysisRunner({
+      oauth: { getValidAccessToken: async () => "tok" },
+      mcp: {
+        createSession: async ({ parent }) => ({ name: `${parent}/sessions/s_hb` }),
+        deleteSession: async () => ({}),
+        executeCode: async ({ code }) => {
+          if (code.includes("subprocess.Popen")) return { stdout: "LAUNCHED pid=1" };
+          pollCount += 1;
+          if (mode === "stale") {
+            return { stdout: JSON.stringify({ done: false, progress: { stage: "analyzing", percent: 55, message: "Analyzing", heartbeat_at: "2026-12-10T11:00:00Z" } }) };
+          }
+          const prog = pollCount >= 2
+            ? { stage: "done", percent: 100, message: "Done" }
+            : { stage: "analyzing", percent: 55, message: "Analyzing" };
+          return { stdout: JSON.stringify({ done: pollCount >= 2, progress: prog }) };
+        },
+      },
+      runtimeManager: fakeRm,
+      paths: {
+        ANALYSIS_CACHE_DIR: tmpDir,
+        REPO_ROOT: path.resolve(__dirname, "../.."),
+        VENV_INTEL_PYTHON: process.execPath,
+      },
+      sendToRenderer: (_ch, msg) => events.push(msg),
+      sleepFn: async () => { nowMs += 30_000; },
+      pollIntervalMs: 1,
+      maxPolls: 50,
+      nowFn: () => nowMs,
+      heartbeatStaleAfterMs: 60_000,
+      notebookCommit: "bac12611",
+      spawn: (_exe, _args) => {
+        const proc = new EventEmitter();
+        proc.stdout = new EventEmitter();
+        proc.stderr = new EventEmitter();
+        setImmediate(() => proc.emit("close", 0));
+        return proc;
+      },
+    });
+    await runner.startColabJob({ vodId: "vod_hb_mcp", vodPath, durationSec: 180 });
+    for (let i = 0; i < 40; i++) {
+      if (events.some((e) => e.event === "error" || e.event === "complete")) break;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    const result = { events, pollCount };
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    return result;
+  }
+
+  const stale = await runMcpHeartbeat("stale");
+  const staleErr = stale.events.find((e) => e.event === "error");
+  assert.ok(staleErr, "expected an error event for the stale MCP heartbeat");
+  assert.strictEqual(staleErr.data.errorCode, "PIPELINE_TIMEOUT");
+  assert.ok(staleErr.data.error.includes("no heartbeat for 1 minute"));
+
+  const missing = await runMcpHeartbeat("missing");
+  assert.ok(missing.events.some((e) => e.event === "complete"), "a job without heartbeat_at must still complete");
+  assert.ok(!missing.events.some((e) => e.event === "error"));
+});
+
+test("Colab M4 launch retry double-send: ambiguous launch error probes first, launches exactly once when the pipeline is already running, relaunches only when the probe proves nothing runs, and idempotent poll reads still retry", async () => {
+  const { createColabAnalysisRunner } = require("../../electron/colab/colabRunner");
+  const { ColabMcpError } = require("../../electron/colab/mcpClient");
+  const { EventEmitter } = require("events");
+
+  async function runLaunchScenario(mode) {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-colab-m4-"));
+    const vodPath = path.join(tmpDir, "slice.mp4");
+    fs.writeFileSync(vodPath, Buffer.from("video"));
+    const events = [];
+    let launchCalls = 0;
+    let pollCalls = 0;
+    let probeCalls = 0;
+    let pollDeadlineThrown = false;
+    const fakeRm = {
+      ensureT4Runtime: async () => ({
+        runtimeName: "runtimes/rt_m4",
+        connectionInfo: { url: "https://rt.example", token: "tok" },
+      }),
+      refreshConnectionInfo: async () => ({ url: "https://rt.example", token: "tok" }),
+      uploadFileToRuntime: async (c) => c,
+      downloadFileFromRuntime: async (c, _remote, dest) => {
+        fs.mkdirSync(path.dirname(dest), { recursive: true });
+        fs.writeFileSync(dest, "{}");
+        return c;
+      },
+      scheduleIdleCleanup: () => {},
+    };
+    const runner = createColabAnalysisRunner({
+      oauth: { getValidAccessToken: async () => "tok" },
+      mcp: {
+        createSession: async ({ parent }) => ({ name: `${parent}/sessions/s_m4` }),
+        deleteSession: async () => ({}),
+        executeCode: async ({ code }) => {
+          // Probe code is the only one mentioning qwen_raw.json.
+          if (code.includes("qwen_raw.json")) {
+            probeCalls += 1;
+            const running = mode === "already-running";
+            return {
+              stdout: JSON.stringify({
+                exists: {
+                  "progress.json": running,
+                  ".done": false,
+                  "candidates.json": false,
+                  "whisper.json": false,
+                  "qwen_raw.json": false,
+                },
+                progress: running
+                  ? { stage: "transcribing", percent: 15, message: "Transcribing" }
+                  : {},
+              }),
+            };
+          }
+          if (code.includes("subprocess.Popen")) {
+            launchCalls += 1;
+            if (mode === "already-running" && launchCalls === 1) {
+              throw new ColabMcpError("DEADLINE_EXCEEDED", "execute_code deadline exceeded");
+            }
+            if (mode === "nothing-running" && launchCalls === 1) {
+              throw new ColabMcpError("RESOURCE_EXHAUSTED", "429 rate limit");
+            }
+            return { stdout: "LAUNCHED pid=1" };
+          }
+          // Poll code.
+          pollCalls += 1;
+          if (mode === "poll-retry" && !pollDeadlineThrown) {
+            pollDeadlineThrown = true;
+            throw new ColabMcpError("DEADLINE_EXCEEDED", "poll deadline exceeded");
+          }
+          return { stdout: JSON.stringify({ done: true, progress: { stage: "done", percent: 100, message: "Done" } }) };
+        },
+      },
+      runtimeManager: fakeRm,
+      paths: {
+        ANALYSIS_CACHE_DIR: tmpDir,
+        REPO_ROOT: path.resolve(__dirname, "../.."),
+        VENV_INTEL_PYTHON: process.execPath,
+      },
+      sendToRenderer: (_ch, msg) => events.push(msg),
+      sleepFn: async () => {},
+      pollIntervalMs: 1,
+      maxPolls: 10,
+      notebookCommit: "bac12611",
+      spawn: (_exe, _args) => {
+        const proc = new EventEmitter();
+        proc.stdout = new EventEmitter();
+        proc.stderr = new EventEmitter();
+        setImmediate(() => proc.emit("close", 0));
+        return proc;
+      },
+    });
+    await runner.startColabJob({ vodId: "vod_m4", vodPath, durationSec: 180 });
+    for (let i = 0; i < 40; i++) {
+      if (events.some((e) => e.event === "error" || e.event === "complete")) break;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    const result = { events, launchCalls, pollCalls, probeCalls };
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    return result;
+  }
+
+  // Deadline on launch, probe proves the pipeline is already running:
+  // exactly one launch attempt, job completes from the running pipeline.
+  const running = await runLaunchScenario("already-running");
+  assert.strictEqual(running.launchCalls, 1, "launch must be attempted exactly once");
+  assert.strictEqual(running.probeCalls, 1, "an ambiguous launch error must probe before any resend");
+  assert.ok(running.events.some((e) => e.event === "complete"), "job must complete from the already-running pipeline");
+  assert.ok(!running.events.some((e) => e.event === "error"));
+
+  // Rate limit on launch, probe proves nothing is running: one careful
+  // relaunch is allowed, and only then.
+  const nothing = await runLaunchScenario("nothing-running");
+  assert.strictEqual(nothing.launchCalls, 2, "relaunch is allowed only after the probe proves nothing runs");
+  assert.strictEqual(nothing.probeCalls, 1);
+  assert.ok(nothing.events.some((e) => e.event === "complete"));
+  assert.ok(!nothing.events.some((e) => e.event === "error"));
+
+  // Idempotent poll reads still retry after a deadline.
+  const pollRetry = await runLaunchScenario("poll-retry");
+  assert.strictEqual(pollRetry.launchCalls, 1);
+  assert.strictEqual(pollRetry.pollCalls, 2, "the poll read must be retried after a deadline");
+  assert.ok(pollRetry.events.some((e) => e.event === "complete"));
+});
+
+test("Colab m6 WSL timeout orphan: a timed-out WSL call kills the in-WSL process by session name and verifies via the sessions listing, and cleanup failure never masks the timeout", async () => {
+  const { createColabCliClient } = require("../../electron/colab/cliClient");
+  const { EventEmitter } = require("events");
+
+  // Mock wsl.exe: the first colab call hangs forever, pkill and
+  // `colab sessions` answer immediately (or hang, per scenario).
+  function buildMockClient({ pkillHangs = false } = {}) {
+    const calls = [];
+    const client = createColabCliClient({
+      killTimeoutMs: 60,
+      spawn: (exe, args) => {
+        const cmd = args[3] || "";
+        calls.push(cmd);
+        const proc = new EventEmitter();
+        proc.stdin = { write: () => {}, end: () => {} };
+        proc.stdout = new EventEmitter();
+        proc.stderr = new EventEmitter();
+        proc.kill = () => {};
+        setImmediate(() => {
+          if (cmd.includes("pkill")) {
+            if (!pkillHangs) proc.emit("close", 0);
+            return;
+          }
+          if (cmd.includes("colab 'sessions'")) {
+            proc.stdout.emit("data", "side-job-other\n");
+            proc.emit("close", 0);
+            return;
+          }
+          // Anything else hangs: no close event, the timeout must fire.
+        });
+        return proc;
+      },
+    });
+    return { client, calls };
+  }
+
+  // Timeout path: the hanging `colab new` times out, then pkill runs
+  // for that session name and the sessions listing verifies the kill.
+  const hanging = buildMockClient();
+  await assert.rejects(
+    () => hanging.client.newSession("side-job-m6", { timeoutMs: 60 }),
+    (err) => err.code === "DEADLINE_EXCEEDED",
+  );
+  assert.ok(
+    hanging.calls.some((c) => c.includes("pkill -f 'side-job-m6'")),
+    `expected an in-WSL pkill for the session, got: ${hanging.calls.join(" | ")}`,
+  );
+  assert.ok(
+    !hanging.calls.some((c) => c.includes("--terminate")),
+    "must prefer targeted pkill over terminating the whole distro",
+  );
+  assert.ok(
+    hanging.calls.some((c) => c.includes("colab 'sessions'")),
+    "expected a sessions listing to verify no leftover session",
+  );
+
+  // Cleanup failure must not mask the original timeout: even when pkill
+  // itself hangs (and its own short timeout fires), the rejection is
+  // still the original DEADLINE_EXCEEDED.
+  const failingCleanup = buildMockClient({ pkillHangs: true });
+  await assert.rejects(
+    () => failingCleanup.client.newSession("side-job-m6b", { timeoutMs: 60 }),
+    (err) => err.code === "DEADLINE_EXCEEDED",
+  );
+
+  // Direct killSessionProcesses: pkill issued, sessions listing shows the
+  // session is gone (leftover false).
+  const direct = buildMockClient();
+  const killed = await direct.client.killSessionProcesses("side-job-m6c");
+  assert.strictEqual(killed.attempted, true);
+  assert.strictEqual(killed.killed, true);
+  assert.strictEqual(killed.leftover, false);
+  assert.ok(direct.calls.some((c) => c.includes("pkill -f 'side-job-m6c'")));
+  assert.deepStrictEqual(
+    await direct.client.killSessionProcesses(null),
+    { attempted: false },
+  );
+});
+
+test("Colab m16 stage-aware retry: a live session with outputs resumes polling without relaunch; a dead session restarts from scratch", async () => {
+  const { createColabAnalysisRunner } = require("../../electron/colab/colabRunner");
+  const { ColabMcpError } = require("../../electron/colab/mcpClient");
+  const { EventEmitter } = require("events");
+
+  async function runResumeScenario(mode) {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-colab-m16-"));
+    const vodPath = path.join(tmpDir, "slice.mp4");
+    fs.writeFileSync(vodPath, Buffer.from("video"));
+    const events = [];
+    let createSessionCalls = 0;
+    let launchCalls = 0;
+    let pollCalls = 0;
+    let ensureCalls = 0;
+    let forceNewFlags = [];
+    const fakeRm = {
+      ensureT4Runtime: async (_mcp, { forceNew = false } = {}) => {
+        ensureCalls += 1;
+        forceNewFlags.push(forceNew);
+        return {
+          runtimeName: "runtimes/rt_m16",
+          connectionInfo: { url: "https://rt.example", token: "tok" },
+        };
+      },
+      refreshConnectionInfo: async () => ({ url: "https://rt.example", token: "tok" }),
+      uploadFileToRuntime: async (c) => c,
+      downloadFileFromRuntime: async (c, _remote, dest) => {
+        fs.mkdirSync(path.dirname(dest), { recursive: true });
+        fs.writeFileSync(dest, "{}");
+        return c;
+      },
+      scheduleIdleCleanup: () => {},
+    };
+    const runner = createColabAnalysisRunner({
+      oauth: { getValidAccessToken: async () => "tok" },
+      mcp: {
+        createSession: async ({ parent }) => {
+          createSessionCalls += 1;
+          return { name: `${parent}/sessions/s_m16_${createSessionCalls}` };
+        },
+        deleteSession: async () => ({}),
+        executeCode: async ({ code }) => {
+          if (code.includes("qwen_raw.json")) {
+            // Probe: alive with outputs in "alive" mode, dead in "dead" mode.
+            if (mode === "dead") {
+              throw new ColabMcpError("RUNTIME_CRASH", "session not found");
+            }
+            return {
+              stdout: JSON.stringify({
+                exists: {
+                  "progress.json": true,
+                  ".done": false,
+                  "candidates.json": false,
+                  "whisper.json": false,
+                  "qwen_raw.json": false,
+                },
+                progress: { stage: "analyzing", percent: 55, message: "Analyzing" },
+              }),
+            };
+          }
+          if (code.includes("subprocess.Popen")) {
+            launchCalls += 1;
+            return { stdout: "LAUNCHED pid=1" };
+          }
+          pollCalls += 1;
+          // First poll of the first attempt crashes mid-poll.
+          if (pollCalls === 1) {
+            throw new ColabMcpError("RUNTIME_CRASH", "kernel died OOM");
+          }
+          return { stdout: JSON.stringify({ done: true, progress: { stage: "done", percent: 100, message: "Done" } }) };
+        },
+      },
+      runtimeManager: fakeRm,
+      paths: {
+        ANALYSIS_CACHE_DIR: tmpDir,
+        REPO_ROOT: path.resolve(__dirname, "../.."),
+        VENV_INTEL_PYTHON: process.execPath,
+      },
+      sendToRenderer: (_ch, msg) => events.push(msg),
+      sleepFn: async () => {},
+      pollIntervalMs: 1,
+      maxPolls: 10,
+      notebookCommit: "bac12611",
+      spawn: (_exe, _args) => {
+        const proc = new EventEmitter();
+        proc.stdout = new EventEmitter();
+        proc.stderr = new EventEmitter();
+        setImmediate(() => proc.emit("close", 0));
+        return proc;
+      },
+    });
+    await runner.startColabJob({ vodId: "vod_m16", vodPath, durationSec: 180 });
+    for (let i = 0; i < 60; i++) {
+      if (events.some((e) => e.event === "error" || e.event === "complete")) break;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    const result = { events, createSessionCalls, launchCalls, pollCalls, ensureCalls, forceNewFlags };
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    return result;
+  }
+
+  // Alive with outputs: the poll crash resumes in the same session, no
+  // relaunch and no fresh runtime.
+  const alive = await runResumeScenario("alive");
+  assert.ok(alive.events.some((e) => e.event === "complete"), "resumed job must complete");
+  assert.strictEqual(alive.createSessionCalls, 1, "must not create a new session when resuming");
+  assert.strictEqual(alive.launchCalls, 1, "must not relaunch the pipeline when resuming");
+  assert.strictEqual(alive.ensureCalls, 1, "must not provision a fresh runtime when resuming");
+  assert.strictEqual(alive.pollCalls, 2, "one crashed poll + one resumed poll");
+
+  // Dead session: the probe proves the session is gone, so the job
+  // restarts from scratch with a forced-new runtime.
+  const dead = await runResumeScenario("dead");
+  assert.ok(dead.events.some((e) => e.event === "complete"), "restarted job must complete");
+  assert.strictEqual(dead.createSessionCalls, 2, "dead session must create a new session");
+  assert.strictEqual(dead.launchCalls, 2, "dead session must relaunch the pipeline");
+  assert.deepStrictEqual(dead.forceNewFlags, [false, true], "restart must force a new runtime");
+});
+
+test("Colab m7 error classification: narrow KERNEL pattern plus HTTP 403/500/502/503, disk-full, connection-reset, and permission mappings", async () => {
+  const { classifyColabError } = require("../../electron/colab/mcpClient");
+  const { classifyCliError } = require("../../electron/colab/cliClient");
+  const { buildErrorHint } = require("../../electron/colab/colabRunner");
+  const { buildCliErrorHint } = require("../../electron/colab/cliRunner");
+
+  // Specific kernel failures still classify as RUNTIME_CRASH.
+  assert.strictEqual(classifyColabError("kernel died OOM").code, "RUNTIME_CRASH");
+  assert.strictEqual(classifyColabError("Kernel crashed, restarting").code, "RUNTIME_CRASH");
+  assert.strictEqual(classifyColabError("no kernel available").code, "RUNTIME_CRASH");
+  assert.strictEqual(classifyColabError("kernel connection lost").code, "RUNTIME_CRASH");
+  assert.strictEqual(classifyColabError("out of memory").code, "RUNTIME_CRASH");
+
+  // Incidental KERNEL mentions must NOT classify as a kernel error.
+  assert.strictEqual(
+    classifyColabError("see KERNEL notes in kernel_notes.txt for details").code,
+    "COLAB_MCP_ERROR",
+  );
+  assert.strictEqual(
+    classifyColabError("my KERNEL log file mentions kernels all day").code,
+    "COLAB_MCP_ERROR",
+  );
+  assert.strictEqual(
+    classifyColabError("KERNEL_VERSION=6.8.0 in env dump").code,
+    "COLAB_MCP_ERROR",
+  );
+
+  // HTTP failures, each with a distinct code.
+  assert.strictEqual(classifyColabError("request failed: 403 Forbidden").code, "HTTP_403");
+  assert.strictEqual(classifyColabError("500 Internal Server Error").code, "HTTP_500");
+  assert.strictEqual(classifyColabError("502 Bad Gateway from proxy").code, "HTTP_502");
+  assert.strictEqual(classifyColabError("503 Service Unavailable").code, "HTTP_503");
+
+  // Disk full, connection reset, permission errors.
+  assert.strictEqual(classifyColabError("write failed: No space left on device").code, "DISK_FULL");
+  assert.strictEqual(classifyColabError("ENOSPC: no space left on device").code, "DISK_FULL");
+  assert.strictEqual(classifyColabError("read ECONNRESET").code, "CONNECTION_RESET");
+  assert.strictEqual(classifyColabError("socket hang up").code, "CONNECTION_RESET");
+  assert.strictEqual(classifyColabError("EACCES: permission denied, open '/content/x'").code, "PERMISSION_DENIED");
+  assert.strictEqual(classifyColabError("Permission denied (publickey)").code, "PERMISSION_DENIED");
+
+  // The CLI classifier inherits the same mappings through its fallback.
+  assert.strictEqual(classifyCliError("HTTP 503 Service Unavailable", 1).code, "HTTP_503");
+  assert.strictEqual(classifyCliError("No space left on device", 1).code, "DISK_FULL");
+  assert.strictEqual(classifyCliError("read ECONNRESET", 1).code, "CONNECTION_RESET");
+
+  // Each new code has a distinct hint; server/reset errors are
+  // retryable, auth/disk/permission errors are not.
+  assert.strictEqual(buildErrorHint("HTTP_403").retryable, false);
+  assert.ok(buildErrorHint("HTTP_403").fallbackHint.includes("403"));
+  assert.strictEqual(buildErrorHint("HTTP_500").retryable, true);
+  assert.strictEqual(buildErrorHint("HTTP_502").retryable, true);
+  assert.strictEqual(buildErrorHint("HTTP_503").retryable, true);
+  assert.strictEqual(buildErrorHint("DISK_FULL").retryable, false);
+  assert.strictEqual(buildErrorHint("CONNECTION_RESET").retryable, true);
+  assert.strictEqual(buildErrorHint("PERMISSION_DENIED").retryable, false);
+  assert.notStrictEqual(
+    buildErrorHint("HTTP_500").fallbackHint,
+    buildErrorHint("HTTP_502").fallbackHint,
+  );
+  assert.notStrictEqual(
+    buildErrorHint("HTTP_502").fallbackHint,
+    buildErrorHint("HTTP_503").fallbackHint,
+  );
+  // The CLI hint builder falls through to the shared hints.
+  assert.strictEqual(buildCliErrorHint("HTTP_503").retryable, true);
+  assert.strictEqual(buildCliErrorHint("DISK_FULL").retryable, false);
+});
+
+test("Colab m8 quit cleanup: waits for session stops, proceeds after the timeout, and never blocks quit on a cleanup failure", async () => {
+  const {
+    DEFAULT_QUIT_CLEANUP_TIMEOUT_MS,
+    waitForCleanupWithTimeout,
+    createQuitCleanupHandler,
+  } = require("../../electron/quitCleanup");
+
+  assert.strictEqual(DEFAULT_QUIT_CLEANUP_TIMEOUT_MS, 30_000);
+
+  // Fast cleanup: completes.
+  assert.deepStrictEqual(
+    await waitForCleanupWithTimeout(async () => {}, { timeoutMs: 1000 }),
+    { completed: true, timedOut: false },
+  );
+
+  // Hung cleanup: times out and reports it instead of hanging.
+  const hung = await waitForCleanupWithTimeout(() => new Promise(() => {}), { timeoutMs: 50 });
+  assert.deepStrictEqual(hung, { completed: false, timedOut: true });
+
+  // Rejecting cleanup: resolves as not-completed with the error, no throw.
+  const failing = await waitForCleanupWithTimeout(
+    async () => { throw new Error("stop boom"); },
+    { timeoutMs: 1000 },
+  );
+  assert.strictEqual(failing.completed, false);
+  assert.strictEqual(failing.timedOut, false);
+  assert.strictEqual(failing.error.message, "stop boom");
+
+  // Handler: prevents the first quit, waits for cleanup, then quits.
+  let cleanupFinished = false;
+  let quitCalls = 0;
+  let preventCalls = 0;
+  const handler = createQuitCleanupHandler({
+    cleanupFn: async () => {
+      await new Promise((r) => setTimeout(r, 20));
+      cleanupFinished = true;
+    },
+    quitFn: () => { quitCalls += 1; },
+    timeoutMs: 1000,
+  });
+  await handler({ preventDefault: () => { preventCalls += 1; } });
+  assert.strictEqual(preventCalls, 1);
+  assert.strictEqual(cleanupFinished, true, "quit must wait for cleanup to finish");
+  assert.strictEqual(quitCalls, 1);
+
+  // Second before-quit (from the handler's own quit): no re-cleanup.
+  await handler({ preventDefault: () => { preventCalls += 1; } });
+  assert.strictEqual(preventCalls, 1, "the second quit must not preventDefault again");
+  assert.strictEqual(quitCalls, 1, "the second quit must not re-run cleanup");
+
+  // Handler with a hung cleanup: quits anyway after the timeout.
+  let quitAfterTimeout = 0;
+  const hungHandler = createQuitCleanupHandler({
+    cleanupFn: () => new Promise(() => {}),
+    quitFn: () => { quitAfterTimeout += 1; },
+    timeoutMs: 50,
+  });
+  await hungHandler({ preventDefault: () => {} });
+  assert.strictEqual(quitAfterTimeout, 1, "a hung cleanup must not block quit forever");
+});
+
+test("Colab m9 chunk offsets: planUploadChunks covers the file with exact offsets and no gaps or overlaps, and upload reads the correct byte ranges", async () => {
+  const {
+    DEFAULT_CHUNK_BYTES,
+    planUploadChunks,
+    createColabCliClient,
+  } = require("../../electron/colab/cliClient");
+  const { EventEmitter } = require("events");
+
+  const mib = 1024 * 1024;
+  assert.strictEqual(DEFAULT_CHUNK_BYTES, 24 * mib);
+
+  function assertContiguous(plan, fileSize) {
+    let cursor = 0;
+    for (const part of plan) {
+      assert.strictEqual(part.start, cursor, `gap or overlap before part ${part.index}`);
+      assert.strictEqual(part.end - part.start, part.size);
+      assert.ok(part.size > 0 || fileSize === 0);
+      cursor = part.end;
+    }
+    assert.strictEqual(cursor, fileSize, "last part must end exactly at the file size");
+  }
+
+  // Exact multiple of the chunk size: no short last part, no extra part.
+  const exact = planUploadChunks(48 * mib, 24 * mib);
+  assert.strictEqual(exact.length, 2);
+  assert.deepStrictEqual(exact, [
+    { index: 0, start: 0, end: 24 * mib, size: 24 * mib },
+    { index: 1, start: 24 * mib, end: 48 * mib, size: 24 * mib },
+  ]);
+  assertContiguous(exact, 48 * mib);
+
+  // Non-multiple: short last part, still contiguous.
+  const uneven = planUploadChunks(50 * mib, 24 * mib);
+  assert.strictEqual(uneven.length, 3);
+  assert.strictEqual(uneven[2].start, 48 * mib);
+  assert.strictEqual(uneven[2].end, 50 * mib);
+  assert.strictEqual(uneven[2].size, 2 * mib);
+  assertContiguous(uneven, 50 * mib);
+  assertContiguous(planUploadChunks(317 * mib, 24 * mib), 317 * mib);
+
+  // Upload reads the correct byte ranges: a 25-byte file with distinct
+  // bytes per offset, split at 10-byte chunks, must upload exactly
+  // bytes [0,10), [10,20), [20,25). The mock reads each temp part file
+  // at upload time, before the temp dir is cleaned up.
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-colab-m9-"));
+  const filePath = path.join(tmpDir, "ranged.bin");
+  const content = Buffer.from(Array.from({ length: 25 }, (_v, i) => i));
+  fs.writeFileSync(filePath, content);
+  const uploadedParts = [];
+  let reassembleStdin = "";
+  const client = createColabCliClient({
+    spawn: (exe, args) => {
+      const cmd = args[3] || "";
+      const proc = new EventEmitter();
+      proc.stdin = {
+        write: (text) => { reassembleStdin += String(text); },
+        end: () => {},
+      };
+      proc.stdout = new EventEmitter();
+      proc.stderr = new EventEmitter();
+      proc.kill = () => {};
+      setImmediate(() => {
+        if (cmd.includes("colab 'upload'")) {
+          const m = cmd.match(/(\/tmp\/side-colab-upload-[^']+\/part\d+)/);
+          assert.ok(m, `expected a temp part path in upload cmd: ${cmd}`);
+          uploadedParts.push(fs.readFileSync(m[1]));
+        }
+        proc.emit("close", 0);
+      });
+      return proc;
+    },
+  });
+  const result = await client.uploadChunked("side-job-m9", filePath, "/content/ranged.bin", {
+    chunkBytes: 10,
+  });
+  assert.deepStrictEqual(result, { chunked: true, chunkCount: 3, totalBytes: 25 });
+  assert.strictEqual(uploadedParts.length, 3);
+  assert.deepStrictEqual([...uploadedParts[0]], [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+  assert.deepStrictEqual([...uploadedParts[1]], [10, 11, 12, 13, 14, 15, 16, 17, 18, 19]);
+  assert.deepStrictEqual([...uploadedParts[2]], [20, 21, 22, 23, 24]);
+  assert.ok(reassembleStdin.includes("expected = 25"));
+
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test("Colab m20 logout guard: logout is blocked while a Colab job is active (both backends), allowed when no job is active, and the blocked CLI shape passes the electronClient validator", async () => {
+  const { registerColabIpc } = require("../../electron/ipc/colabIpc");
+  const { createElectronClient } = require("../../src/app/utils/electronClient");
+
+  function buildHandlers({ activeCliJob, activeMcpJob }) {
+    const handlers = new Map();
+    let oauthLogoutCalls = 0;
+    let runtimeCleanupCalls = 0;
+    let cliCleanupCalls = 0;
+    let cliLogoutCalls = 0;
+    registerColabIpc({
+      ipcMain: { handle: (ch, fn) => handlers.set(ch, fn) },
+      paths: { DATA_DIR: fs.mkdtempSync(path.join(os.tmpdir(), "side-colab-m20-")) },
+      colabOAuth: {
+        getAuthStatus: () => ({ configured: true, authenticated: false }),
+        logout: () => { oauthLogoutCalls += 1; return { configured: true, authenticated: false }; },
+      },
+      colabMcp: {},
+      colabRuntimeManager: {
+        cleanupAll: async () => { runtimeCleanupCalls += 1; },
+      },
+      colabRunner: {
+        startColabJob: async () => ({}),
+        cancelColabJob: () => ({ ok: false }),
+        getActiveJobForVod: () => null,
+        getAnyActiveJob: () => activeMcpJob,
+      },
+      colabCli: {
+        checkWslAvailable: async () => ({ available: true }),
+        checkCliVersion: async () => ({ installed: true, version: "0.8.1" }),
+        usage: async () => ({ stdout: "" }),
+        logout: async () => { cliLogoutCalls += 1; return { ok: true }; },
+      },
+      colabCliRunner: {
+        startColabJob: async () => ({}),
+        cancelColabJob: () => ({ ok: false }),
+        getActiveJobForVod: () => null,
+        getAnyActiveJob: () => activeCliJob,
+        cleanupAll: async () => { cliCleanupCalls += 1; },
+      },
+    });
+    return {
+      handlers,
+      counts: () => ({ oauthLogoutCalls, runtimeCleanupCalls, cliCleanupCalls, cliLogoutCalls }),
+    };
+  }
+
+  // Active CLI job: both logouts blocked, nothing cleaned up or logged out.
+  const busy = buildHandlers({
+    activeCliJob: { jobId: "job_vod_x_1", vodId: "vod_x", backend: "cli-wsl" },
+    activeMcpJob: null,
+  });
+  const blockedMcp = await busy.handlers.get("colab:logout")();
+  assert.strictEqual(blockedMcp.blocked, true);
+  assert.strictEqual(blockedMcp.ok, false);
+  assert.strictEqual(blockedMcp.jobId, "job_vod_x_1");
+  assert.strictEqual(blockedMcp.backend, "cli-wsl");
+  assert.ok(blockedMcp.message.includes("still running"));
+  assert.ok(blockedMcp.message.includes("cancel it first"));
+  const blockedCli = await busy.handlers.get("colab:cli-logout")();
+  assert.strictEqual(blockedCli.blocked, true);
+  assert.strictEqual(blockedCli.jobId, "job_vod_x_1");
+  assert.deepStrictEqual(busy.counts(), {
+    oauthLogoutCalls: 0,
+    runtimeCleanupCalls: 0,
+    cliCleanupCalls: 0,
+    cliLogoutCalls: 0,
+  });
+
+  // Active MCP job blocks too, with the MCP backend named.
+  const busyMcp = buildHandlers({
+    activeCliJob: null,
+    activeMcpJob: { jobId: "job_vod_y_2", vodId: "vod_y", backend: "mcp" },
+  });
+  const blockedMcp2 = await busyMcp.handlers.get("colab:logout")();
+  assert.strictEqual(blockedMcp2.blocked, true);
+  assert.strictEqual(blockedMcp2.backend, "mcp");
+  assert.strictEqual(busyMcp.counts().oauthLogoutCalls, 0);
+
+  // No active job: both logouts proceed.
+  const idle = buildHandlers({ activeCliJob: null, activeMcpJob: null });
+  const okMcp = await idle.handlers.get("colab:logout")();
+  assert.strictEqual(okMcp.authenticated, false);
+  const okCli = await idle.handlers.get("colab:cli-logout")();
+  assert.deepStrictEqual(okCli, { ok: true });
+  assert.deepStrictEqual(idle.counts(), {
+    oauthLogoutCalls: 1,
+    runtimeCleanupCalls: 1,
+    cliCleanupCalls: 1,
+    cliLogoutCalls: 1,
+  });
+
+  // The blocked CLI shape passes the renderer-side validator (it used to
+  // require { ok: true } and would have rejected a blocked logout).
+  const client = createElectronClient({
+    getBridge: () => ({
+      logoutColabCli: async () => ({
+        ok: false,
+        blocked: true,
+        jobId: "job_vod_x_1",
+        vodId: "vod_x",
+        backend: "cli-wsl",
+        message: "A Colab job is still running.",
+      }),
+    }),
+  });
+  const validated = await client.logoutColabCli();
+  assert.strictEqual(validated.blocked, true);
+  assert.strictEqual(validated.jobId, "job_vod_x_1");
+});
+
+test("Stale RUNNING after app restart: a RUNNING checkpoint with no live job reads as UNKNOWN with a recovery notice, a live job still reads RUNNING, COMPLETED/FAILED are untouched", async () => {
+  const { listAnalysisJobs, registerVodIpc } = require("../../electron/ipc/vodIpc");
+
+  const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-job-stale-"));
+  function writeJob(jobId, status, extra = {}) {
+    const jobDir = path.join(cacheDir, jobId);
+    fs.mkdirSync(jobDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(jobDir, "checkpoint.json"),
+      JSON.stringify({
+        job_id: jobId,
+        vod_id: "vod_stale",
+        status,
+        source: "colab",
+        backend: "cli-wsl",
+        updated_at: "2026-12-10T11:00:00.000Z",
+        ...extra,
+      }),
+    );
+  }
+  writeJob("job_vod_stale_running", "RUNNING");
+  writeJob("job_vod_stale_done", "COMPLETED");
+  writeJob("job_vod_stale_failed", "FAILED", { error_message: "boom" });
+
+  // No live job: RUNNING reconciles to UNKNOWN, checkpoint untouched.
+  const reconciled = listAnalysisJobs({
+    fs, path, cacheDir, vodId: "vod_stale", isJobLive: () => false,
+  });
+  assert.strictEqual(reconciled.length, 3);
+  const running = reconciled.find((j) => j.jobId === "job_vod_stale_running");
+  assert.strictEqual(running.status, "UNKNOWN");
+  assert.strictEqual(running.needsRecovery, true);
+  assert.ok(running.errorMessage.includes("outcome is unknown"));
+  assert.ok(running.errorMessage.includes("start a new analysis"));
+  const onDisk = JSON.parse(
+    fs.readFileSync(path.join(cacheDir, "job_vod_stale_running", "checkpoint.json"), "utf8"),
+  );
+  assert.strictEqual(onDisk.status, "RUNNING", "reconciliation is computed at read time, never persisted");
+
+  // COMPLETED and FAILED are untouched by the reconciliation.
+  assert.strictEqual(reconciled.find((j) => j.jobId === "job_vod_stale_done").status, "COMPLETED");
+  assert.strictEqual(reconciled.find((j) => j.jobId === "job_vod_stale_failed").status, "FAILED");
+  assert.strictEqual(reconciled.find((j) => j.jobId === "job_vod_stale_failed").errorMessage, "boom");
+
+  // A genuinely live job still reads RUNNING.
+  const live = listAnalysisJobs({
+    fs, path, cacheDir, vodId: "vod_stale",
+    isJobLive: (jobId) => jobId === "job_vod_stale_running",
+  });
+  assert.strictEqual(live.find((j) => j.jobId === "job_vod_stale_running").status, "RUNNING");
+  assert.strictEqual(live.find((j) => j.jobId === "job_vod_stale_running").needsRecovery, false);
+
+  // No liveness probe wired (old behavior): RUNNING stays RUNNING.
+  const unwired = listAnalysisJobs({ fs, path, cacheDir, vodId: "vod_stale" });
+  assert.strictEqual(unwired.find((j) => j.jobId === "job_vod_stale_running").status, "RUNNING");
+
+  // list-vods passes ctx.isAnalysisJobLive through to the same logic.
+  const handlers = new Map();
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-job-stale-vod-"));
+  registerVodIpc({
+    ipcMain: { handle: (ch, fn) => handlers.set(ch, fn) },
+    dialog: {},
+    app: { getVersion: () => "0.0.0-test" },
+    paths: {
+      DATA_DIR: dataDir,
+      MEDIA_DIR: dataDir,
+      THUMB_DIR: dataDir,
+      ANALYSIS_CACHE_DIR: cacheDir,
+    },
+    registry: { terminateProcessTree: () => {}, terminateAll: () => {} },
+    helpers: {
+      loadRegistry: () => ({ version: 1, vods: [{ id: "vod_stale" }] }),
+      saveRegistry: () => {},
+      ffprobeExec: async () => ({}),
+      parseProbedMeta: () => ({}),
+      extractThumbnail: async () => null,
+      computeHeaderFingerprint: () => "",
+      computeFullSha256: async () => "",
+      assertSafeDest: () => {},
+      assertSafeDataPath: () => {},
+    },
+    log: { warn: () => {}, error: () => {}, debug: () => {} },
+    isAnalysisJobLive: () => false,
+  });
+  const vods = await handlers.get("list-vods")();
+  assert.strictEqual(vods.length, 1);
+  assert.strictEqual(vods[0].analysisJobs.length, 3);
+  assert.strictEqual(
+    vods[0].analysisJobs.find((j) => j.jobId === "job_vod_stale_running").status,
+    "UNKNOWN",
+  );
+
+  fs.rmSync(cacheDir, { recursive: true, force: true });
+  fs.rmSync(dataDir, { recursive: true, force: true });
+});
+
 // Summary runner
 (async () => {
   let passed = 0;

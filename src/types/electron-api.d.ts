@@ -389,7 +389,7 @@ export interface ElectronAPI {
   getColabBackend(): Promise<{ backend: 'mcp' | 'cli-wsl' }>;
   setColabBackend(backend: 'mcp' | 'cli-wsl'): Promise<{ backend: 'mcp' | 'cli-wsl' }>;
   getColabCliStatus(): Promise<Record<string, unknown>>;
-  logoutColabCli(): Promise<{ ok: boolean }>;
+  logoutColabCli(): Promise<{ ok: boolean; blocked?: boolean; jobId?: string; vodId?: string; backend?: string; message?: string }>;
 }
 
 declare global {

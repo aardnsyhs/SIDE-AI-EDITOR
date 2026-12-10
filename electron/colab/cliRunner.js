@@ -10,6 +10,7 @@ const {
   buildErrorHint,
   writeColabCheckpoint,
   runPythonWorker,
+  createHeartbeatTracker,
 } = require("./colabRunner");
 const { sanitizeSessionName, classifyCliError } = require("./cliClient");
 
@@ -263,6 +264,13 @@ function createColabCliRunner(opts) {
       let consecutiveDlErrors = 0;
       let everDownloadedProgress = false;
       let pipelineDone = false;
+      // Heartbeat staleness (M3): same tracker as the MCP runner. A poll
+      // that downloads progress.json fine arms/updates it; a stale
+      // heartbeat with successful downloads fails PIPELINE_TIMEOUT.
+      const heartbeat = createHeartbeatTracker({
+        nowFn: opts.nowFn,
+        staleAfterMs: opts.heartbeatStaleAfterMs,
+      });
       // The launch emit is 35% but the first polled pipeline percent is 15
       // (transcribing), so clamp polled percents to never go backwards.
       let lastEmittedPercent = 35;
@@ -335,6 +343,21 @@ function createColabCliRunner(opts) {
           consecutiveDlErrors = 0;
           if (prog.stage === "error") {
             throw classifyCliError(prog.error || prog.message || "Colab worker failed.", 1);
+          }
+          heartbeat.observe(prog);
+          // A .done marker wins over staleness: a pipeline that finished
+          // after a quiet gap completed, it did not die.
+          if (prog.stage !== "done") {
+            // Downloads keep succeeding but the pipeline has neither
+            // updated its heartbeat nor changed percent/stage/message for
+            // over 5 minutes: it stopped responding.
+            const staleness = heartbeat.check();
+            if (staleness.stale) {
+              throw new ColabMcpError(
+                "PIPELINE_TIMEOUT",
+                `CLI (WSL) pipeline stopped responding: no heartbeat for ${staleness.minutes} minute${staleness.minutes === 1 ? "" : "s"} and no progress change while downloads kept succeeding. Retry the analysis to start a fresh runtime.`,
+              );
+            }
           }
           if (prog.stage) {
             const rawPercent = Number(prog.percent);
@@ -594,6 +617,21 @@ function createColabCliRunner(opts) {
     return null;
   }
 
+  // Any live job regardless of VOD, for the logout guard and the stale
+  // RUNNING reconciliation (colabIpc / vodIpc read this, not renderer state).
+  function getAnyActiveJob() {
+    for (const [jobId, state] of activeJobs.entries()) {
+      if (state) return { jobId, vodId: state.vodId, backend: "cli-wsl" };
+    }
+    return null;
+  }
+
+  // Per-job liveness for the stale RUNNING reconciliation: is THIS job
+  // (not just any job) still running in this runner?
+  function isJobActive(jobId) {
+    return activeJobs.has(jobId);
+  }
+
   function cancelColabJob(jobId) {
     const state = activeJobs.get(jobId);
     if (!state) return { ok: false, error: "No active Colab CLI job with that ID" };
@@ -603,6 +641,17 @@ function createColabCliRunner(opts) {
         state.activeChild.kill();
       } catch {
         // ignore kill error
+      }
+    }
+    // Killing the local wsl.exe child does not kill the `colab` process
+    // inside WSL: also pkill it there (m6). Best-effort: a cleanup
+    // failure must not mask the cancel.
+    if (cli && typeof cli.killSessionProcesses === "function") {
+      try {
+        const res = cli.killSessionProcesses(state.sessionName);
+        if (res && typeof res.catch === "function") res.catch(() => {});
+      } catch {
+        // ignore cleanup error
       }
     }
     stopSessionSafe(state.sessionName).catch(() => {});
@@ -621,6 +670,8 @@ function createColabCliRunner(opts) {
     cancelColabJob,
     cleanupAll,
     getActiveJobForVod,
+    getAnyActiveJob,
+    isJobActive,
   };
 }
 

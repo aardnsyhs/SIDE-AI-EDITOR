@@ -119,3 +119,65 @@ yang berantakan itu, lalu memetakannya ke kontrak lokal
 
 Jalankan ulang: `python3 qwen_to_candidate.py` (di Colab, ganti
 `QWEN_RAW_CELL6` dengan output cell yang baru, atau import fungsinya).
+
+## 6. Fix round 2026-12-10: pipeline heartbeat (M3) and snapshot provenance (m17)
+
+### M3: heartbeat di progress.json
+
+Masalah: kalau proses pipeline Colab mati tanpa menulis stage `error`,
+poller desktop jalan sampai batas 60 menit. Threshold
+unchanged-`updated_at` yang naif SALAH karena Qwen diam ~9 menit selama
+inference.
+
+Perbaikan (`worker/colab_pipeline.py`):
+- `write_progress` selalu menulis `heartbeat_at` (ISO-8601 UTC, contoh
+  `2026-12-10T11:00:00Z`) bersama `updated_at`, tetap atomic (temp +
+  `os.replace`).
+- `ProgressHeartbeat`: thread daemon yang menulis ulang `heartbeat_at`
+  setiap 30 detik selama stage berjalan, termasuk selama inference Qwen.
+  Daemon (tidak pernah menahan process exit), gagal tulis hanya di-log,
+  tidak pernah menjatuhkan pipeline. `run_pipeline` dibungkus
+  `_with_heartbeat` sehingga thread berhenti bersih saat selesai maupun
+  error; `main()` menulis progress `error` sesudah thread berhenti.
+- `refresh()` mentoleransi progress.json yang hilang, rusak, atau model
+  lama tanpa `heartbeat_at` (tidak crash, field lama dipertahankan).
+
+Catatan jujur: cell 4 notebook TIDAK di-mirror untuk heartbeat. Cell 4
+hanya berisi helper ekstraksi frame (duplikat `frame_outputs` /
+`extract_frame_ffmpeg` / `fill_missing_frames` dari `colab_pipeline.py`,
+sudah dicek tetap sinkron: ukuran 960x540, crop HUD 40%, perintah ffmpeg
+sama, assert fail-closed `len(frames) == N_FRAMES` sama). Notebook manual
+tidak pernah menulis progress.json dan tidak ada poller yang membacanya,
+jadi tidak ada heartbeat yang bisa di-mirror di sana. Heartbeat hanya
+berlaku untuk path CLI/MCP yang menjalankan `colab_pipeline.py`.
+Perilaku live di Colab UNKNOWN sampai Mazino re-test di Windows.
+
+### m17: provenance snapshot commit
+
+Masalah: `NOTEBOOK_COMMIT` mencatat HEAD lokal, bukan SHA snapshot yang
+di-push.
+
+Perbaikan:
+- Pipeline menerima `--snapshot-commit` dan/atau env `SNAPSHOT_COMMIT`
+  (`worker/colab_pipeline.py`: `resolve_snapshot_commit`,
+  `resolve_commit_provenance`).
+- `candidates.json` provenance mencatat `worker_commit` (tetap wajib,
+  divalidasi importer), `notebook_commit` (nilai yang sama, nama
+  eksplisit), `snapshot_commit` (SHA snapshot, atau `null`), dan
+  `commit_provenance` (`"snapshot"` hanya bila SHA snapshot ada, kalau
+  tidak `"local-head"`). Nilai yang sama juga ditulis di progress `done`.
+- Notebook cell 1 mendefinisikan `SNAPSHOT_COMMIT = ""` (dengan komentar:
+  isi dengan SHA sesudah push); cell 7 mencatat ketiga field di
+  provenance. `worker/import_colab_transcript.py` meneruskan ketiga field
+  secara eksplisit; ledger lama tanpa field snapshot mendapat
+  `snapshot_commit: null` dan label `local-head`.
+
+Batasan yang harus dibaca apa adanya: SHA snapshot hanya bisa dipercaya
+bila operator benar-benar menyimpan ulang notebook dari salinan repo yang
+sudah di-push lalu mengisi `SNAPSHOT_COMMIT` dengan SHA itu. Kalau tidak,
+provenance tetap `local-head` saja. Di path CLI, `electron/colab/`
+saat ini hanya meneruskan `--notebook-commit` dari `git rev-parse HEAD`
+lokal (lihat `resolveNotebookCommit` di `colabRunner.js`); sampai sisi
+Electron meneruskan `--snapshot-commit`, run CLI juga tercatat
+`local-head`. Itu di luar scope file worker; jangan klaim provenance
+snapshot untuk run yang tidak menyertakan SHA-nya.
