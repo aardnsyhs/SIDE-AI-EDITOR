@@ -383,6 +383,8 @@ export interface ElectronAPI {
   logoutColab(): Promise<Record<string, unknown>>;
   startColabAnalysis(params: StartAnalysisParams): Promise<{ ok: boolean; jobId: string }>;
   cancelColabAnalysis(jobId: string): Promise<{ ok: boolean; error?: string }>;
+  getActiveColabJob(params: { vodId: string }): Promise<{ active: boolean; jobId: string | null; vodId: string | null; backend: string | null }>;
+  getLastColabProgress(jobId: string): Promise<{ progress: { stage: string | null; percent: number | null; message: string | null } | null }>;
   cleanupColabRuntime(): Promise<{ ok: boolean }>;
   getColabBackend(): Promise<{ backend: 'mcp' | 'cli-wsl' }>;
   setColabBackend(backend: 'mcp' | 'cli-wsl'): Promise<{ backend: 'mcp' | 'cli-wsl' }>;

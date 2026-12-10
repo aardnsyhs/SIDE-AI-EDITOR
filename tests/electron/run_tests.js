@@ -4755,8 +4755,8 @@ test("Block 4E-4: main.js exports compatibility, 26-channel 1:1 IPC mapping, and
     ].map((m) => m[1]);
     assert.strictEqual(
       invokeMatches.length,
-      39,
-      `Expected 39 preload channels, got ${invokeMatches.length}`,
+      41,
+      `Expected 41 preload channels, got ${invokeMatches.length}`,
     );
     assert.deepStrictEqual(duplicateChannels, []);
     for (const ch of invokeMatches) {
@@ -4859,6 +4859,9 @@ test("P0: analysis job discovery restores completed jobs and isolates corrupt or
         updatedAt: "2026-01-01T00:00:00.000Z",
         hasCandidateResults: true,
         needsRecovery: false,
+        source: null,
+        backend: null,
+        errorMessage: null,
       },
     );
     assert.strictEqual(
@@ -5571,13 +5574,15 @@ test("Block 4E-6: electron-api.d.ts, preload.js, and electronClient cover all 30
     "logoutColab",
     "startColabAnalysis",
     "cancelColabAnalysis",
+    "getActiveColabJob",
+    "getLastColabProgress",
     "cleanupColabRuntime",
     "getColabBackend",
     "setColabBackend",
     "getColabCliStatus",
     "logoutColabCli",
   ];
-  assert.strictEqual(expectedPreloadProps.length, 43);
+  assert.strictEqual(expectedPreloadProps.length, 45);
 
   // Extract exposed keys from contextBridge.exposeInMainWorld('electronAPI', { ... })
   const bridgeBlockMatch = preloadSrc.match(
@@ -7604,6 +7609,502 @@ test("Colab CLI (WSL2) fail-closed duration guard: resolveSliceDurationSec and r
   assert.ok(events.some((e) => e.event === "complete" && e.data.backend === "cli-wsl"));
 
   fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test("Colab CLI session-loss probe: 404 after successful polls classifies RUNTIME_CRASH, live session keeps the download error, never-downloaded skips the probe", async () => {
+  const { createColabCliRunner } = require("../../electron/colab/cliRunner");
+  const { ColabMcpError } = require("../../electron/colab/mcpClient");
+  const { EventEmitter } = require("events");
+
+  async function runScenario(probeBehavior) {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-colab-probe-"));
+    const vodPath = path.join(tmpDir, "slice.mp4");
+    fs.writeFileSync(vodPath, Buffer.from("mp4"));
+    const events = [];
+    let execCalls = 0;
+    let dlPollCount = 0;
+    const runner = createColabCliRunner({
+      cli: {
+        checkWslAvailable: async () => ({ available: true }),
+        checkCliVersion: async () => ({ installed: true, version: "0.8.1" }),
+        newSession: async () => {},
+        upload: async () => {},
+        uploadChunked: async () => {},
+        install: async () => {},
+        execCode: async () => {
+          execCalls += 1;
+          if (execCalls === 1) return {};
+          if (probeBehavior === "dead") {
+            throw new ColabMcpError("RUNTIME_CRASH", "session side-job-1 not found");
+          }
+          return {};
+        },
+        download: async (_s, remote, dest) => {
+          if (remote.endsWith("pipeline.log")) {
+            fs.writeFileSync(dest, "log");
+            return;
+          }
+          dlPollCount += 1;
+          if (probeBehavior === "never") {
+            throw new Error("File or directory not found: /content/output/progress.json");
+          }
+          if (dlPollCount === 1) {
+            fs.mkdirSync(path.dirname(dest), { recursive: true });
+            fs.writeFileSync(dest, JSON.stringify({ stage: "analyzing", percent: 55 }));
+            return;
+          }
+          throw new Error("File or directory not found: /content/output/progress.json");
+        },
+        stop: async () => {},
+      },
+      paths: {
+        ANALYSIS_CACHE_DIR: tmpDir,
+        REPO_ROOT: path.resolve(__dirname, "../.."),
+        VENV_INTEL_PYTHON: process.execPath,
+      },
+      sendToRenderer: (_ch, msg) => events.push(msg),
+      sleepFn: async () => {},
+      pollIntervalMs: 1,
+      maxPolls: 50,
+      maxConsecutiveDownloadFailures: 3,
+      spawn: (_exe, _args) => {
+        const proc = new EventEmitter();
+        proc.stdout = new EventEmitter();
+        proc.stderr = new EventEmitter();
+        setImmediate(() => proc.emit("close", 0));
+        return proc;
+      },
+    });
+    const { jobId } = await runner.startColabJob({
+      vodId: "vod_probe",
+      vodPath,
+      durationSec: 120,
+    });
+    for (let i = 0; i < 40; i++) {
+      if (events.some((e) => e.event === "error")) break;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    const errEvent = events.find((e) => e.event === "error");
+    const checkpoint = JSON.parse(
+      fs.readFileSync(path.join(tmpDir, jobId, "checkpoint.json"), "utf8"),
+    );
+    const result = { errEvent, execCalls, dlPollCount, checkpoint };
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    return result;
+  }
+
+  // Session dead: probe reports RUNTIME_CRASH, job fails as RUNTIME_CRASH.
+  const dead = await runScenario("dead");
+  assert.ok(dead.errEvent, "expected an error event for the dead session");
+  assert.strictEqual(dead.errEvent.data.errorCode, "RUNTIME_CRASH");
+  assert.ok(dead.errEvent.data.error.includes("reclaimed"));
+  assert.strictEqual(dead.errEvent.data.retryable, true);
+  assert.strictEqual(dead.execCalls, 2, "launch + one liveness probe");
+  assert.strictEqual(dead.dlPollCount, 4, "1 success + 3 consecutive failures");
+  assert.strictEqual(dead.checkpoint.status, "FAILED");
+
+  // Session alive: the original download error is kept, not reclassified.
+  const alive = await runScenario("alive");
+  assert.ok(alive.errEvent, "expected an error event for the live session");
+  assert.strictEqual(alive.errEvent.data.errorCode, "COLAB_CLI_ERROR");
+  assert.ok(alive.errEvent.data.error.includes("File or directory not found"));
+  assert.strictEqual(alive.execCalls, 2, "launch + one liveness probe");
+
+  // Never downloaded: no probe, the download error fails the job directly.
+  const never = await runScenario("never");
+  assert.ok(never.errEvent, "expected an error event for the never-downloaded run");
+  assert.strictEqual(never.errEvent.data.errorCode, "COLAB_CLI_ERROR");
+  assert.strictEqual(never.execCalls, 1, "launch only, no liveness probe");
+  assert.strictEqual(never.dlPollCount, 3);
+});
+
+test("Colab CLI duplicate guard: second start for the same VOD rejects ALREADY_RUNNING, getActiveJobForVod tracks the live job", async () => {
+  const { createColabCliRunner } = require("../../electron/colab/cliRunner");
+  const { EventEmitter } = require("events");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-colab-dup-"));
+  const vodPath = path.join(tmpDir, "slice.mp4");
+  fs.writeFileSync(vodPath, Buffer.from("mp4"));
+  const events = [];
+  let installResolve;
+  const installGate = new Promise((resolve) => {
+    installResolve = resolve;
+  });
+  const downloadAttempts = {};
+  const runner = createColabCliRunner({
+    cli: {
+      checkWslAvailable: async () => ({ available: true }),
+      checkCliVersion: async () => ({ installed: true, version: "0.8.1" }),
+      newSession: async () => {},
+      upload: async () => {},
+      uploadChunked: async () => {},
+      install: async () => installGate,
+      execCode: async () => {},
+      download: async (_s, remote, dest) => {
+        fs.mkdirSync(path.dirname(dest), { recursive: true });
+        if (remote.endsWith("progress.json")) {
+          fs.writeFileSync(dest, JSON.stringify({ stage: "done", percent: 100, message: "Done" }));
+        } else {
+          const base = path.basename(remote);
+          downloadAttempts[base] = (downloadAttempts[base] || 0) + 1;
+          // First candidates.json download flakes once: the retry must save it.
+          if (base === "candidates.json" && downloadAttempts[base] === 1) {
+            throw new Error("transient download flake");
+          }
+          fs.writeFileSync(dest, "{}");
+        }
+      },
+      stop: async () => {},
+    },
+    paths: {
+      ANALYSIS_CACHE_DIR: tmpDir,
+      REPO_ROOT: path.resolve(__dirname, "../.."),
+      VENV_INTEL_PYTHON: process.execPath,
+    },
+    sendToRenderer: (_ch, msg) => events.push(msg),
+    sleepFn: async () => {},
+    pollIntervalMs: 1,
+    spawn: (_exe, _args) => {
+      const proc = new EventEmitter();
+      proc.stdout = new EventEmitter();
+      proc.stderr = new EventEmitter();
+      setImmediate(() => proc.emit("close", 0));
+      return proc;
+    },
+  });
+
+  // Two concurrent starts for the same VOD: exactly one wins.
+  const [first, second] = await Promise.allSettled([
+    runner.startColabJob({ vodId: "vod_dup", vodPath, durationSec: 120 }),
+    runner.startColabJob({ vodId: "vod_dup", vodPath, durationSec: 120 }),
+  ]);
+  const winner = first.status === "fulfilled" ? first.value : second.value;
+  const loser = first.status === "rejected" ? first.reason : second.reason;
+  assert.strictEqual(winner.ok, true);
+  assert.strictEqual(loser.code, "ALREADY_RUNNING");
+  assert.deepStrictEqual(runner.getActiveJobForVod("vod_dup"), {
+    jobId: winner.jobId,
+    vodId: "vod_dup",
+    backend: "cli-wsl",
+  });
+  assert.strictEqual(runner.getActiveJobForVod("vod_other"), null);
+
+  // Sequential duplicate while the first job is gated on install.
+  await assert.rejects(
+    () => runner.startColabJob({ vodId: "vod_dup", vodPath, durationSec: 120 }),
+    (err) => err.code === "ALREADY_RUNNING",
+  );
+
+  installResolve();
+  for (let i = 0; i < 40; i++) {
+    if (events.some((e) => e.event === "complete" || e.event === "error")) break;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  assert.ok(events.some((e) => e.event === "complete" && e.data.backend === "cli-wsl"));
+  assert.strictEqual(downloadAttempts["candidates.json"], 2, "download stage retried the flake");
+  assert.strictEqual(runner.getActiveJobForVod("vod_dup"), null);
+
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test("Colab slice guard: durationSec 0 or negative is unknown, probes, and rejects when unresolvable", async () => {
+  const { resolveSliceDurationSec } = require("../../electron/colab/colabRunner");
+  const { ColabMcpError } = require("../../electron/colab/mcpClient");
+  const vodPath = "/tmp/fake-slice.mp4";
+  const isTooLong = (err) => err instanceof ColabMcpError && err.code === "VOD_TOO_LONG";
+
+  await assert.rejects(
+    () => resolveSliceDurationSec({ vodPath, durationSec: 0, probeDurationSec: async () => null }),
+    isTooLong,
+  );
+  assert.strictEqual(
+    await resolveSliceDurationSec({ vodPath, durationSec: 0, probeDurationSec: async () => 120 }),
+    120,
+  );
+  assert.strictEqual(
+    await resolveSliceDurationSec({ vodPath, durationSec: -5, probeDurationSec: async () => 180 }),
+    180,
+  );
+  await assert.rejects(
+    () => resolveSliceDurationSec({ vodPath, durationSec: undefined, probeDurationSec: async () => 0 }),
+    isTooLong,
+  );
+  await assert.rejects(
+    () => resolveSliceDurationSec({
+      vodPath,
+      durationSec: 0,
+      probeDurationSec: async () => { throw new Error("ffprobe boom"); },
+    }),
+    isTooLong,
+  );
+  assert.strictEqual(
+    await resolveSliceDurationSec({
+      vodPath,
+      durationSec: 600,
+      probeDurationSec: async () => { throw new Error("probe must not run for known durations"); },
+    }),
+    600,
+  );
+});
+
+test("Colab CLI poll hardening: corrupt progress.json fails after 3 strikes, empty download counts as a failure, polled percent never goes backwards", async () => {
+  const { createColabCliRunner } = require("../../electron/colab/cliRunner");
+  const { EventEmitter } = require("events");
+
+  async function runPollScenario(kind) {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-colab-poll-"));
+    const vodPath = path.join(tmpDir, "slice.mp4");
+    fs.writeFileSync(vodPath, Buffer.from("mp4"));
+    const events = [];
+    let dlPollCount = 0;
+    const runner = createColabCliRunner({
+      cli: {
+        checkWslAvailable: async () => ({ available: true }),
+        checkCliVersion: async () => ({ installed: true, version: "0.8.1" }),
+        newSession: async () => {},
+        upload: async () => {},
+        uploadChunked: async () => {},
+        install: async () => {},
+        execCode: async () => {},
+        download: async (_s, remote, dest) => {
+          if (remote.endsWith("pipeline.log")) {
+            fs.writeFileSync(dest, "log");
+            return;
+          }
+          dlPollCount += 1;
+          fs.mkdirSync(path.dirname(dest), { recursive: true });
+          if (kind === "corrupt") {
+            fs.writeFileSync(dest, "{not json");
+            return;
+          }
+          if (kind === "empty") {
+            return;
+          }
+          // monotonic: raw percents go 15 -> 55 -> 100 (first poll below launch 35)
+          const stage = dlPollCount === 1
+            ? { stage: "transcribing", percent: 15 }
+            : dlPollCount === 2
+              ? { stage: "analyzing", percent: 55 }
+              : { stage: "done", percent: 100, message: "Done" };
+          fs.writeFileSync(dest, JSON.stringify(stage));
+        },
+        stop: async () => {},
+      },
+      paths: {
+        ANALYSIS_CACHE_DIR: tmpDir,
+        REPO_ROOT: path.resolve(__dirname, "../.."),
+        VENV_INTEL_PYTHON: process.execPath,
+      },
+      sendToRenderer: (_ch, msg) => events.push(msg),
+      sleepFn: async () => {},
+      pollIntervalMs: 1,
+      maxPolls: 50,
+      maxConsecutiveDownloadFailures: 3,
+      spawn: (_exe, _args) => {
+        const proc = new EventEmitter();
+        proc.stdout = new EventEmitter();
+        proc.stderr = new EventEmitter();
+        setImmediate(() => proc.emit("close", 0));
+        return proc;
+      },
+    });
+    await runner.startColabJob({ vodId: "vod_poll", vodPath, durationSec: 120 });
+    for (let i = 0; i < 40; i++) {
+      if (events.some((e) => e.event === "error" || e.event === "complete")) break;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    const result = { events, dlPollCount };
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    return result;
+  }
+
+  const corrupt = await runPollScenario("corrupt");
+  const corruptErr = corrupt.events.find((e) => e.event === "error");
+  assert.ok(corruptErr, "expected an error event for corrupt progress.json");
+  assert.ok(corruptErr.data.error.includes("not valid JSON"));
+  assert.strictEqual(corrupt.dlPollCount, 3);
+
+  const empty = await runPollScenario("empty");
+  const emptyErr = empty.events.find((e) => e.event === "error");
+  assert.ok(emptyErr, "expected an error event for empty downloads");
+  assert.ok(emptyErr.data.error.includes("was not written"));
+  assert.strictEqual(empty.dlPollCount, 3);
+
+  const mono = await runPollScenario("monotonic");
+  assert.ok(mono.events.some((e) => e.event === "complete"));
+  const percents = mono.events
+    .filter((e) => e.event === "progress")
+    .map((e) => e.data.percent);
+  assert.ok(percents.length > 0, "expected progress events");
+  for (let i = 1; i < percents.length; i++) {
+    assert.ok(
+      percents[i] >= percents[i - 1],
+      `percent went backwards: ${percents[i - 1]} -> ${percents[i]}`,
+    );
+  }
+  assert.ok(!percents.includes(15), "raw 15% poll must be clamped to the 35% launch level");
+});
+
+test("runPythonWorker times out a hung worker and reports it", async () => {
+  const { runPythonWorker } = require("../../electron/colab/colabRunner");
+  const { EventEmitter } = require("events");
+  const hangingSpawn = () => {
+    const proc = new EventEmitter();
+    proc.stdout = new EventEmitter();
+    proc.stderr = new EventEmitter();
+    proc.kill = () => proc.emit("close", -1);
+    return proc;
+  };
+  await assert.rejects(
+    () => runPythonWorker(hangingSpawn, "python", ["merge_colab_candidates.py"], "/tmp", { timeoutMs: 50 }),
+    /timed out after 50ms/,
+  );
+});
+
+test("Colab IPC: get-active-job reports the live CLI job, get-last-progress reads colab_progress.json", async () => {
+  const { createColabCliRunner } = require("../../electron/colab/cliRunner");
+  const { registerColabIpc } = require("../../electron/ipc/colabIpc");
+  const { EventEmitter } = require("events");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-colab-ipc-"));
+  const vodPath = path.join(tmpDir, "slice.mp4");
+  fs.writeFileSync(vodPath, Buffer.from("mp4"));
+  const events = [];
+  let installResolve;
+  const installGate = new Promise((resolve) => {
+    installResolve = resolve;
+  });
+  const runner = createColabCliRunner({
+    cli: {
+      checkWslAvailable: async () => ({ available: true }),
+      checkCliVersion: async () => ({ installed: true, version: "0.8.1" }),
+      newSession: async () => {},
+      upload: async () => {},
+      uploadChunked: async () => {},
+      install: async () => installGate,
+      execCode: async () => {},
+      download: async (_s, remote, dest) => {
+        fs.mkdirSync(path.dirname(dest), { recursive: true });
+        if (remote.endsWith("progress.json")) {
+          fs.writeFileSync(dest, JSON.stringify({ stage: "done", percent: 100, message: "Done" }));
+        } else {
+          fs.writeFileSync(dest, "{}");
+        }
+      },
+      stop: async () => {},
+    },
+    paths: {
+      ANALYSIS_CACHE_DIR: tmpDir,
+      REPO_ROOT: path.resolve(__dirname, "../.."),
+      VENV_INTEL_PYTHON: process.execPath,
+    },
+    sendToRenderer: (_ch, msg) => events.push(msg),
+    sleepFn: async () => {},
+    pollIntervalMs: 1,
+    spawn: (_exe, _args) => {
+      const proc = new EventEmitter();
+      proc.stdout = new EventEmitter();
+      proc.stderr = new EventEmitter();
+      setImmediate(() => proc.emit("close", 0));
+      return proc;
+    },
+  });
+  const handlers = new Map();
+  registerColabIpc({
+    ipcMain: { handle: (ch, fn) => handlers.set(ch, fn) },
+    paths: { DATA_DIR: tmpDir, ANALYSIS_CACHE_DIR: tmpDir },
+    helpers: {
+      assertSafeJobId: (id) => {
+        if (typeof id !== "string" || !/^job_[a-zA-Z0-9_-]+$/.test(id)) {
+          throw new Error(`Invalid job ID: ${id}`);
+        }
+      },
+    },
+    colabOAuth: { getAuthStatus: () => ({ configured: false }) },
+    colabMcp: {},
+    colabRuntimeManager: { cleanupAll: async () => {} },
+    colabRunner: {
+      startColabJob: async () => ({}),
+      cancelColabJob: () => ({ ok: false }),
+      getActiveJobForVod: () => null,
+    },
+    colabCli: {
+      checkWslAvailable: async () => ({ available: true }),
+      checkCliVersion: async () => ({ installed: true, version: "0.8.1" }),
+      usage: async () => ({ stdout: "" }),
+    },
+    colabCliRunner: runner,
+  });
+
+  assert.deepStrictEqual(
+    await handlers.get("colab:get-active-job")(null, { vodId: "vod_ipc" }),
+    { active: false, jobId: null, vodId: "vod_ipc", backend: null },
+  );
+  const { jobId } = await runner.startColabJob({ vodId: "vod_ipc", vodPath, durationSec: 120 });
+  assert.deepStrictEqual(
+    await handlers.get("colab:get-active-job")(null, { vodId: "vod_ipc" }),
+    { active: true, jobId, vodId: "vod_ipc", backend: "cli-wsl" },
+  );
+
+  fs.writeFileSync(
+    path.join(tmpDir, jobId, "colab_progress.json"),
+    JSON.stringify({ stage: "analyzing", percent: 55, message: "Analyzing" }),
+  );
+  assert.deepStrictEqual(
+    await handlers.get("colab:get-last-progress")(null, { jobId }),
+    { progress: { stage: "analyzing", percent: 55, message: "Analyzing" } },
+  );
+  assert.deepStrictEqual(
+    await handlers.get("colab:get-last-progress")(null, { jobId: "job_vod_ipc_nope" }),
+    { progress: null },
+  );
+  await assert.rejects(
+    () => handlers.get("colab:get-last-progress")(null, { jobId: "../../etc" }),
+    /Invalid job ID/,
+  );
+
+  installResolve();
+  for (let i = 0; i < 40; i++) {
+    if (events.some((e) => e.event === "complete" || e.event === "error")) break;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  assert.ok(events.some((e) => e.event === "complete"));
+  assert.deepStrictEqual(
+    await handlers.get("colab:get-active-job")(null, { vodId: "vod_ipc" }),
+    { active: false, jobId: null, vodId: "vod_ipc", backend: null },
+  );
+
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test("listAnalysisJobs surfaces source, backend, and errorMessage from the checkpoint", async () => {
+  const { listAnalysisJobs } = require("../../electron/ipc/vodIpc");
+  const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-job-fields-"));
+  const jobDir = path.join(cacheDir, "job_vod_f_failed");
+  fs.mkdirSync(jobDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(jobDir, "checkpoint.json"),
+    JSON.stringify({
+      job_id: "job_vod_f_failed",
+      vod_id: "vod_f",
+      status: "FAILED",
+      source: "colab",
+      backend: "cli-wsl",
+      error_message: "Colab runtime disconnected...",
+      updated_at: "2026-12-10T11:16:22.000Z",
+    }),
+  );
+  const jobs = listAnalysisJobs({ fs, path, cacheDir, vodId: "vod_f" });
+  assert.strictEqual(jobs.length, 1);
+  assert.deepStrictEqual(jobs[0], {
+    jobId: "job_vod_f_failed",
+    status: "FAILED",
+    updatedAt: "2026-12-10T11:16:22.000Z",
+    hasCandidateResults: false,
+    needsRecovery: false,
+    source: "colab",
+    backend: "cli-wsl",
+    errorMessage: "Colab runtime disconnected...",
+  });
+  fs.rmSync(cacheDir, { recursive: true, force: true });
 });
 
 // Summary runner

@@ -92,6 +92,8 @@ import {
   cancelAnalysis,
   startColabAnalysis,
   cancelColabAnalysis,
+  getActiveColabJob,
+  getLastColabProgress,
   selectBgmFile,
   startRender,
   cancelRender,
@@ -420,6 +422,39 @@ export default function HighlightReviewWorkspace() {
         const targetJob = jobs.find((job) => job.jobId === targetJobId);
         setAnalysisStatus(targetJob?.status || "UNKNOWN");
         setAnalysisStage(targetJob?.status || "");
+        // Restore the job's origin and failure info from its checkpoint so a
+        // remount targets the right Cancel path and shows the error + retry UI.
+        setAnalysisSource(targetJob?.source === "colab" ? "colab" : "local");
+        if (targetJob?.status === "FAILED" && targetJob?.errorMessage) {
+          setError(targetJob.errorMessage);
+          setColabErrorInfo({
+            code: "COLAB_MCP_ERROR",
+            message: targetJob.errorMessage,
+            retryable: true,
+            fallbackHint: "Check logs or fall back to local Plane 1 analysis.",
+          });
+        } else {
+          setColabErrorInfo(null);
+        }
+        // Seed the progress bar from the last polled progress.json so a
+        // remount during a running Colab job does not show 0%.
+        if (targetJob?.status === "RUNNING") {
+          getLastColabProgress(targetJobId)
+            .then((res) => {
+              if (loadSeqRef.current !== seq) return;
+              const prog = res && res.progress;
+              if (prog && typeof prog.percent === "number") {
+                setAnalysisPercent(Math.round(prog.percent));
+                if (prog.stage) {
+                  setAnalysisStage(`COLAB_${String(prog.stage).toUpperCase()}`);
+                }
+                if (prog.message) {
+                  setAnalysisMessage(`CLI (WSL): ${prog.message}`);
+                }
+              }
+            })
+            .catch(() => {});
+        }
 
         getRenderOutputs(targetJobId)
           .then((outputs) => {
@@ -480,10 +515,22 @@ export default function HighlightReviewWorkspace() {
   useEffect(() => {
     if (!selectedVod) return;
     let isCurrent = true;
-    getActiveAnalysis({ vodId: selectedVod.id })
-      .then((active) => {
+    Promise.all([
+      getActiveAnalysis({ vodId: selectedVod.id }).catch(() => null),
+      getActiveColabJob({ vodId: selectedVod.id }).catch(() => null),
+    ])
+      .then(([active, colabActive]) => {
         if (!isCurrent) return;
-        if (active.active) {
+        if (colabActive && colabActive.active) {
+          // Colab jobs live in the runners' activeJobs maps, not the local
+          // worker registry, so they need their own active check.
+          setIsAnalyzing(true);
+          setAnalysisStatus("RUNNING");
+          setAnalysisSource("colab");
+          activeJobIdRef.current = colabActive.jobId;
+          activeJobVodIdRef.current = selectedVod.id;
+          setActiveJobId(colabActive.jobId);
+        } else if (active && active.active) {
           setIsAnalyzing(true);
           setAnalysisStatus("RUNNING");
           activeJobIdRef.current = active.jobId;
@@ -1026,6 +1073,11 @@ export default function HighlightReviewWorkspace() {
     setIsAnalyzing(false);
     setAnalysisStatus("IDLE");
     setAnalysisStage("");
+    setAnalysisPercent(0);
+    setAnalysisMessage("");
+    setAnalysisSource("local");
+    setError(null);
+    setColabErrorInfo(null);
     setSubtitleSaveState({ status: "IDLE", error: null });
     setRenderStatus("IDLE");
     setRenderSummary(null);
@@ -1061,6 +1113,11 @@ export default function HighlightReviewWorkspace() {
     setSeekTargetSec(null);
     setIsAnalyzing(false);
     setAnalysisStage("");
+    setAnalysisPercent(0);
+    setAnalysisMessage("");
+    setAnalysisSource("local");
+    setError(null);
+    setColabErrorInfo(null);
     setSubtitleSaveState({ status: "IDLE", error: null });
     setRenderStatus("IDLE");
     setRenderSummary(null);
@@ -1242,6 +1299,28 @@ export default function HighlightReviewWorkspace() {
   // Start Colab MCP GPU analysis for currently selected VOD
   const handleStartColabAnalysis = async () => {
     if (!selectedVod) return;
+    // Refuse a duplicate start: the menu must not offer a second T4 session
+    // while one already runs for this VOD (the main process enforces the
+    // same guard, this keeps the UI from even trying).
+    if (isAnalyzing && analysisStatus === "RUNNING") {
+      setError(
+        "Colab analysis is already running for this VOD. Wait for it to finish or cancel it first.",
+      );
+      return;
+    }
+    try {
+      const active = await getActiveColabJob({ vodId: selectedVod.id }).catch(
+        () => null,
+      );
+      if (active && active.active) {
+        setError(
+          `Colab analysis is already running for this VOD (job ${active.jobId}). Wait for it to finish or cancel it first.`,
+        );
+        return;
+      }
+    } catch {
+      // Fall through and let the main process enforce the duplicate guard.
+    }
     try {
       await flushPendingEditsBeforeAction({ throwOnDraftError: true });
     } catch (err) {
@@ -1260,11 +1339,30 @@ export default function HighlightReviewWorkspace() {
       const res = await startColabAnalysis({
         vodId: selectedVod.id,
         vodPath: selectedVod.storedPath,
-        durationSec: selectedVod.meta?.duration || 0,
+        // Pass undefined (not 0) when the duration is unknown so the
+        // fail-closed slice guard probes with ffprobe instead of trusting 0.
+        durationSec: selectedVod.meta?.duration,
       });
       activeJobIdRef.current = res.jobId;
       activeJobVodIdRef.current = selectedVod.id;
       setActiveJobId(res.jobId);
+      // Clear the previous job's results, like the local start does, so old
+      // candidates do not look like output of the job that just started.
+      candidatesRef.current = [];
+      setCandidates([]);
+      setSelectedCandidateId(null);
+      setTriageLedger(null);
+      setDetailedEvidence(null);
+      setVisualEvidence(null);
+      setReviewState(null);
+      setRenderOutputs([]);
+      setCurrentPlaySec(0);
+      setSeekTargetSec(null);
+      setRenderStatus("IDLE");
+      setRenderSummary(null);
+      listVods()
+        .then(setVods)
+        .catch(() => {});
     } catch (err) {
       setIsAnalyzing(false);
       setAnalysisStatus("FAILED");
@@ -1554,21 +1652,23 @@ export default function HighlightReviewWorkspace() {
               <DropdownMenuContent align="end" className="w-[248px]">
                 {isAnalyzing ? (
                   <>
-                    <DropdownMenuItem
-                      className="gap-2"
-                      onSelect={() => handlePauseAnalysis()}
-                      disabled={
-                        analysisStage === "PAUSING" ||
-                        analysisStage === "CANCELING"
-                      }
-                    >
-                      <Pause size={15} aria-hidden="true" />
-                      <span>
-                        {analysisStage === "PAUSING"
-                          ? "Pausing..."
-                          : "Pause Analysis"}
-                      </span>
-                    </DropdownMenuItem>
+                    {analysisSource !== "colab" && (
+                      <DropdownMenuItem
+                        className="gap-2"
+                        onSelect={() => handlePauseAnalysis()}
+                        disabled={
+                          analysisStage === "PAUSING" ||
+                          analysisStage === "CANCELING"
+                        }
+                      >
+                        <Pause size={15} aria-hidden="true" />
+                        <span>
+                          {analysisStage === "PAUSING"
+                            ? "Pausing..."
+                            : "Pause Analysis"}
+                        </span>
+                      </DropdownMenuItem>
+                    )}
                     <DropdownMenuItem
                       className="gap-2"
                       onSelect={() => handleCancelAnalysis()}
@@ -1726,6 +1826,7 @@ export default function HighlightReviewWorkspace() {
           </div>
           <div style={{ display: "flex", gap: "6px", alignItems: "center" }}>
             {isAnalyzing &&
+              analysisSource !== "colab" &&
               analysisStage !== "PAUSING" &&
               analysisStage !== "CANCELING" && (
                 <button
@@ -1996,7 +2097,21 @@ export default function HighlightReviewWorkspace() {
       {analysisStatus === "CANCELED" && (
         <div style={styles.canceledBanner} role="status">
           <AlertCircle size={16} aria-hidden="true" />
-          <span>Analysis was canceled by user. Partial results saved.</span>
+          <span>
+            {analysisSource === "colab"
+              ? "Colab analysis was canceled by user."
+              : "Analysis was canceled by user. Partial results saved."}
+          </span>
+        </div>
+      )}
+
+      {analysisStatus === "UNKNOWN" && (
+        <div style={styles.analysisPartialNotice} role="alert">
+          <AlertCircle size={16} aria-hidden="true" />
+          <span>
+            This analysis job record could not be read (missing or corrupt
+            checkpoint). Start a new analysis from the menu to replace it.
+          </span>
         </div>
       )}
 
@@ -2062,6 +2177,7 @@ export default function HighlightReviewWorkspace() {
             <CandidateQueue
               candidates={candidates}
               selectedCandidateId={selectedCandidateId}
+              analysisStatus={analysisStatus}
               onSelectCandidate={handleSelectCandidate}
               onUpdateStatus={handleUpdateStatus}
               onCollapse={() => setCandCollapsed(true)}

@@ -1306,6 +1306,64 @@ function createElectronClient(options = {}) {
         },
       }),
 
+    getActiveColabJob: (params) =>
+      invokeValidated("getActiveColabJob", [params], {
+        allowMissing: true,
+        fallback: () => ({
+          active: false,
+          jobId: null,
+          vodId: null,
+          backend: null,
+        }),
+        validate: (res) => {
+          if (
+            !isPlainObject(res) ||
+            typeof res.active !== "boolean" ||
+            (res.jobId !== null && !isNonEmptyString(res.jobId)) ||
+            (res.vodId !== null && !isNonEmptyString(res.vodId)) ||
+            (res.backend !== null && !isNonEmptyString(res.backend))
+          )
+            failMalformed(
+              "getActiveColabJob",
+              "expected { active, jobId, vodId, backend }",
+            );
+          if (res.active && !isNonEmptyString(res.jobId)) {
+            failMalformed(
+              "getActiveColabJob",
+              "active Colab job requires non-empty jobId",
+            );
+          }
+          return res;
+        },
+      }),
+
+    getLastColabProgress: (jobId) =>
+      invokeValidated("getLastColabProgress", [jobId], {
+        allowMissing: true,
+        fallback: () => ({ progress: null }),
+        validate: (res) => {
+          if (!isPlainObject(res) || !hasOwn(res, "progress"))
+            failMalformed("getLastColabProgress", "expected { progress }");
+          if (res.progress !== null) {
+            if (
+              !isPlainObject(res.progress) ||
+              (res.progress.stage !== null &&
+                typeof res.progress.stage !== "string") ||
+              (res.progress.percent !== null &&
+                typeof res.progress.percent !== "number") ||
+              (res.progress.message !== null &&
+                typeof res.progress.message !== "string")
+            ) {
+              failMalformed(
+                "getLastColabProgress",
+                "progress must be null or { stage, percent, message }",
+              );
+            }
+          }
+          return res;
+        },
+      }),
+
     cleanupColabRuntime: () =>
       invokeValidated("cleanupColabRuntime", [], {
         validate: (res) => {

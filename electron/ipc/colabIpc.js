@@ -201,6 +201,65 @@ function registerColabIpc(ctx) {
     return runner.cancelColabJob(jobId);
   });
 
+  // Active Colab job lookup for the review workspace: the local worker
+  // registry (vod:get-active-analysis) cannot see Colab jobs, which live in
+  // the runners' own activeJobs maps. Returns inactive when nothing runs.
+  ipcMain.handle("colab:get-active-job", async (_e, payload) => {
+    const vodId =
+      payload && typeof payload.vodId === "string" ? payload.vodId : null;
+    const found =
+      (vodId && typeof cliRunner.getActiveJobForVod === "function" &&
+        cliRunner.getActiveJobForVod(vodId)) ||
+      (vodId && typeof runner.getActiveJobForVod === "function" &&
+        runner.getActiveJobForVod(vodId)) ||
+      null;
+    if (found) {
+      return { active: true, jobId: found.jobId, vodId: found.vodId, backend: found.backend };
+    }
+    return { active: false, jobId: null, vodId: vodId || null, backend: null };
+  });
+
+  // Last polled progress for a Colab CLI job, so the review workspace can
+  // restore the progress bar after remount instead of showing 0%. The file
+  // is written by the CLI runner's poll loop (jobDir/colab_progress.json).
+  // Returns progress: null when the file is missing or unparsable.
+  ipcMain.handle("colab:get-last-progress", async (_e, payload) => {
+    const jobId = payload && payload.jobId;
+    const assertSafeJobId =
+      (ctx.helpers && typeof ctx.helpers.assertSafeJobId === "function"
+        ? ctx.helpers.assertSafeJobId
+        : (id) => {
+            if (typeof id !== "string" || !/^job_[a-zA-Z0-9_-]+$/.test(id)) {
+              throw new Error(`Invalid job ID: ${id}`);
+            }
+          });
+    assertSafeJobId(jobId);
+    const progressPath = path.join(
+      paths.ANALYSIS_CACHE_DIR,
+      jobId,
+      "colab_progress.json",
+    );
+    try {
+      if (!fs.existsSync(progressPath)) return { progress: null };
+      const parsed = JSON.parse(fs.readFileSync(progressPath, "utf8"));
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return { progress: null };
+      }
+      return {
+        progress: {
+          stage: typeof parsed.stage === "string" ? parsed.stage : null,
+          percent:
+            typeof parsed.percent === "number" && Number.isFinite(parsed.percent)
+              ? parsed.percent
+              : null,
+          message: typeof parsed.message === "string" ? parsed.message : null,
+        },
+      };
+    } catch {
+      return { progress: null };
+    }
+  });
+
   ipcMain.handle("colab:cleanup-runtime", async () => {
     await Promise.allSettled([
       runtimeManager.cleanupAll(mcp),

@@ -57,6 +57,7 @@ function getScenarioIcon(scenario) {
 export default function CandidateQueue({
   candidates = [],
   selectedCandidateId = null,
+  analysisStatus = null,
   onSelectCandidate,
   onUpdateStatus,
   onCollapse = null,
@@ -189,7 +190,13 @@ export default function CandidateQueue({
           <div style={{ padding: '6px 10px', display: 'flex', flexDirection: 'column', gap: 6 }}>
         {filteredCandidates.length === 0 ? (
           <div style={styles.empty}>
-            <p style={styles.emptyText}>No candidates match the selected filters.</p>
+            <p style={styles.emptyText}>
+              {analysisStatus === "FAILED"
+                ? "Analysis failed, so there are no candidates. Check the error above and retry."
+                : analysisStatus === "UNKNOWN"
+                  ? "This analysis job could not be read, so there are no candidates."
+                  : "No candidates match the selected filters."}
+            </p>
           </div>
         ) : (
           filteredCandidates.map((cand) => {

@@ -74,6 +74,18 @@ function listAnalysisJobs({
           path.join(jobDir, "candidate_highlights.json"),
         ),
         needsRecovery: !checkpointValid,
+        source:
+          checkpoint && typeof checkpoint.source === "string"
+            ? checkpoint.source
+            : null,
+        backend:
+          checkpoint && typeof checkpoint.backend === "string"
+            ? checkpoint.backend
+            : null,
+        errorMessage:
+          checkpoint && typeof checkpoint.error_message === "string"
+            ? checkpoint.error_message
+            : null,
       };
     })
     .filter(Boolean)

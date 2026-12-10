@@ -14,20 +14,26 @@ const MAX_COLAB_SLICE_DURATION_SEC = 600;
  * CLI runners. Fail closed: an unknown duration rejects with VOD_TOO_LONG
  * instead of letting an unbounded file reach upload (a 317 MB full VOD
  * failed live on 2026-12-09 exactly because the old guard passed unknown
- * durations through). When durationSec is unknown, probeDurationSec (an
- * ffprobe wrapper returning seconds or null) is tried first; a probe that
- * fails or returns nothing still rejects.
+ * durations through). A duration of 0 or less is also unknown: the UI used
+ * to send `duration || 0` when metadata was missing, and 0 passed the old
+ * "finite number" check, reopening the same hole. When durationSec is
+ * unknown, probeDurationSec (an ffprobe wrapper returning seconds or null)
+ * is tried first; a probe that fails or returns nothing still rejects.
  */
 async function resolveSliceDurationSec({ vodPath, durationSec, probeDurationSec }) {
   const known =
-    typeof durationSec === "number" && Number.isFinite(durationSec) ? durationSec : null;
+    typeof durationSec === "number" &&
+    Number.isFinite(durationSec) &&
+    durationSec > 0
+      ? durationSec
+      : null;
   let resolved = known;
   if (resolved === null) {
     let probeError = null;
     try {
       if (typeof probeDurationSec === "function") {
         const probed = await probeDurationSec(vodPath);
-        if (typeof probed === "number" && Number.isFinite(probed)) {
+        if (typeof probed === "number" && Number.isFinite(probed) && probed > 0) {
           resolved = probed;
         }
       }
@@ -70,6 +76,12 @@ function resolveNotebookCommit(repoRoot, explicitCommit) {
 
 function buildErrorHint(code) {
   switch (code) {
+    case "ALREADY_RUNNING":
+      return {
+        retryable: false,
+        fallbackHint:
+          "A Colab analysis is already running for this VOD. Wait for it to finish or cancel it first.",
+      };
     case "FAILED_PRECONDITION":
       return {
         retryable: true,
@@ -130,16 +142,46 @@ function writeColabCheckpoint(fsApi, jobDir, data) {
 
 /**
  * Execute a Python worker script using child_process.spawn (same pattern as ffprobe/ffmpeg in main.js).
+ * opts.timeoutMs bounds a hung worker (default 300_000); opts.onChild lets
+ * the caller track the child for cancel so a Cancel during merge/import is
+ * honored instead of completing as COMPLETED.
  */
-function runPythonWorker(spawnFn, pythonExe, args, cwd) {
+function runPythonWorker(spawnFn, pythonExe, args, cwd, opts = {}) {
+  const timeoutMs =
+    Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0 ? opts.timeoutMs : 300_000;
   return new Promise((resolve, reject) => {
     const proc = spawnFn(pythonExe, args, {
       cwd,
       stdio: ["ignore", "pipe", "pipe"],
       shell: false,
     });
+    if (typeof opts.onChild === "function") opts.onChild(proc);
     let stdout = "";
     let stderr = "";
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try {
+        proc.kill();
+      } catch {
+        // ignore kill errors on timeout
+      }
+      reject(
+        new Error(
+          `${path.basename(args[0])} timed out after ${timeoutMs}ms`,
+        ),
+      );
+    }, timeoutMs);
+    // Deliberately NOT unref'd: an unref'd timer is the only pending handle
+    // when a worker hangs in a bare Node process, so the loop would drain
+    // and the process would exit silently before the timeout ever fires.
+    const settle = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      fn(value);
+    };
     proc.stdout.on("data", (chunk) => {
       stdout += chunk.toString("utf8");
     });
@@ -147,13 +189,14 @@ function runPythonWorker(spawnFn, pythonExe, args, cwd) {
       stderr += chunk.toString("utf8");
     });
     proc.on("error", (err) => {
-      reject(new Error(`Failed to spawn ${pythonExe}: ${err.message}`, { cause: err }));
+      settle(reject, new Error(`Failed to spawn ${pythonExe}: ${err.message}`, { cause: err }));
     });
     proc.on("close", (code) => {
       if (code === 0) {
-        resolve({ stdout, stderr });
+        settle(resolve, { stdout, stderr });
       } else {
-        reject(
+        settle(
+          reject,
           new Error(
             `${path.basename(args[0])} exited ${code}: ${(stderr || stdout).trim()}`,
           ),
@@ -259,6 +302,9 @@ function createColabAnalysisRunner(opts) {
     const mergeScriptPath = path.join(repoRoot, "worker", "merge_colab_candidates.py");
     const importScriptPath = path.join(repoRoot, "worker", "import_colab_transcript.py");
     const notebookCommit = resolveNotebookCommit(repoRoot, opts.notebookCommit);
+    const trackChild = (proc) => {
+      cancelState.activeChild = proc;
+    };
 
     emitProgress(jobId, vodId, {
       stage: "COLAB_CONNECTING",
@@ -341,8 +387,15 @@ function createColabAnalysisRunner(opts) {
       });
 
       // Poll .done and progress.json with short execute_code calls
-      const maxPolls = opts.maxPolls || 360;
+      // 720 polls x 5s = 60 min, matching the CLI runner's 120 x 30s cap
+      // for the same workload.
+      const maxPolls = opts.maxPolls || 720;
       let pipelineDone = false;
+      // The last pre-poll emit is 20% (upload) but the first polled pipeline
+      // percent is 15% (transcribing), so clamp polled percents to never go
+      // backwards, and cap them at 85%: the download (88) and import (94)
+      // phases still follow the pipeline.
+      let lastEmittedPercent = 20;
       for (let poll = 0; poll < maxPolls; poll += 1) {
         if (cancelState.canceled) return { canceled: true };
         await sleepFn(pollIntervalMs);
@@ -375,10 +428,19 @@ function createColabAnalysisRunner(opts) {
           throw classifyColabError(prog.error || prog.message || "Colab worker failed.");
         }
         if (prog.stage) {
+          const rawPercent = Number(prog.percent);
+          const clampedPercent = Math.min(
+            85,
+            Math.max(
+              lastEmittedPercent,
+              Number.isFinite(rawPercent) ? rawPercent : 50,
+            ),
+          );
+          lastEmittedPercent = clampedPercent;
           emitProgress(jobId, vodId, {
             stage: `COLAB_${String(prog.stage).toUpperCase()}`,
             status: "RUNNING",
-            percent: Number(prog.percent) || 50,
+            percent: clampedPercent,
             message: prog.message || `Colab stage: ${prog.stage}`,
           });
         }
@@ -438,13 +500,16 @@ function createColabAnalysisRunner(opts) {
           mergedPath,
         ],
         repoRoot,
+        { timeoutMs: 300_000, onChild: trackChild },
       );
+      if (cancelState.canceled) return { canceled: true };
 
       await runPythonWorker(
         spawnFn,
         pythonExe,
         [importScriptPath, mergedPath, "--job-dir", jobDir],
         repoRoot,
+        { timeoutMs: 300_000, onChild: trackChild },
       );
 
       return { canceled: false, runtimeName };
@@ -467,27 +532,39 @@ function createColabAnalysisRunner(opts) {
     if (!fsApi.existsSync(vodPath)) {
       throw new Error(`VOD file not found: ${vodPath}`);
     }
-    await resolveSliceDurationSec({
-      vodPath,
-      durationSec,
-      probeDurationSec: opts.probeDurationSec,
-    });
-
+    if (getActiveJobForVod(vodId)) {
+      throw new ColabMcpError(
+        "ALREADY_RUNNING",
+        "A Colab analysis is already running for this VOD. Wait for it to finish or cancel it first.",
+      );
+    }
+    // Generate the job identity and register it BEFORE the first await: the
+    // duration probe below yields, so a concurrent start for the same VOD
+    // could otherwise slip past the guard above and collide on the jobId.
     const ts = Date.now();
     const jobId = `job_${vodId}_${ts.toString(36)}`;
     const jobDir = path.join(paths.ANALYSIS_CACHE_DIR, jobId);
     const createdAt = new Date().toISOString();
-    writeColabCheckpoint(fsApi, jobDir, {
-      job_id: jobId,
-      vod_id: vodId,
-      vod_path: vodPath,
-      status: "RUNNING",
-      source: "colab",
-      created_at: createdAt,
-    });
-
-    const cancelState = { canceled: false };
+    const cancelState = { canceled: false, vodId, activeChild: null };
     activeJobs.set(jobId, cancelState);
+    try {
+      await resolveSliceDurationSec({
+        vodPath,
+        durationSec,
+        probeDurationSec: opts.probeDurationSec,
+      });
+      writeColabCheckpoint(fsApi, jobDir, {
+        job_id: jobId,
+        vod_id: vodId,
+        vod_path: vodPath,
+        status: "RUNNING",
+        source: "colab",
+        created_at: createdAt,
+      });
+    } catch (err) {
+      activeJobs.delete(jobId);
+      throw err;
+    }
 
     (async () => {
       try {
@@ -582,10 +659,27 @@ function createColabAnalysisRunner(opts) {
     return { ok: true, jobId };
   }
 
+  function getActiveJobForVod(vodId) {
+    if (!vodId) return null;
+    for (const [jobId, state] of activeJobs.entries()) {
+      if (state && state.vodId === vodId) {
+        return { jobId, vodId, backend: "mcp" };
+      }
+    }
+    return null;
+  }
+
   function cancelColabJob(jobId) {
     const state = activeJobs.get(jobId);
     if (!state) return { ok: false, error: "No active Colab job with that ID" };
     state.canceled = true;
+    if (state.activeChild) {
+      try {
+        state.activeChild.kill();
+      } catch {
+        // ignore kill error
+      }
+    }
     return { ok: true };
   }
 
@@ -593,6 +687,7 @@ function createColabAnalysisRunner(opts) {
     MAX_COLAB_SLICE_DURATION_SEC,
     startColabJob,
     cancelColabJob,
+    getActiveJobForVod,
     runPythonWorker,
   };
 }

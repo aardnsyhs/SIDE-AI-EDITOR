@@ -14,6 +14,27 @@ const {
 const { sanitizeSessionName, classifyCliError } = require("./cliClient");
 
 function buildCliErrorHint(code, err) {
+  if (code === "ALREADY_RUNNING") {
+    return {
+      retryable: false,
+      fallbackHint:
+        "A Colab analysis is already running for this VOD. Wait for it to finish or cancel it first.",
+    };
+  }
+  if (code === "TOKEN_EXPIRED") {
+    return {
+      retryable: false,
+      fallbackHint:
+        "Google sign-in for google-colab-cli expired. Run 'colab new -s test --gpu T4' once in WSL to sign in again, then retry.",
+    };
+  }
+  if (code === "PIPELINE_TIMEOUT") {
+    return {
+      retryable: true,
+      fallbackHint:
+        "Colab pipeline timed out waiting for the job to finish. Retry or check runtime logs.",
+    };
+  }
   if (code === "WSL_MISSING") {
     return {
       retryable: false,
@@ -37,6 +58,33 @@ function buildCliErrorHint(code, err) {
     };
   }
   return buildErrorHint(code);
+}
+
+/**
+ * Distinguish a dead Colab runtime from a genuinely missing progress.json.
+ * Called only after at least one poll downloaded progress.json fine and the
+ * download then failed repeatedly: a file that existed cannot vanish while
+ * the session lives, so a failed liveness probe means the runtime is gone
+ * (free-tier reclaim). Returns a RUNTIME_CRASH error when the probe proves
+ * the session is dead, otherwise the original download error unchanged.
+ */
+async function classifyPollDownloadFailure(cli, sessionName, pollErr, onChild) {
+  try {
+    await cli.execCode(sessionName, "print('side-alive-check')", {
+      timeoutMs: 30_000,
+      execTimeoutSec: 10,
+      onChild: onChild || null,
+    });
+  } catch (probeErr) {
+    if (probeErr && probeErr.code === "RUNTIME_CRASH") {
+      return new ColabMcpError(
+        "RUNTIME_CRASH",
+        "Colab runtime disconnected while polling progress.json: the file downloaded fine before, then became unreachable 3 times in a row. The T4 runtime was likely reclaimed (free-tier Colab). Retry the analysis to start a fresh runtime.",
+      );
+    }
+    return pollErr;
+  }
+  return pollErr;
 }
 
 /**
@@ -121,6 +169,12 @@ function createColabCliRunner(opts) {
       throw classifyCliError(`wsl.exe not installed: ${wslStatus.error || ""}`, -1);
     }
     const ver = await cli.checkCliVersion();
+    if (ver.timedOut) {
+      throw classifyCliError(
+        "google-colab-cli version check timed out after 15s; the CLI may be slow, not missing. Retry the analysis.",
+        1,
+      );
+    }
     if (!ver.installed) {
       throw classifyCliError("command not found: colab", 127);
     }
@@ -133,13 +187,15 @@ function createColabCliRunner(opts) {
       message: `CLI (WSL): allocating T4 GPU session ${sessionName} (~5 min)...`,
     });
 
-    activeSessions.add(sessionName);
     try {
       await cli.newSession(sessionName, {
         gpu: "T4",
         timeoutMs: opts.newSessionTimeoutMs || 660_000,
         onChild: trackChild,
       });
+      // Only track the session after provision succeeded: a failed
+      // newSession must not leave a ghost name for quit cleanup to chase.
+      activeSessions.add(sessionName);
       if (cancelState.canceled) return { canceled: true };
 
       const remoteVideoName = path.basename(vodPath);
@@ -205,7 +261,11 @@ function createColabCliRunner(opts) {
       const maxPolls = opts.maxPolls || 120;
       const maxConsecutiveDlErrors = opts.maxConsecutiveDownloadFailures || 3;
       let consecutiveDlErrors = 0;
+      let everDownloadedProgress = false;
       let pipelineDone = false;
+      // The launch emit is 35% but the first polled pipeline percent is 15
+      // (transcribing), so clamp polled percents to never go backwards.
+      let lastEmittedPercent = 35;
 
       for (let poll = 0; poll < maxPolls; poll += 1) {
         if (cancelState.canceled) return { canceled: true };
@@ -229,25 +289,70 @@ function createColabCliRunner(opts) {
             { timeoutMs: 45_000, onChild: trackChild },
           );
           downloadedProgress = fsApi.existsSync(progressLocalPath);
-          consecutiveDlErrors = 0;
+          if (downloadedProgress) {
+            everDownloadedProgress = true;
+          } else {
+            // The CLI reported success but wrote no file: count it as a
+            // failed poll instead of spinning silently until maxPolls.
+            throw new Error(
+              "Colab download completed but progress.json was not written.",
+            );
+          }
         } catch (pollErr) {
           if (pollErr && pollErr.code === "RUNTIME_CRASH") throw pollErr;
           consecutiveDlErrors += 1;
           if (poll >= 2 && consecutiveDlErrors >= maxConsecutiveDlErrors) {
+            if (everDownloadedProgress) {
+              throw await classifyPollDownloadFailure(
+                cli,
+                sessionName,
+                pollErr,
+                trackChild,
+              );
+            }
             throw pollErr;
           }
         }
 
         if (downloadedProgress) {
-          const prog = JSON.parse(fsApi.readFileSync(progressLocalPath, "utf8"));
+          let prog;
+          try {
+            prog = JSON.parse(fsApi.readFileSync(progressLocalPath, "utf8"));
+          } catch (parseErr) {
+            // A corrupt progress.json is a transient poll error, not a job
+            // failure: count it and try the next poll.
+            consecutiveDlErrors += 1;
+            if (poll >= 2 && consecutiveDlErrors >= maxConsecutiveDlErrors) {
+              throw new ColabMcpError(
+                "COLAB_MCP_ERROR",
+                `Colab progress.json is not valid JSON: ${parseErr.message}`,
+              );
+            }
+            continue;
+          }
+          // Only a valid, readable progress.json resets the failure streak:
+          // a file that downloads but does not parse is still a failure.
+          consecutiveDlErrors = 0;
           if (prog.stage === "error") {
             throw classifyCliError(prog.error || prog.message || "Colab worker failed.", 1);
           }
           if (prog.stage) {
+            const rawPercent = Number(prog.percent);
+            // Polled percents never go backwards (first poll is 15% while
+            // the launch emit is 35%) and never reach 100%: the download
+            // (88) and import (94) phases still follow the pipeline.
+            const clampedPercent = Math.min(
+              85,
+              Math.max(
+                lastEmittedPercent,
+                Number.isFinite(rawPercent) ? rawPercent : 50,
+              ),
+            );
+            lastEmittedPercent = clampedPercent;
             emitProgress(jobId, vodId, {
               stage: `COLAB_${String(prog.stage).toUpperCase()}`,
               status: "RUNNING",
-              percent: Number(prog.percent) || 50,
+              percent: clampedPercent,
               message: `CLI (WSL): ${prog.message || prog.stage}`,
             });
           }
@@ -274,14 +379,29 @@ function createColabCliRunner(opts) {
 
       const sliceOutputDir = path.join(jobDir, "colab_jobs", jobId, "output");
       fsApi.mkdirSync(sliceOutputDir, { recursive: true });
+      // One transient download failure must not fail a finished job at the
+      // finish line: retry each file up to 3 times before giving up.
       for (const fileName of ["candidates.json", "whisper.json", "qwen_raw.json", ".done"]) {
-        await cli.download(
-          sessionName,
-          `/content/output/${fileName}`,
-          path.join(sliceOutputDir, fileName),
-          { onChild: trackChild },
-        );
+        let lastDownloadError = null;
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          if (cancelState.canceled) return { canceled: true };
+          try {
+            await cli.download(
+              sessionName,
+              `/content/output/${fileName}`,
+              path.join(sliceOutputDir, fileName),
+              { onChild: trackChild },
+            );
+            lastDownloadError = null;
+            break;
+          } catch (downloadErr) {
+            lastDownloadError = downloadErr;
+            if (attempt < 2) await sleepFn(1000);
+          }
+        }
+        if (lastDownloadError) throw lastDownloadError;
       }
+      if (cancelState.canceled) return { canceled: true };
 
       emitProgress(jobId, vodId, {
         stage: "COLAB_IMPORTING",
@@ -308,13 +428,16 @@ function createColabCliRunner(opts) {
           mergedPath,
         ],
         repoRoot,
+        { timeoutMs: 300_000, onChild: trackChild },
       );
+      if (cancelState.canceled) return { canceled: true };
 
       await runPythonWorker(
         spawnFn,
         pythonExe,
         [importScriptPath, mergedPath, "--job-dir", jobDir],
         repoRoot,
+        { timeoutMs: 300_000, onChild: trackChild },
       );
 
       return { canceled: false, sessionName };
@@ -344,32 +467,45 @@ function createColabCliRunner(opts) {
     if (!fsApi.existsSync(vodPath)) {
       throw new Error(`VOD file not found: ${vodPath}`);
     }
-    await resolveSliceDurationSec({
-      vodPath,
-      durationSec,
-      probeDurationSec: opts.probeDurationSec,
-    });
-
+    if (getActiveJobForVod(vodId)) {
+      throw new ColabMcpError(
+        "ALREADY_RUNNING",
+        "A Colab analysis is already running for this VOD. Wait for it to finish or cancel it first.",
+      );
+    }
+    // Generate the job identity and register it BEFORE the first await: the
+    // duration probe below yields, so a concurrent start for the same VOD
+    // could otherwise slip past the guard above and collide on the jobId.
     const ts = Date.now();
     const jobId = `job_${vodId}_${ts.toString(36)}`;
     const jobDir = path.join(paths.ANALYSIS_CACHE_DIR, jobId);
     const createdAt = new Date().toISOString();
-    writeColabCheckpoint(fsApi, jobDir, {
-      job_id: jobId,
-      vod_id: vodId,
-      vod_path: vodPath,
-      status: "RUNNING",
-      source: "colab",
-      backend: "cli-wsl",
-      created_at: createdAt,
-    });
-
     const cancelState = {
       canceled: false,
       activeChild: null,
       sessionName: sanitizeSessionName(jobId),
+      vodId,
     };
     activeJobs.set(jobId, cancelState);
+    try {
+      await resolveSliceDurationSec({
+        vodPath,
+        durationSec,
+        probeDurationSec: opts.probeDurationSec,
+      });
+      writeColabCheckpoint(fsApi, jobDir, {
+        job_id: jobId,
+        vod_id: vodId,
+        vod_path: vodPath,
+        status: "RUNNING",
+        source: "colab",
+        backend: "cli-wsl",
+        created_at: createdAt,
+      });
+    } catch (err) {
+      activeJobs.delete(jobId);
+      throw err;
+    }
 
     (async () => {
       try {
@@ -448,6 +584,16 @@ function createColabCliRunner(opts) {
     return { ok: true, jobId };
   }
 
+  function getActiveJobForVod(vodId) {
+    if (!vodId) return null;
+    for (const [jobId, state] of activeJobs.entries()) {
+      if (state && state.vodId === vodId) {
+        return { jobId, vodId, backend: "cli-wsl" };
+      }
+    }
+    return null;
+  }
+
   function cancelColabJob(jobId) {
     const state = activeJobs.get(jobId);
     if (!state) return { ok: false, error: "No active Colab CLI job with that ID" };
@@ -465,15 +611,16 @@ function createColabCliRunner(opts) {
 
   async function cleanupAll() {
     const sessions = [...activeSessions];
-    for (const s of sessions) {
-      await stopSessionSafe(s);
-    }
+    // Stops are independent: run them in parallel so quit cleanup does not
+    // pay one 30s stop timeout per session in sequence.
+    await Promise.allSettled(sessions.map((s) => stopSessionSafe(s)));
   }
 
   return {
     startColabJob,
     cancelColabJob,
     cleanupAll,
+    getActiveJobForVod,
   };
 }
 

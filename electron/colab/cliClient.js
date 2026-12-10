@@ -166,7 +166,10 @@ function buildReassembleCode({ targetPath, partPaths, expectedSize }) {
     "if actual != expected:",
     "    raise ValueError(f'reassembled size mismatch: got {actual}, expected {expected}')",
     "for p in parts:",
-    "    os.remove(p)",
+    "    try:",
+    "        os.remove(p)",
+    "    except OSError:",
+    "        pass  # best-effort cleanup: the target is already verified",
     "print(f'REASSEMBLED {target} {actual} bytes from {len(parts)} parts')",
   ];
   return lines.join("\n");
@@ -268,6 +271,17 @@ function createColabCliClient(opts = {}) {
         raw: text,
       };
     } catch (err) {
+      // A timeout is not "not installed": the CLI may just be slow. Report
+      // it distinctly so callers do not tell the user to reinstall it.
+      if (err && err.code === "DEADLINE_EXCEEDED") {
+        return {
+          installed: null,
+          version: null,
+          error: err.message,
+          code: err.code,
+          timedOut: true,
+        };
+      }
       return {
         installed: false,
         version: null,

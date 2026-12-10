@@ -58,7 +58,8 @@ function classifyColabError(errOrText) {
     upper.includes("UNAUTHENTICATED") ||
     upper.includes("401") ||
     upper.includes("TOKEN_EXPIRED") ||
-    upper.includes("INVALID_CREDENTIALS")
+    upper.includes("INVALID_CREDENTIALS") ||
+    upper.includes("INVALID_GRANT")
   ) {
     return new ColabMcpError(
       "TOKEN_EXPIRED",

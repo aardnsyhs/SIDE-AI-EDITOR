@@ -163,6 +163,18 @@ jobIds contain `_`, replace with `-`).
    notebook cell 4, kept in sync) tries OpenCV first, then fills any missing
    timestamps with the ffmpeg CLI (`-ss` after `-i`, one PNG per frame), which
    decodes AV1 via dav1d. The fail-closed assert (exactly 5 frames) stays.
+   Session-loss classification (added 2026-12-10 after a live failure where
+   `progress.json` downloaded fine for ~20 polls, then failed 3x): the poll
+   loop now tracks whether any poll succeeded. On repeated download failure
+   after a success it runs a one-shot liveness probe (`colab exec` printing
+   a sentinel); if the probe reports the session gone, the job fails as
+   `RUNTIME_CRASH` ("runtime likely reclaimed, retry") instead of a generic
+   download error. If the session is alive, the original download error is
+   kept. Remount restore: the review UI asks `colab:get-active-job` (CLI +
+   MCP runners) so a running Colab job shows Pause/Cancel instead of a fresh
+   "Analisis di Colab", and seeds the progress bar from
+   `colab_progress.json` via `colab:get-last-progress`. Duplicate start is
+   rejected (`ALREADY_RUNNING`) in the UI and in both runners.
 3. Install deps: `colab install -s side-<jobId> -r <requirements>` if a
    requirements file exists for the worker, else `colab install -s
    side-<jobId> transformers==4.57.1 accelerate==1.10.0 bitsandbytes==0.48.0
