@@ -250,7 +250,7 @@ function createColabCliRunner(opts) {
         stage: "COLAB_TRANSCRIBING",
         status: "RUNNING",
         percent: 35,
-        message: "CLI (WSL): starting Whisper + Qwen2.5-VL pipeline in background...",
+        message: "CLI (WSL): starting Whisper + Qwen3-VL-8B pipeline in background...",
       });
       await cli.execCode(sessionName, launchCode, {
         execTimeoutSec: 0,

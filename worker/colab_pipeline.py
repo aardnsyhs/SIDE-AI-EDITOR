@@ -4,7 +4,7 @@
 Runs sequentially on a Google Colab T4 GPU runtime without Drive mount:
 1. Optionally installs pinned dependencies before importing transformers.
 2. Extracts 16 kHz mono WAV and runs Whisper large-v3-turbo (30s chunking + normalization).
-3. Unloads Whisper and loads Qwen2.5-VL-7B-Instruct 4-bit to analyze 5 frames + top 40% HUD crops.
+3. Unloads Whisper and loads Qwen3-VL-8B-Instruct 4-bit to analyze 5 frames + top 40% HUD crops.
 4. Maps output to CandidateHighlight schema, writes whisper.json, qwen_raw.json, candidates.json,
    runs Cell 8 fail-closed validation, and writes .done.
 """
@@ -36,11 +36,15 @@ LOWER_TO_PROPER = {n.lower(): n for n in PROPER_NOUNS}
 LAYAK_MIN_SCORE = 6.0
 N_FRAMES = 5
 FRAME_W, FRAME_H = 960, 540
+VLM_MODEL_ID = "Qwen/Qwen3-VL-8B-Instruct"
+# Qwen3-VL vision patch_size is 16 (Qwen2.5-VL used 14), so vision images
+# must be resized to multiples of 32 (16 * merge_size 2), not 28.
+VLM_IMAGE_PATCH_SIZE = 16
 PINNED_PACKAGES = [
     "transformers==4.57.1",
     "accelerate==1.10.0",
     "bitsandbytes==0.48.0",
-    "qwen-vl-utils==0.0.11",
+    "qwen-vl-utils==0.0.14",
     "opencv-python-headless==4.10.0.84",
 ]
 
@@ -506,6 +510,29 @@ def fill_missing_frames(
     )
 
 
+def load_vlm_model(loader_cls, bnb_config):
+    """Load the pinned VLM with the unchanged 4-bit quantization config."""
+    return loader_cls.from_pretrained(
+        VLM_MODEL_ID,
+        quantization_config=bnb_config,
+        device_map="auto",
+    )
+
+
+def build_vlm_inputs(vlm_processor, process_vision_info_fn, messages):
+    """Build one Qwen generate() input batch from chat messages.
+
+    qwen-vl-utils already resizes vision images to multiples of 32, so the
+    processor must not resize again (do_resize=False, per Qwen3-VL docs).
+    Returns the processor batch; the caller moves it to CUDA.
+    """
+    text = vlm_processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+    imgs, vids = process_vision_info_fn(messages, image_patch_size=VLM_IMAGE_PATCH_SIZE)
+    return vlm_processor(
+        text=[text], images=imgs, videos=vids, padding=True, return_tensors="pt", do_resize=False
+    )
+
+
 @_with_heartbeat
 def run_pipeline(args: argparse.Namespace) -> int:
     os.environ["USE_TF"] = "0"
@@ -535,7 +562,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
         AutoModelForSpeechSeq2Seq,
         AutoProcessor,
         BitsAndBytesConfig,
-        Qwen2_5_VLForConditionalGeneration,
+        Qwen3VLForConditionalGeneration,
         pipeline,
     )
 
@@ -632,7 +659,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
     except Exception:
         pass
 
-    write_progress(progress_path, "analyzing", 55, "Extracting keyframes and running Qwen2.5-VL-7B-Instruct...")
+    write_progress(progress_path, "analyzing", 55, "Extracting keyframes and running Qwen3-VL-8B-Instruct...")
     cap = cv2.VideoCapture(str(video_path))
     fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
     total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
@@ -664,12 +691,8 @@ def run_pipeline(args: argparse.Namespace) -> int:
         bnb_4bit_compute_dtype=torch.float16,
         bnb_4bit_use_double_quant=True,
     )
-    vlm_model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
-        "Qwen/Qwen2.5-VL-7B-Instruct",
-        quantization_config=bnb_config,
-        device_map="auto",
-    )
-    vlm_processor = AutoProcessor.from_pretrained("Qwen/Qwen2.5-VL-7B-Instruct")
+    vlm_model = load_vlm_model(Qwen3VLForConditionalGeneration, bnb_config)
+    vlm_processor = AutoProcessor.from_pretrained(VLM_MODEL_ID)
 
     system_prompt = (
         "Kamu adalah editor TikTok/Shorts @side.ox, spesialis GTA V Roleplay FiveM Indonesia. "
@@ -716,11 +739,7 @@ Catatan: yang di dalam <...> di atas adalah placeholder, BUKAN nilai yang harus 
         {"role": "user", "content": content},
     ]
     def _generate_qwen(msgs, max_new_tokens=1200):
-        t_in = vlm_processor.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
-        imgs, vids = process_vision_info(msgs)
-        inp = vlm_processor(
-            text=[t_in], images=imgs, videos=vids, padding=True, return_tensors="pt"
-        ).to("cuda")
+        inp = build_vlm_inputs(vlm_processor, process_vision_info, msgs).to("cuda")
         gen_ids = vlm_model.generate(**inp, max_new_tokens=max_new_tokens, do_sample=False, repetition_penalty=1.15)
         out_ids = gen_ids[0, inp.input_ids.shape[1] :]
         return vlm_processor.decode(out_ids, skip_special_tokens=True).strip()
@@ -740,11 +759,7 @@ Catatan: yang di dalam <...> di atas adalah placeholder, BUKAN nilai yang harus 
                 ],
             },
         ]
-        t_in = vlm_processor.apply_chat_template(retry_msgs, tokenize=False, add_generation_prompt=True)
-        imgs, vids = process_vision_info(retry_msgs)
-        inp = vlm_processor(
-            text=[t_in], images=imgs, videos=vids, padding=True, return_tensors="pt"
-        ).to("cuda")
+        inp = build_vlm_inputs(vlm_processor, process_vision_info, retry_msgs).to("cuda")
         gen_ids = vlm_model.generate(**inp, max_new_tokens=1200, do_sample=True, temperature=0.2, repetition_penalty=1.15)
         return vlm_processor.decode(gen_ids[0, inp.input_ids.shape[1] :], skip_special_tokens=True).strip()
 
@@ -786,7 +801,7 @@ Catatan: yang di dalam <...> di atas adalah placeholder, BUKAN nilai yang harus 
     (output_dir / "qwen_raw.json").write_text(
         json.dumps(
             {
-                "model": "Qwen/Qwen2.5-VL-7B-Instruct",
+                "model": VLM_MODEL_ID,
                 "quantization": "4-bit",
                 "raw": raw_output,
                 "parsed": qwen,
@@ -901,7 +916,7 @@ Catatan: yang di dalam <...> di atas adalah placeholder, BUKAN nilai yang harus 
             "job_id": job_id,
             "video": str(video_path),
             "whisper_model": "openai/whisper-large-v3-turbo",
-            "vlm_model": "Qwen/Qwen2.5-VL-7B-Instruct",
+            "vlm_model": VLM_MODEL_ID,
             "vlm_quantization": "4-bit",
             "frame_times_sec": frame_times,
             "qwen_kategori": qwen["kategori_utama"],

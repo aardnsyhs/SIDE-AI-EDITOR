@@ -10,7 +10,7 @@ imported as files.
 
 - `SIDE-AI-EDITOR-Colab-v2.ipynb`: Colab notebook (v2, corrected).
   Cell 1 holds the only per-run config (VOD path, job id, Drive mount).
-  It runs Whisper large-v3-turbo for transcription and Qwen2.5-VL-7B-Instruct
+  It runs Whisper large-v3-turbo for transcription and Qwen3-VL-8B-Instruct
   4-bit for visual analysis, and writes one `candidates.json` per slice
   plus a `.done` marker. Requires a GPU runtime; it is not feasible on
   the target CPU.
