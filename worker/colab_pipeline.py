@@ -21,8 +21,13 @@ import pathlib
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from PIL import Image
 
 PROPER_NOUNS = ["Bastian", "Bonar", "Batavia", "Cecilia", "Grimm", "Capo", "Rex", "Djord"]
 LOWER_TO_PROPER = {n.lower(): n for n in PROPER_NOUNS}
@@ -293,6 +298,81 @@ def validate_outputs(output_dir: Path, untimed_word_count: int) -> None:
         raise AssertionError(f"Self-check gagal: {failed} (untimed={untimed_word_count})")
 
 
+def frame_outputs(img: Image.Image) -> tuple[Image.Image, Image.Image]:
+    """Resize a full-res RGB frame to the Qwen input sizes (full frame + top-40% HUD crop)."""
+    full = img.resize((FRAME_W, FRAME_H))
+    hud = img.crop((0, 0, img.width, int(img.height * 0.40))).resize((FRAME_W, int(FRAME_H * 0.40)))
+    return full, hud
+
+
+def extract_frame_ffmpeg(video_path: Path, t: float, timeout_sec: int = 60) -> Image.Image | None:
+    """Extract one frame with the ffmpeg CLI.
+
+    Fallback when OpenCV cannot decode the video (e.g. AV1 VODs: the native
+    av1 decoder bundled with opencv-python-headless fails on seek with
+    "Missing Sequence Header"). The system ffmpeg decodes AV1 via dav1d.
+    Returns None on any failure; the caller keeps the fail-closed assert.
+    """
+    from PIL import Image
+
+    with tempfile.TemporaryDirectory(prefix="side-frame-") as tmp:
+        out = Path(tmp) / "frame.png"
+        cmd = ["ffmpeg", "-y", "-ss", f"{t:.3f}", "-i", str(video_path), "-frames:v", "1", str(out)]
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=timeout_sec,
+                encoding="utf-8",
+                errors="replace",
+            )
+        except subprocess.TimeoutExpired:
+            print(f"[frames] ffmpeg timeout {timeout_sec}s pada t={t:.2f}s")
+            return None
+        if proc.returncode != 0 or not out.exists():
+            err = (proc.stderr or "")[-500:]
+            print(f"[frames] ffmpeg gagal pada t={t:.2f}s (exit {proc.returncode}): {err}")
+            return None
+        try:
+            return Image.open(out).convert("RGB")
+        except (OSError, ValueError) as exc:
+            print(f"[frames] PNG hasil ffmpeg tidak bisa dibaca pada t={t:.2f}s: {exc}")
+            return None
+
+
+def fill_missing_frames(
+    video_path: Path,
+    frames: list[Image.Image],
+    hud_crops: list[Image.Image],
+    frame_times: list[float],
+    target_times: list[float],
+) -> tuple[list[Image.Image], list[Image.Image], list[float]]:
+    """Fill timestamps OpenCV missed with ffmpeg-CLI frames, sorted by time."""
+    have = {round(float(t), 2) for t in frame_times}
+    missing = [t for t in target_times if round(float(t), 2) not in have]
+    if not missing:
+        return frames, hud_crops, frame_times
+    print(
+        f"[frames] cv2 hanya dapat {len(frames)}/{N_FRAMES} frame,"
+        f" fallback ke ffmpeg untuk {len(missing)} frame..."
+    )
+    for t in missing:
+        img = extract_frame_ffmpeg(video_path, t)
+        if img is None:
+            continue
+        full, hud = frame_outputs(img)
+        frames.append(full)
+        hud_crops.append(hud)
+        frame_times.append(round(float(t), 2))
+    order = sorted(range(len(frame_times)), key=lambda k: frame_times[k])
+    return (
+        [frames[k] for k in order],
+        [hud_crops[k] for k in order],
+        [frame_times[k] for k in order],
+    )
+
+
 def run_pipeline(args: argparse.Namespace) -> int:
     os.environ["USE_TF"] = "0"
 
@@ -423,21 +503,24 @@ def run_pipeline(args: argparse.Namespace) -> int:
     duration_sec = total_frames / fps if fps else 0.0
     assert duration_sec > 0, "Tidak bisa membaca durasi video."
 
+    target_times = [(i + 0.5) * duration_sec / N_FRAMES for i in range(N_FRAMES)]
     frames = []
     hud_crops = []
     frame_times = []
-    for i in range(N_FRAMES):
-        t = (i + 0.5) * duration_sec / N_FRAMES
+    for t in target_times:
         cap.set(cv2.CAP_PROP_POS_FRAMES, int(t * fps))
         ret, frame = cap.read()
         if not ret:
             continue
         rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        h, w = rgb.shape[:2]
-        frames.append(Image.fromarray(rgb).resize((FRAME_W, FRAME_H)))
-        hud_crops.append(Image.fromarray(rgb[0 : int(h * 0.40), 0:w]).resize((FRAME_W, int(FRAME_H * 0.40))))
+        full, hud = frame_outputs(Image.fromarray(rgb))
+        frames.append(full)
+        hud_crops.append(hud)
         frame_times.append(round(float(t), 2))
     cap.release()
+    frames, hud_crops, frame_times = fill_missing_frames(
+        video_path, frames, hud_crops, frame_times, target_times
+    )
     assert len(frames) == N_FRAMES, f"Hanya dapat {len(frames)}/{N_FRAMES} frame."
 
     bnb_config = BitsAndBytesConfig(
