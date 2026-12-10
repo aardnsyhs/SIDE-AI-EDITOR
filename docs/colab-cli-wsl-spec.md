@@ -175,6 +175,37 @@ jobIds contain `_`, replace with `-`).
    "Analisis di Colab", and seeds the progress bar from
    `colab_progress.json` via `colab:get-last-progress`. Duplicate start is
    rejected (`ALREADY_RUNNING`) in the UI and in both runners.
+   State probe (replaces the sentinel probe above, 2026-12-10, after the
+   live 4eccf3c re-test failed the same way at ~17.5 min): the old probe
+   only asked whether some runtime answered exec, so a runtime that was
+   replaced or restarted with `/content` wiped still looked alive while
+   `progress.json` was gone. The launch now writes the runtime boot id to
+   `/content/output/.runtime_id` and prints it (`RUNTIME_ID=<boot_id>`);
+   the runner records it as `launchRuntimeId`. After 3 consecutive download
+   failures following a successful poll, one state-probe exec prints a
+   single JSON line with `progress_exists`, the `/content/output` listing,
+   `pipeline_alive` (`pgrep -f colab_pipeline[.]py`, bracketed so the probe
+   does not match its own process), and `runtime_id`. Classification:
+   probe exec fails with `RUNTIME_CRASH` (dead session) -> `RUNTIME_CRASH`;
+   probe succeeds but `progress.json` is gone -> `RUNTIME_CRASH` (the file
+   existed, and the pipeline writes it atomically, so it cannot vanish on a
+   healthy runtime; the marker says whether the runtime was replaced or
+   the output was lost in place); probe succeeds with the file present and
+   the pipeline alive -> resume polling (download-layer problem, strike
+   counter reset, still bounded by `maxPolls`); file present but pipeline
+   dead -> resume as well, because the heartbeat tracker owns
+   pipeline-death detection (`PIPELINE_TIMEOUT`) and failing here would
+   misclassify a transient download blip as a pipeline death; probe
+   inconclusive (timeout, unexpected error, unparseable output) -> keep the
+   original download error. Every probe invocation is logged as
+   `colab_cli_probe_result` with its findings and conclusion, so the next
+   failure is diagnosable from the main log alone. If the launch captures
+   no `RUNTIME_ID` (marker write failed), a `colab_cli_runtime_id_missing`
+   warning is logged and the probe falls back to marker-existence checks
+   only, failing closed on a missing marker. The MCP runner was checked
+   for the same blind spot and left unchanged: its `probeMcpPipelineState`
+   already gates every resume on `hasOutputs`, so a replaced runtime (no
+   outputs on a fresh `/content`) is never treated as healthy.
 3. Install deps: `colab install -s side-<jobId> -r <requirements>` if a
    requirements file exists for the worker, else `colab install -s
    side-<jobId> transformers==4.57.1 accelerate==1.10.0 bitsandbytes==0.48.0

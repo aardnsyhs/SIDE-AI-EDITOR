@@ -62,30 +62,227 @@ function buildCliErrorHint(code, err) {
 }
 
 /**
- * Distinguish a dead Colab runtime from a genuinely missing progress.json.
- * Called only after at least one poll downloaded progress.json fine and the
- * download then failed repeatedly: a file that existed cannot vanish while
- * the session lives, so a failed liveness probe means the runtime is gone
- * (free-tier reclaim). Returns a RUNTIME_CRASH error when the probe proves
- * the session is dead, otherwise the original download error unchanged.
+ * One-shot state probe run against a Colab runtime after repeated
+ * progress.json download failures. Prints a single JSON line reporting
+ * whether progress.json still exists on the runtime, what /content/output
+ * holds, whether the pipeline process is alive, and the runtime identity
+ * marker written at launch. The pgrep pattern uses a bracket expression
+ * (colab_pipeline[.]py) so the probe's own Python process, whose command
+ * line contains the literal probe source, does not match itself.
  */
-async function classifyPollDownloadFailure(cli, sessionName, pollErr, onChild) {
+const PROBE_RUNTIME_STATE_CODE = [
+  "import json, pathlib, subprocess",
+  "out = pathlib.Path('/content/output')",
+  "try:",
+  "    listing = sorted(p.name for p in out.iterdir()) if out.exists() else []",
+  "except Exception:",
+  "    listing = []",
+  "try:",
+  "    rid = (out / '.runtime_id').read_text().strip() or None",
+  "except Exception:",
+  "    rid = None",
+  "try:",
+  "    alive = subprocess.run(['pgrep', '-f', 'colab_pipeline[.]py'], capture_output=True).returncode == 0",
+  "except Exception:",
+  "    alive = False",
+  "print(json.dumps({'progress_exists': (out / 'progress.json').exists(), 'listing': listing, 'pipeline_alive': alive, 'runtime_id': rid}))",
+].join("\n");
+
+/**
+ * Parse the runtime id printed by the launch exec (RUNTIME_ID=<boot_id>).
+ * Returns the id string, or null when the launch output carries none (a
+ * failed marker write and a mock CLI both land here). Null means the
+ * caller can only check marker existence, never compare values.
+ */
+function extractRuntimeId(execResult) {
+  const stdout =
+    execResult && typeof execResult.stdout === "string" ? execResult.stdout : "";
+  const match = stdout.match(/^RUNTIME_ID=([0-9a-f-]{8,})[ \t]*$/m);
+  return match ? match[1] : null;
+}
+
+/**
+ * Validate one probe exec result into a state object, or null when the
+ * output is missing, unparseable, or the wrong shape. Fail closed: any
+ * doubt about the runtime state is INCONCLUSIVE, never healthy.
+ */
+function parseProbeState(execResult) {
+  const stdout =
+    execResult && typeof execResult.stdout === "string" ? execResult.stdout : "";
+  const lastLine = stdout.trim().split(/\r?\n/).pop();
+  if (!lastLine) return null;
+  let parsed;
   try {
-    await cli.execCode(sessionName, "print('side-alive-check')", {
+    parsed = JSON.parse(lastLine);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  if (typeof parsed.progress_exists !== "boolean") return null;
+  if (typeof parsed.pipeline_alive !== "boolean") return null;
+  if (parsed.runtime_id !== null && typeof parsed.runtime_id !== "string") return null;
+  return {
+    progressExists: parsed.progress_exists,
+    pipelineAlive: parsed.pipeline_alive,
+    runtimeId: parsed.runtime_id,
+    listing: Array.isArray(parsed.listing)
+      ? parsed.listing.filter((n) => typeof n === "string")
+      : [],
+  };
+}
+
+/**
+ * Log one probe invocation through the runner log, preferring info and
+ * falling back to warn/error so a log object with only error still records
+ * it. Every probe is logged with its findings and conclusion so the next
+ * failure is diagnosable from the main log alone.
+ */
+function logProbeEvent(log, data) {
+  if (!log) return;
+  const fn =
+    typeof log.info === "function"
+      ? log.info
+      : typeof log.warn === "function"
+        ? log.warn
+        : typeof log.error === "function"
+          ? log.error
+          : null;
+  if (fn) fn.call(log, "colab_cli_probe_result", data);
+}
+
+/**
+ * Distinguish a dead or replaced Colab runtime from a transient download
+ * failure, after progress.json downloaded fine at least once and then
+ * failed repeatedly. Runs ONE state probe (file existence, output listing,
+ * pipeline process, runtime identity marker) and returns a verdict:
+ * { outcome: "resume" } when the runtime is healthy and polling should
+ * continue, or { outcome: "fail", error } when the job must fail.
+ *
+ * Rules:
+ * - Probe exec fails with RUNTIME_CRASH (dead session): RUNTIME_CRASH,
+ *   same as before.
+ * - Probe succeeds but progress.json is gone: the file existed, so it
+ *   cannot vanish on a healthy runtime (the pipeline writes it atomically
+ *   via temp file + rename). RUNTIME_CRASH either way; the marker says
+ *   whether the runtime was replaced (marker gone or changed) or the
+ *   output was lost in place (marker still matches the launch id).
+ * - Probe succeeds, progress.json present, pipeline alive: healthy
+ *   runtime, the download failures are a download-layer problem. Resume.
+ * - Probe succeeds, progress.json present, pipeline dead: resume too.
+ *   The heartbeat tracker owns pipeline-death detection (PIPELINE_TIMEOUT);
+ *   failing here would misclassify a transient download blip as a
+ *   pipeline death. If downloads recover, staleness trips correctly; if
+ *   they keep failing, the probe runs again, still bounded by maxPolls.
+ * - Probe inconclusive (timeout, unexpected error, unparseable output):
+ *   keep the original download error, and log the inconclusive result.
+ */
+async function classifyPollDownloadFailure(cli, sessionName, pollErr, opts = {}) {
+  const {
+    onChild = null,
+    log = null,
+    launchRuntimeId = null,
+    jobId = null,
+    vodId = null,
+  } = opts;
+  const base = { jobId, vodId, sessionName };
+  let probeResult;
+  try {
+    probeResult = await cli.execCode(sessionName, PROBE_RUNTIME_STATE_CODE, {
       timeoutMs: 30_000,
       execTimeoutSec: 10,
-      onChild: onChild || null,
+      onChild,
     });
   } catch (probeErr) {
     if (probeErr && probeErr.code === "RUNTIME_CRASH") {
-      return new ColabMcpError(
-        "RUNTIME_CRASH",
-        "Colab runtime disconnected while polling progress.json: the file downloaded fine before, then became unreachable 3 times in a row. The T4 runtime was likely reclaimed (free-tier Colab). Retry the analysis to start a fresh runtime.",
-      );
+      logProbeEvent(log, {
+        ...base,
+        outcome: "fail",
+        conclusion: "runtime_crash",
+        reason: "probe_exec_session_dead",
+        probeError: probeErr.message,
+      });
+      return {
+        outcome: "fail",
+        error: new ColabMcpError(
+          "RUNTIME_CRASH",
+          "Colab runtime disconnected while polling progress.json: the file downloaded fine before, then became unreachable 3 times in a row. The T4 runtime was likely reclaimed (free-tier Colab). Retry the analysis to start a fresh runtime.",
+        ),
+      };
     }
-    return pollErr;
+    logProbeEvent(log, {
+      ...base,
+      outcome: "fail",
+      conclusion: "inconclusive",
+      reason: "probe_exec_failed",
+      probeCode: probeErr && probeErr.code ? probeErr.code : null,
+      probeError:
+        probeErr && probeErr.message ? probeErr.message : String(probeErr),
+    });
+    return { outcome: "fail", error: pollErr };
   }
-  return pollErr;
+
+  const state = parseProbeState(probeResult);
+  if (!state) {
+    logProbeEvent(log, {
+      ...base,
+      outcome: "fail",
+      conclusion: "inconclusive",
+      reason: "probe_output_unparseable",
+    });
+    return { outcome: "fail", error: pollErr };
+  }
+
+  if (!state.progressExists) {
+    // Marker missing, or changed since launch: a fresh runtime answered
+    // the probe, so the runtime was replaced or restarted with /content
+    // wiped. Marker still matching the launch id means the runtime is the
+    // same but its output is gone anyway; marker present with no launch id
+    // means identity could not be compared. Either way the file cannot
+    // come back, so retrying on a fresh runtime is the only recovery.
+    const markerMissing = state.runtimeId === null;
+    const markerMismatch =
+      launchRuntimeId !== null && state.runtimeId !== launchRuntimeId;
+    const markerMatches =
+      launchRuntimeId !== null && state.runtimeId === launchRuntimeId;
+    const replaced = markerMissing || markerMismatch;
+    const reason = replaced
+      ? "runtime_replaced"
+      : markerMatches
+        ? "progress_vanished_same_runtime"
+        : "progress_vanished_identity_unknown";
+    logProbeEvent(log, {
+      ...base,
+      outcome: "fail",
+      conclusion: "runtime_crash",
+      reason,
+      progressExists: false,
+      pipelineAlive: state.pipelineAlive,
+      runtimeId: state.runtimeId,
+      launchRuntimeId,
+      listing: state.listing,
+    });
+    const message = replaced
+      ? "Colab runtime was likely restarted or replaced while polling progress.json: the file downloaded fine before, then became unreachable 3 times in a row and the runtime identity marker is gone or does not match the one recorded at launch. Retry the analysis to start a fresh runtime."
+      : markerMatches
+        ? "Colab progress.json vanished from the runtime while polling: the file downloaded fine before, then became unreachable 3 times in a row, and the runtime identity marker still matches the one recorded at launch, so the runtime was not replaced but its output is gone. Retry the analysis to start a fresh runtime."
+        : "Colab progress.json vanished from the runtime while polling: the file downloaded fine before, then became unreachable 3 times in a row, and the runtime identity could not be compared with the launch record (no id was captured at launch). Retry the analysis to start a fresh runtime.";
+    return {
+      outcome: "fail",
+      error: new ColabMcpError("RUNTIME_CRASH", message),
+    };
+  }
+
+  logProbeEvent(log, {
+    ...base,
+    outcome: "resume",
+    conclusion: state.pipelineAlive ? "healthy_runtime" : "file_present_pipeline_dead",
+    progressExists: true,
+    pipelineAlive: state.pipelineAlive,
+    runtimeId: state.runtimeId,
+    launchRuntimeId,
+    listing: state.listing,
+  });
+  return { outcome: "resume" };
 }
 
 /**
@@ -236,6 +433,22 @@ function createColabCliRunner(opts) {
         "import base64, os, pathlib, subprocess",
         "os.makedirs('/content/output', exist_ok=True)",
         `pathlib.Path('/content/colab_pipeline.py').write_bytes(base64.b64decode(${JSON.stringify(scriptB64)}))`,
+        // Runtime identity marker: this runtime's boot id, written before
+        // the pipeline starts and printed so the launcher can record it. A
+        // later probe compares the marker with this id: a missing or
+        // changed marker proves the runtime was replaced or restarted with
+        // /content wiped, even when the session still answers exec. The
+        // read and the write share one try so a failed write also clears
+        // the id: the probe then falls back to marker-existence checks
+        // only, and a missing marker fails closed as RUNTIME_CRASH. That
+        // can false-positive only when the marker write itself failed at
+        // launch, which is logged as a warning below.
+        "try:",
+        "    _boot_id = pathlib.Path('/proc/sys/kernel/random/boot_id').read_text().strip()",
+        "    pathlib.Path('/content/output/.runtime_id').write_text(_boot_id)",
+        "except Exception:",
+        "    _boot_id = ''",
+        "print(f'RUNTIME_ID={_boot_id}')",
         "args = ['python3', '/content/colab_pipeline.py',",
         `  '--video-path', ${JSON.stringify(`/content/${remoteVideoName}`)},`,
         "  '--output-dir', '/content/output',",
@@ -252,11 +465,21 @@ function createColabCliRunner(opts) {
         percent: 35,
         message: "CLI (WSL): starting Whisper + Qwen2.5-VL pipeline in background...",
       });
-      await cli.execCode(sessionName, launchCode, {
+      const launchRes = await cli.execCode(sessionName, launchCode, {
         execTimeoutSec: 0,
         timeoutMs: 600_000,
         onChild: trackChild,
       });
+      const launchRuntimeId = extractRuntimeId(launchRes);
+      if (!launchRuntimeId && log && typeof log.warn === "function") {
+        log.warn("colab_cli_runtime_id_missing", {
+          jobId,
+          vodId,
+          sessionName,
+          reason:
+            "launch output carried no RUNTIME_ID line; the probe falls back to marker-existence checks only",
+        });
+      }
 
       const progressLocalPath = path.join(jobDir, "colab_progress.json");
       const maxPolls = opts.maxPolls || 120;
@@ -311,12 +534,21 @@ function createColabCliRunner(opts) {
           consecutiveDlErrors += 1;
           if (poll >= 2 && consecutiveDlErrors >= maxConsecutiveDlErrors) {
             if (everDownloadedProgress) {
-              throw await classifyPollDownloadFailure(
-                cli,
-                sessionName,
-                pollErr,
-                trackChild,
-              );
+              const verdict = await classifyPollDownloadFailure(cli, sessionName, pollErr, {
+                onChild: trackChild,
+                log,
+                launchRuntimeId,
+                jobId,
+                vodId,
+              });
+              if (verdict.outcome === "resume") {
+                // Healthy runtime, transient download layer failure: reset
+                // the strike counter and keep polling, still bounded by
+                // the existing maxPolls cap.
+                consecutiveDlErrors = 0;
+                continue;
+              }
+              throw verdict.error;
             }
             throw pollErr;
           }

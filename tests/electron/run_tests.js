@@ -7611,112 +7611,328 @@ test("Colab CLI (WSL2) fail-closed duration guard: resolveSliceDurationSec and r
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
-test("Colab CLI session-loss probe: 404 after successful polls classifies RUNTIME_CRASH, live session keeps the download error, never-downloaded skips the probe", async () => {
+// Shared harness for the Colab CLI state-probe tests: runs one full mocked
+// job where progress.json downloads succeed once (55%), then fail 3 times
+// with a 404, so the poll loop reaches the state probe. Callers control the
+// launch stdout (RUNTIME_ID line), the probe exec behavior, and what later
+// downloads do, so each test drives one probe branch to its terminal event.
+async function runColabProbeScenario({ launchStdout, probeFn, downloadFn, logLines }) {
   const { createColabCliRunner } = require("../../electron/colab/cliRunner");
-  const { ColabMcpError } = require("../../electron/colab/mcpClient");
   const { EventEmitter } = require("events");
-
-  async function runScenario(probeBehavior) {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-colab-probe-"));
-    const vodPath = path.join(tmpDir, "slice.mp4");
-    fs.writeFileSync(vodPath, Buffer.from("mp4"));
-    const events = [];
-    let execCalls = 0;
-    let dlPollCount = 0;
-    const runner = createColabCliRunner({
-      cli: {
-        checkWslAvailable: async () => ({ available: true }),
-        checkCliVersion: async () => ({ installed: true, version: "0.8.1" }),
-        newSession: async () => {},
-        upload: async () => {},
-        uploadChunked: async () => {},
-        install: async () => {},
-        execCode: async () => {
-          execCalls += 1;
-          if (execCalls === 1) return {};
-          if (probeBehavior === "dead") {
-            throw new ColabMcpError("RUNTIME_CRASH", "session side-job-1 not found");
-          }
-          return {};
-        },
-        download: async (_s, remote, dest) => {
-          if (remote.endsWith("pipeline.log")) {
-            fs.writeFileSync(dest, "log");
-            return;
-          }
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-colab-probe-"));
+  const vodPath = path.join(tmpDir, "slice.mp4");
+  fs.writeFileSync(vodPath, Buffer.from("mp4"));
+  const events = [];
+  let execCalls = 0;
+  let dlPollCount = 0;
+  const runner = createColabCliRunner({
+    cli: {
+      checkWslAvailable: async () => ({ available: true }),
+      checkCliVersion: async () => ({ installed: true, version: "0.8.1" }),
+      newSession: async () => {},
+      upload: async () => {},
+      uploadChunked: async () => {},
+      install: async () => {},
+      execCode: async () => {
+        execCalls += 1;
+        if (execCalls === 1) return { stdout: launchStdout || "" };
+        return probeFn(execCalls);
+      },
+      download: async (_s, remote, dest) => {
+        if (remote.endsWith("pipeline.log")) {
+          fs.mkdirSync(path.dirname(dest), { recursive: true });
+          fs.writeFileSync(dest, "log");
+          return;
+        }
+        if (remote.endsWith("progress.json")) {
           dlPollCount += 1;
-          if (probeBehavior === "never") {
-            throw new Error("File or directory not found: /content/output/progress.json");
-          }
-          if (dlPollCount === 1) {
-            fs.mkdirSync(path.dirname(dest), { recursive: true });
-            fs.writeFileSync(dest, JSON.stringify({ stage: "analyzing", percent: 55 }));
-            return;
-          }
-          throw new Error("File or directory not found: /content/output/progress.json");
-        },
-        stop: async () => {},
+          return downloadFn(remote, dest, dlPollCount);
+        }
+        fs.mkdirSync(path.dirname(dest), { recursive: true });
+        fs.writeFileSync(dest, "{}");
       },
-      paths: {
-        ANALYSIS_CACHE_DIR: tmpDir,
-        REPO_ROOT: path.resolve(__dirname, "../.."),
-        VENV_INTEL_PYTHON: process.execPath,
-      },
-      sendToRenderer: (_ch, msg) => events.push(msg),
-      sleepFn: async () => {},
-      pollIntervalMs: 1,
-      maxPolls: 50,
-      maxConsecutiveDownloadFailures: 3,
-      spawn: (_exe, _args) => {
-        const proc = new EventEmitter();
-        proc.stdout = new EventEmitter();
-        proc.stderr = new EventEmitter();
-        setImmediate(() => proc.emit("close", 0));
-        return proc;
-      },
-    });
-    const { jobId } = await runner.startColabJob({
-      vodId: "vod_probe",
-      vodPath,
-      durationSec: 120,
-    });
-    for (let i = 0; i < 40; i++) {
-      if (events.some((e) => e.event === "error")) break;
-      await new Promise((r) => setTimeout(r, 20));
-    }
-    const errEvent = events.find((e) => e.event === "error");
-    const checkpoint = JSON.parse(
-      fs.readFileSync(path.join(tmpDir, jobId, "checkpoint.json"), "utf8"),
-    );
-    const result = { errEvent, execCalls, dlPollCount, checkpoint };
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-    return result;
+      stop: async () => {},
+    },
+    paths: {
+      ANALYSIS_CACHE_DIR: tmpDir,
+      REPO_ROOT: path.resolve(__dirname, "../.."),
+      VENV_INTEL_PYTHON: process.execPath,
+    },
+    sendToRenderer: (_ch, msg) => events.push(msg),
+    log: logLines
+      ? {
+          info: (msg, data) => logLines.push({ level: "info", msg, data }),
+          warn: (msg, data) => logLines.push({ level: "warn", msg, data }),
+          error: (msg, data) => logLines.push({ level: "error", msg, data }),
+        }
+      : undefined,
+    sleepFn: async () => {},
+    pollIntervalMs: 1,
+    maxPolls: 50,
+    maxConsecutiveDownloadFailures: 3,
+    spawn: (_exe, _args) => {
+      const proc = new EventEmitter();
+      proc.stdout = new EventEmitter();
+      proc.stderr = new EventEmitter();
+      setImmediate(() => proc.emit("close", 0));
+      return proc;
+    },
+  });
+  const { jobId } = await runner.startColabJob({
+    vodId: "vod_probe",
+    vodPath,
+    durationSec: 120,
+  });
+  for (let i = 0; i < 60; i++) {
+    if (events.some((e) => e.event === "complete" || e.event === "error")) break;
+    await new Promise((r) => setTimeout(r, 20));
   }
+  const errEvent = events.find((e) => e.event === "error");
+  const completeEvent = events.find((e) => e.event === "complete");
+  const checkpoint = JSON.parse(
+    fs.readFileSync(path.join(tmpDir, jobId, "checkpoint.json"), "utf8"),
+  );
+  const result = { errEvent, completeEvent, execCalls, dlPollCount, checkpoint, events };
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+  return result;
+}
 
-  // Session dead: probe reports RUNTIME_CRASH, job fails as RUNTIME_CRASH.
-  const dead = await runScenario("dead");
-  assert.ok(dead.errEvent, "expected an error event for the dead session");
-  assert.strictEqual(dead.errEvent.data.errorCode, "RUNTIME_CRASH");
-  assert.ok(dead.errEvent.data.error.includes("reclaimed"));
-  assert.strictEqual(dead.errEvent.data.retryable, true);
-  assert.strictEqual(dead.execCalls, 2, "launch + one liveness probe");
-  assert.strictEqual(dead.dlPollCount, 4, "1 success + 3 consecutive failures");
-  assert.strictEqual(dead.checkpoint.status, "FAILED");
+function probeDownload404AfterFirst(_remote, dest, count) {
+  if (count === 1) {
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    fs.writeFileSync(dest, JSON.stringify({ stage: "analyzing", percent: 55 }));
+    return;
+  }
+  throw new Error("File or directory not found: /content/output/progress.json");
+}
 
-  // Session alive: the original download error is kept, not reclassified.
-  const alive = await runScenario("alive");
-  assert.ok(alive.errEvent, "expected an error event for the live session");
-  assert.strictEqual(alive.errEvent.data.errorCode, "COLAB_CLI_ERROR");
-  assert.ok(alive.errEvent.data.error.includes("File or directory not found"));
-  assert.strictEqual(alive.execCalls, 2, "launch + one liveness probe");
+function probeDownloadRecoverAfterThree(_remote, dest, count) {
+  if (count === 1) {
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    fs.writeFileSync(dest, JSON.stringify({ stage: "analyzing", percent: 55 }));
+    return;
+  }
+  if (count <= 4) {
+    throw new Error("File or directory not found: /content/output/progress.json");
+  }
+  fs.mkdirSync(path.dirname(dest), { recursive: true });
+  fs.writeFileSync(dest, JSON.stringify({ stage: "done", percent: 100, message: "Done" }));
+}
 
-  // Never downloaded: no probe, the download error fails the job directly.
-  const never = await runScenario("never");
-  assert.ok(never.errEvent, "expected an error event for the never-downloaded run");
-  assert.strictEqual(never.errEvent.data.errorCode, "COLAB_CLI_ERROR");
-  assert.strictEqual(never.execCalls, 1, "launch only, no liveness probe");
-  assert.strictEqual(never.dlPollCount, 3);
+const PROBE_BOOT_ID_A = "aaaaaaaa-1111-2222-3333-444444444444";
+const PROBE_BOOT_ID_B = "bbbbbbbb-5555-6666-7777-888888888888";
+
+function probeStateStdout(state) {
+  return { stdout: `${JSON.stringify(state)}\n` };
+}
+
+function probeLinesFor(logLines) {
+  return logLines.filter((l) => l.msg === "colab_cli_probe_result");
+}
+
+test("Colab CLI state probe: replaced runtime (live mxhipx1d scenario) fails RUNTIME_CRASH and logs the probe", async () => {
+  const logLines = [];
+  // Exact live shape: polls succeeded at 55%, then 3 download 404s; the
+  // probe exec SUCCEEDS on a fresh runtime with no progress.json, no
+  // marker, no pipeline, and an empty output dir.
+  const result = await runColabProbeScenario({
+    launchStdout: `RUNTIME_ID=${PROBE_BOOT_ID_A}\nLAUNCHED pid=123\n`,
+    probeFn: async () =>
+      probeStateStdout({
+        progress_exists: false,
+        listing: [],
+        pipeline_alive: false,
+        runtime_id: null,
+      }),
+    downloadFn: probeDownload404AfterFirst,
+    logLines,
+  });
+  assert.ok(result.errEvent, "expected an error event for the replaced runtime");
+  assert.strictEqual(result.errEvent.data.errorCode, "RUNTIME_CRASH");
+  assert.ok(result.errEvent.data.error.includes("restarted or replaced"));
+  assert.strictEqual(result.errEvent.data.retryable, true);
+  assert.strictEqual(result.checkpoint.status, "FAILED");
+  assert.strictEqual(result.execCalls, 2, "launch + one state probe");
+  assert.strictEqual(result.dlPollCount, 4, "1 success + 3 consecutive failures");
+  const probeLines = probeLinesFor(logLines);
+  assert.strictEqual(probeLines.length, 1, "exactly one probe log line");
+  assert.strictEqual(probeLines[0].data.conclusion, "runtime_crash");
+  assert.strictEqual(probeLines[0].data.reason, "runtime_replaced");
+  assert.strictEqual(probeLines[0].data.progressExists, false);
+  assert.strictEqual(probeLines[0].data.runtimeId, null);
+  assert.strictEqual(probeLines[0].data.launchRuntimeId, PROBE_BOOT_ID_A);
 });
+
+test("Colab CLI state probe: dead session with the exact live wording fails RUNTIME_CRASH", async () => {
+  const { ColabMcpError } = require("../../electron/colab/mcpClient");
+  const { classifyCliError } = require("../../electron/colab/cliClient");
+  // The exact string the live WSL check printed for the dead mxhipx1d session.
+  const liveWording =
+    "[colab] Session 'side-job-vod-1796806951424-013psy-mxhipx1d' not found.";
+  // The real classifier, not a hand-picked matching string, must map it.
+  assert.strictEqual(classifyCliError(liveWording, 1).code, "RUNTIME_CRASH");
+  const logLines = [];
+  const result = await runColabProbeScenario({
+    launchStdout: `RUNTIME_ID=${PROBE_BOOT_ID_A}\nLAUNCHED pid=123\n`,
+    probeFn: async () => {
+      throw new ColabMcpError("RUNTIME_CRASH", liveWording);
+    },
+    downloadFn: probeDownload404AfterFirst,
+    logLines,
+  });
+  assert.ok(result.errEvent, "expected an error event for the dead session");
+  assert.strictEqual(result.errEvent.data.errorCode, "RUNTIME_CRASH");
+  assert.ok(result.errEvent.data.error.includes("reclaimed"));
+  assert.strictEqual(result.errEvent.data.retryable, true);
+  assert.strictEqual(result.execCalls, 2, "launch + one state probe");
+  const probeLines = probeLinesFor(logLines);
+  assert.strictEqual(probeLines.length, 1, "exactly one probe log line");
+  assert.strictEqual(probeLines[0].data.conclusion, "runtime_crash");
+  assert.strictEqual(probeLines[0].data.reason, "probe_exec_session_dead");
+});
+
+test("Colab CLI state probe: healthy runtime resumes polling and completes", async () => {
+  const logLines = [];
+  const result = await runColabProbeScenario({
+    launchStdout: `RUNTIME_ID=${PROBE_BOOT_ID_A}\nLAUNCHED pid=123\n`,
+    probeFn: async () =>
+      probeStateStdout({
+        progress_exists: true,
+        listing: ["progress.json", "pipeline.log"],
+        pipeline_alive: true,
+        runtime_id: PROBE_BOOT_ID_A,
+      }),
+    downloadFn: probeDownloadRecoverAfterThree,
+    logLines,
+  });
+  assert.ok(result.completeEvent, "expected the job to complete after resume");
+  assert.strictEqual(result.checkpoint.status, "COMPLETED");
+  assert.strictEqual(result.execCalls, 2, "launch + one state probe, no re-probe");
+  assert.strictEqual(result.dlPollCount, 5, "1 success + 3 failures + 1 recovered poll");
+  const probeLines = probeLinesFor(logLines);
+  assert.strictEqual(probeLines.length, 1, "exactly one probe log line");
+  assert.strictEqual(probeLines[0].data.outcome, "resume");
+  assert.strictEqual(probeLines[0].data.conclusion, "healthy_runtime");
+  assert.strictEqual(probeLines[0].data.progressExists, true);
+  assert.strictEqual(probeLines[0].data.pipelineAlive, true);
+});
+
+test("Colab CLI state probe: inconclusive probe (timeout or unparseable output) keeps the original download error and logs it", async () => {
+  const { ColabMcpError } = require("../../electron/colab/mcpClient");
+
+  // Probe exec times out.
+  const timeoutLines = [];
+  const timedOut = await runColabProbeScenario({
+    launchStdout: `RUNTIME_ID=${PROBE_BOOT_ID_A}\nLAUNCHED pid=123\n`,
+    probeFn: async () => {
+      throw new ColabMcpError(
+        "DEADLINE_EXCEEDED",
+        "WSL colab command timed out after 30s.",
+      );
+    },
+    downloadFn: probeDownload404AfterFirst,
+    logLines: timeoutLines,
+  });
+  assert.ok(timedOut.errEvent, "expected an error event for the timed-out probe");
+  assert.strictEqual(timedOut.errEvent.data.errorCode, "COLAB_CLI_ERROR");
+  assert.ok(timedOut.errEvent.data.error.includes("File or directory not found"));
+  const timeoutProbeLines = probeLinesFor(timeoutLines);
+  assert.strictEqual(timeoutProbeLines.length, 1, "exactly one probe log line");
+  assert.strictEqual(timeoutProbeLines[0].data.conclusion, "inconclusive");
+  assert.strictEqual(timeoutProbeLines[0].data.reason, "probe_exec_failed");
+  assert.strictEqual(timeoutProbeLines[0].data.probeCode, "DEADLINE_EXCEEDED");
+
+  // Probe exec succeeds but prints no JSON (old print-only shape).
+  const unparseableLines = [];
+  const unparseable = await runColabProbeScenario({
+    launchStdout: `RUNTIME_ID=${PROBE_BOOT_ID_A}\nLAUNCHED pid=123\n`,
+    probeFn: async () => ({}),
+    downloadFn: probeDownload404AfterFirst,
+    logLines: unparseableLines,
+  });
+  assert.ok(unparseable.errEvent, "expected an error event for the unparseable probe");
+  assert.strictEqual(unparseable.errEvent.data.errorCode, "COLAB_CLI_ERROR");
+  assert.ok(unparseable.errEvent.data.error.includes("File or directory not found"));
+  const unparseableProbeLines = probeLinesFor(unparseableLines);
+  assert.strictEqual(unparseableProbeLines.length, 1, "exactly one probe log line");
+  assert.strictEqual(unparseableProbeLines[0].data.conclusion, "inconclusive");
+  assert.strictEqual(unparseableProbeLines[0].data.reason, "probe_output_unparseable");
+});
+
+test("Colab CLI state probe: boot_id mismatch fails RUNTIME_CRASH", async () => {
+  const logLines = [];
+  const result = await runColabProbeScenario({
+    launchStdout: `RUNTIME_ID=${PROBE_BOOT_ID_A}\nLAUNCHED pid=123\n`,
+    probeFn: async () =>
+      probeStateStdout({
+        progress_exists: false,
+        listing: [],
+        pipeline_alive: false,
+        runtime_id: PROBE_BOOT_ID_B,
+      }),
+    downloadFn: probeDownload404AfterFirst,
+    logLines,
+  });
+  assert.ok(result.errEvent, "expected an error event for the mismatched boot_id");
+  assert.strictEqual(result.errEvent.data.errorCode, "RUNTIME_CRASH");
+  assert.ok(result.errEvent.data.error.includes("restarted or replaced"));
+  assert.strictEqual(result.checkpoint.status, "FAILED");
+  const probeLines = probeLinesFor(logLines);
+  assert.strictEqual(probeLines.length, 1, "exactly one probe log line");
+  assert.strictEqual(probeLines[0].data.conclusion, "runtime_crash");
+  assert.strictEqual(probeLines[0].data.reason, "runtime_replaced");
+  assert.strictEqual(probeLines[0].data.runtimeId, PROBE_BOOT_ID_B);
+  assert.strictEqual(probeLines[0].data.launchRuntimeId, PROBE_BOOT_ID_A);
+});
+
+test("Colab CLI state probe: file present but pipeline dead resumes polling and completes", async () => {
+  const logLines = [];
+  const result = await runColabProbeScenario({
+    launchStdout: `RUNTIME_ID=${PROBE_BOOT_ID_A}\nLAUNCHED pid=123\n`,
+    probeFn: async () =>
+      probeStateStdout({
+        progress_exists: true,
+        listing: ["progress.json"],
+        pipeline_alive: false,
+        runtime_id: PROBE_BOOT_ID_A,
+      }),
+    downloadFn: probeDownloadRecoverAfterThree,
+    logLines,
+  });
+  assert.ok(
+    result.completeEvent,
+    "expected the job to complete after resume with a dead pipeline",
+  );
+  assert.strictEqual(result.checkpoint.status, "COMPLETED");
+  assert.strictEqual(result.execCalls, 2, "launch + one state probe, no re-probe");
+  const probeLines = probeLinesFor(logLines);
+  assert.strictEqual(probeLines.length, 1, "exactly one probe log line");
+  assert.strictEqual(probeLines[0].data.outcome, "resume");
+  assert.strictEqual(probeLines[0].data.conclusion, "file_present_pipeline_dead");
+});
+
+test("Colab CLI state probe: never-downloaded progress skips the probe and warns about the missing launch runtime id", async () => {
+  const logLines = [];
+  const result = await runColabProbeScenario({
+    launchStdout: "",
+    probeFn: async () => {
+      throw new Error("probe must not run when nothing was ever downloaded");
+    },
+    downloadFn: (_remote, _dest, _count) => {
+      throw new Error("File or directory not found: /content/output/progress.json");
+    },
+    logLines,
+  });
+  assert.ok(result.errEvent, "expected an error event for the never-downloaded run");
+  assert.strictEqual(result.errEvent.data.errorCode, "COLAB_CLI_ERROR");
+  assert.ok(result.errEvent.data.error.includes("File or directory not found"));
+  assert.strictEqual(result.execCalls, 1, "launch only, no state probe");
+  assert.strictEqual(result.dlPollCount, 3);
+  assert.strictEqual(probeLinesFor(logLines).length, 0, "no probe ran, so no probe log line");
+  const missingIdWarn = logLines.find((l) => l.msg === "colab_cli_runtime_id_missing");
+  assert.ok(missingIdWarn, "expected a warning that no launch runtime id was captured");
+});
+
 
 test("Colab CLI duplicate guard: second start for the same VOD rejects ALREADY_RUNNING, getActiveJobForVod tracks the live job", async () => {
   const { createColabCliRunner } = require("../../electron/colab/cliRunner");
@@ -9063,3 +9279,4 @@ test("Stale RUNNING after app restart: a RUNNING checkpoint with no live job rea
   console.log(`\n${passed} passed, ${failed} failed\n`);
   process.exit(failed > 0 ? 1 : 0);
 })();
+
