@@ -6,6 +6,8 @@ const http = require("http");
 const path = require("path");
 
 const COLAB_SCOPE = "https://www.googleapis.com/auth/colaboratory";
+const DRIVE_FILE_SCOPE = "https://www.googleapis.com/auth/drive.file";
+const ALL_SCOPES = [COLAB_SCOPE, DRIVE_FILE_SCOPE];
 const GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth";
 const GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token";
 const MANUAL_REDIRECT_URI = "http://127.0.0.1:1/callback";
@@ -95,6 +97,13 @@ function createColabOAuthManager(opts = {}) {
     return getAuthStatus();
   }
 
+  // Phase 3: driveScopeGranted is fail-closed. A store written before
+  // Phase 3 has no scopes field, so it reports false until the user
+  // re-signs in with the combined consent.
+  function scopesIncludeDrive(store) {
+    return Array.isArray(store.scopes) && store.scopes.includes(DRIVE_FILE_SCOPE);
+  }
+
   function getAuthStatus() {
     let store = {};
     let storageAvailable = Boolean(
@@ -119,7 +128,52 @@ function createColabOAuthManager(opts = {}) {
       tokenExpired: Boolean(hasAccessToken && expired && !hasRefreshToken),
       expiresAt: store.expiresAt || null,
       safeStorageAvailable: storageAvailable,
+      driveScopeGranted: scopesIncludeDrive(store),
     };
+  }
+
+  // Phase 3: Drive backup settings live in the same encrypted store.
+  // enabled defaults to false (off by default); folderId is null until
+  // the user runs the Drive folder setup.
+  function getDriveSettings() {
+    let store = {};
+    try {
+      if (safeStorage && safeStorage.isEncryptionAvailable()) store = readStore();
+    } catch {
+      store = {};
+    }
+    return {
+      enabled: store.driveBackupEnabled === true,
+      folderId:
+        typeof store.driveFolderId === "string" && store.driveFolderId
+          ? store.driveFolderId
+          : null,
+    };
+  }
+
+  function saveDriveSettings({ enabled, folderId } = {}) {
+    const store = readStore();
+    const next = { ...store };
+    if (enabled !== undefined) {
+      if (typeof enabled !== "boolean") {
+        throw new ColabAuthError(
+          "INVALID_DRIVE_SETTINGS",
+          "Drive backup enabled must be a boolean.",
+        );
+      }
+      next.driveBackupEnabled = enabled;
+    }
+    if (folderId !== undefined) {
+      if (folderId !== null && (typeof folderId !== "string" || !folderId.trim())) {
+        throw new ColabAuthError(
+          "INVALID_DRIVE_SETTINGS",
+          "Drive folder id must be a non-empty string or null.",
+        );
+      }
+      next.driveFolderId = folderId === null ? null : folderId.trim();
+    }
+    writeStore(next);
+    return getDriveSettings();
   }
 
   function buildAuthUrl({ clientId, redirectUri, challenge, state }) {
@@ -127,7 +181,9 @@ function createColabOAuthManager(opts = {}) {
     url.searchParams.set("client_id", clientId);
     url.searchParams.set("redirect_uri", redirectUri);
     url.searchParams.set("response_type", "code");
-    url.searchParams.set("scope", COLAB_SCOPE);
+    // Phase 3: one consent requests both scopes, so a single sign-in
+    // grants Colab and Drive file access together.
+    url.searchParams.set("scope", ALL_SCOPES.join(" "));
     url.searchParams.set("access_type", "offline");
     url.searchParams.set("prompt", "consent");
     url.searchParams.set("code_challenge", challenge);
@@ -160,7 +216,11 @@ function createColabOAuthManager(opts = {}) {
     return json;
   }
 
-  function persistTokenResponse(tokenJson) {
+  // scopes: the scopes requested at consent time for this token
+  // exchange, recorded in the store so getAuthStatus can report
+  // driveScopeGranted. A refresh keeps the stored scopes (the refresh
+  // response carries no scope list); pass scopes only at exchange time.
+  function persistTokenResponse(tokenJson, scopes) {
     const store = readStore();
     const expiresInSec = Number(tokenJson.expires_in || 3600);
     const updated = {
@@ -169,6 +229,9 @@ function createColabOAuthManager(opts = {}) {
       refreshToken: tokenJson.refresh_token || store.refreshToken || "",
       expiresAt: Date.now() + expiresInSec * 1000,
     };
+    if (Array.isArray(scopes) && scopes.length > 0) {
+      updated.scopes = [...scopes];
+    }
     writeStore(updated);
     return updated;
   }
@@ -190,6 +253,7 @@ function createColabOAuthManager(opts = {}) {
       verifier,
       state,
       redirectUri: MANUAL_REDIRECT_URI,
+      scopes: [...ALL_SCOPES],
       createdAt: Date.now(),
     };
     const authUrl = buildAuthUrl({
@@ -236,8 +300,9 @@ function createColabOAuthManager(opts = {}) {
     };
     if (store.clientSecret) params.client_secret = store.clientSecret;
     const tokens = await exchangeTokenRequest(params);
+    const scopes = pendingPkce.scopes;
     pendingPkce = null;
-    persistTokenResponse(tokens);
+    persistTokenResponse(tokens, scopes);
     return getAuthStatus();
   }
 
@@ -312,7 +377,7 @@ function createColabOAuthManager(opts = {}) {
           if (store.clientSecret) params.client_secret = store.clientSecret;
 
           const tokens = await exchangeTokenRequest(params);
-          persistTokenResponse(tokens);
+          persistTokenResponse(tokens, [...ALL_SCOPES]);
           pendingPkce = null;
 
           res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
@@ -376,6 +441,7 @@ function createColabOAuthManager(opts = {}) {
           verifier,
           state,
           redirectUri,
+          scopes: [...ALL_SCOPES],
           createdAt: Date.now(),
         };
         const authUrl = buildAuthUrl({
@@ -441,6 +507,23 @@ function createColabOAuthManager(opts = {}) {
     }
   }
 
+  /**
+   * Return a valid access token that carries the Drive file scope.
+   * Behaves like getValidAccessToken, but throws DRIVE_SCOPE_MISSING
+   * (fail closed) when the stored token was consented before Phase 3
+   * and has no recorded Drive scope. The user re-signs in to grant it.
+   */
+  async function getDriveAccessToken(forceRefresh = false) {
+    const store = readStore();
+    if (!scopesIncludeDrive(store)) {
+      throw new ColabAuthError(
+        "DRIVE_SCOPE_MISSING",
+        "Google sign-in does not include Drive access. Sign in again to grant Drive backup scope.",
+      );
+    }
+    return getValidAccessToken(forceRefresh);
+  }
+
   function logout() {
     const store = readStore();
     writeStore({
@@ -453,18 +536,23 @@ function createColabOAuthManager(opts = {}) {
 
   return {
     COLAB_SCOPE,
+    DRIVE_FILE_SCOPE,
     saveOAuthConfig,
     getAuthStatus,
+    getDriveSettings,
+    saveDriveSettings,
     createManualAuthSession,
     completeManualCode,
     startInteractiveAuth,
     getValidAccessToken,
+    getDriveAccessToken,
     logout,
   };
 }
 
 module.exports = {
   COLAB_SCOPE,
+  DRIVE_FILE_SCOPE,
   ColabAuthError,
   createColabOAuthManager,
 };

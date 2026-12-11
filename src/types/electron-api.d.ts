@@ -95,6 +95,89 @@ export interface ActiveAnalysisState {
   vodId: string | null;
 }
 
+// Phase 2 durability: the reconciled Colab job state. `status` is the
+// derived job status, `health` the runtime health enum, and the re-attach
+// fields say whether the job can be resumed on its live session.
+export interface ColabDriveStatus {
+  enabled: boolean;
+  folderId: string | null;
+  folderName: string;
+  driveScopeGranted: boolean;
+  authenticated: boolean;
+}
+
+export interface ColabReconciledState {
+  jobId: string;
+  vodId: string | null;
+  source: string | null;
+  backend: string | null;
+  status: string;
+  health: string;
+  active: boolean;
+  hasCandidateResults: boolean;
+  needsRecovery: boolean;
+  errorMessage: string | null;
+  lastVerifiedStage: string | null;
+  verifiedStages: string[];
+  retryFromStage: string;
+  retryFromScratch: boolean;
+  derivedCompleted: boolean;
+  derivedProvenance: string | null;
+  canReattach: boolean;
+  reattachOffer: boolean;
+  reattachNeedsProbe: boolean;
+  reattachSessionName: string | null;
+  orphaned: boolean;
+  sessionRecord: Record<string, unknown>;
+}
+
+export interface ColabActiveJobState {
+  active: boolean;
+  jobId: string | null;
+  vodId: string | null;
+  backend: string | null;
+  status: string | null;
+  health: string | null;
+  reconciled: boolean;
+  hasCandidateResults: boolean;
+  needsRecovery: boolean;
+  errorMessage: string | null;
+  lastVerifiedStage: string | null;
+  retryFromStage: string | null;
+  retryFromScratch: boolean;
+  derivedCompleted: boolean;
+  canReattach: boolean;
+  reattachOffer: boolean;
+  reattachNeedsProbe: boolean;
+  orphaned: boolean;
+}
+
+export interface ColabReattachResult {
+  ok: boolean;
+  jobId: string;
+  backend?: string | null;
+  runtimeId?: string | null;
+  reason?: string;
+  health?: string;
+  error?: string;
+}
+
+export interface ColabStopOrphanedResult {
+  ok: boolean;
+  jobId: string;
+  backend?: string | null;
+  sessionName?: string;
+  stopped?: boolean;
+  needsConfirmation?: boolean;
+  message?: string;
+  error?: string;
+}
+
+export interface ColabStartupReconciliation {
+  ranAt: string;
+  jobs: ColabReconciledState[];
+}
+
 export interface AnalysisCheckpoint {
   job_id: string;
   vod_id: string;
@@ -376,6 +459,9 @@ export interface ElectronAPI {
   onMenuImportVod(cb: (event: MenuImportVodEvent) => void): ElectronUnsubscribe;
 
   getColabAuthStatus(): Promise<Record<string, unknown>>;
+  getColabDriveStatus(): Promise<ColabDriveStatus>;
+  setColabDriveBackupEnabled(enabled: boolean): Promise<ColabDriveStatus>;
+  setupColabDriveFolder(): Promise<ColabDriveStatus>;
   saveColabOAuthConfig(params: { clientId: string; clientSecret?: string }): Promise<Record<string, unknown>>;
   startColabOAuth(): Promise<Record<string, unknown>>;
   getColabManualAuthUrl(): Promise<{ authUrl: string }>;
@@ -383,8 +469,12 @@ export interface ElectronAPI {
   logoutColab(): Promise<Record<string, unknown>>;
   startColabAnalysis(params: StartAnalysisParams): Promise<{ ok: boolean; jobId: string }>;
   cancelColabAnalysis(jobId: string): Promise<{ ok: boolean; error?: string }>;
-  getActiveColabJob(params: { vodId: string }): Promise<{ active: boolean; jobId: string | null; vodId: string | null; backend: string | null }>;
+  getActiveColabJob(params: { vodId: string }): Promise<ColabActiveJobState>;
   getLastColabProgress(jobId: string): Promise<{ progress: { stage: string | null; percent: number | null; message: string | null } | null }>;
+  reconcileColabJob(jobId: string): Promise<ColabReconciledState>;
+  reattachColabJob(jobId: string): Promise<ColabReattachResult>;
+  stopOrphanedRuntime(jobId: string, confirm: boolean): Promise<ColabStopOrphanedResult>;
+  getStartupReconciliation(): Promise<ColabStartupReconciliation>;
   cleanupColabRuntime(): Promise<{ ok: boolean }>;
   getColabBackend(): Promise<{ backend: 'mcp' | 'cli-wsl' }>;
   setColabBackend(backend: 'mcp' | 'cli-wsl'): Promise<{ backend: 'mcp' | 'cli-wsl' }>;

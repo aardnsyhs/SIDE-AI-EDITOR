@@ -5,6 +5,9 @@ const fs = require("fs");
 const path = require("path");
 const { spawn: spawnDefault, execFileSync } = require("child_process");
 const { ColabMcpError, classifyColabError } = require("./mcpClient");
+const { updateSessionRecord, readSessionRecord } = require("./sessionRecord");
+const { buildAlreadyRunningError } = require("./analysisOwner");
+const { provisionDriveToken, DRIVE_TOKEN_REMOTE_PATH } = require("./driveProvision");
 
 // In-app Colab analysis targets short or pre-sliced VODs (e.g. 180s slices).
 const MAX_COLAB_SLICE_DURATION_SEC = 600;
@@ -235,7 +238,68 @@ function createHeartbeatTracker({ nowFn, staleAfterMs } = {}) {
     return { stale: false, idleMs, minutes: 0 };
   }
 
-  return { observe, check, PIPELINE_STALE_AFTER_MS: limit };
+  // Phase 2 power-resume reset (spec Section 3.9): on Windows resume the
+  // sleep gap counts as unobserved time, not staleness. Resetting the
+  // baseline to now forgives exactly the gap; later quiet polls still
+  // trip staleness from the new baseline, so the tracker keeps working.
+  function reset() {
+    if (everSawHeartbeat && lastActivityMs !== null) {
+      lastActivityMs = now();
+    }
+  }
+
+  return { observe, check, reset, PIPELINE_STALE_AFTER_MS: limit };
+}
+
+/**
+ * Phase 2 free-space preflight (spec Section 3.11). Checks local free
+ * space before upload and before final download and reports DISK_FULL
+ * with the path and the free-space figure instead of a generic failure.
+ * When the platform cannot report free space (fsApi without statfsSync,
+ * or a statfs failure), the check passes unchecked rather than blocking
+ * every job on an unmeasurable disk; the result says so (checked: false).
+ */
+const DISK_HEADROOM_BYTES = 256 * 1024 * 1024;
+
+function formatBytes(bytes) {
+  if (!Number.isFinite(bytes) || bytes < 0) return "unknown";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
+}
+
+function checkFreeSpace(fsApi, dirPath, requiredBytes, opts = {}) {
+  const headroom =
+    Number.isFinite(opts.headroomBytes) && opts.headroomBytes >= 0
+      ? opts.headroomBytes
+      : DISK_HEADROOM_BYTES;
+  const required =
+    (Number.isFinite(requiredBytes) && requiredBytes > 0 ? requiredBytes : 0) + headroom;
+  const base = { path: dirPath, requiredBytes: required, freeBytes: null, checked: false };
+  if (!fsApi || typeof fsApi.statfsSync !== "function") return { ...base, ok: true };
+  let st;
+  try {
+    st = fsApi.statfsSync(dirPath);
+  } catch (err) {
+    return { ...base, ok: true, error: err.message };
+  }
+  const free = (st.bavail ?? st.bfree ?? 0) * (st.bsize || 0);
+  if (free < required) {
+    return { ...base, ok: false, checked: true, freeBytes: free, code: "DISK_FULL" };
+  }
+  return { ...base, ok: true, checked: true, freeBytes: free };
+}
+
+function assertFreeSpace(fsApi, dirPath, requiredBytes, opts = {}) {
+  const result = checkFreeSpace(fsApi, dirPath, requiredBytes, opts);
+  if (!result.ok) {
+    throw new ColabMcpError(
+      "DISK_FULL",
+      `Local disk is full at ${result.path}: ${formatBytes(result.freeBytes)} free, ${formatBytes(result.requiredBytes)} required (including ${formatBytes(result.requiredBytes - (Number.isFinite(requiredBytes) ? requiredBytes : 0))} headroom). Free space or use a smaller slice, then retry.`,
+    );
+  }
+  return result;
 }
 
 /**
@@ -255,7 +319,11 @@ const PROBE_PIPELINE_STATE_CODE = [
   "    prog = json.loads((out / 'progress.json').read_text())",
   "except Exception:",
   "    prog = {}",
-  "print(json.dumps({'exists': exists, 'progress': prog}))",
+  "try:",
+  "    rid = (out / '.runtime_id').read_text().strip() or None",
+  "except Exception:",
+  "    rid = None",
+  "print(json.dumps({'exists': exists, 'progress': prog, 'runtime_id': rid}))",
 ].join("\n");
 
 async function probeMcpPipelineState(mcp, { session }) {
@@ -265,9 +333,9 @@ async function probeMcpPipelineState(mcp, { session }) {
   } catch (err) {
     const classified = err instanceof ColabMcpError ? err : classifyColabError(err);
     if (classified.code === "RUNTIME_CRASH") {
-      return { alive: false, hasOutputs: false, progressExists: false, done: false, progress: {} };
+      return { alive: false, hasOutputs: false, progressExists: false, done: false, progress: {}, runtimeId: null };
     }
-    return { alive: null, hasOutputs: false, progressExists: false, done: false, progress: {} };
+    return { alive: null, hasOutputs: false, progressExists: false, done: false, progress: {}, runtimeId: null };
   }
   let parsed;
   try {
@@ -277,7 +345,7 @@ async function probeMcpPipelineState(mcp, { session }) {
     parsed = null;
   }
   if (!parsed || typeof parsed !== "object") {
-    return { alive: null, hasOutputs: false, progressExists: false, done: false, progress: {} };
+    return { alive: null, hasOutputs: false, progressExists: false, done: false, progress: {}, runtimeId: null };
   }
   const exists = (parsed.exists && typeof parsed.exists === "object") ? parsed.exists : {};
   const progressExists = exists["progress.json"] === true;
@@ -294,7 +362,20 @@ async function probeMcpPipelineState(mcp, { session }) {
     progressExists,
     done,
     progress: (parsed.progress && typeof parsed.progress === "object") ? parsed.progress : {},
+    runtimeId: typeof parsed.runtime_id === "string" ? parsed.runtime_id : null,
   };
+}
+
+/**
+ * Parse the runtime id printed by a launch exec (RUNTIME_ID=<boot_id>),
+ * shared by the MCP launch path. Returns the id string, or null when the
+ * launch output carries none. Null means only marker existence can be
+ * checked, never a value comparison.
+ */
+function parseLaunchRuntimeId(stdout) {
+  if (typeof stdout !== "string") return null;
+  const match = stdout.match(/^RUNTIME_ID=([0-9a-f-]{8,})[ \t]*$/m);
+  return match ? match[1] : null;
 }
 
 /**
@@ -393,6 +474,42 @@ function createColabAnalysisRunner(opts) {
     : 5000;
 
   const activeJobs = new Map();
+
+  // Live heartbeat trackers, one per polling attempt. Power-resume
+  // (main.js) resets all of them so a sleep gap does not false-positive
+  // PIPELINE_TIMEOUT (spec Section 3.9).
+  const heartbeatTrackers = new Set();
+
+  function resetHeartbeatBaselines() {
+    let reset = 0;
+    for (const tracker of heartbeatTrackers) {
+      try {
+        tracker.reset();
+        reset += 1;
+      } catch {
+        // A broken tracker must not block the rest of the reset.
+      }
+    }
+    if (log && typeof log.info === "function") {
+      log.info("colab_heartbeat_baseline_reset", { backend: "mcp", reset });
+    }
+    return reset;
+  }
+
+  // Best-effort session-record update: a record write must never fail a
+  // running job, so failures are logged and polling continues.
+  function updateSessionRecordBestEffort(jobDir, patch) {
+    try {
+      updateSessionRecord(fsApi, jobDir, patch);
+    } catch (err) {
+      if (log && typeof log.warn === "function") {
+        log.warn("colab_session_record_write_failed", {
+          jobDir,
+          error: err.message,
+        });
+      }
+    }
+  }
 
   function emitProgress(jobId, vodId, payload) {
     if (typeof sendToRenderer === "function") {
@@ -503,104 +620,275 @@ function createColabAnalysisRunner(opts) {
     jobDir,
     forceNewRuntime,
     cancelState,
+    // Phase 2 re-attach: { runtimeName, sessionName, runtimeId } from a
+    // probe-confirmed session record. Skips provisioning, upload,
+    // install, and launch and resumes polling the same session.
+    reattach,
   }) {
     const repoRoot = paths.REPO_ROOT || path.resolve(__dirname, "..", "..");
     const pipelineScriptPath = path.join(repoRoot, "worker", "colab_pipeline.py");
+    const driveBackupScriptPath = path.join(repoRoot, "worker", "drive_backup.py");
     const mergeScriptPath = path.join(repoRoot, "worker", "merge_colab_candidates.py");
     const importScriptPath = path.join(repoRoot, "worker", "import_colab_transcript.py");
     const notebookCommit = resolveNotebookCommit(repoRoot, opts.notebookCommit);
+    // Phase 3: Drive backup settings from the OAuth manager. A missing
+    // provider or a read failure disables Drive backup for the attempt.
+    let driveSettings = { enabled: false, folderId: null };
+    try {
+      if (oauth && typeof oauth.getDriveSettings === "function") {
+        const s = oauth.getDriveSettings();
+        if (s && typeof s === "object") {
+          driveSettings = {
+            enabled: s.enabled === true,
+            folderId: typeof s.folderId === "string" && s.folderId ? s.folderId : null,
+          };
+        }
+      }
+    } catch {
+      driveSettings = { enabled: false, folderId: null };
+    }
+    let driveProvisioned = false;
     const trackChild = (proc) => {
       cancelState.activeChild = proc;
     };
+    // Phase 2 free-space preflight before final download: the MCP path
+    // has no checkpoint manifest, so the expected output size is an
+    // estimate (candidates + whisper + qwen + .done are small JSON).
+    const FINAL_DOWNLOAD_ESTIMATE_BYTES = 64 * 1024 * 1024;
+    let heartbeat = null;
 
     emitProgress(jobId, vodId, {
       stage: "COLAB_CONNECTING",
       status: "RUNNING",
       percent: 5,
-      message: "Connecting to Google Colab MCP...",
+      message: reattach
+        ? "Re-attaching to live Colab session..."
+        : "Connecting to Google Colab MCP...",
     });
     await oauth.getValidAccessToken(false);
 
     if (cancelState.canceled) return { canceled: true };
 
-    emitProgress(jobId, vodId, {
-      stage: "COLAB_RUNTIME",
-      status: "RUNNING",
-      percent: 10,
-      message: forceNewRuntime
-        ? "Recreating T4 GPU runtime after crash..."
-        : "Provisioning or reusing Colab T4 GPU runtime...",
-    });
-    const { runtimeName, connectionInfo } = await callWithRateLimitRetry(() =>
-      runtimeManager.ensureT4Runtime(mcp, { forceNew: forceNewRuntime }),
-    );
-    let activeConn = connectionInfo;
+    let runtimeName = reattach && reattach.runtimeName ? reattach.runtimeName : null;
+    let activeConn;
+    let launchRuntimeId;
+    let sessionName = reattach && reattach.sessionName ? reattach.sessionName : null;
     const refreshConn = () => runtimeManager.refreshConnectionInfo(mcp, runtimeName);
 
-    let sessionName = null;
-    try {
-      const sessRes = await callWithRateLimitRetry(() =>
-        mcp.createSession({ parent: runtimeName }),
-      );
-      if (!sessRes || !sessRes.name) {
-        throw new ColabMcpError(
-          "COLAB_MCP_ERROR",
-          "Colab create_session did not return a session resource name.",
-        );
-      }
-      sessionName = String(sessRes.name);
-
-      if (cancelState.canceled) return { canceled: true };
-
-      const remoteVideoName = path.basename(vodPath);
+    if (reattach) {
       emitProgress(jobId, vodId, {
-        stage: "COLAB_UPLOADING",
+        stage: "COLAB_RUNTIME",
         status: "RUNNING",
-        percent: 20,
-        message: `Uploading ${remoteVideoName} and worker script to Colab runtime...`,
+        percent: 10,
+        message: `Re-attached to Colab session ${sessionName}; resuming poll...`,
       });
-      activeConn = await runtimeManager.uploadFileToRuntime(
-        activeConn,
-        remoteVideoName,
-        vodPath,
-        refreshConn,
-      );
-      activeConn = await runtimeManager.uploadFileToRuntime(
-        activeConn,
-        "colab_pipeline.py",
-        pipelineScriptPath,
-        refreshConn,
-      );
-
-      if (cancelState.canceled) return { canceled: true };
-
-      const cmd = [
-        "import os, subprocess",
-        "os.makedirs('/content/output', exist_ok=True)",
-        "args = ['python3', '/content/colab_pipeline.py',",
-        `  '--video-path', ${JSON.stringify(`/content/${remoteVideoName}`)},`,
-        "  '--output-dir', '/content/output',",
-        `  '--job-id', ${JSON.stringify(jobId)},`,
-        `  '--notebook-commit', ${JSON.stringify(notebookCommit)},`,
-        "  '--install-deps']",
-        "logf = open('/content/output/pipeline.log', 'w')",
-        "p = subprocess.Popen(args, stdout=logf, stderr=subprocess.STDOUT, start_new_session=True)",
-        "print(f'LAUNCHED pid={p.pid}')",
-      ].join("\n");
-
-      await executeLaunchOnce(mcp, {
-        session: sessionName,
-        code: cmd,
+      activeConn = await refreshConn();
+      updateSessionRecordBestEffort(jobDir, {
+        last_seen_at: new Date().toISOString(),
       });
+    } else {
+      emitProgress(jobId, vodId, {
+        stage: "COLAB_RUNTIME",
+        status: "RUNNING",
+        percent: 10,
+        message: forceNewRuntime
+          ? "Recreating T4 GPU runtime after crash..."
+          : "Provisioning or reusing Colab T4 GPU runtime...",
+      });
+      const provisioned = await callWithRateLimitRetry(() =>
+        runtimeManager.ensureT4Runtime(mcp, { forceNew: forceNewRuntime }),
+      );
+      runtimeName = provisioned.runtimeName;
+      activeConn = provisioned.connectionInfo;
+    }
+
+    try {
+      if (!reattach) {
+        const sessRes = await callWithRateLimitRetry(() =>
+          mcp.createSession({ parent: runtimeName }),
+        );
+        if (!sessRes || !sessRes.name) {
+          throw new ColabMcpError(
+            "COLAB_MCP_ERROR",
+            "Colab create_session did not return a session resource name.",
+          );
+        }
+        sessionName = String(sessRes.name);
+        // Phase 2: persist the server-assigned runtime/session names at
+        // launch. Without this, MCP re-attach is impossible (A10).
+        updateSessionRecordBestEffort(jobDir, {
+          runtime_id: null,
+          session_name: sessionName,
+          runtime_name: runtimeName,
+          attempt: forceNewRuntime ? 1 : 0,
+          backend: "mcp",
+          provisioned_at: new Date().toISOString(),
+          last_seen_at: new Date().toISOString(),
+          last_stage: null,
+          last_heartbeat_at: null,
+          checkpoint_manifest: path.join(jobDir, "colab_checkpoints.json"),
+          analysis_owner: `colab:${jobId}`,
+          drive_backup_enabled: driveSettings.enabled,
+          drive_folder_id: driveSettings.folderId,
+        });
+
+        if (cancelState.canceled) return { canceled: true };
+
+        const remoteVideoName = path.basename(vodPath);
+        emitProgress(jobId, vodId, {
+          stage: "COLAB_UPLOADING",
+          status: "RUNNING",
+          percent: 20,
+          message: `Uploading ${remoteVideoName} and worker script to Colab runtime...`,
+        });
+        // Phase 2 free-space preflight before upload: the slice size
+        // plus a headroom margin, reported as DISK_FULL with the path
+        // and the free-space figure instead of a generic failure.
+        let vodBytes = 0;
+        try {
+          vodBytes = fsApi.statSync(vodPath).size;
+        } catch {
+          vodBytes = 0;
+        }
+        assertFreeSpace(fsApi, jobDir, vodBytes);
+        activeConn = await runtimeManager.uploadFileToRuntime(
+          activeConn,
+          remoteVideoName,
+          vodPath,
+          refreshConn,
+        );
+        activeConn = await runtimeManager.uploadFileToRuntime(
+          activeConn,
+          "colab_pipeline.py",
+          pipelineScriptPath,
+          refreshConn,
+        );
+        // Phase 3: upload the Drive uploader alongside the pipeline, and
+        // provision a fresh short-lived Drive access token for this
+        // attempt (including the RUNTIME_CRASH retry attempt, which
+        // re-runs runSingleAttempt). A failure only disables Drive
+        // backup for this attempt; Phase 1 local durability continues.
+        if (driveSettings.enabled && driveSettings.folderId) {
+          if (fsApi.existsSync(driveBackupScriptPath)) {
+            activeConn = await runtimeManager.uploadFileToRuntime(
+              activeConn,
+              "drive_backup.py",
+              driveBackupScriptPath,
+              refreshConn,
+            );
+          }
+          const provisioned = await provisionDriveToken({
+            getTokenFn:
+              oauth && typeof oauth.getDriveAccessToken === "function"
+                ? () => oauth.getDriveAccessToken()
+                : undefined,
+            uploadFn: async (localPath) => {
+              activeConn = await runtimeManager.uploadFileToRuntime(
+                activeConn,
+                ".drive_access_token",
+                localPath,
+                refreshConn,
+              );
+            },
+            remotePath: DRIVE_TOKEN_REMOTE_PATH,
+            jobDir,
+            fsApi,
+            log,
+            jobId,
+          });
+          driveProvisioned = provisioned.provisioned === true;
+          if (!driveProvisioned && log && typeof log.warn === "function") {
+            log.warn("colab_mcp_drive_provision_failed", {
+              jobId,
+              vodId,
+              error: provisioned.error || "unknown error",
+            });
+          }
+        } else if (driveSettings.enabled && log && typeof log.warn === "function") {
+          log.warn("colab_mcp_drive_provision_failed", {
+            jobId,
+            vodId,
+            error:
+              "Drive backup is enabled but no Drive folder is configured; run the Drive folder setup in Settings.",
+          });
+        }
+
+        if (cancelState.canceled) return { canceled: true };
+
+        const cmd = [
+          "import os, pathlib, subprocess",
+          "os.makedirs('/content/output', exist_ok=True)",
+          // Runtime identity marker, same as the CLI path (Phase 2): the
+          // runtime's boot id, written before the pipeline starts and
+          // printed so the launcher can record it. Both backends then
+          // produce the same runtime identity for the reconciler.
+          "try:",
+          "    _boot_id = pathlib.Path('/proc/sys/kernel/random/boot_id').read_text().strip()",
+          "    pathlib.Path('/content/output/.runtime_id').write_text(_boot_id)",
+          "except Exception:",
+          "    _boot_id = ''",
+          "print(f'RUNTIME_ID={_boot_id}')",
+          // Phase 3: restrict the provisioned token file on the runtime
+          // (best-effort; a missing file just means no Drive backup).
+          ...(driveProvisioned
+            ? [
+                "try:",
+                "    os.chmod('/content/.drive_access_token', 0o600)",
+                "except Exception:",
+                "    pass",
+              ]
+            : []),
+          "args = ['python3', '/content/colab_pipeline.py',",
+          `  '--video-path', ${JSON.stringify(`/content/${remoteVideoName}`)},`,
+          "  '--output-dir', '/content/output',",
+          `  '--job-id', ${JSON.stringify(jobId)},`,
+          `  '--notebook-commit', ${JSON.stringify(notebookCommit)},`,
+          "  '--install-deps',",
+          ...(driveProvisioned
+            ? [
+                "  '--drive-backup',",
+                `  '--drive-token-file', ${JSON.stringify(DRIVE_TOKEN_REMOTE_PATH)},`,
+                `  '--drive-folder-id', ${JSON.stringify(driveSettings.folderId)},`,
+              ]
+            : []),
+          "]",
+          "logf = open('/content/output/pipeline.log', 'w')",
+          "p = subprocess.Popen(args, stdout=logf, stderr=subprocess.STDOUT, start_new_session=True)",
+          "print(f'LAUNCHED pid={p.pid}')",
+        ].join("\n");
+
+        const launchRes = await executeLaunchOnce(mcp, {
+          session: sessionName,
+          code: cmd,
+        });
+        launchRuntimeId =
+          parseLaunchRuntimeId(extractStdoutText(launchRes)) ||
+          (launchRes && launchRes.probe && launchRes.probe.runtimeId) ||
+          null;
+        if (!launchRuntimeId && log && typeof log.warn === "function") {
+          log.warn("colab_mcp_runtime_id_missing", {
+            jobId,
+            vodId,
+            sessionName,
+            reason:
+              "launch output carried no RUNTIME_ID line; the probe falls back to marker-existence checks only",
+          });
+        }
+        updateSessionRecordBestEffort(jobDir, {
+          runtime_id: launchRuntimeId,
+          last_seen_at: new Date().toISOString(),
+        });
+      }
 
       // Poll .done and progress.json with short execute_code calls
       // 720 polls x 5s = 60 min, matching the CLI runner's 120 x 30s cap
       // for the same workload.
       const maxPolls = opts.maxPolls || 720;
-      const heartbeat = createHeartbeatTracker({
+      heartbeat = createHeartbeatTracker({
         nowFn: opts.nowFn,
         staleAfterMs: opts.heartbeatStaleAfterMs,
       });
+      heartbeatTrackers.add(heartbeat);
       // Stage-aware resume (m16): a RUNTIME_CRASH mid-poll does not mean
       // the outputs are gone. At most 2 resumes per job; each resume only
       // continues polling the same session, never relaunches the pipeline.
@@ -612,6 +900,9 @@ function createColabAnalysisRunner(opts) {
       // backwards, and cap them at 85%: the download (88) and import (94)
       // phases still follow the pipeline.
       let lastEmittedPercent = 20;
+      // Phase 3: last serialized Drive backup map logged from a poll, so
+      // each new file id is logged once instead of on every poll.
+      let lastDriveBackupKey = "";
       for (let poll = 0; poll < maxPolls; poll += 1) {
         if (cancelState.canceled) return { canceled: true };
         await sleepFn(pollIntervalMs);
@@ -667,6 +958,43 @@ function createColabAnalysisRunner(opts) {
           throw classifyColabError(prog.error || prog.message || "Colab worker failed.");
         }
         heartbeat.observe(prog);
+        // Phase 3: log observed Drive backup file ids (best-effort). The
+        // MCP path has no checkpoint manifest, so Drive ids are only
+        // logged here, never recorded for restore. Drive restore stays
+        // CLI-only; that gap is recorded in docs/colab-cli-wsl-spec.md.
+        if (
+          prog.drive_backup &&
+          typeof prog.drive_backup === "object" &&
+          !Array.isArray(prog.drive_backup)
+        ) {
+          const ids = {};
+          for (const [name, entry] of Object.entries(prog.drive_backup)) {
+            if (entry && typeof entry.file_id === "string" && entry.file_id) {
+              ids[name] = entry.file_id;
+            }
+          }
+          const key = JSON.stringify(ids);
+          if (key !== lastDriveBackupKey && Object.keys(ids).length > 0) {
+            lastDriveBackupKey = key;
+            if (log && typeof log.info === "function") {
+              log.info("colab_mcp_drive_backup", { jobId, vodId, files: ids });
+            }
+          }
+        }
+        // Phase 2: session record follows every successful poll, so a
+        // restart can tell a detached live job from a dead one. The
+        // heartbeat field is only patched when the poll carried one, so
+        // a poll without heartbeat_at never clears the last known value.
+        {
+          const pollPatch = {
+            last_seen_at: new Date().toISOString(),
+            last_stage: typeof prog.stage === "string" ? prog.stage : null,
+          };
+          if (typeof prog.heartbeat_at === "string") {
+            pollPatch.last_heartbeat_at = prog.heartbeat_at;
+          }
+          updateSessionRecordBestEffort(jobDir, pollPatch);
+        }
         // A .done marker wins over staleness: a pipeline that finished
         // after a quiet gap completed, it did not die.
         if (parsed && parsed.done) {
@@ -717,6 +1045,8 @@ function createColabAnalysisRunner(opts) {
         message: "Downloading Colab results (candidates, whisper, qwen, .done)...",
       });
 
+      // Phase 2 free-space preflight before final download.
+      assertFreeSpace(fsApi, jobDir, FINAL_DOWNLOAD_ESTIMATE_BYTES);
       const sliceOutputDir = path.join(jobDir, "colab_jobs", jobId, "output");
       fsApi.mkdirSync(sliceOutputDir, { recursive: true });
       // Stage-aware retry (m16): a RUNTIME_CRASH while downloading does
@@ -796,6 +1126,7 @@ function createColabAnalysisRunner(opts) {
 
       return { canceled: false, runtimeName };
     } finally {
+      if (heartbeat) heartbeatTrackers.delete(heartbeat);
       if (sessionName) {
         try {
           await mcp.deleteSession({ name: sessionName });
@@ -805,6 +1136,71 @@ function createColabAnalysisRunner(opts) {
       }
       runtimeManager.scheduleIdleCleanup(runtimeName, mcp);
     }
+  }
+
+  // Phase 2: one terminal-outcome writer shared by start and re-attach,
+  // so the two paths cannot drift apart on checkpoint shape or emit.
+  function reportJobOutcome({ jobId, vodId, vodPath, jobDir, createdAt, canceled, error }) {
+    if (canceled) {
+      writeColabCheckpoint(fsApi, jobDir, {
+        job_id: jobId,
+        vod_id: vodId,
+        vod_path: vodPath,
+        status: "CANCELED",
+        source: "colab",
+        analysis_owner: `colab:${jobId}`,
+        created_at: createdAt,
+      });
+      emitProgress(jobId, vodId, {
+        stage: "CANCELED",
+        status: "CANCELED",
+        percent: 0,
+        message: "Colab analysis canceled.",
+      });
+      return;
+    }
+    if (error) {
+      const code = error && error.code ? error.code : "COLAB_MCP_ERROR";
+      const hint = buildErrorHint(code);
+      writeColabCheckpoint(fsApi, jobDir, {
+        job_id: jobId,
+        vod_id: vodId,
+        vod_path: vodPath,
+        status: "FAILED",
+        source: "colab",
+        analysis_owner: `colab:${jobId}`,
+        error_message: error.message,
+        created_at: createdAt,
+      });
+      if (log && typeof log.error === "function") {
+        log.error("colab_job_failed", { jobId, vodId, code, message: error.message });
+      }
+      emitProgress(jobId, vodId, {
+        stage: "FAILED",
+        status: "FAILED",
+        percent: 0,
+        error: error.message,
+        errorCode: code,
+        retryable: hint.retryable,
+        fallbackHint: hint.fallbackHint,
+      });
+      return;
+    }
+    writeColabCheckpoint(fsApi, jobDir, {
+      job_id: jobId,
+      vod_id: vodId,
+      vod_path: vodPath,
+      status: "COMPLETED",
+      source: "colab",
+      analysis_owner: `colab:${jobId}`,
+      created_at: createdAt,
+    });
+    emitProgress(jobId, vodId, {
+      stage: "COMPLETED",
+      status: "COMPLETED",
+      percent: 100,
+      message: "Colab transcript and candidates imported.",
+    });
   }
 
   async function startColabJob({ vodId, vodPath, durationSec }) {
@@ -819,6 +1215,12 @@ function createColabAnalysisRunner(opts) {
         "ALREADY_RUNNING",
         "A Colab analysis is already running for this VOD. Wait for it to finish or cancel it first.",
       );
+    }
+    // Phase 2 per-VOD analysisOwner lock: a live local or other-backend
+    // analysis for the same VOD rejects with ALREADY_RUNNING.
+    if (typeof opts.checkAnalysisOwner === "function") {
+      const owner = opts.checkAnalysisOwner(vodId);
+      if (owner) throw buildAlreadyRunningError(owner, vodId);
     }
     // Generate the job identity and register it BEFORE the first await: the
     // duration probe below yields, so a concurrent start for the same VOD
@@ -841,6 +1243,7 @@ function createColabAnalysisRunner(opts) {
         vod_path: vodPath,
         status: "RUNNING",
         source: "colab",
+        analysis_owner: `colab:${jobId}`,
         created_at: createdAt,
       });
     } catch (err) {
@@ -877,61 +1280,122 @@ function createColabAnalysisRunner(opts) {
           }
         }
 
-        if (result && result.canceled) {
-          writeColabCheckpoint(fsApi, jobDir, {
-            job_id: jobId,
-            vod_id: vodId,
-            vod_path: vodPath,
-            status: "CANCELED",
-            source: "colab",
-            created_at: createdAt,
-          });
-          emitProgress(jobId, vodId, {
-            stage: "CANCELED",
-            status: "CANCELED",
-            percent: 0,
-            message: "Colab analysis canceled.",
-          });
-          return;
-        }
-
-        writeColabCheckpoint(fsApi, jobDir, {
-          job_id: jobId,
-          vod_id: vodId,
-          vod_path: vodPath,
-          status: "COMPLETED",
-          source: "colab",
-          created_at: createdAt,
-        });
-        emitProgress(jobId, vodId, {
-          stage: "COMPLETED",
-          status: "COMPLETED",
-          percent: 100,
-          message: "Colab transcript and candidates imported.",
+        reportJobOutcome({
+          jobId,
+          vodId,
+          vodPath,
+          jobDir,
+          createdAt,
+          canceled: !!(result && result.canceled),
         });
       } catch (err) {
-        const code = err && err.code ? err.code : "COLAB_MCP_ERROR";
-        const hint = buildErrorHint(code);
-        writeColabCheckpoint(fsApi, jobDir, {
-          job_id: jobId,
-          vod_id: vodId,
-          vod_path: vodPath,
-          status: "FAILED",
-          source: "colab",
-          error_message: err.message,
-          created_at: createdAt,
+        reportJobOutcome({ jobId, vodId, vodPath, jobDir, createdAt, error: err });
+      } finally {
+        activeJobs.delete(jobId);
+      }
+    })();
+
+    return { ok: true, jobId };
+  }
+
+  /**
+   * Phase 2 re-attach: resume polling a probe-confirmed live MCP session
+   * after an app restart, using the runtime/session names persisted in
+   * the session record at launch. One attempt, no automatic resume: a
+   * RUNTIME_CRASH fails FAILED and the manifest (or its absence) tells
+   * Retry where to resume from. The caller must have run the probe
+   * confirmation first (colabIpc does); this function re-checks the
+   * record and the owner lock, then resumes polling the same session.
+   */
+  async function reattachColabJob({ jobId, vodId, vodPath } = {}) {
+    if (typeof jobId !== "string" || !/^job_[A-Za-z0-9_-]+$/.test(jobId)) {
+      throw new Error(`Invalid job ID: ${jobId}`);
+    }
+    if (isJobActive(jobId)) {
+      throw new ColabMcpError(
+        "ALREADY_RUNNING",
+        "A Colab analysis is already running for this job. Wait for it to finish or cancel it first.",
+      );
+    }
+    const jobDir = path.join(paths.ANALYSIS_CACHE_DIR, jobId);
+    let checkpoint;
+    try {
+      checkpoint = JSON.parse(fsApi.readFileSync(path.join(jobDir, "checkpoint.json"), "utf8"));
+    } catch {
+      checkpoint = null;
+    }
+    const resolvedVodId = vodId || (checkpoint && checkpoint.vod_id) || null;
+    const resolvedVodPath = vodPath || (checkpoint && checkpoint.vod_path) || null;
+    if (!resolvedVodId || !resolvedVodPath) {
+      throw new Error(
+        `Cannot re-attach job ${jobId}: the checkpoint carries no VOD identity.`,
+      );
+    }
+    if (!fsApi.existsSync(resolvedVodPath)) {
+      throw new Error(`VOD file not found: ${resolvedVodPath}`);
+    }
+    const { record: session, error: sessionError } = readSessionRecord(fsApi, jobDir);
+    if (!session) {
+      throw new Error(
+        `Cannot re-attach job ${jobId}: no usable session record (${sessionError || "missing"}). Jobs from before the session record existed cannot be re-attached.`,
+      );
+    }
+    if (!session.session_name || !session.runtime_name) {
+      throw new Error(
+        `Cannot re-attach job ${jobId}: the session record has no persisted runtime/session names.`,
+      );
+    }
+    if (typeof opts.checkAnalysisOwner === "function") {
+      const owner = opts.checkAnalysisOwner(resolvedVodId);
+      if (owner && owner !== `colab:${jobId}`) {
+        throw buildAlreadyRunningError(owner, resolvedVodId);
+      }
+    }
+    const createdAt =
+      (checkpoint && checkpoint.created_at) || new Date().toISOString();
+    const cancelState = { canceled: false, vodId: resolvedVodId, activeChild: null };
+    activeJobs.set(jobId, cancelState);
+    writeColabCheckpoint(fsApi, jobDir, {
+      job_id: jobId,
+      vod_id: resolvedVodId,
+      vod_path: resolvedVodPath,
+      status: "RUNNING",
+      source: "colab",
+      analysis_owner: `colab:${jobId}`,
+      created_at: createdAt,
+    });
+
+    (async () => {
+      try {
+        const result = await runSingleAttempt({
+          jobId,
+          vodId: resolvedVodId,
+          vodPath: resolvedVodPath,
+          jobDir,
+          forceNewRuntime: false,
+          cancelState,
+          reattach: {
+            runtimeName: session.runtime_name,
+            sessionName: session.session_name,
+            runtimeId: session.runtime_id || null,
+          },
         });
-        if (log && typeof log.error === "function") {
-          log.error("colab_job_failed", { jobId, vodId, code, message: err.message });
-        }
-        emitProgress(jobId, vodId, {
-          stage: "FAILED",
-          status: "FAILED",
-          percent: 0,
-          error: err.message,
-          errorCode: code,
-          retryable: hint.retryable,
-          fallbackHint: hint.fallbackHint,
+        reportJobOutcome({
+          jobId,
+          vodId: resolvedVodId,
+          vodPath: resolvedVodPath,
+          jobDir,
+          createdAt,
+          canceled: !!(result && result.canceled),
+        });
+      } catch (err) {
+        reportJobOutcome({
+          jobId,
+          vodId: resolvedVodId,
+          vodPath: resolvedVodPath,
+          jobDir,
+          createdAt,
+          error: err,
         });
       } finally {
         activeJobs.delete(jobId);
@@ -983,6 +1447,8 @@ function createColabAnalysisRunner(opts) {
   return {
     MAX_COLAB_SLICE_DURATION_SEC,
     startColabJob,
+    reattachColabJob,
+    resetHeartbeatBaselines,
     cancelColabJob,
     getActiveJobForVod,
     getAnyActiveJob,
@@ -994,9 +1460,14 @@ function createColabAnalysisRunner(opts) {
 module.exports = {
   MAX_COLAB_SLICE_DURATION_SEC,
   PIPELINE_STALE_AFTER_MS,
+  DISK_HEADROOM_BYTES,
   createHeartbeatTracker,
   PROBE_PIPELINE_STATE_CODE,
   probeMcpPipelineState,
+  parseLaunchRuntimeId,
+  checkFreeSpace,
+  assertFreeSpace,
+  formatBytes,
   resolveSliceDurationSec,
   resolveNotebookCommit,
   buildErrorHint,

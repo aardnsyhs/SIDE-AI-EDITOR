@@ -1,5 +1,6 @@
 "use strict";
 
+const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
 const { spawn: spawnDefault } = require("child_process");
@@ -11,8 +12,13 @@ const {
   writeColabCheckpoint,
   runPythonWorker,
   createHeartbeatTracker,
+  assertFreeSpace,
 } = require("./colabRunner");
 const { sanitizeSessionName, classifyCliError } = require("./cliClient");
+const { updateSessionRecord, readSessionRecord } = require("./sessionRecord");
+const { buildAlreadyRunningError } = require("./analysisOwner");
+const { provisionDriveToken, DRIVE_TOKEN_REMOTE_PATH } = require("./driveProvision");
+const { downloadDriveFile } = require("./driveApi");
 
 function buildCliErrorHint(code, err) {
   if (code === "ALREADY_RUNNING") {
@@ -59,6 +65,319 @@ function buildCliErrorHint(code, err) {
     };
   }
   return buildErrorHint(code);
+}
+
+// ---------------------------------------------------------------------------
+// Phase 1 durability: per-stage checkpoint manifest
+// (<jobDir>/colab_checkpoints.json, atomic temp + replace writes).
+//
+// One entry per stage artifact: stage, artifact (runtime path),
+// local_path, bytes, sha256, downloaded_at (ISO-8601 UTC), runtime_id
+// (the launchRuntimeId the artifact came from, provenance only), and
+// verified (bool). A stage counts as DONE for resume purposes when its
+// entry exists and verified is true. runtime_id does NOT need to equal
+// the current runtime id: artifacts are restored FROM the dead runtime,
+// that is the point. Entries live per jobDir, so cross-job mixing is
+// impossible by construction.
+//
+// Identity binding: whisper.json and qwen_raw.json carry no job_id, so
+// the manifest (sha256 + runtime_id + the fact the file lives in this
+// job's jobDir) is their identity binding. job_id matching applies only
+// where the artifact carries job_id (candidates.json, .done).
+// ---------------------------------------------------------------------------
+
+const QWEN_PARSED_KEYS = [
+  "kategori_utama",
+  "skor",
+  "layak_render",
+  "ringkasan_visual",
+  "hud_verbatim",
+  "hud_events",
+  "proper_noun_corrections",
+];
+
+const CHECKPOINT_ARTIFACTS = [
+  { fileName: "whisper.json", stage: "transcribing" },
+  { fileName: "qwen_raw.json", stage: "analyzing" },
+  { fileName: "candidates.json", stage: "validating" },
+  { fileName: ".done", stage: "done" },
+  { fileName: "progress.json", stage: "done" },
+];
+
+function isFiniteNumber(value) {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+/**
+ * Validate one downloaded stage artifact by its parsed JSON shape.
+ * Returns { ok: true } or { ok: false, reason }. Fail closed: anything
+ * unrecognized is not verified, never assumed good.
+ */
+function verifyArtifactObject(fileName, data, jobId) {
+  if (!data || typeof data !== "object" || Array.isArray(data)) {
+    return { ok: false, reason: "artifact is not a JSON object" };
+  }
+  if (fileName === "whisper.json") {
+    if (typeof data.model !== "string" || !data.model) {
+      return { ok: false, reason: "whisper.json has no model" };
+    }
+    if (typeof data.language !== "string" || !data.language) {
+      return { ok: false, reason: "whisper.json has no language" };
+    }
+    if (typeof data.text !== "string" || !data.text.trim()) {
+      return { ok: false, reason: "whisper.json has empty text" };
+    }
+    if (!Array.isArray(data.segments) || data.segments.length === 0) {
+      return { ok: false, reason: "whisper.json has no segments" };
+    }
+    const hasTimed = data.segments.some(
+      (s) =>
+        s &&
+        typeof s === "object" &&
+        isFiniteNumber(s.start_sec) &&
+        isFiniteNumber(s.end_sec),
+    );
+    if (!hasTimed) {
+      return { ok: false, reason: "whisper.json has no timed segment" };
+    }
+    return { ok: true };
+  }
+  if (fileName === "qwen_raw.json") {
+    if (typeof data.model !== "string" || !data.model) {
+      return { ok: false, reason: "qwen_raw.json has no model" };
+    }
+    if (typeof data.quantization !== "string" || !data.quantization) {
+      return { ok: false, reason: "qwen_raw.json has no quantization" };
+    }
+    if (typeof data.raw !== "string" || !data.raw.trim()) {
+      return { ok: false, reason: "qwen_raw.json has empty raw output" };
+    }
+    const parsed = data.parsed;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { ok: false, reason: "qwen_raw.json has no parsed object" };
+    }
+    const extra = Object.keys(parsed).filter(
+      (k) => !QWEN_PARSED_KEYS.includes(k) && k !== "limitations",
+    );
+    if (extra.length > 0) {
+      return { ok: false, reason: `qwen_raw.json parsed has unexpected keys: ${extra.join(",")}` };
+    }
+    for (const key of QWEN_PARSED_KEYS) {
+      if (!(key in parsed)) {
+        return { ok: false, reason: `qwen_raw.json parsed is missing ${key}` };
+      }
+    }
+    if (!["lucu", "seru", "romantis", "netral"].includes(parsed.kategori_utama)) {
+      return { ok: false, reason: "qwen_raw.json parsed has an invalid kategori_utama" };
+    }
+    if (
+      !parsed.skor ||
+      typeof parsed.skor !== "object" ||
+      !["lucu", "seru", "romantis"].every(
+        (k) => isFiniteNumber(parsed.skor[k]) && parsed.skor[k] >= 0 && parsed.skor[k] <= 10,
+      )
+    ) {
+      return { ok: false, reason: "qwen_raw.json parsed has invalid skor values" };
+    }
+    if (typeof parsed.layak_render !== "boolean") {
+      return { ok: false, reason: "qwen_raw.json parsed layak_render is not a boolean" };
+    }
+    return { ok: true };
+  }
+  if (fileName === "candidates.json") {
+    if (data.job_id !== jobId) {
+      return { ok: false, reason: "candidates.json job_id does not match this job" };
+    }
+    if (!Array.isArray(data.candidates) || data.candidates.length === 0) {
+      return { ok: false, reason: "candidates.json has no candidates" };
+    }
+    return { ok: true };
+  }
+  if (fileName === ".done") {
+    if (data.job_id !== jobId) {
+      return { ok: false, reason: ".done job_id does not match this job" };
+    }
+    if (!isFiniteNumber(data.candidates) || data.candidates < 0) {
+      return { ok: false, reason: ".done candidates count is not a finite number >= 0" };
+    }
+    return { ok: true };
+  }
+  if (fileName === "progress.json") {
+    if (data.stage !== "done") {
+      return { ok: false, reason: "progress.json stage is not done" };
+    }
+    return { ok: true };
+  }
+  return { ok: false, reason: `unknown artifact ${fileName}` };
+}
+
+function manifestPath(jobDir) {
+  return path.join(jobDir, "colab_checkpoints.json");
+}
+
+function readCheckpointManifest(fsApi, jobDir) {
+  try {
+    const parsed = JSON.parse(fsApi.readFileSync(manifestPath(jobDir), "utf8"));
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeCheckpointManifest(fsApi, jobDir, entries) {
+  const target = manifestPath(jobDir);
+  const tmp = `${target}.tmp`;
+  fsApi.mkdirSync(jobDir, { recursive: true });
+  fsApi.writeFileSync(tmp, JSON.stringify(entries, null, 2), "utf8");
+  fsApi.renameSync(tmp, target);
+}
+
+function sha256File(fsApi, filePath) {
+  const buf = fsApi.readFileSync(filePath);
+  const bytes = Buffer.isBuffer(buf) ? buf : Buffer.from(String(buf), "utf8");
+  return crypto.createHash("sha256").update(bytes).digest("hex");
+}
+
+function manifestEntryFor(entries, fileName) {
+  const list = Array.isArray(entries) ? entries : [];
+  return list.find((e) => e && path.basename(e.artifact || "") === fileName) || null;
+}
+
+/**
+ * Pure resume-stage derivation from manifest entries: candidates.json
+ * verified -> validate; else qwen_raw.json verified -> validate; else
+ * whisper.json verified -> analyze; else transcribe (full run).
+ */
+function deriveResumeStage(entries) {
+  const verified = (fileName) => {
+    const entry = manifestEntryFor(entries, fileName);
+    return !!entry && entry.verified === true;
+  };
+  if (verified("candidates.json")) return "validate";
+  if (verified("qwen_raw.json")) return "validate";
+  if (verified("whisper.json")) return "analyze";
+  return "transcribe";
+}
+
+/**
+ * Validate one local artifact file against its manifest entry (sha256
+ * match when an entry exists) plus its JSON shape and job_id rules.
+ * Returns { ok: true, entry } or { ok: false, reason }.
+ */
+function verifyLocalArtifact(fsApi, jobDir, fileName, localPath, jobId) {
+  let buf;
+  try {
+    buf = fsApi.readFileSync(localPath);
+  } catch (err) {
+    return { ok: false, reason: `cannot read ${fileName}: ${err.message}` };
+  }
+  const bytes = Buffer.isBuffer(buf) ? buf : Buffer.from(String(buf), "utf8");
+  const sha = crypto.createHash("sha256").update(bytes).digest("hex");
+  let data;
+  try {
+    data = JSON.parse(bytes.toString("utf8"));
+  } catch (err) {
+    return { ok: false, reason: `${fileName} is not valid JSON: ${err.message}` };
+  }
+  const shape = verifyArtifactObject(fileName, data, jobId);
+  if (!shape.ok) return shape;
+  const entry = manifestEntryFor(readCheckpointManifest(fsApi, jobDir), fileName);
+  if (entry && entry.sha256 && entry.sha256 !== sha) {
+    return { ok: false, reason: `${fileName} sha256 does not match the manifest` };
+  }
+  return { ok: true, sha, bytes: bytes.length };
+}
+
+/**
+ * Record a verified local artifact in the manifest (atomic write).
+ * Returns the entry, or null when the file fails verification.
+ * driveInfo ({ file_id, verified }) is the pipeline's prog.drive_backup
+ * entry for this artifact, merged in when present. An entry that already
+ * carries a Drive copy keeps it when the new recording has no Drive
+ * info, so a later re-record never drops a known off-machine copy.
+ */
+function recordVerifiedArtifact(fsApi, jobDir, fileName, localPath, jobId, runtimeId, driveInfo) {
+  const stage = (CHECKPOINT_ARTIFACTS.find((a) => a.fileName === fileName) || {}).stage || "done";
+  const checked = verifyLocalArtifact(fsApi, jobDir, fileName, localPath, jobId);
+  if (!checked.ok) return null;
+  const entries = readCheckpointManifest(fsApi, jobDir);
+  const previous = manifestEntryFor(entries, fileName);
+  const entry = {
+    stage,
+    artifact: `/content/output/${fileName}`,
+    local_path: localPath,
+    bytes: checked.bytes,
+    sha256: checked.sha,
+    downloaded_at: new Date().toISOString(),
+    runtime_id: runtimeId || null,
+    verified: true,
+  };
+  if (driveInfo && typeof driveInfo.file_id === "string" && driveInfo.file_id) {
+    entry.drive_file_id = driveInfo.file_id;
+    entry.drive_verified = driveInfo.verified === true;
+  } else if (previous && typeof previous.drive_file_id === "string" && previous.drive_file_id) {
+    entry.drive_file_id = previous.drive_file_id;
+    entry.drive_verified = previous.drive_verified === true;
+  }
+  const idx = entries.findIndex((e) => path.basename(e.artifact || "") === fileName);
+  if (idx >= 0) entries[idx] = entry;
+  else entries.push(entry);
+  writeCheckpointManifest(fsApi, jobDir, entries);
+  return entry;
+}
+
+/**
+ * Phase 3: restore one stage artifact from its verified Drive copy when
+ * the local copy is missing or fails sha256. Downloads via the Drive
+ * API, verifies sha256 against the manifest entry, and returns
+ * { ok: true } or { ok: false, reason }. Never throws, and never logs
+ * the access token. A failed restore means the caller skips the file
+ * and the pipeline falls back to the earlier stage.
+ */
+async function restoreFromDrive({ fetchFn, getDriveAccessToken, fsApi, log, jobId, fileName, entry, localPath }) {
+  const base = { jobId: jobId || null, fileName };
+  if (!entry || typeof entry.drive_file_id !== "string" || !entry.drive_file_id || entry.drive_verified !== true) {
+    return { ok: false, reason: "no verified Drive copy in the manifest" };
+  }
+  if (typeof getDriveAccessToken !== "function") {
+    return { ok: false, reason: "no Drive token provider configured" };
+  }
+  let token;
+  try {
+    token = await getDriveAccessToken();
+  } catch (err) {
+    if (log && typeof log.warn === "function") {
+      log.warn("colab_cli_drive_restore", { ...base, ok: false, reason: "drive token unavailable" });
+    }
+    return { ok: false, reason: `Drive token unavailable: ${err.message}` };
+  }
+  try {
+    await downloadDriveFile(fetchFn, token, entry.drive_file_id, localPath, fsApi);
+  } catch (err) {
+    if (log && typeof log.warn === "function") {
+      log.warn("colab_cli_drive_restore", { ...base, ok: false, reason: err.message, code: err.code || null });
+    }
+    return { ok: false, reason: `Drive download failed: ${err.message}` };
+  }
+  let sha;
+  try {
+    sha = sha256File(fsApi, localPath);
+  } catch (err) {
+    if (log && typeof log.warn === "function") {
+      log.warn("colab_cli_drive_restore", { ...base, ok: false, reason: `cannot hash restored file: ${err.message}` });
+    }
+    return { ok: false, reason: `Cannot hash restored file: ${err.message}` };
+  }
+  if (sha !== entry.sha256) {
+    if (log && typeof log.warn === "function") {
+      log.warn("colab_cli_drive_restore", { ...base, ok: false, reason: "sha256 mismatch with the manifest" });
+    }
+    return { ok: false, reason: "Restored file sha256 does not match the manifest." };
+  }
+  if (log && typeof log.info === "function") {
+    log.info("colab_cli_drive_restore", { ...base, ok: true, driveFileId: entry.drive_file_id });
+  }
+  return { ok: true };
 }
 
 /**
@@ -151,6 +470,26 @@ function logProbeEvent(log, data) {
 }
 
 /**
+ * WSL liveness check for an inconclusive probe: returns { dead: true,
+ * error } when WSL itself is down, { dead: false } when it answers, or
+ * null when the check could not run (no checkWslAvailable on the cli,
+ * or the check itself threw). Callers keep the original error on null.
+ */
+async function checkWslDead(cli) {
+  if (!cli || typeof cli.checkWslAvailable !== "function") return null;
+  let wsl;
+  try {
+    wsl = await cli.checkWslAvailable();
+  } catch {
+    return null;
+  }
+  if (wsl && wsl.available === false) {
+    return { dead: true, error: wsl.error || "" };
+  }
+  return { dead: false };
+}
+
+/**
  * Distinguish a dead or replaced Colab runtime from a transient download
  * failure, after progress.json downloaded fine at least once and then
  * failed repeatedly. Runs ONE state probe (file existence, output listing,
@@ -175,7 +514,32 @@ function logProbeEvent(log, data) {
  *   they keep failing, the probe runs again, still bounded by maxPolls.
  * - Probe inconclusive (timeout, unexpected error, unparseable output):
  *   keep the original download error, and log the inconclusive result.
+ *   When the probe is inconclusive, a cheap WSL liveness check tells a
+ *   dead WSL apart from a dead Colab runtime: dead WSL fails as
+ *   WSL_MISSING with the install guidance instead of a Colab error.
  */
+/**
+ * One-shot state probe against a live CLI session (Phase 2 re-attach
+ * confirmation reuses the same probe the poll loop uses). Returns
+ * { ok: true, state } where state is the parsed probe state or null when
+ * the output is unparseable, or { ok: false, error } when the exec itself
+ * failed. Never throws for a probe outcome: the caller decides what an
+ * exec failure or an unparseable output means.
+ */
+async function probeCliRuntimeState(cli, sessionName, opts = {}) {
+  let probeResult;
+  try {
+    probeResult = await cli.execCode(sessionName, PROBE_RUNTIME_STATE_CODE, {
+      timeoutMs: 30_000,
+      execTimeoutSec: 10,
+      onChild: opts.onChild || null,
+    });
+  } catch (err) {
+    return { ok: false, error: err };
+  }
+  return { ok: true, state: parseProbeState(probeResult) };
+}
+
 async function classifyPollDownloadFailure(cli, sessionName, pollErr, opts = {}) {
   const {
     onChild = null,
@@ -185,14 +549,9 @@ async function classifyPollDownloadFailure(cli, sessionName, pollErr, opts = {})
     vodId = null,
   } = opts;
   const base = { jobId, vodId, sessionName };
-  let probeResult;
-  try {
-    probeResult = await cli.execCode(sessionName, PROBE_RUNTIME_STATE_CODE, {
-      timeoutMs: 30_000,
-      execTimeoutSec: 10,
-      onChild,
-    });
-  } catch (probeErr) {
+  const probeCall = await probeCliRuntimeState(cli, sessionName, { onChild });
+  if (!probeCall.ok) {
+    const probeErr = probeCall.error;
     if (probeErr && probeErr.code === "RUNTIME_CRASH") {
       logProbeEvent(log, {
         ...base,
@@ -218,10 +577,27 @@ async function classifyPollDownloadFailure(cli, sessionName, pollErr, opts = {})
       probeError:
         probeErr && probeErr.message ? probeErr.message : String(probeErr),
     });
+    const wslCheck = await checkWslDead(cli);
+    if (wslCheck && wslCheck.dead) {
+      logProbeEvent(log, {
+        ...base,
+        outcome: "fail",
+        conclusion: "inconclusive",
+        reason: "probe_inconclusive_wsl_dead",
+        wslError: wslCheck.error,
+      });
+      return {
+        outcome: "fail",
+        error: new ColabMcpError(
+          "WSL_MISSING",
+          "Install WSL2 (wsl --install) and Ubuntu, then retry.",
+        ),
+      };
+    }
     return { outcome: "fail", error: pollErr };
   }
 
-  const state = parseProbeState(probeResult);
+  const state = probeCall.state;
   if (!state) {
     logProbeEvent(log, {
       ...base,
@@ -229,6 +605,23 @@ async function classifyPollDownloadFailure(cli, sessionName, pollErr, opts = {})
       conclusion: "inconclusive",
       reason: "probe_output_unparseable",
     });
+    const wslCheck = await checkWslDead(cli);
+    if (wslCheck && wslCheck.dead) {
+      logProbeEvent(log, {
+        ...base,
+        outcome: "fail",
+        conclusion: "inconclusive",
+        reason: "probe_inconclusive_wsl_dead",
+        wslError: wslCheck.error,
+      });
+      return {
+        outcome: "fail",
+        error: new ColabMcpError(
+          "WSL_MISSING",
+          "Install WSL2 (wsl --install) and Ubuntu, then retry.",
+        ),
+      };
+    }
     return { outcome: "fail", error: pollErr };
   }
 
@@ -302,6 +695,132 @@ function createColabCliRunner(opts) {
   const activeJobs = new Map();
   const activeSessions = new Set();
 
+  // Phase 3: Drive backup settings for this runner, from the OAuth
+  // manager via colabIpc (getDriveSettings). A missing provider or a
+  // read failure disables Drive backup for the attempt, never the job.
+  function resolveDriveSettings() {
+    try {
+      if (typeof opts.getDriveSettings === "function") {
+        const s = opts.getDriveSettings();
+        if (s && typeof s === "object") {
+          return {
+            enabled: s.enabled === true,
+            folderId: typeof s.folderId === "string" && s.folderId ? s.folderId : null,
+          };
+        }
+      }
+    } catch {
+      // A settings read failure disables Drive backup for this attempt.
+    }
+    return { enabled: false, folderId: null };
+  }
+
+  const driveFetchFn = opts.driveFetch || opts.fetchFn || globalThis.fetch;
+
+  // Live heartbeat trackers, one per polling attempt. Power-resume
+  // (main.js) resets all of them so a sleep gap does not false-positive
+  // PIPELINE_TIMEOUT (spec Section 3.9).
+  const heartbeatTrackers = new Set();
+
+  function resetHeartbeatBaselines() {
+    let reset = 0;
+    for (const tracker of heartbeatTrackers) {
+      try {
+        tracker.reset();
+        reset += 1;
+      } catch {
+        // A broken tracker must not block the rest of the reset.
+      }
+    }
+    if (log && typeof log.info === "function") {
+      log.info("colab_heartbeat_baseline_reset", { backend: "cli-wsl", reset });
+    }
+    return reset;
+  }
+
+  // Best-effort session-record update: a record write must never fail a
+  // running job, so failures are logged and polling continues.
+  function updateSessionRecordBestEffort(jobDir, patch) {
+    try {
+      updateSessionRecord(fsApi, jobDir, patch);
+    } catch (err) {
+      if (log && typeof log.warn === "function") {
+        log.warn("colab_session_record_write_failed", {
+          jobDir,
+          error: err.message,
+        });
+      }
+    }
+  }
+
+  // Phase 2: one terminal-outcome writer shared by start and re-attach,
+  // so the two paths cannot drift apart on checkpoint shape or emit.
+  function reportJobOutcome({ jobId, vodId, vodPath, jobDir, createdAt, canceled, error }) {
+    if (canceled) {
+      writeColabCheckpoint(fsApi, jobDir, {
+        job_id: jobId,
+        vod_id: vodId,
+        vod_path: vodPath,
+        status: "CANCELED",
+        source: "colab",
+        backend: "cli-wsl",
+        analysis_owner: `colab:${jobId}`,
+        created_at: createdAt,
+      });
+      emitProgress(jobId, vodId, {
+        stage: "CANCELED",
+        status: "CANCELED",
+        percent: 0,
+        message: "CLI (WSL): Colab analysis canceled.",
+      });
+      return;
+    }
+    if (error) {
+      const code = error && error.code ? error.code : "COLAB_CLI_ERROR";
+      const hint = buildCliErrorHint(code, error);
+      writeColabCheckpoint(fsApi, jobDir, {
+        job_id: jobId,
+        vod_id: vodId,
+        vod_path: vodPath,
+        status: "FAILED",
+        source: "colab",
+        backend: "cli-wsl",
+        analysis_owner: `colab:${jobId}`,
+        error_message: error.message,
+        created_at: createdAt,
+      });
+      if (log && typeof log.error === "function") {
+        log.error("colab_cli_job_failed", { jobId, vodId, code, message: error.message });
+      }
+      emitProgress(jobId, vodId, {
+        stage: "FAILED",
+        status: "FAILED",
+        percent: 0,
+        error: error.message,
+        errorCode: code,
+        retryable: hint.retryable,
+        fallbackHint: hint.fallbackHint,
+      });
+      return;
+    }
+    writeColabCheckpoint(fsApi, jobDir, {
+      job_id: jobId,
+      vod_id: vodId,
+      vod_path: vodPath,
+      status: "COMPLETED",
+      source: "colab",
+      backend: "cli-wsl",
+      analysis_owner: `colab:${jobId}`,
+      created_at: createdAt,
+    });
+    emitProgress(jobId, vodId, {
+      stage: "COMPLETED",
+      status: "COMPLETED",
+      percent: 100,
+      message: "CLI (WSL): Colab transcript and candidates imported.",
+    });
+  }
+
   function emitProgress(jobId, vodId, payload) {
     if (typeof sendToRenderer === "function") {
       const status = payload.status || "RUNNING";
@@ -343,17 +862,129 @@ function createColabCliRunner(opts) {
     vodPath,
     jobDir,
     cancelState,
+    resumeStage = "transcribe",
+    resumeAttempt = 0,
+    // Phase 2 re-attach: { sessionName, runtimeId } from a
+    // probe-confirmed session record. Skips provisioning, upload,
+    // install, restore, and launch and resumes polling the same session.
+    reattach,
   }) {
     const repoRoot = paths.REPO_ROOT || path.resolve(__dirname, "..", "..");
     const pipelineScriptPath = path.join(repoRoot, "worker", "colab_pipeline.py");
     const mergeScriptPath = path.join(repoRoot, "worker", "merge_colab_candidates.py");
     const importScriptPath = path.join(repoRoot, "worker", "import_colab_transcript.py");
     const notebookCommit = resolveNotebookCommit(repoRoot, opts.notebookCommit);
-    const sessionName = sanitizeSessionName(jobId);
+    // Resume attempts get a fresh session name (side-<jobId>-r<N>); the
+    // first attempt keeps side-<jobId>. A resume never reuses the dead
+    // session, and the suffix stays under the 63-char cap by construction.
+    // A re-attach reuses the recorded session name instead.
+    const sessionName =
+      reattach && reattach.sessionName
+        ? reattach.sessionName
+        : resumeAttempt > 0
+          ? sanitizeSessionName(`${jobId}-r${resumeAttempt}`)
+          : sanitizeSessionName(jobId);
+    // Keep cancel targeting the session this attempt actually uses.
+    cancelState.sessionName = sessionName;
+    // Stage artifacts land here during polling too, so the final download
+    // can skip files the poll loop already verified.
+    const sliceOutputDir = path.join(jobDir, "colab_jobs", jobId, "output");
+    // Phase 3: Drive backup for this attempt. driveProvisioned turns
+    // true only when a fresh token actually reached the runtime; the
+    // pipeline gets --drive-backup only then.
+    const driveSettings = resolveDriveSettings();
+    let driveProvisioned = false;
 
     const trackChild = (proc) => {
       cancelState.activeChild = proc;
     };
+
+    // Download one stage artifact right after the poll observes its
+    // stage complete, verify it, and record it in the manifest. A
+    // failure here never fails the job: the next poll retries, and the
+    // final-download repair pass is the last chance.
+    async function downloadAndRecordCheckpoint(fileName, stage, runtimeId, driveInfo) {
+      const localPath = path.join(sliceOutputDir, fileName);
+      try {
+        await cli.download(sessionName, `/content/output/${fileName}`, localPath, {
+          timeoutMs: 120_000,
+          onChild: trackChild,
+        });
+      } catch (err) {
+        if (log && typeof log.warn === "function") {
+          log.warn("colab_cli_checkpoint_download_failed", {
+            jobId,
+            vodId,
+            fileName,
+            error: err.message,
+          });
+        }
+        return { ok: false, reason: `download failed: ${err.message}` };
+      }
+      const recorded = recordVerifiedArtifact(
+        fsApi,
+        jobDir,
+        fileName,
+        localPath,
+        jobId,
+        runtimeId,
+        driveInfo || null,
+      );
+      if (!recorded) {
+        const checked = verifyLocalArtifact(fsApi, jobDir, fileName, localPath, jobId);
+        if (log && typeof log.warn === "function") {
+          log.warn("colab_cli_checkpoint_verify_failed", {
+            jobId,
+            vodId,
+            fileName,
+            reason: checked.reason || "verification failed",
+          });
+        }
+        return { ok: false, reason: checked.reason || "verification failed" };
+      }
+      return { ok: true, entry: recorded };
+    }
+
+    // Fail closed before provisioning: refuse to provision over a session
+    // name the listing already shows, which may be a live session for
+    // another attempt. A listing that cannot be read logs a warning and
+    // proceeds (absence of evidence is not a collision); a cli without
+    // sessions() skips the check entirely.
+    async function checkSessionCollision() {
+      if (!cli || typeof cli.sessions !== "function") return;
+      let listed;
+      try {
+        listed = await cli.sessions();
+      } catch (err) {
+        if (log && typeof log.warn === "function") {
+          log.warn("colab_cli_session_collision_check_failed", {
+            jobId,
+            vodId,
+            sessionName,
+            error: err.message,
+          });
+        }
+        return;
+      }
+      const stdout =
+        listed && typeof listed.stdout === "string" ? listed.stdout : "";
+      const tokens = stdout.split(/[\s,;|]+/).filter(Boolean);
+      const collided = tokens.includes(sessionName);
+      if (log && typeof log.info === "function") {
+        log.info("colab_cli_session_collision_check", {
+          jobId,
+          vodId,
+          sessionName,
+          collided,
+        });
+      }
+      if (collided) {
+        throw new ColabMcpError(
+          "COLAB_CLI_ERROR",
+          `Colab session name ${sessionName} already exists; refusing to provision over a possibly live session`,
+        );
+      }
+    }
 
     emitProgress(jobId, vodId, {
       stage: "COLAB_CONNECTING",
@@ -385,102 +1016,292 @@ function createColabCliRunner(opts) {
       message: `CLI (WSL): allocating T4 GPU session ${sessionName} (~5 min)...`,
     });
 
+    // Phase 2 re-attach: a probe-confirmed live session skips
+    // provisioning, upload, install, restore, and launch, and resumes
+    // polling the same session. Everything after this block (poll,
+    // final download, merge, import) is shared.
+    let launchRuntimeId = reattach && reattach.runtimeId ? reattach.runtimeId : null;
+    let heartbeat = null;
     try {
-      await cli.newSession(sessionName, {
-        gpu: "T4",
-        timeoutMs: opts.newSessionTimeoutMs || 660_000,
-        onChild: trackChild,
-      });
-      // Only track the session after provision succeeded: a failed
-      // newSession must not leave a ghost name for quit cleanup to chase.
-      activeSessions.add(sessionName);
-      if (cancelState.canceled) return { canceled: true };
-
-      const remoteVideoName = path.basename(vodPath);
-      emitProgress(jobId, vodId, {
-        stage: "COLAB_UPLOADING",
-        status: "RUNNING",
-        percent: 20,
-        message: `CLI (WSL): uploading ${remoteVideoName} to /content/...`,
-      });
-      await cli.uploadChunked(sessionName, vodPath, `/content/${remoteVideoName}`, {
-        onChild: trackChild,
-        onProgress: ({ uploadedBytes, totalBytes }) => {
-          const mb = (n) => (n / 1024 / 1024).toFixed(1);
-          emitProgress(jobId, vodId, {
-            stage: "COLAB_UPLOADING",
-            status: "RUNNING",
-            percent: 20 + Math.floor((uploadedBytes / totalBytes) * 9),
-            message: `CLI (WSL): uploading ${remoteVideoName} (${mb(uploadedBytes)} / ${mb(totalBytes)} MB)...`,
-          });
-        },
-      });
-      if (cancelState.canceled) return { canceled: true };
-
-      emitProgress(jobId, vodId, {
-        stage: "COLAB_INSTALLING",
-        status: "RUNNING",
-        percent: 30,
-        message: "CLI (WSL): installing pinned ML dependencies on T4 runtime...",
-      });
-      await cli.install(sessionName, undefined, { onChild: trackChild });
-      if (cancelState.canceled) return { canceled: true };
-
-      // Transmit worker/colab_pipeline.py via exec stdin (reads locally; no extra upload needed)
-      // and launch it detached in background so polling handles 10+ minute runs safely.
-      const scriptB64 = fsApi.readFileSync(pipelineScriptPath).toString("base64");
-      const launchCode = [
-        "import base64, os, pathlib, subprocess",
-        "os.makedirs('/content/output', exist_ok=True)",
-        `pathlib.Path('/content/colab_pipeline.py').write_bytes(base64.b64decode(${JSON.stringify(scriptB64)}))`,
-        // Runtime identity marker: this runtime's boot id, written before
-        // the pipeline starts and printed so the launcher can record it. A
-        // later probe compares the marker with this id: a missing or
-        // changed marker proves the runtime was replaced or restarted with
-        // /content wiped, even when the session still answers exec. The
-        // read and the write share one try so a failed write also clears
-        // the id: the probe then falls back to marker-existence checks
-        // only, and a missing marker fails closed as RUNTIME_CRASH. That
-        // can false-positive only when the marker write itself failed at
-        // launch, which is logged as a warning below.
-        "try:",
-        "    _boot_id = pathlib.Path('/proc/sys/kernel/random/boot_id').read_text().strip()",
-        "    pathlib.Path('/content/output/.runtime_id').write_text(_boot_id)",
-        "except Exception:",
-        "    _boot_id = ''",
-        "print(f'RUNTIME_ID={_boot_id}')",
-        "args = ['python3', '/content/colab_pipeline.py',",
-        `  '--video-path', ${JSON.stringify(`/content/${remoteVideoName}`)},`,
-        "  '--output-dir', '/content/output',",
-        `  '--job-id', ${JSON.stringify(jobId)},`,
-        `  '--notebook-commit', ${JSON.stringify(notebookCommit)}]`,
-        "logf = open('/content/output/pipeline.log', 'w')",
-        "p = subprocess.Popen(args, stdout=logf, stderr=subprocess.STDOUT, start_new_session=True)",
-        "print(f'LAUNCHED pid={p.pid}')",
-      ].join("\n");
-
-      emitProgress(jobId, vodId, {
-        stage: "COLAB_TRANSCRIBING",
-        status: "RUNNING",
-        percent: 35,
-        message: "CLI (WSL): starting Whisper + Qwen2.5-VL pipeline in background...",
-      });
-      const launchRes = await cli.execCode(sessionName, launchCode, {
-        execTimeoutSec: 0,
-        timeoutMs: 600_000,
-        onChild: trackChild,
-      });
-      const launchRuntimeId = extractRuntimeId(launchRes);
-      if (!launchRuntimeId && log && typeof log.warn === "function") {
-        log.warn("colab_cli_runtime_id_missing", {
-          jobId,
-          vodId,
-          sessionName,
-          reason:
-            "launch output carried no RUNTIME_ID line; the probe falls back to marker-existence checks only",
+      if (reattach) {
+        activeSessions.add(sessionName);
+        updateSessionRecordBestEffort(jobDir, {
+          last_seen_at: new Date().toISOString(),
         });
-      }
+      } else {
+        await checkSessionCollision();
+        await cli.newSession(sessionName, {
+          gpu: "T4",
+          timeoutMs: opts.newSessionTimeoutMs || 660_000,
+          onChild: trackChild,
+        });
+        // Only track the session after provision succeeded: a failed
+        // newSession must not leave a ghost name for quit cleanup to chase.
+        activeSessions.add(sessionName);
+        // Phase 2: session record starts at provision, so a restart can
+        // tell a detached live job from a dead one.
+        updateSessionRecordBestEffort(jobDir, {
+          runtime_id: null,
+          session_name: sessionName,
+          runtime_name: null,
+          attempt: resumeAttempt,
+          backend: "cli-wsl",
+          provisioned_at: new Date().toISOString(),
+          last_seen_at: new Date().toISOString(),
+          last_stage: null,
+          last_heartbeat_at: null,
+          checkpoint_manifest: manifestPath(jobDir),
+          analysis_owner: `colab:${jobId}`,
+          drive_backup_enabled: driveSettings.enabled,
+          drive_folder_id: driveSettings.folderId,
+        });
+        if (cancelState.canceled) return { canceled: true };
 
+        const remoteVideoName = path.basename(vodPath);
+        emitProgress(jobId, vodId, {
+          stage: "COLAB_UPLOADING",
+          status: "RUNNING",
+          percent: 20,
+          message: `CLI (WSL): uploading ${remoteVideoName} to /content/...`,
+        });
+        // Phase 2 free-space preflight before upload: the slice size
+        // plus a headroom margin, reported as DISK_FULL with the path
+        // and the free-space figure instead of a generic failure.
+        let vodBytes = 0;
+        try {
+          vodBytes = fsApi.statSync(vodPath).size;
+        } catch {
+          vodBytes = 0;
+        }
+        assertFreeSpace(fsApi, jobDir, vodBytes);
+        await cli.uploadChunked(sessionName, vodPath, `/content/${remoteVideoName}`, {
+          onChild: trackChild,
+          onProgress: ({ uploadedBytes, totalBytes }) => {
+            const mb = (n) => (n / 1024 / 1024).toFixed(1);
+            emitProgress(jobId, vodId, {
+              stage: "COLAB_UPLOADING",
+              status: "RUNNING",
+              percent: 20 + Math.floor((uploadedBytes / totalBytes) * 9),
+              message: `CLI (WSL): uploading ${remoteVideoName} (${mb(uploadedBytes)} / ${mb(totalBytes)} MB)...`,
+            });
+          },
+        });
+        if (cancelState.canceled) return { canceled: true };
+
+        emitProgress(jobId, vodId, {
+          stage: "COLAB_INSTALLING",
+          status: "RUNNING",
+          percent: 30,
+          message: "CLI (WSL): installing pinned ML dependencies on T4 runtime...",
+        });
+        await cli.install(sessionName, undefined, { onChild: trackChild });
+        if (cancelState.canceled) return { canceled: true };
+
+        // Phase 3: provision a fresh short-lived Drive access token for
+        // this attempt (including resume attempts). Re-attach skips
+        // provisioning: it never relaunches, so no token is needed. A
+        // provisioning failure only disables Drive backup for this
+        // attempt; the pipeline runs without --drive-backup and Phase 1
+        // local durability continues.
+        if (driveSettings.enabled && driveSettings.folderId) {
+          const provisioned = await provisionDriveToken({
+            getTokenFn: opts.getDriveAccessToken,
+            uploadFn: (localPath, remotePath) =>
+              cli.upload(sessionName, localPath, remotePath, { onChild: trackChild }),
+            remotePath: DRIVE_TOKEN_REMOTE_PATH,
+            jobDir,
+            fsApi,
+            log,
+            jobId,
+          });
+          driveProvisioned = provisioned.provisioned === true;
+          if (!driveProvisioned && log && typeof log.warn === "function") {
+            log.warn("colab_cli_drive_provision_failed", {
+              jobId,
+              vodId,
+              error: provisioned.error || "unknown error",
+            });
+          }
+        } else if (driveSettings.enabled && log && typeof log.warn === "function") {
+          log.warn("colab_cli_drive_provision_failed", {
+            jobId,
+            vodId,
+            error:
+              "Drive backup is enabled but no Drive folder is configured; run the Drive folder setup in Settings.",
+          });
+        }
+        if (cancelState.canceled) return { canceled: true };
+
+        // Phase 1 resume: restore verified stage artifacts into
+        // /content/output/ on the fresh runtime, so the pipeline can skip
+        // completed stages. Each local copy is re-checked against the
+        // manifest sha256 before upload; a mismatch is skipped (never
+        // uploaded) and the pipeline falls back to the earlier stage on
+        // its own validation, so a bad restore can never poison the run.
+        if (resumeStage !== "transcribe") {
+          const entries = readCheckpointManifest(fsApi, jobDir);
+          const needed =
+            resumeStage === "validate"
+              ? ["whisper.json", "qwen_raw.json"]
+              : ["whisper.json"];
+          for (const fileName of needed) {
+            const entry = manifestEntryFor(entries, fileName);
+            if (!entry || entry.verified !== true) continue;
+            let localOk = false;
+            try {
+              localOk =
+                fsApi.existsSync(entry.local_path) &&
+                sha256File(fsApi, entry.local_path) === entry.sha256;
+            } catch {
+              localOk = false;
+            }
+            if (!localOk) {
+              // Phase 3: a verified Drive copy repairs a missing or
+              // corrupt local copy before the pipeline falls back to an
+              // earlier stage. A failed restore only skips the file.
+              const restored = await restoreFromDrive({
+                fetchFn: driveFetchFn,
+                getDriveAccessToken: opts.getDriveAccessToken,
+                fsApi,
+                log,
+                jobId,
+                fileName,
+                entry,
+                localPath: entry.local_path,
+              });
+              if (!restored.ok) {
+                if (log && typeof log.warn === "function") {
+                  log.warn("colab_cli_restore_skipped", {
+                    jobId,
+                    vodId,
+                    fileName,
+                    reason: `local copy missing or sha256 mismatch with the manifest; Drive restore failed: ${restored.reason}`,
+                  });
+                }
+                continue;
+              }
+            }
+            await cli.upload(sessionName, entry.local_path, `/content/output/${fileName}`, {
+              onChild: trackChild,
+            });
+          }
+          if (cancelState.canceled) return { canceled: true };
+        }
+
+        // Transmit worker/colab_pipeline.py via exec stdin (reads locally; no extra upload needed)
+        // and launch it detached in background so polling handles 10+ minute runs safely.
+        const scriptB64 = fsApi.readFileSync(pipelineScriptPath).toString("base64");
+        // Phase 3: transmit worker/drive_backup.py the same way, so the
+        // pipeline can upload stage artifacts to Drive from the runtime.
+        // A missing file only disables Drive backup for this attempt.
+        let driveBackupB64 = null;
+        try {
+          driveBackupB64 = fsApi
+            .readFileSync(path.join(repoRoot, "worker", "drive_backup.py"))
+            .toString("base64");
+        } catch {
+          driveBackupB64 = null;
+        }
+        if (driveProvisioned && !driveBackupB64 && log && typeof log.warn === "function") {
+          log.warn("colab_cli_drive_backup_unavailable", {
+            jobId,
+            vodId,
+            reason: "worker/drive_backup.py could not be read; Drive backup disabled for this attempt.",
+          });
+          driveProvisioned = false;
+        }
+        // Drive args for the pipeline launch: only when a fresh token
+        // was provisioned and the uploader reached the runtime.
+        const driveLaunchArgs = driveProvisioned
+          ? [
+              "  '--drive-backup',",
+              `  '--drive-token-file', ${JSON.stringify(DRIVE_TOKEN_REMOTE_PATH)},`,
+              `  '--drive-folder-id', ${JSON.stringify(driveSettings.folderId)},`,
+            ]
+          : [];
+        const launchCode = [
+          "import base64, os, pathlib, subprocess",
+          "os.makedirs('/content/output', exist_ok=True)",
+          `pathlib.Path('/content/colab_pipeline.py').write_bytes(base64.b64decode(${JSON.stringify(scriptB64)}))`,
+          ...(driveBackupB64
+            ? [
+                `pathlib.Path('/content/drive_backup.py').write_bytes(base64.b64decode(${JSON.stringify(driveBackupB64)}))`,
+              ]
+            : []),
+          // Phase 3: restrict the provisioned token file on the runtime
+          // (best-effort; a missing file just means no Drive backup).
+          ...(driveProvisioned
+            ? [
+                "try:",
+                "    os.chmod('/content/.drive_access_token', 0o600)",
+                "except Exception:",
+                "    pass",
+              ]
+            : []),
+          // Runtime identity marker: this runtime's boot id, written before
+          // the pipeline starts and printed so the launcher can record it. A
+          // later probe compares the marker with this id: a missing or
+          // changed marker proves the runtime was replaced or restarted with
+          // /content wiped, even when the session still answers exec. The
+          // read and the write share one try so a failed write also clears
+          // the id: the probe then falls back to marker-existence checks
+          // only, and a missing marker fails closed as RUNTIME_CRASH. That
+          // can false-positive only when the marker write itself failed at
+          // launch, which is logged as a warning below.
+          "try:",
+          "    _boot_id = pathlib.Path('/proc/sys/kernel/random/boot_id').read_text().strip()",
+          "    pathlib.Path('/content/output/.runtime_id').write_text(_boot_id)",
+          "except Exception:",
+          "    _boot_id = ''",
+          "print(f'RUNTIME_ID={_boot_id}')",
+          "args = ['python3', '/content/colab_pipeline.py',",
+          `  '--video-path', ${JSON.stringify(`/content/${remoteVideoName}`)},`,
+          "  '--output-dir', '/content/output',",
+          `  '--job-id', ${JSON.stringify(jobId)},`,
+          ...(resumeStage !== "transcribe"
+            ? [
+                `  '--notebook-commit', ${JSON.stringify(notebookCommit)},`,
+                `  '--resume-from-stage', ${JSON.stringify(resumeStage)},`,
+                ...driveLaunchArgs,
+                "]",
+              ]
+            : [
+                `  '--notebook-commit', ${JSON.stringify(notebookCommit)},`,
+                ...driveLaunchArgs,
+                "]",
+              ]),
+          "logf = open('/content/output/pipeline.log', 'w')",
+          "p = subprocess.Popen(args, stdout=logf, stderr=subprocess.STDOUT, start_new_session=True)",
+          "print(f'LAUNCHED pid={p.pid}')",
+        ].join("\n");
+
+        emitProgress(jobId, vodId, {
+          stage: "COLAB_TRANSCRIBING",
+          status: "RUNNING",
+          percent: 35,
+          message: "CLI (WSL): starting Whisper + Qwen2.5-VL pipeline in background...",
+        });
+        const launchRes = await cli.execCode(sessionName, launchCode, {
+          execTimeoutSec: 0,
+          timeoutMs: 600_000,
+          onChild: trackChild,
+        });
+        launchRuntimeId = extractRuntimeId(launchRes);
+        if (!launchRuntimeId && log && typeof log.warn === "function") {
+          log.warn("colab_cli_runtime_id_missing", {
+            jobId,
+            vodId,
+            sessionName,
+            reason:
+              "launch output carried no RUNTIME_ID line; the probe falls back to marker-existence checks only",
+          });
+        }
+        updateSessionRecordBestEffort(jobDir, {
+          runtime_id: launchRuntimeId,
+          last_seen_at: new Date().toISOString(),
+        });
+
+      }
       const progressLocalPath = path.join(jobDir, "colab_progress.json");
       const maxPolls = opts.maxPolls || 120;
       const maxConsecutiveDlErrors = opts.maxConsecutiveDownloadFailures || 3;
@@ -490,13 +1311,20 @@ function createColabCliRunner(opts) {
       // Heartbeat staleness (M3): same tracker as the MCP runner. A poll
       // that downloads progress.json fine arms/updates it; a stale
       // heartbeat with successful downloads fails PIPELINE_TIMEOUT.
-      const heartbeat = createHeartbeatTracker({
+      heartbeat = createHeartbeatTracker({
         nowFn: opts.nowFn,
         staleAfterMs: opts.heartbeatStaleAfterMs,
       });
+      heartbeatTrackers.add(heartbeat);
       // The launch emit is 35% but the first polled pipeline percent is 15
       // (transcribing), so clamp polled percents to never go backwards.
       let lastEmittedPercent = 35;
+      // Last stage the poll observed, for the durability log line below.
+      let lastObservedStage = null;
+      // Phase 3: the last prog.drive_backup map the poll observed. The
+      // poll loop merges each artifact's entry into the manifest when
+      // recording it, so the manifest knows about the off-machine copy.
+      let lastDriveBackup = {};
 
       for (let poll = 0; poll < maxPolls; poll += 1) {
         if (cancelState.canceled) return { canceled: true };
@@ -546,6 +1374,11 @@ function createColabCliRunner(opts) {
                 // the strike counter and keep polling, still bounded by
                 // the existing maxPolls cap.
                 consecutiveDlErrors = 0;
+                // Phase 2: the probe findings follow the session record.
+                updateSessionRecordBestEffort(jobDir, {
+                  last_seen_at: new Date().toISOString(),
+                  last_stage: lastObservedStage,
+                });
                 continue;
               }
               throw verdict.error;
@@ -577,6 +1410,29 @@ function createColabCliRunner(opts) {
             throw classifyCliError(prog.error || prog.message || "Colab worker failed.", 1);
           }
           heartbeat.observe(prog);
+          // Phase 3: remember the pipeline's Drive backup map so the
+          // manifest merge below can attach file ids to entries.
+          if (
+            prog.drive_backup &&
+            typeof prog.drive_backup === "object" &&
+            !Array.isArray(prog.drive_backup)
+          ) {
+            lastDriveBackup = prog.drive_backup;
+          }
+          // Phase 2: session record follows every successful poll, so a
+          // restart can tell a detached live job from a dead one. The
+          // heartbeat field is only patched when the poll carried one, so
+          // a poll without heartbeat_at never clears the last known value.
+          {
+            const pollPatch = {
+              last_seen_at: new Date().toISOString(),
+              last_stage: typeof prog.stage === "string" ? prog.stage : null,
+            };
+            if (typeof prog.heartbeat_at === "string") {
+              pollPatch.last_heartbeat_at = prog.heartbeat_at;
+            }
+            updateSessionRecordBestEffort(jobDir, pollPatch);
+          }
           // A .done marker wins over staleness: a pipeline that finished
           // after a quiet gap completed, it did not die.
           if (prog.stage !== "done") {
@@ -592,6 +1448,63 @@ function createColabCliRunner(opts) {
             }
           }
           if (prog.stage) {
+            if (prog.stage !== lastObservedStage) {
+              if (log && typeof log.info === "function") {
+                log.info("colab_cli_poll_stage", {
+                  jobId,
+                  vodId,
+                  stage: prog.stage,
+                  previousStage: lastObservedStage,
+                });
+              }
+              lastObservedStage = prog.stage;
+            }
+            // Phase 1 durability: when a poll observes a new stage, the
+            // previous stage's artifact already exists on the runtime
+            // (the pipeline writes it before the next progress write), so
+            // download it now. Completed but unverified artifacts are
+            // retried on the next poll; a failure never fails the job.
+            const stageOrder = ["transcribing", "analyzing", "validating", "done"];
+            const stageIdx = stageOrder.indexOf(prog.stage);
+            if (stageIdx >= 1) {
+              const completed = [{ fileName: "whisper.json", stage: "transcribing" }];
+              if (stageIdx >= 2) {
+                completed.push({ fileName: "qwen_raw.json", stage: "analyzing" });
+              }
+              if (stageIdx >= 3) {
+                completed.push(
+                  { fileName: "candidates.json", stage: "validating" },
+                  { fileName: ".done", stage: "done" },
+                  { fileName: "progress.json", stage: "done" },
+                );
+              }
+              const entries = readCheckpointManifest(fsApi, jobDir);
+              for (const item of completed) {
+                const existing = manifestEntryFor(entries, item.fileName);
+                if (existing && existing.verified) continue;
+                if (item.fileName === "progress.json") {
+                  // Already on disk at progressLocalPath: copy it into
+                  // the output dir and record it, no extra download.
+                  const dest = path.join(sliceOutputDir, "progress.json");
+                  try {
+                    fsApi.mkdirSync(sliceOutputDir, { recursive: true });
+                    fsApi.writeFileSync(dest, fsApi.readFileSync(progressLocalPath));
+                    recordVerifiedArtifact(fsApi, jobDir, "progress.json", dest, jobId, launchRuntimeId, lastDriveBackup["progress.json"] || null);
+                  } catch (err) {
+                    if (log && typeof log.warn === "function") {
+                      log.warn("colab_cli_checkpoint_download_failed", {
+                        jobId,
+                        vodId,
+                        fileName: "progress.json",
+                        error: err.message,
+                      });
+                    }
+                  }
+                  continue;
+                }
+                await downloadAndRecordCheckpoint(item.fileName, item.stage, launchRuntimeId, lastDriveBackup[item.fileName] || null);
+              }
+            }
             const rawPercent = Number(prog.percent);
             // Polled percents never go backwards (first poll is 15% while
             // the launch emit is 35%) and never reach 100%: the download
@@ -632,29 +1545,77 @@ function createColabCliRunner(opts) {
         message: "CLI (WSL): downloading candidates, whisper, qwen, and .done...",
       });
 
-      const sliceOutputDir = path.join(jobDir, "colab_jobs", jobId, "output");
       fsApi.mkdirSync(sliceOutputDir, { recursive: true });
-      // One transient download failure must not fail a finished job at the
-      // finish line: retry each file up to 3 times before giving up.
-      for (const fileName of ["candidates.json", "whisper.json", "qwen_raw.json", ".done"]) {
-        let lastDownloadError = null;
+      // Phase 2 free-space preflight before final download: the expected
+      // output sizes come from the manifest; without one, a 64 MiB
+      // estimate stands in (the outputs are small JSON).
+      {
+        const manifestEntries = readCheckpointManifest(fsApi, jobDir);
+        const expectedBytes = manifestEntries.reduce(
+          (sum, e) => sum + (e && Number.isFinite(e.bytes) ? e.bytes : 0),
+          0,
+        );
+        assertFreeSpace(
+          fsApi,
+          jobDir,
+          expectedBytes > 0 ? expectedBytes : 64 * 1024 * 1024,
+        );
+      }
+      // Final download is a verification/repair pass against the durable
+      // local copies: a local copy that exists and verifies against the
+      // manifest (sha256 + JSON shape + job_id rules) is never
+      // re-downloaded. Anything missing or unverifiable is downloaded
+      // (up to 3 attempts, as before) and verified; a file that still
+      // cannot be verified fails the job naming the artifact.
+      for (const fileName of ["candidates.json", "whisper.json", "qwen_raw.json", ".done", "progress.json"]) {
+        const localPath = path.join(sliceOutputDir, fileName);
+        const localChecked = verifyLocalArtifact(fsApi, jobDir, fileName, localPath, jobId);
+        if (localChecked.ok) {
+          recordVerifiedArtifact(fsApi, jobDir, fileName, localPath, jobId, launchRuntimeId, lastDriveBackup[fileName] || null);
+          continue;
+        }
+        let lastDownloadError = localChecked.reason
+          ? new Error(localChecked.reason)
+          : null;
+        let verified = false;
         for (let attempt = 0; attempt < 3; attempt += 1) {
           if (cancelState.canceled) return { canceled: true };
           try {
             await cli.download(
               sessionName,
               `/content/output/${fileName}`,
-              path.join(sliceOutputDir, fileName),
+              localPath,
               { onChild: trackChild },
             );
-            lastDownloadError = null;
-            break;
+            const recorded = recordVerifiedArtifact(
+              fsApi,
+              jobDir,
+              fileName,
+              localPath,
+              jobId,
+              launchRuntimeId,
+              lastDriveBackup[fileName] || null,
+            );
+            if (recorded) {
+              verified = true;
+              lastDownloadError = null;
+              break;
+            }
+            const checked = verifyLocalArtifact(fsApi, jobDir, fileName, localPath, jobId);
+            lastDownloadError = new Error(
+              `downloaded ${fileName} failed verification: ${checked.reason || "unknown reason"}`,
+            );
           } catch (downloadErr) {
             lastDownloadError = downloadErr;
-            if (attempt < 2) await sleepFn(1000);
           }
+          if (attempt < 2) await sleepFn(1000);
         }
-        if (lastDownloadError) throw lastDownloadError;
+        if (!verified) {
+          throw new ColabMcpError(
+            "COLAB_CLI_ERROR",
+            `Colab output ${fileName} could not be downloaded and verified after 3 attempts: ${lastDownloadError ? lastDownloadError.message : "unknown error"}`,
+          );
+        }
       }
       if (cancelState.canceled) return { canceled: true };
 
@@ -710,6 +1671,7 @@ function createColabCliRunner(opts) {
       }
       throw err;
     } finally {
+      if (heartbeat) heartbeatTrackers.delete(heartbeat);
       cancelState.activeChild = null;
       await stopSessionSafe(sessionName);
     }
@@ -727,6 +1689,12 @@ function createColabCliRunner(opts) {
         "ALREADY_RUNNING",
         "A Colab analysis is already running for this VOD. Wait for it to finish or cancel it first.",
       );
+    }
+    // Phase 2 per-VOD analysisOwner lock: a live local or other-backend
+    // analysis for the same VOD rejects with ALREADY_RUNNING.
+    if (typeof opts.checkAnalysisOwner === "function") {
+      const owner = opts.checkAnalysisOwner(vodId);
+      if (owner) throw buildAlreadyRunningError(owner, vodId);
     }
     // Generate the job identity and register it BEFORE the first await: the
     // duration probe below yields, so a concurrent start for the same VOD
@@ -755,6 +1723,7 @@ function createColabCliRunner(opts) {
         status: "RUNNING",
         source: "colab",
         backend: "cli-wsl",
+        analysis_owner: `colab:${jobId}`,
         created_at: createdAt,
       });
     } catch (err) {
@@ -763,73 +1732,199 @@ function createColabCliRunner(opts) {
     }
 
     (async () => {
-      try {
-        const result = await runSingleAttempt({
-          jobId,
-          vodId,
-          vodPath,
-          jobDir,
-          cancelState,
-        });
-
-        if (result && result.canceled) {
-          writeColabCheckpoint(fsApi, jobDir, {
-            job_id: jobId,
-            vod_id: vodId,
-            vod_path: vodPath,
-            status: "CANCELED",
-            source: "colab",
-            backend: "cli-wsl",
-            created_at: createdAt,
+      // Phase 1 resume loop: only RUNTIME_CRASH triggers an automatic
+      // resume, at most maxResumes times (default 2, matching the MCP
+      // cap). A resume provisions a NEW session (side-<jobId>-r<N>),
+      // re-uploads the video, re-installs deps, restores verified stage
+      // artifacts, and launches with --resume-from-stage derived from
+      // the manifest. Every other error fails immediately, as before.
+      const maxResumes =
+        Number.isFinite(opts.maxResumes) && opts.maxResumes >= 0
+          ? opts.maxResumes
+          : 2;
+      let resumesUsed = 0;
+      let result = null;
+      let lastError = null;
+      while (true) {
+        const resumeStage =
+          resumesUsed === 0
+            ? "transcribe"
+            : deriveResumeStage(readCheckpointManifest(fsApi, jobDir));
+        try {
+          result = await runSingleAttempt({
+            jobId,
+            vodId,
+            vodPath,
+            jobDir,
+            cancelState,
+            resumeStage,
+            resumeAttempt: resumesUsed,
           });
-          emitProgress(jobId, vodId, {
-            stage: "CANCELED",
-            status: "CANCELED",
-            percent: 0,
-            message: "CLI (WSL): Colab analysis canceled.",
+          break;
+        } catch (err) {
+          if (cancelState.canceled) {
+            result = { canceled: true };
+            break;
+          }
+          if (err && err.code === "RUNTIME_CRASH" && resumesUsed < maxResumes) {
+            resumesUsed += 1;
+            const nextStage = deriveResumeStage(readCheckpointManifest(fsApi, jobDir));
+            const skippedStages =
+              nextStage === "validate"
+                ? ["transcribing", "analyzing"]
+                : nextStage === "analyze"
+                  ? ["transcribing"]
+                  : [];
+            if (log && typeof log.info === "function") {
+              log.info("colab_cli_resume_attempt", {
+                jobId,
+                vodId,
+                attempt: resumesUsed,
+                resumeStage: nextStage,
+                skippedStages,
+              });
+            }
+            if (cancelState.canceled) {
+              result = { canceled: true };
+              break;
+            }
+            continue;
+          }
+          // Only a final failure records lastError: a resume that later
+          // succeeds must not leave a stale error for the post-loop
+          // "if (lastError) throw" below to fail the completed job.
+          lastError = err;
+          break;
+        }
+      }
+
+      try {
+        if (result && result.canceled) {
+          reportJobOutcome({
+            jobId,
+            vodId,
+            vodPath,
+            jobDir,
+            createdAt,
+            canceled: true,
           });
           return;
         }
+        if (lastError) throw lastError;
 
-        writeColabCheckpoint(fsApi, jobDir, {
-          job_id: jobId,
-          vod_id: vodId,
-          vod_path: vodPath,
-          status: "COMPLETED",
-          source: "colab",
-          backend: "cli-wsl",
-          created_at: createdAt,
+        reportJobOutcome({ jobId, vodId, vodPath, jobDir, createdAt });
+      } catch (err) {
+        reportJobOutcome({ jobId, vodId, vodPath, jobDir, createdAt, error: err });
+      } finally {
+        activeJobs.delete(jobId);
+      }
+    })();
+
+    return { ok: true, jobId };
+  }
+
+  /**
+   * Phase 2 re-attach: resume polling a probe-confirmed live CLI session
+   * after an app restart, using the session name from the session record
+   * (re-derivable from the jobId). One attempt, no automatic resume: a
+   * RUNTIME_CRASH fails FAILED and the manifest tells Retry where to
+   * resume from. The caller must have run the probe confirmation first
+   * (colabIpc does); this function re-checks the record and the owner
+   * lock, then resumes polling the same session.
+   */
+  async function reattachColabJob({ jobId, vodId, vodPath } = {}) {
+    if (typeof jobId !== "string" || !/^job_[A-Za-z0-9_-]+$/.test(jobId)) {
+      throw new Error(`Invalid job ID: ${jobId}`);
+    }
+    if (isJobActive(jobId)) {
+      throw new ColabMcpError(
+        "ALREADY_RUNNING",
+        "A Colab analysis is already running for this job. Wait for it to finish or cancel it first.",
+      );
+    }
+    const jobDir = path.join(paths.ANALYSIS_CACHE_DIR, jobId);
+    let checkpoint;
+    try {
+      checkpoint = JSON.parse(fsApi.readFileSync(path.join(jobDir, "checkpoint.json"), "utf8"));
+    } catch {
+      checkpoint = null;
+    }
+    const resolvedVodId = vodId || (checkpoint && checkpoint.vod_id) || null;
+    const resolvedVodPath = vodPath || (checkpoint && checkpoint.vod_path) || null;
+    if (!resolvedVodId || !resolvedVodPath) {
+      throw new Error(
+        `Cannot re-attach job ${jobId}: the checkpoint carries no VOD identity.`,
+      );
+    }
+    if (!fsApi.existsSync(resolvedVodPath)) {
+      throw new Error(`VOD file not found: ${resolvedVodPath}`);
+    }
+    const { record: session, error: sessionError } = readSessionRecord(fsApi, jobDir);
+    if (!session) {
+      throw new Error(
+        `Cannot re-attach job ${jobId}: no usable session record (${sessionError || "missing"}). Jobs from before the session record existed cannot be re-attached.`,
+      );
+    }
+    const sessionName =
+      (typeof session.session_name === "string" && session.session_name) ||
+      sanitizeSessionName(jobId);
+    if (typeof opts.checkAnalysisOwner === "function") {
+      const owner = opts.checkAnalysisOwner(resolvedVodId);
+      if (owner && owner !== `colab:${jobId}`) {
+        throw buildAlreadyRunningError(owner, resolvedVodId);
+      }
+    }
+    const createdAt =
+      (checkpoint && checkpoint.created_at) || new Date().toISOString();
+    const cancelState = {
+      canceled: false,
+      activeChild: null,
+      sessionName,
+      vodId: resolvedVodId,
+    };
+    activeJobs.set(jobId, cancelState);
+    writeColabCheckpoint(fsApi, jobDir, {
+      job_id: jobId,
+      vod_id: resolvedVodId,
+      vod_path: resolvedVodPath,
+      status: "RUNNING",
+      source: "colab",
+      backend: "cli-wsl",
+      analysis_owner: `colab:${jobId}`,
+      created_at: createdAt,
+    });
+
+    (async () => {
+      try {
+        const result = await runSingleAttempt({
+          jobId,
+          vodId: resolvedVodId,
+          vodPath: resolvedVodPath,
+          jobDir,
+          cancelState,
+          resumeStage: "transcribe",
+          resumeAttempt: 0,
+          reattach: {
+            sessionName,
+            runtimeId: session.runtime_id || null,
+          },
         });
-        emitProgress(jobId, vodId, {
-          stage: "COMPLETED",
-          status: "COMPLETED",
-          percent: 100,
-          message: "CLI (WSL): Colab transcript and candidates imported.",
+        reportJobOutcome({
+          jobId,
+          vodId: resolvedVodId,
+          vodPath: resolvedVodPath,
+          jobDir,
+          createdAt,
+          canceled: !!(result && result.canceled),
         });
       } catch (err) {
-        const code = err && err.code ? err.code : "COLAB_CLI_ERROR";
-        const hint = buildCliErrorHint(code, err);
-        writeColabCheckpoint(fsApi, jobDir, {
-          job_id: jobId,
-          vod_id: vodId,
-          vod_path: vodPath,
-          status: "FAILED",
-          source: "colab",
-          backend: "cli-wsl",
-          error_message: err.message,
-          created_at: createdAt,
-        });
-        if (log && typeof log.error === "function") {
-          log.error("colab_cli_job_failed", { jobId, vodId, code, message: err.message });
-        }
-        emitProgress(jobId, vodId, {
-          stage: "FAILED",
-          status: "FAILED",
-          percent: 0,
-          error: err.message,
-          errorCode: code,
-          retryable: hint.retryable,
-          fallbackHint: hint.fallbackHint,
+        reportJobOutcome({
+          jobId,
+          vodId: resolvedVodId,
+          vodPath: resolvedVodPath,
+          jobDir,
+          createdAt,
+          error: err,
         });
       } finally {
         activeJobs.delete(jobId);
@@ -899,6 +1994,8 @@ function createColabCliRunner(opts) {
 
   return {
     startColabJob,
+    reattachColabJob,
+    resetHeartbeatBaselines,
     cancelColabJob,
     cleanupAll,
     getActiveJobForVod,
@@ -910,4 +2007,12 @@ function createColabCliRunner(opts) {
 module.exports = {
   buildCliErrorHint,
   createColabCliRunner,
+  deriveResumeStage,
+  readCheckpointManifest,
+  writeCheckpointManifest,
+  verifyArtifactObject,
+  recordVerifiedArtifact,
+  restoreFromDrive,
+  probeCliRuntimeState,
+  CHECKPOINT_ARTIFACTS,
 };

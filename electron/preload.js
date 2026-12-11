@@ -57,6 +57,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
 
   // Colab MCP OAuth & Remote Analysis
   getColabAuthStatus: () => ipcRenderer.invoke('colab:get-auth-status'),
+  getColabDriveStatus: () => ipcRenderer.invoke('colab:get-drive-status'),
+  setColabDriveBackupEnabled: (enabled) => ipcRenderer.invoke('colab:set-drive-backup-enabled', { enabled }),
+  setupColabDriveFolder: () => ipcRenderer.invoke('colab:setup-drive-folder'),
   saveColabOAuthConfig: (params) => ipcRenderer.invoke('colab:save-oauth-config', params),
   startColabOAuth: () => ipcRenderer.invoke('colab:start-oauth'),
   getColabManualAuthUrl: () => ipcRenderer.invoke('colab:get-manual-auth-url'),
@@ -66,6 +69,12 @@ contextBridge.exposeInMainWorld('electronAPI', {
   cancelColabAnalysis: (jobId) => ipcRenderer.invoke('colab:cancel-analysis', { jobId }),
   getActiveColabJob: (params) => ipcRenderer.invoke('colab:get-active-job', params),
   getLastColabProgress: (jobId) => ipcRenderer.invoke('colab:get-last-progress', { jobId }),
+  // Phase 2 durability: reconciled state, re-attach, orphaned-runtime
+  // stop (ask-first), and the startup reconciliation snapshot.
+  reconcileColabJob: (jobId) => ipcRenderer.invoke('colab:reconcile-job', { jobId }),
+  reattachColabJob: (jobId) => ipcRenderer.invoke('colab:reattach-job', { jobId }),
+  stopOrphanedRuntime: (jobId, confirm) => ipcRenderer.invoke('colab:stop-orphaned-runtime', { jobId, confirm }),
+  getStartupReconciliation: () => ipcRenderer.invoke('colab:get-startup-reconciliation'),
   cleanupColabRuntime: () => ipcRenderer.invoke('colab:cleanup-runtime'),
   getColabBackend: () => ipcRenderer.invoke('colab:get-backend'),
   setColabBackend: (backend) => ipcRenderer.invoke('colab:set-backend', { backend }),

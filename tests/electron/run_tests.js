@@ -4755,8 +4755,8 @@ test("Block 4E-4: main.js exports compatibility, 26-channel 1:1 IPC mapping, and
     ].map((m) => m[1]);
     assert.strictEqual(
       invokeMatches.length,
-      41,
-      `Expected 41 preload channels, got ${invokeMatches.length}`,
+      48,
+      `Expected 48 preload channels, got ${invokeMatches.length}`,
     );
     assert.deepStrictEqual(duplicateChannels, []);
     for (const ch of invokeMatches) {
@@ -4862,6 +4862,12 @@ test("P0: analysis job discovery restores completed jobs and isolates corrupt or
         source: null,
         backend: null,
         errorMessage: null,
+        health: "HEALTHY",
+        derivedCompleted: false,
+        lastVerifiedStage: null,
+        retryFromStage: null,
+        retryFromScratch: true,
+        reattachOffer: false,
       },
     );
     assert.strictEqual(
@@ -5521,7 +5527,7 @@ test("Block 4E-5: shared/subtitleUtils preserves 24 exports, shim identity, extr
 
 // ---- Block 4E-6: Type-Safe Electron IPC Client & Runtime Contract Validation ----
 
-test("Block 4E-6: electron-api.d.ts, preload.js, and electronClient cover all 30 properties with zero raw UI calls", () => {
+test("Block 4E-6: electron-api.d.ts, preload.js, and electronClient cover all 52 properties with zero raw UI calls", () => {
   const repoRoot = path.resolve(__dirname, "..", "..");
   const preloadSrc = fs.readFileSync(
     path.join(repoRoot, "electron", "preload.js"),
@@ -5567,6 +5573,9 @@ test("Block 4E-6: electron-api.d.ts, preload.js, and electronClient cover all 30
     "onAnalysisEvent",
     "onMenuImportVod",
     "getColabAuthStatus",
+    "getColabDriveStatus",
+    "setColabDriveBackupEnabled",
+    "setupColabDriveFolder",
     "saveColabOAuthConfig",
     "startColabOAuth",
     "getColabManualAuthUrl",
@@ -5581,8 +5590,12 @@ test("Block 4E-6: electron-api.d.ts, preload.js, and electronClient cover all 30
     "setColabBackend",
     "getColabCliStatus",
     "logoutColabCli",
+    "reconcileColabJob",
+    "reattachColabJob",
+    "stopOrphanedRuntime",
+    "getStartupReconciliation",
   ];
-  assert.strictEqual(expectedPreloadProps.length, 45);
+  assert.strictEqual(expectedPreloadProps.length, 52);
 
   // Extract exposed keys from contextBridge.exposeInMainWorld('electronAPI', { ... })
   const bridgeBlockMatch = preloadSrc.match(
@@ -5618,7 +5631,7 @@ test("Block 4E-6: electron-api.d.ts, preload.js, and electronClient cover all 30
   }
   assert.deepStrictEqual([...dtsKeys].sort(), [...expectedPreloadProps].sort());
 
-  // Verify electronClient exposes all 30 methods plus contract utilities
+  // Verify electronClient exposes all 49 methods plus contract utilities
   for (const prop of expectedPreloadProps) {
     assert.strictEqual(
       typeof client[prop],
@@ -7044,7 +7057,7 @@ test("Colab CLI (WSL2): toWslPath, sanitizeSessionName, classifyCliError, cliRun
       if (remote.endsWith("progress.json")) {
         fs.writeFileSync(localDest, JSON.stringify({ stage: "done", percent: 100, message: "Done" }));
       } else {
-        fs.writeFileSync(localDest, "{}");
+        writeValidColabArtifact(localDest, path.basename(remote), tmpDir);
       }
     },
     stop: async (s) => cliStages.push(["stop", s]),
@@ -7211,7 +7224,10 @@ test("Colab CLI (WSL2) audit fixes: M1 stale poll fail-fast, M2 signal sentinel,
     if (events.some((e) => e.event === "error")) break;
     await new Promise((r) => setTimeout(r, 20));
   }
-  assert.ok(dlPollCount <= 4, `Expected fast fail on download errors, got ${dlPollCount}`);
+  // Phase 1: the poll-driven checkpoint download for whisper.json adds
+  // one download call after the first successful poll, so the fast-fail
+  // bound is 5, not 4.
+  assert.ok(dlPollCount <= 5, `Expected fast fail on download errors, got ${dlPollCount}`);
   assert.strictEqual(downloadedLog, true);
   assert.strictEqual(stopAttempts, 1);
   // M6: cleanupAll retries stop because first stop failed
@@ -7320,7 +7336,7 @@ test("Colab CLI (WSL2) chunked upload: plan, part naming, reassembly code, singl
   assert.ok(code.includes("os.remove(p)"));
 
   // 4. Mocked wsl.exe spawn capturing every call + stdin
-  function buildMockClient({ failUploadAt = -1, failExec = false } = {}) {
+  function buildMockClient({ failUploadAt = -1, failUploadEvery = false, failExec = false } = {}) {
     const calls = [];
     let uploadCount = 0;
     const client = createColabCliClient({
@@ -7344,7 +7360,7 @@ test("Colab CLI (WSL2) chunked upload: plan, part naming, reassembly code, singl
           const isExec = cmd.includes("colab 'exec'");
           if (isUpload) {
             uploadCount += 1;
-            if (uploadCount === failUploadAt) {
+            if (failUploadEvery || uploadCount === failUploadAt) {
               proc.stderr.emit("data", "400 Client Error: Bad Request");
               proc.emit("close", 1);
               return;
@@ -7407,8 +7423,11 @@ test("Colab CLI (WSL2) chunked upload: plan, part naming, reassembly code, singl
   assert.strictEqual(progress[4].chunkCount, 5);
   assert.deepStrictEqual(listUploadTmpDirs(), baselineTmpDirs);
 
-  // 7. Failure on chunk 2 rejects and cleans up the temp dir
-  const failing = buildMockClient({ failUploadAt: 2 });
+  // 7. Failure on every upload rejects after the per-part retries and
+  // cleans up the temp dir (Phase 1: a part gets 3 attempts, so a
+  // single flaked upload no longer fails the job; see the Phase 1
+  // per-part retry test below for the succeed-after-retry case).
+  const failing = buildMockClient({ failUploadEvery: true });
   await assert.rejects(
     () =>
       failing.client.uploadChunked("side-job-1", bigPath, "/content/big.mp4", {
@@ -7577,7 +7596,7 @@ test("Colab CLI (WSL2) fail-closed duration guard: resolveSliceDurationSec and r
             JSON.stringify({ stage: "done", percent: 100, message: "Done" }),
           );
         } else {
-          fs.writeFileSync(localDest, "{}");
+          writeValidColabArtifact(localDest, path.basename(remote), tmpDir);
         }
       },
       stop: async () => {},
@@ -7611,12 +7630,85 @@ test("Colab CLI (WSL2) fail-closed duration guard: resolveSliceDurationSec and r
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
+// Phase 1 durability: valid stage artifacts for mocked downloads. The
+// runner verifies every downloaded artifact (JSON shape, job_id where
+// the artifact carries one), so mocks must write real artifacts, not
+// "{}". The jobId comes from the RUNNING checkpoint the runner wrote
+// at start, which the mock reads at download time.
+function jobIdFromCheckpointDir(cacheDir) {
+  try {
+    for (const name of fs.readdirSync(cacheDir)) {
+      const cp = path.join(cacheDir, name, "checkpoint.json");
+      if (fs.existsSync(cp)) {
+        const data = JSON.parse(fs.readFileSync(cp, "utf8"));
+        if (data && data.job_id) return data.job_id;
+      }
+    }
+  } catch {
+    // ignore: fall through to the placeholder below
+  }
+  return "job_unknown";
+}
+
+function writeValidColabArtifact(dest, fileName, cacheDir) {
+  const jobId = jobIdFromCheckpointDir(cacheDir);
+  fs.mkdirSync(path.dirname(dest), { recursive: true });
+  let content;
+  if (fileName === "whisper.json") {
+    content = {
+      model: "openai/whisper-large-v3-turbo",
+      language: "indonesian",
+      text: "halo dunia",
+      segments: [
+        {
+          start_sec: 0,
+          end_sec: 1,
+          text: "halo dunia",
+          words: [{ word: "halo", start_sec: 0, end_sec: 1 }],
+        },
+      ],
+    };
+  } else if (fileName === "qwen_raw.json") {
+    content = {
+      model: "Qwen/Qwen2.5-VL-7B-Instruct",
+      quantization: "4-bit",
+      raw: "{}",
+      parsed: {
+        kategori_utama: "seru",
+        skor: { lucu: 1, seru: 8, romantis: 0 },
+        layak_render: true,
+        ringkasan_visual: "aksi",
+        hud_verbatim: [],
+        hud_events: [],
+        proper_noun_corrections: [],
+      },
+    };
+  } else if (fileName === "candidates.json") {
+    content = {
+      job_id: jobId,
+      vod_id: jobId,
+      generator_version: "colab-plane1-v2",
+      candidates: [{ candidate_id: `colab-${jobId}-001` }],
+      summary: { total: 1, layak_render: true },
+    };
+  } else if (fileName === ".done") {
+    content = { job_id: jobId, candidates: 1, layak_render: true };
+  } else if (fileName === "progress.json") {
+    content = { stage: "done", percent: 100, message: "Done" };
+  } else {
+    content = {};
+  }
+  fs.writeFileSync(dest, JSON.stringify(content));
+}
+
 // Shared harness for the Colab CLI state-probe tests: runs one full mocked
 // job where progress.json downloads succeed once (55%), then fail 3 times
 // with a 404, so the poll loop reaches the state probe. Callers control the
 // launch stdout (RUNTIME_ID line), the probe exec behavior, and what later
 // downloads do, so each test drives one probe branch to its terminal event.
-async function runColabProbeScenario({ launchStdout, probeFn, downloadFn, logLines }) {
+// maxResumes is 0 here on purpose: probe tests isolate probe behavior,
+// and the resume loop has its own harness below.
+async function runColabProbeScenario({ launchStdout, probeFn, downloadFn, logLines, wslAvailable = true }) {
   const { createColabCliRunner } = require("../../electron/colab/cliRunner");
   const { EventEmitter } = require("events");
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-colab-probe-"));
@@ -7625,9 +7717,19 @@ async function runColabProbeScenario({ launchStdout, probeFn, downloadFn, logLin
   const events = [];
   let execCalls = 0;
   let dlPollCount = 0;
+  let wslCheckCount = 0;
   const runner = createColabCliRunner({
     cli: {
-      checkWslAvailable: async () => ({ available: true }),
+      checkWslAvailable: async () => {
+        // wslAvailable may be a function of the call count, so a test can
+        // model WSL dying mid-run (alive at the start, dead at probe time).
+        wslCheckCount += 1;
+        const avail =
+          typeof wslAvailable === "function" ? wslAvailable(wslCheckCount) : wslAvailable;
+        return avail
+          ? { available: true }
+          : { available: false, error: "wsl.exe not found" };
+      },
       checkCliVersion: async () => ({ installed: true, version: "0.8.1" }),
       newSession: async () => {},
       upload: async () => {},
@@ -7648,8 +7750,7 @@ async function runColabProbeScenario({ launchStdout, probeFn, downloadFn, logLin
           dlPollCount += 1;
           return downloadFn(remote, dest, dlPollCount);
         }
-        fs.mkdirSync(path.dirname(dest), { recursive: true });
-        fs.writeFileSync(dest, "{}");
+        writeValidColabArtifact(dest, path.basename(remote), tmpDir);
       },
       stop: async () => {},
     },
@@ -7670,6 +7771,7 @@ async function runColabProbeScenario({ launchStdout, probeFn, downloadFn, logLin
     pollIntervalMs: 1,
     maxPolls: 50,
     maxConsecutiveDownloadFailures: 3,
+    maxResumes: 0,
     spawn: (_exe, _args) => {
       const proc = new EventEmitter();
       proc.stdout = new EventEmitter();
@@ -7934,6 +8036,707 @@ test("Colab CLI state probe: never-downloaded progress skips the probe and warns
 });
 
 
+// ---- Phase 1 durability tests (2026-12-10) ----
+
+// Resume harness: like runColabProbeScenario, but the mock cli tracks
+// attempts (one newSession per attempt) and drives each attempt from a
+// plan: "crash" (one 55% poll, then 3 download 404s, probe throws the
+// real session-lost RUNTIME_CRASH) or "done" (first poll already done).
+// The runner under test owns the resume loop; the harness only records
+// session names, restores, launch code, and downloads.
+async function runColabResumeScenario({ plan, logLines, sessionsStdout, maxResumes = 2 }) {
+  const { createColabCliRunner } = require("../../electron/colab/cliRunner");
+  const { classifyCliError } = require("../../electron/colab/cliClient");
+  const { EventEmitter } = require("events");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-colab-resume-"));
+  const vodPath = path.join(tmpDir, "slice.mp4");
+  fs.writeFileSync(vodPath, Buffer.from("mp4"));
+  const events = [];
+  const newSessionNames = [];
+  const uploads = [];
+  const launchCodes = [];
+  const downloadCalls = [];
+  let lastCrashAttempt = 0;
+  let crashPolls = 0;
+  const runner = createColabCliRunner({
+    cli: {
+      checkWslAvailable: async () => ({ available: true }),
+      checkCliVersion: async () => ({ installed: true, version: "0.8.1" }),
+      sessions: async () => ({
+        stdout:
+          typeof sessionsStdout === "function"
+            ? sessionsStdout(tmpDir)
+            : sessionsStdout || "side-other\n",
+      }),
+      newSession: async (name) => {
+        newSessionNames.push(name);
+      },
+      upload: async (session, local, remote) => {
+        uploads.push({ session, local, remote });
+      },
+      uploadChunked: async () => {},
+      install: async () => {},
+      execCode: async (_session, code) => {
+        if (typeof code === "string" && code.includes("/content/colab_pipeline.py")) {
+          launchCodes.push({ session: _session, code });
+          return { stdout: `RUNTIME_ID=${PROBE_BOOT_ID_A}\nLAUNCHED pid=123\n` };
+        }
+        // State probe: a crashing attempt throws the real session-lost
+        // error, built by the real classifier, not a hand-picked code.
+        const attempt = newSessionNames.length;
+        if (plan[attempt - 1] === "crash") {
+          throw classifyCliError(
+            "[colab] Session 'side-job-x' appears to be lost (404/401). Cleaning up.",
+            1,
+          );
+        }
+        return probeStateStdout({
+          progress_exists: true,
+          listing: ["progress.json"],
+          pipeline_alive: true,
+          runtime_id: PROBE_BOOT_ID_A,
+        });
+      },
+      download: async (_s, remote, dest) => {
+        downloadCalls.push(remote);
+        if (remote.endsWith("pipeline.log")) {
+          fs.mkdirSync(path.dirname(dest), { recursive: true });
+          fs.writeFileSync(dest, "log");
+          return;
+        }
+        if (!remote.endsWith("progress.json")) {
+          writeValidColabArtifact(dest, path.basename(remote), tmpDir);
+          return;
+        }
+        const attempt = newSessionNames.length;
+        if (plan[attempt - 1] === "crash") {
+          // Per-attempt counter: every crashing attempt observes one
+          // successful poll, then 3 failures that trigger the probe.
+          if (attempt !== lastCrashAttempt) {
+            lastCrashAttempt = attempt;
+            crashPolls = 0;
+          }
+          crashPolls += 1;
+          if (crashPolls === 1) {
+            fs.mkdirSync(path.dirname(dest), { recursive: true });
+            fs.writeFileSync(dest, JSON.stringify({ stage: "analyzing", percent: 55 }));
+            return;
+          }
+          throw new Error("File or directory not found: /content/output/progress.json");
+        }
+        fs.mkdirSync(path.dirname(dest), { recursive: true });
+        fs.writeFileSync(dest, JSON.stringify({ stage: "done", percent: 100, message: "Done" }));
+      },
+      stop: async () => {},
+    },
+    paths: {
+      ANALYSIS_CACHE_DIR: tmpDir,
+      REPO_ROOT: path.resolve(__dirname, "../.."),
+      VENV_INTEL_PYTHON: process.execPath,
+    },
+    sendToRenderer: (_ch, msg) => events.push(msg),
+    log: logLines
+      ? {
+          info: (msg, data) => logLines.push({ level: "info", msg, data }),
+          warn: (msg, data) => logLines.push({ level: "warn", msg, data }),
+          error: (msg, data) => logLines.push({ level: "error", msg, data }),
+        }
+      : undefined,
+    sleepFn: async () => {},
+    pollIntervalMs: 1,
+    maxPolls: 50,
+    maxConsecutiveDownloadFailures: 3,
+    maxResumes,
+    spawn: (_exe, _args) => {
+      const proc = new EventEmitter();
+      proc.stdout = new EventEmitter();
+      proc.stderr = new EventEmitter();
+      setImmediate(() => proc.emit("close", 0));
+      return proc;
+    },
+  });
+  const { jobId } = await runner.startColabJob({
+    vodId: "vod_resume",
+    vodPath,
+    durationSec: 120,
+  });
+  for (let i = 0; i < 60; i++) {
+    if (events.some((e) => e.event === "complete" || e.event === "error")) break;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  const errEvent = events.find((e) => e.event === "error");
+  const completeEvent = events.find((e) => e.event === "complete");
+  const checkpoint = JSON.parse(
+    fs.readFileSync(path.join(tmpDir, jobId, "checkpoint.json"), "utf8"),
+  );
+  return {
+    errEvent,
+    completeEvent,
+    checkpoint,
+    events,
+    jobId,
+    tmpDir,
+    newSessionNames,
+    uploads,
+    launchCodes,
+    downloadCalls,
+  };
+}
+
+test("Phase 1 classifier: exact live mxhl0p9k session-lost wording maps to RUNTIME_CRASH, probe end-to-end fails RUNTIME_CRASH with one probe line", async () => {
+  const { classifyCliError } = require("../../electron/colab/cliClient");
+  // Exact string from live job mxhl0p9k (2026-12-10 20:17-20:34 WIB).
+  const liveWording =
+    "[colab] Session 'side-job-vod-1796806951424-013psy-mxhl0p9k' appears to be lost (404/401). Cleaning up.";
+  assert.strictEqual(classifyCliError(liveWording, 1).code, "RUNTIME_CRASH");
+  const logLines = [];
+  const result = await runColabProbeScenario({
+    launchStdout: `RUNTIME_ID=${PROBE_BOOT_ID_A}\nLAUNCHED pid=123\n`,
+    probeFn: async () => {
+      // Built by the real classifier, not a hand-picked code.
+      throw classifyCliError(liveWording, 1);
+    },
+    downloadFn: probeDownload404AfterFirst,
+    logLines,
+  });
+  assert.ok(result.errEvent, "expected an error event for the lost session");
+  assert.strictEqual(result.errEvent.data.errorCode, "RUNTIME_CRASH");
+  assert.strictEqual(result.errEvent.data.retryable, true);
+  assert.strictEqual(result.execCalls, 2, "launch + one state probe");
+  const probeLines = probeLinesFor(logLines);
+  assert.strictEqual(probeLines.length, 1, "exactly one probe log line");
+  assert.strictEqual(probeLines[0].data.conclusion, "runtime_crash");
+  assert.strictEqual(probeLines[0].data.reason, "probe_exec_session_dead");
+  assert.ok(
+    probeLines[0].data.probeError && probeLines[0].data.probeError.includes("appears to be lost"),
+    "probe log keeps the live wording",
+  );
+});
+
+test("Phase 1 classifier: genuine token-expiry wording does not map to RUNTIME_CRASH", async () => {
+  const { classifyCliError } = require("../../electron/colab/cliClient");
+  // The task's example string hits the pre-existing CLI_NOT_LOGGED_IN
+  // branch ("re-authenticate") before the session branch, so it must map
+  // to a login error, not RUNTIME_CRASH and not TOKEN_EXPIRED. This
+  // documents the discrepancy instead of forcing the wrong code.
+  assert.strictEqual(
+    classifyCliError("google-colab-cli token expired, please re-authenticate", 1).code,
+    "CLI_NOT_LOGGED_IN",
+  );
+  // A 401 token-expiry string with no login-branch trigger still maps to
+  // TOKEN_EXPIRED, proving the session-lost fix did not swallow it.
+  assert.strictEqual(
+    classifyCliError("Colab API error 401: token expired, please sign in again", 1).code,
+    "TOKEN_EXPIRED",
+  );
+  // And the session-lost string keeps winning over the 401 rule.
+  assert.strictEqual(
+    classifyCliError(
+      "[colab] Session 'side-job-x' appears to be lost (404/401). Cleaning up.",
+      1,
+    ).code,
+    "RUNTIME_CRASH",
+  );
+});
+
+test("Phase 1 manifest: poll-driven stage downloads record verified entries with sha256 and runtime_id; a corrupt download is retried on the next poll", async () => {
+  const { createColabCliRunner } = require("../../electron/colab/cliRunner");
+  const { EventEmitter } = require("events");
+  const crypto = require("crypto");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-colab-manifest-"));
+  const vodPath = path.join(tmpDir, "slice.mp4");
+  fs.writeFileSync(vodPath, Buffer.from("mp4"));
+  const events = [];
+  const logLines = [];
+  let progressPolls = 0;
+  let whisperAttempts = 0;
+  const runner = createColabCliRunner({
+    cli: {
+      checkWslAvailable: async () => ({ available: true }),
+      checkCliVersion: async () => ({ installed: true, version: "0.8.1" }),
+      sessions: async () => ({ stdout: "side-other\n" }),
+      newSession: async () => {},
+      upload: async () => {},
+      uploadChunked: async () => {},
+      install: async () => {},
+      execCode: async () => {},
+      download: async (_s, remote, dest) => {
+        if (remote.endsWith("pipeline.log")) {
+          fs.mkdirSync(path.dirname(dest), { recursive: true });
+          fs.writeFileSync(dest, "log");
+          return;
+        }
+        fs.mkdirSync(path.dirname(dest), { recursive: true });
+        if (remote.endsWith("progress.json")) {
+          progressPolls += 1;
+          const stage = progressPolls >= 3 ? "done" : "analyzing";
+          const percent = progressPolls >= 3 ? 100 : 55;
+          fs.writeFileSync(dest, JSON.stringify({ stage, percent, message: "Working" }));
+          return;
+        }
+        if (path.basename(remote) === "whisper.json") {
+          whisperAttempts += 1;
+          if (whisperAttempts === 1) {
+            // First checkpoint download is corrupt: not recorded verified.
+            fs.writeFileSync(dest, "{bad json");
+            return;
+          }
+        }
+        writeValidColabArtifact(dest, path.basename(remote), tmpDir);
+      },
+      stop: async () => {},
+    },
+    paths: {
+      ANALYSIS_CACHE_DIR: tmpDir,
+      REPO_ROOT: path.resolve(__dirname, "../.."),
+      VENV_INTEL_PYTHON: process.execPath,
+    },
+    sendToRenderer: (_ch, msg) => events.push(msg),
+    log: {
+      info: (msg, data) => logLines.push({ level: "info", msg, data }),
+      warn: (msg, data) => logLines.push({ level: "warn", msg, data }),
+      error: (msg, data) => logLines.push({ level: "error", msg, data }),
+    },
+    sleepFn: async () => {},
+    pollIntervalMs: 1,
+    maxPolls: 50,
+    maxConsecutiveDownloadFailures: 3,
+    maxResumes: 0,
+    spawn: (_exe, _args) => {
+      const proc = new EventEmitter();
+      proc.stdout = new EventEmitter();
+      proc.stderr = new EventEmitter();
+      setImmediate(() => proc.emit("close", 0));
+      return proc;
+    },
+  });
+  const { jobId } = await runner.startColabJob({
+    vodId: "vod_manifest",
+    vodPath,
+    durationSec: 120,
+  });
+  for (let i = 0; i < 60; i++) {
+    if (events.some((e) => e.event === "complete" || e.event === "error")) break;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  try {
+    assert.ok(events.some((e) => e.event === "complete"), "job must complete after the retry");
+    assert.strictEqual(whisperAttempts, 2, "corrupt whisper retried on the next poll");
+    const verifyWarn = logLines.find(
+      (l) => l.msg === "colab_cli_checkpoint_verify_failed" && l.data.fileName === "whisper.json",
+    );
+    assert.ok(verifyWarn, "corrupt checkpoint download logs a verify warning");
+    const manifest = JSON.parse(
+      fs.readFileSync(path.join(tmpDir, jobId, "colab_checkpoints.json"), "utf8"),
+    );
+    const whisper = manifest.find((e) => path.basename(e.artifact) === "whisper.json");
+    assert.ok(whisper, "manifest has a whisper.json entry");
+    assert.strictEqual(whisper.verified, true);
+    assert.strictEqual(whisper.stage, "transcribing");
+    assert.strictEqual(whisper.artifact, "/content/output/whisper.json");
+    assert.strictEqual(whisper.runtime_id, null, "launch printed no RUNTIME_ID in this mock");
+    const localBytes = fs.readFileSync(whisper.local_path);
+    assert.strictEqual(whisper.bytes, localBytes.length);
+    assert.strictEqual(
+      whisper.sha256,
+      crypto.createHash("sha256").update(localBytes).digest("hex"),
+    );
+    assert.ok(Number.isFinite(Date.parse(whisper.downloaded_at)), "downloaded_at is ISO-8601");
+    const qwen = manifest.find((e) => path.basename(e.artifact) === "qwen_raw.json");
+    assert.ok(qwen && qwen.verified === true, "qwen_raw.json recorded verified at done");
+    const doneEntry = manifest.find((e) => path.basename(e.artifact) === ".done");
+    assert.ok(doneEntry && doneEntry.verified === true, ".done recorded verified at done");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Phase 1 resume: RUNTIME_CRASH after a whisper checkpoint resumes as side-<jobId>-r1 with --resume-from-stage analyze and restores whisper.json", async () => {
+  const { sanitizeSessionName } = require("../../electron/colab/cliClient");
+  const logLines = [];
+  const result = await runColabResumeScenario({
+    plan: ["crash", "done"],
+    logLines,
+  });
+  try {
+    assert.ok(result.completeEvent, "resumed job must complete");
+    assert.strictEqual(result.checkpoint.status, "COMPLETED");
+    assert.strictEqual(result.newSessionNames.length, 2, "attempt 1 + one resume");
+    assert.strictEqual(result.newSessionNames[0], sanitizeSessionName(result.jobId));
+    assert.strictEqual(
+      result.newSessionNames[1],
+      sanitizeSessionName(`${result.jobId}-r1`),
+      "resume session is side-<jobId>-r1",
+    );
+    assert.strictEqual(result.launchCodes.length, 2, "one launch per attempt");
+    assert.ok(
+      result.launchCodes[1].code.includes("--resume-from-stage") &&
+        result.launchCodes[1].code.includes("analyze"),
+      "resume launch passes --resume-from-stage analyze",
+    );
+    assert.ok(
+      !result.launchCodes[0].code.includes("--resume-from-stage"),
+      "first launch is a full run",
+    );
+    const restore = result.uploads.find((u) => u.remote === "/content/output/whisper.json");
+    assert.ok(restore, "verified whisper.json restored to the fresh runtime");
+    assert.strictEqual(restore.session, result.newSessionNames[1]);
+    assert.ok(
+      restore.local.endsWith(path.join("colab_jobs", result.jobId, "output", "whisper.json")),
+      "restore reads the checkpointed local copy",
+    );
+    const resumeLine = logLines.find((l) => l.msg === "colab_cli_resume_attempt");
+    assert.ok(resumeLine, "resume is logged");
+    assert.strictEqual(resumeLine.data.attempt, 1);
+    assert.strictEqual(resumeLine.data.resumeStage, "analyze");
+    assert.deepStrictEqual(resumeLine.data.skippedStages, ["transcribing"]);
+  } finally {
+    fs.rmSync(result.tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Phase 1 retry budget: two RUNTIME_CRASHes resume twice, the third fails the job with no third resume", async () => {
+  const logLines = [];
+  const result = await runColabResumeScenario({
+    plan: ["crash", "crash", "crash"],
+    logLines,
+    maxResumes: 2,
+  });
+  try {
+    assert.ok(result.errEvent, "expected an error event after the budget is spent");
+    assert.strictEqual(result.errEvent.data.errorCode, "RUNTIME_CRASH");
+    assert.strictEqual(result.checkpoint.status, "FAILED");
+    assert.strictEqual(result.newSessionNames.length, 3, "base + r1 + r2, no r3");
+    assert.ok(result.newSessionNames[1].endsWith("-r1"));
+    assert.ok(result.newSessionNames[2].endsWith("-r2"));
+    assert.strictEqual(result.launchCodes.length, 3);
+    const resumeLines = logLines.filter((l) => l.msg === "colab_cli_resume_attempt");
+    assert.strictEqual(resumeLines.length, 2, "exactly two resumes logged");
+    assert.strictEqual(resumeLines[0].data.attempt, 1);
+    assert.strictEqual(resumeLines[1].data.attempt, 2);
+  } finally {
+    fs.rmSync(result.tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Phase 1 collision check: a sessions listing containing the name fails closed before provision", async () => {
+  const { sanitizeSessionName } = require("../../electron/colab/cliClient");
+  const logLines = [];
+  // The listing is built from the RUNNING checkpoint the runner wrote,
+  // so it names the exact session the runner is about to provision.
+  const sessionsStdout = (cacheDir) => {
+    const jobId = jobIdFromCheckpointDir(cacheDir);
+    return `${sanitizeSessionName(jobId)}\nside-other\n`;
+  };
+  const result = await runColabResumeScenario({
+    plan: ["done"],
+    logLines,
+    sessionsStdout,
+    maxResumes: 0,
+  });
+  try {
+    assert.ok(result.errEvent, "expected an error event for the collision");
+    assert.strictEqual(result.errEvent.data.errorCode, "COLAB_CLI_ERROR");
+    assert.ok(result.errEvent.data.error.includes("already exists"));
+    assert.strictEqual(result.checkpoint.status, "FAILED");
+    assert.strictEqual(result.newSessionNames.length, 0, "newSession never called");
+    assert.strictEqual(result.launchCodes.length, 0, "nothing launched");
+    const checkLine = logLines.find((l) => l.msg === "colab_cli_session_collision_check");
+    assert.ok(checkLine, "collision check is logged");
+    assert.strictEqual(checkLine.data.collided, true);
+    assert.strictEqual(checkLine.data.sessionName, sanitizeSessionName(result.jobId));
+  } finally {
+    fs.rmSync(result.tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Phase 1 WSL distinction: inconclusive probe plus dead WSL fails WSL_MISSING with install guidance", async () => {
+  const { ColabMcpError } = require("../../electron/colab/mcpClient");
+  const logLines = [];
+  // WSL is alive at the start (so the job provisions and polls) and dead
+  // by the time the inconclusive probe asks: the runner must tell a dead
+  // WSL apart from a dead Colab runtime.
+  const result = await runColabProbeScenario({
+    launchStdout: `RUNTIME_ID=${PROBE_BOOT_ID_A}\nLAUNCHED pid=123\n`,
+    probeFn: async () => {
+      throw new ColabMcpError(
+        "DEADLINE_EXCEEDED",
+        "WSL colab command timed out after 30s.",
+      );
+    },
+    downloadFn: probeDownload404AfterFirst,
+    logLines,
+    wslAvailable: (callCount) => callCount === 1,
+  });
+  assert.ok(result.errEvent, "expected an error event for dead WSL");
+  assert.strictEqual(result.errEvent.data.errorCode, "WSL_MISSING");
+  assert.ok(result.errEvent.data.error.includes("Install WSL2"));
+  assert.strictEqual(result.checkpoint.status, "FAILED");
+  const probeLines = probeLinesFor(logLines);
+  assert.strictEqual(probeLines.length, 2, "inconclusive line plus WSL-dead line");
+  assert.strictEqual(probeLines[0].data.conclusion, "inconclusive");
+  assert.strictEqual(probeLines[0].data.reason, "probe_exec_failed");
+  assert.strictEqual(probeLines[1].data.conclusion, "inconclusive");
+  assert.strictEqual(probeLines[1].data.reason, "probe_inconclusive_wsl_dead");
+  assert.ok(probeLines[1].data.wslError, "WSL error is logged");
+});
+
+test("Phase 1 deriveResumeStage: pure mapping over verified manifest entries", async () => {
+  const { deriveResumeStage } = require("../../electron/colab/cliRunner");
+  const entry = (fileName, verified) => ({
+    stage: "transcribing",
+    artifact: `/content/output/${fileName}`,
+    local_path: `/tmp/${fileName}`,
+    bytes: 10,
+    sha256: "abc",
+    downloaded_at: "2026-12-10T00:00:00.000Z",
+    runtime_id: "boot-a",
+    verified,
+  });
+  assert.strictEqual(deriveResumeStage([]), "transcribe");
+  assert.strictEqual(deriveResumeStage([entry("whisper.json", false)]), "transcribe");
+  assert.strictEqual(deriveResumeStage([entry("whisper.json", true)]), "analyze");
+  assert.strictEqual(
+    deriveResumeStage([entry("whisper.json", true), entry("qwen_raw.json", true)]),
+    "validate",
+  );
+  assert.strictEqual(deriveResumeStage([entry("qwen_raw.json", true)]), "validate");
+  assert.strictEqual(deriveResumeStage([entry("candidates.json", true)]), "validate");
+  assert.strictEqual(
+    deriveResumeStage([
+      entry("whisper.json", true),
+      entry("qwen_raw.json", true),
+      entry("candidates.json", true),
+    ]),
+    "validate",
+  );
+});
+
+test("Phase 1 per-part upload retry: a part failing twice then succeeding completes, a part failing 3 times rejects, a reassembly failure retries the full upload once", async () => {
+  const { createColabCliClient } = require("../../electron/colab/cliClient");
+  const { EventEmitter } = require("events");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-colab-retry-"));
+
+  function buildRetryMockClient({ failUploadCalls = [], failExecCalls = [] } = {}) {
+    const counts = { upload: 0, exec: 0 };
+    const client = createColabCliClient({
+      spawn: (exe, args) => {
+        assert.strictEqual(exe, "wsl.exe");
+        const cmd = args[3] || "";
+        const proc = new EventEmitter();
+        proc.stdin = { write: () => {}, end: () => {} };
+        proc.stdout = new EventEmitter();
+        proc.stderr = new EventEmitter();
+        proc.kill = () => {};
+        setImmediate(() => {
+          const isUpload = cmd.includes("colab 'upload'");
+          const isExec = cmd.includes("colab 'exec'");
+          if (isUpload) {
+            counts.upload += 1;
+            if (failUploadCalls.includes(counts.upload)) {
+              proc.stderr.emit("data", "400 Client Error: Bad Request");
+              proc.emit("close", 1);
+              return;
+            }
+          }
+          if (isExec) {
+            counts.exec += 1;
+            if (failExecCalls.includes(counts.exec)) {
+              proc.stderr.emit("data", "ValueError: reassembled size mismatch: got 10, expected 48");
+              proc.emit("close", 1);
+              return;
+            }
+          }
+          proc.emit("close", 0);
+        });
+        return proc;
+      },
+    });
+    return { client, counts };
+  }
+
+  function listUploadTmpDirs() {
+    return fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith("side-colab-upload-"));
+  }
+
+  const bigPath = path.join(tmpDir, "big.mp4");
+  fs.writeFileSync(bigPath, Buffer.alloc(48, 7));
+  const baselineTmpDirs = listUploadTmpDirs();
+
+  // Part 1 fails twice (1s sleep between attempts), then succeeds.
+  const flaky = buildRetryMockClient({ failUploadCalls: [1, 2] });
+  const flakyRes = await flaky.client.uploadChunked("side-job-1", bigPath, "/content/big.mp4", {
+    chunkBytes: 24,
+  });
+  assert.strictEqual(flakyRes.chunkCount, 2);
+  assert.strictEqual(flaky.counts.upload, 4, "part1 x3 attempts + part2 x1");
+  assert.strictEqual(flaky.counts.exec, 1, "one reassembly");
+
+  // Part 1 fails all 3 attempts: the job aborts, temp dir cleaned.
+  const failing = buildRetryMockClient({ failUploadCalls: [1, 2, 3] });
+  await assert.rejects(
+    () =>
+      failing.client.uploadChunked("side-job-1", bigPath, "/content/big.mp4", {
+        chunkBytes: 24,
+      }),
+    /Bad Request|exited with code 1/,
+  );
+  assert.strictEqual(failing.counts.upload, 3, "no 4th attempt for a dead part");
+  assert.deepStrictEqual(listUploadTmpDirs(), baselineTmpDirs);
+
+  // Reassembly fails once: the full upload (both parts) runs a second time.
+  const badReassemble = buildRetryMockClient({ failExecCalls: [1] });
+  const retryRes = await badReassemble.client.uploadChunked(
+    "side-job-1",
+    bigPath,
+    "/content/big.mp4",
+    { chunkBytes: 24 },
+  );
+  assert.strictEqual(retryRes.chunkCount, 2);
+  assert.strictEqual(badReassemble.counts.upload, 4, "two parts x two passes");
+  assert.strictEqual(badReassemble.counts.exec, 2, "failed reassembly + retry");
+  assert.deepStrictEqual(listUploadTmpDirs(), baselineTmpDirs);
+
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test("Phase 1 final-download repair: verified local copies skip download, a failed checkpoint download is repaired, a corrupt local copy is replaced", async () => {
+  const { createColabCliRunner } = require("../../electron/colab/cliRunner");
+  const { EventEmitter } = require("events");
+
+  async function runRepairScenario(mode) {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-colab-repair-"));
+    const vodPath = path.join(tmpDir, "slice.mp4");
+    fs.writeFileSync(vodPath, Buffer.from("mp4"));
+    const events = [];
+    let progressPolls = 0;
+    const downloadCounts = {};
+    const runner = createColabCliRunner({
+      cli: {
+        checkWslAvailable: async () => ({ available: true }),
+        checkCliVersion: async () => ({ installed: true, version: "0.8.1" }),
+        sessions: async () => ({ stdout: "side-other\n" }),
+        newSession: async () => {},
+        upload: async () => {},
+        uploadChunked: async () => {},
+        install: async () => {},
+        execCode: async () => {},
+        download: async (_s, remote, dest) => {
+          if (remote.endsWith("pipeline.log")) {
+            fs.mkdirSync(path.dirname(dest), { recursive: true });
+            fs.writeFileSync(dest, "log");
+            return;
+          }
+          fs.mkdirSync(path.dirname(dest), { recursive: true });
+          if (remote.endsWith("progress.json")) {
+            progressPolls += 1;
+            const done = progressPolls >= 2;
+            fs.writeFileSync(
+              dest,
+              JSON.stringify({
+                stage: done ? "done" : "analyzing",
+                percent: done ? 100 : 55,
+                message: "Working",
+              }),
+            );
+            return;
+          }
+          const base = path.basename(remote);
+          downloadCounts[base] = (downloadCounts[base] || 0) + 1;
+          if (mode === "failed-checkpoint" && base === "qwen_raw.json" && downloadCounts[base] === 1) {
+            throw new Error("transient download flake");
+          }
+          if (mode === "corrupt-local" && base === "candidates.json" && downloadCounts[base] === 1) {
+            fs.writeFileSync(dest, "{bad json");
+            return;
+          }
+          writeValidColabArtifact(dest, base, tmpDir);
+        },
+        stop: async () => {},
+      },
+      paths: {
+        ANALYSIS_CACHE_DIR: tmpDir,
+        REPO_ROOT: path.resolve(__dirname, "../.."),
+        VENV_INTEL_PYTHON: process.execPath,
+      },
+      sendToRenderer: (_ch, msg) => events.push(msg),
+      sleepFn: async () => {},
+      pollIntervalMs: 1,
+      maxPolls: 50,
+      maxConsecutiveDownloadFailures: 3,
+      maxResumes: 0,
+      spawn: (_exe, _args) => {
+        const proc = new EventEmitter();
+        proc.stdout = new EventEmitter();
+        proc.stderr = new EventEmitter();
+        setImmediate(() => proc.emit("close", 0));
+        return proc;
+      },
+    });
+    const { jobId } = await runner.startColabJob({
+      vodId: "vod_repair",
+      vodPath,
+      durationSec: 120,
+    });
+    for (let i = 0; i < 60; i++) {
+      if (events.some((e) => e.event === "complete" || e.event === "error")) break;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    const result = { events, jobId, tmpDir, downloadCounts };
+    if (!events.some((e) => e.event === "complete")) {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+    return result;
+  }
+
+  // Verified local copies: each artifact downloaded exactly once, in the
+  // poll loop; the repair pass skips them all.
+  const skipped = await runRepairScenario("skip");
+  try {
+    assert.ok(skipped.events.some((e) => e.event === "complete"), "skip run must complete");
+    assert.deepStrictEqual(skipped.downloadCounts, {
+      "whisper.json": 1,
+      "qwen_raw.json": 1,
+      "candidates.json": 1,
+      ".done": 1,
+    });
+  } finally {
+    fs.rmSync(skipped.tmpDir, { recursive: true, force: true });
+  }
+
+  // Failed checkpoint download: qwen_raw.json is repaired in the final
+  // pass and the job still completes.
+  const repaired = await runRepairScenario("failed-checkpoint");
+  try {
+    assert.ok(repaired.events.some((e) => e.event === "complete"), "repair run must complete");
+    assert.strictEqual(repaired.downloadCounts["qwen_raw.json"], 2);
+    const manifest = JSON.parse(
+      fs.readFileSync(path.join(repaired.tmpDir, repaired.jobId, "colab_checkpoints.json"), "utf8"),
+    );
+    const qwen = manifest.find((e) => path.basename(e.artifact) === "qwen_raw.json");
+    assert.ok(qwen && qwen.verified === true, "repaired qwen recorded verified");
+  } finally {
+    fs.rmSync(repaired.tmpDir, { recursive: true, force: true });
+  }
+
+  // Corrupt local copy: candidates.json is re-downloaded and replaced.
+  const replaced = await runRepairScenario("corrupt-local");
+  try {
+    assert.ok(replaced.events.some((e) => e.event === "complete"), "replace run must complete");
+    assert.strictEqual(replaced.downloadCounts["candidates.json"], 2);
+    const finalCandidates = JSON.parse(
+      fs.readFileSync(
+        path.join(replaced.tmpDir, replaced.jobId, "colab_jobs", replaced.jobId, "output", "candidates.json"),
+        "utf8",
+      ),
+    );
+    assert.strictEqual(finalCandidates.job_id, replaced.jobId, "final copy carries this job_id");
+  } finally {
+    fs.rmSync(replaced.tmpDir, { recursive: true, force: true });
+  }
+});
+
+
 test("Colab CLI duplicate guard: second start for the same VOD rejects ALREADY_RUNNING, getActiveJobForVod tracks the live job", async () => {
   const { createColabCliRunner } = require("../../electron/colab/cliRunner");
   const { EventEmitter } = require("events");
@@ -7966,7 +8769,7 @@ test("Colab CLI duplicate guard: second start for the same VOD rejects ALREADY_R
           if (base === "candidates.json" && downloadAttempts[base] === 1) {
             throw new Error("transient download flake");
           }
-          fs.writeFileSync(dest, "{}");
+          writeValidColabArtifact(dest, base, tmpDir);
         }
       },
       stop: async () => {},
@@ -8086,8 +8889,14 @@ test("Colab CLI poll hardening: corrupt progress.json fails after 3 strikes, emp
             fs.writeFileSync(dest, "log");
             return;
           }
-          dlPollCount += 1;
           fs.mkdirSync(path.dirname(dest), { recursive: true });
+          if (!remote.endsWith("progress.json")) {
+            // Stage-artifact downloads (poll-driven checkpoints and the
+            // final repair pass) get valid artifacts, not progress JSON.
+            writeValidColabArtifact(dest, path.basename(remote), tmpDir);
+            return;
+          }
+          dlPollCount += 1;
           if (kind === "corrupt") {
             fs.writeFileSync(dest, "{not json");
             return;
@@ -8202,7 +9011,7 @@ test("Colab IPC: get-active-job reports the live CLI job, get-last-progress read
         if (remote.endsWith("progress.json")) {
           fs.writeFileSync(dest, JSON.stringify({ stage: "done", percent: 100, message: "Done" }));
         } else {
-          fs.writeFileSync(dest, "{}");
+          writeValidColabArtifact(dest, path.basename(remote), tmpDir);
         }
       },
       stop: async () => {},
@@ -8252,12 +9061,50 @@ test("Colab IPC: get-active-job reports the live CLI job, get-last-progress read
 
   assert.deepStrictEqual(
     await handlers.get("colab:get-active-job")(null, { vodId: "vod_ipc" }),
-    { active: false, jobId: null, vodId: "vod_ipc", backend: null },
+    {
+      active: false,
+      jobId: null,
+      vodId: "vod_ipc",
+      backend: null,
+      status: null,
+      health: null,
+      reconciled: false,
+      hasCandidateResults: false,
+      needsRecovery: false,
+      errorMessage: null,
+      lastVerifiedStage: null,
+      retryFromStage: null,
+      retryFromScratch: true,
+      derivedCompleted: false,
+      canReattach: false,
+      reattachOffer: false,
+      reattachNeedsProbe: false,
+      orphaned: false,
+    },
   );
   const { jobId } = await runner.startColabJob({ vodId: "vod_ipc", vodPath, durationSec: 120 });
   assert.deepStrictEqual(
     await handlers.get("colab:get-active-job")(null, { vodId: "vod_ipc" }),
-    { active: true, jobId, vodId: "vod_ipc", backend: "cli-wsl" },
+    {
+      active: true,
+      jobId,
+      vodId: "vod_ipc",
+      backend: "cli-wsl",
+      status: "RUNNING",
+      health: "HEALTHY",
+      reconciled: true,
+      hasCandidateResults: false,
+      needsRecovery: false,
+      errorMessage: null,
+      lastVerifiedStage: null,
+      retryFromStage: "transcribe",
+      retryFromScratch: true,
+      derivedCompleted: false,
+      canReattach: false,
+      reattachOffer: false,
+      reattachNeedsProbe: false,
+      orphaned: false,
+    },
   );
 
   fs.writeFileSync(
@@ -8283,9 +9130,31 @@ test("Colab IPC: get-active-job reports the live CLI job, get-last-progress read
     await new Promise((r) => setTimeout(r, 20));
   }
   assert.ok(events.some((e) => e.event === "complete"));
+  // After completion the reconciled state reports the COMPLETED job
+  // (status, health, last verified stage from the manifest) instead of
+  // reading as inactive with no explanation.
   assert.deepStrictEqual(
     await handlers.get("colab:get-active-job")(null, { vodId: "vod_ipc" }),
-    { active: false, jobId: null, vodId: "vod_ipc", backend: null },
+    {
+      active: false,
+      jobId,
+      vodId: "vod_ipc",
+      backend: "cli-wsl",
+      status: "COMPLETED",
+      health: "HEALTHY",
+      reconciled: true,
+      hasCandidateResults: false,
+      needsRecovery: false,
+      errorMessage: null,
+      lastVerifiedStage: "done",
+      retryFromStage: "validate",
+      retryFromScratch: false,
+      derivedCompleted: false,
+      canReattach: false,
+      reattachOffer: false,
+      reattachNeedsProbe: false,
+      orphaned: false,
+    },
   );
 
   fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -8313,9 +9182,15 @@ test("listAnalysisJobs surfaces source, backend, and errorMessage from the check
   assert.deepStrictEqual(jobs[0], {
     jobId: "job_vod_f_failed",
     status: "FAILED",
+    health: "UNKNOWN",
     updatedAt: "2026-12-10T11:16:22.000Z",
     hasCandidateResults: false,
     needsRecovery: false,
+    derivedCompleted: false,
+    lastVerifiedStage: null,
+    retryFromStage: null,
+    retryFromScratch: true,
+    reattachOffer: false,
     source: "colab",
     backend: "cli-wsl",
     errorMessage: "Colab runtime disconnected...",
@@ -8352,6 +9227,12 @@ test("Colab M3 heartbeat staleness (CLI): stale heartbeat with successful downlo
           }
           pollCount += 1;
           fs.mkdirSync(path.dirname(dest), { recursive: true });
+          if (!remote.endsWith("progress.json")) {
+            // Stage-artifact downloads (poll-driven checkpoints and the
+            // final repair pass) get valid artifacts, not progress JSON.
+            writeValidColabArtifact(dest, path.basename(remote), tmpDir);
+            return;
+          }
           if (mode === "stale") {
             fs.writeFileSync(dest, JSON.stringify({
               stage: "analyzing", percent: 55, message: "Analyzing",
@@ -8411,7 +9292,7 @@ test("Colab M3 heartbeat staleness (CLI): stale heartbeat with successful downlo
   assert.strictEqual(staleErr.data.errorCode, "PIPELINE_TIMEOUT");
   assert.ok(staleErr.data.error.includes("no heartbeat for 1 minute"));
   assert.ok(staleErr.data.error.includes("no progress change"));
-  assert.strictEqual(stale.pollCount, 4, "1 arming poll + 3 polls to exceed 60s idle");
+  assert.strictEqual(stale.pollCount, 5, "1 arming poll + 1 checkpoint download + 3 polls to exceed 60s idle");
 
   // Fresh: heartbeat advances every poll, job completes.
   const fresh = await runHeartbeatScenario("fresh");
@@ -9259,6 +10140,1936 @@ test("Stale RUNNING after app restart: a RUNNING checkpoint with no live job rea
 
   fs.rmSync(cacheDir, { recursive: true, force: true });
   fs.rmSync(dataDir, { recursive: true, force: true });
+});
+
+// ---- Phase 2 durability: reconciler + session record ----------------------
+
+function p2Iso(offsetMs) {
+  return new Date(Date.now() + offsetMs).toISOString();
+}
+
+function p2Checkpoint(jobId, vodId, status, extra = {}) {
+  return {
+    job_id: jobId,
+    vod_id: vodId,
+    status,
+    source: "colab",
+    backend: "cli-wsl",
+    updated_at: p2Iso(0),
+    ...extra,
+  };
+}
+
+function p2Session(extra = {}) {
+  return {
+    runtime_id: PROBE_BOOT_ID_A,
+    session_name: "side-job-vod-p2-test",
+    runtime_name: null,
+    attempt: 0,
+    backend: "cli-wsl",
+    provisioned_at: p2Iso(-600_000),
+    last_seen_at: p2Iso(-60_000),
+    last_stage: "analyzing",
+    last_heartbeat_at: p2Iso(-60_000),
+    checkpoint_manifest: "/tmp/colab_checkpoints.json",
+    analysis_owner: "colab:job_vod_p2_test",
+    ...extra,
+  };
+}
+
+function p2ManifestEntry(fileName, stage, verified = true) {
+  return {
+    stage,
+    artifact: `/content/output/${fileName}`,
+    local_path: `/tmp/${fileName}`,
+    bytes: 10,
+    sha256: "abc",
+    downloaded_at: p2Iso(0),
+    runtime_id: PROBE_BOOT_ID_A,
+    verified,
+  };
+}
+
+function writeP2Job(cacheDir, jobId, { checkpoint, manifest, session, outputs } = {}) {
+  const jobDir = path.join(cacheDir, jobId);
+  fs.mkdirSync(jobDir, { recursive: true });
+  if (checkpoint !== undefined) {
+    fs.writeFileSync(
+      path.join(jobDir, "checkpoint.json"),
+      typeof checkpoint === "string" ? checkpoint : JSON.stringify(checkpoint),
+    );
+  }
+  if (manifest !== undefined) {
+    fs.writeFileSync(
+      path.join(jobDir, "colab_checkpoints.json"),
+      typeof manifest === "string" ? manifest : JSON.stringify(manifest),
+    );
+  }
+  if (session !== undefined) {
+    fs.writeFileSync(
+      path.join(jobDir, "colab_session.json"),
+      typeof session === "string" ? session : JSON.stringify(session),
+    );
+  }
+  if (outputs) {
+    if (outputs.candidates !== undefined) {
+      fs.writeFileSync(
+        path.join(jobDir, "candidate_highlights.json"),
+        typeof outputs.candidates === "string"
+          ? outputs.candidates
+          : JSON.stringify(outputs.candidates),
+      );
+    }
+    if (outputs.review !== undefined) {
+      fs.writeFileSync(
+        path.join(jobDir, "review_state.json"),
+        typeof outputs.review === "string"
+          ? outputs.review
+          : JSON.stringify(outputs.review),
+      );
+    }
+  }
+  return jobDir;
+}
+
+test("Phase 2 session record: round-trip, atomic write leaves no temp file, corrupt record fails closed", () => {
+  const {
+    readSessionRecord,
+    writeSessionRecord,
+    updateSessionRecord,
+    sessionRecordPath,
+  } = require("../../electron/colab/sessionRecord");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-p2-session-"));
+  const jobDir = path.join(tmpDir, "job_vod_p2_a");
+  try {
+    const missing = readSessionRecord(fs, jobDir);
+    assert.strictEqual(missing.record, null);
+    assert.strictEqual(missing.error, "missing");
+    const record = {
+      runtime_id: PROBE_BOOT_ID_A,
+      session_name: "side-job-vod-p2-a",
+      runtime_name: null,
+      attempt: 0,
+      backend: "cli-wsl",
+      provisioned_at: p2Iso(-600_000),
+      last_seen_at: p2Iso(0),
+      last_stage: "analyzing",
+      last_heartbeat_at: p2Iso(0),
+      checkpoint_manifest: path.join(jobDir, "colab_checkpoints.json"),
+      analysis_owner: "colab:job_vod_p2_a",
+    };
+    writeSessionRecord(fs, jobDir, record);
+    assert.ok(
+      !fs.existsSync(`${sessionRecordPath(jobDir)}.tmp`),
+      "atomic write leaves no temp file",
+    );
+    const read = readSessionRecord(fs, jobDir);
+    assert.strictEqual(read.error, null);
+    assert.deepStrictEqual(read.record, record);
+    const updated = updateSessionRecord(fs, jobDir, { last_stage: "done" });
+    assert.strictEqual(updated.record.last_stage, "done");
+    assert.strictEqual(
+      updated.record.runtime_id,
+      PROBE_BOOT_ID_A,
+      "update merges, never drops identity",
+    );
+    assert.strictEqual(updated.hadCorrupt, false);
+    fs.writeFileSync(sessionRecordPath(jobDir), "{not json");
+    const corrupt = readSessionRecord(fs, jobDir);
+    assert.strictEqual(corrupt.record, null);
+    assert.strictEqual(corrupt.error, "corrupt");
+    const repaired = updateSessionRecord(fs, jobDir, {
+      backend: "mcp",
+      session_name: "s",
+      runtime_id: null,
+    });
+    assert.strictEqual(repaired.hadCorrupt, true, "an update over a corrupt record reports it");
+    assert.strictEqual(repaired.record.backend, "mcp");
+    assert.strictEqual(
+      repaired.record.last_stage,
+      undefined,
+      "a corrupt record is discarded, never merged with garbage",
+    );
+    fs.writeFileSync(
+      sessionRecordPath(jobDir),
+      JSON.stringify({ backend: "not-a-backend", session_name: "s" }),
+    );
+    assert.strictEqual(
+      readSessionRecord(fs, jobDir).error,
+      "corrupt",
+      "a wrong backend type fails closed",
+    );
+    assert.throws(
+      () => writeSessionRecord(fs, jobDir, { backend: "bogus" }),
+      /invalid Colab session record/,
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Phase 2 reconciler: live runner reads RUNNING HEALTHY; detached live with fresh heartbeat offers re-attach; probe match confirms, mismatch refuses as RESTARTED", async () => {
+  const { reconcileColabJob, confirmReattach } = require("../../electron/colab/reconciler");
+  const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-p2-reconcile-"));
+  try {
+    const jobId = "job_vod_p2_live";
+    writeP2Job(cacheDir, jobId, {
+      checkpoint: p2Checkpoint(jobId, "vod_p2", "RUNNING"),
+      manifest: [p2ManifestEntry("whisper.json", "transcribing")],
+      session: p2Session(),
+    });
+    const deps = { fs, path, cacheDir, nowFn: () => Date.now() };
+    const live = reconcileColabJob(jobId, { ...deps, isJobLive: () => true });
+    assert.strictEqual(live.status, "RUNNING");
+    assert.strictEqual(live.health, "HEALTHY");
+    assert.strictEqual(live.active, true);
+    assert.strictEqual(live.needsRecovery, false);
+    assert.strictEqual(
+      live.reattachOffer,
+      false,
+      "a live job never offers re-attach: the session is already owned",
+    );
+    const detached = reconcileColabJob(jobId, { ...deps, isJobLive: () => false });
+    assert.strictEqual(detached.status, "RUNNING");
+    assert.strictEqual(detached.reattachOffer, true);
+    assert.strictEqual(detached.reattachNeedsProbe, true);
+    assert.strictEqual(
+      detached.canReattach,
+      false,
+      "re-attach is offered, never pre-confirmed without a probe",
+    );
+    assert.strictEqual(detached.lastVerifiedStage, "transcribing");
+    assert.strictEqual(detached.retryFromStage, "analyze");
+    assert.strictEqual(detached.retryFromScratch, false);
+    const confirmed = await confirmReattach(jobId, {
+      ...deps,
+      probe: async () => ({ alive: true, runtimeId: PROBE_BOOT_ID_A, hasOutputs: true }),
+    });
+    assert.strictEqual(confirmed.confirmed, true);
+    assert.strictEqual(confirmed.reason, "runtime-id-match");
+    assert.strictEqual(confirmed.health, "HEALTHY");
+    const mismatch = await confirmReattach(jobId, {
+      ...deps,
+      probe: async () => ({ alive: true, runtimeId: PROBE_BOOT_ID_B, hasOutputs: true }),
+    });
+    assert.strictEqual(mismatch.confirmed, false);
+    assert.strictEqual(mismatch.reason, "runtime-id-mismatch");
+    assert.strictEqual(mismatch.health, "RESTARTED");
+    const dead = await confirmReattach(jobId, {
+      ...deps,
+      probe: async () => ({ alive: false, runtimeId: null, hasOutputs: false }),
+    });
+    assert.strictEqual(dead.confirmed, false);
+    assert.strictEqual(dead.reason, "runtime-dead");
+    assert.strictEqual(dead.health, "DEAD");
+    const inconclusive = await confirmReattach(jobId, {
+      ...deps,
+      probe: async () => null,
+    });
+    assert.strictEqual(inconclusive.confirmed, false);
+    assert.strictEqual(inconclusive.reason, "probe-inconclusive");
+  } finally {
+    fs.rmSync(cacheDir, { recursive: true, force: true });
+  }
+});
+
+test("Phase 2 reconciler: stale heartbeat reads UNKNOWN ORPHANED with recovery notice and last verified stage", () => {
+  const { reconcileColabJob } = require("../../electron/colab/reconciler");
+  const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-p2-orphan-"));
+  try {
+    const jobId = "job_vod_p2_orphan";
+    writeP2Job(cacheDir, jobId, {
+      checkpoint: p2Checkpoint(jobId, "vod_p2", "RUNNING"),
+      manifest: [
+        p2ManifestEntry("whisper.json", "transcribing"),
+        p2ManifestEntry("qwen_raw.json", "analyzing"),
+      ],
+      session: p2Session({
+        last_seen_at: p2Iso(-900_000),
+        last_heartbeat_at: p2Iso(-900_000),
+      }),
+    });
+    const rec = reconcileColabJob(jobId, {
+      fs,
+      path,
+      cacheDir,
+      isJobLive: () => false,
+      nowFn: () => Date.now(),
+    });
+    assert.strictEqual(rec.status, "UNKNOWN");
+    assert.strictEqual(rec.health, "ORPHANED");
+    assert.strictEqual(rec.orphaned, true);
+    assert.strictEqual(rec.needsRecovery, true);
+    assert.ok(rec.errorMessage.includes("outcome is unknown"));
+    assert.strictEqual(rec.lastVerifiedStage, "analyzing");
+    assert.strictEqual(rec.retryFromStage, "validate");
+    assert.strictEqual(rec.reattachOffer, true, "an orphan can still be probed for re-attach");
+    const jobId2 = "job_vod_p2_nosession";
+    writeP2Job(cacheDir, jobId2, {
+      checkpoint: p2Checkpoint(jobId2, "vod_p2", "RUNNING"),
+      manifest: [p2ManifestEntry("whisper.json", "transcribing")],
+    });
+    const rec2 = reconcileColabJob(jobId2, {
+      fs,
+      path,
+      cacheDir,
+      isJobLive: () => false,
+      nowFn: () => Date.now(),
+    });
+    assert.strictEqual(rec2.status, "UNKNOWN");
+    assert.strictEqual(rec2.health, "UNKNOWN");
+    assert.strictEqual(rec2.orphaned, false);
+    assert.strictEqual(rec2.reattachOffer, false);
+    assert.strictEqual(rec2.lastVerifiedStage, "transcribing");
+    assert.ok(rec2.errorMessage.includes("Last verified stage: transcribing"));
+  } finally {
+    fs.rmSync(cacheDir, { recursive: true, force: true });
+  }
+});
+
+test("Phase 2 reconciler: FAILED with a manifest resumes from the last verified stage; FAILED without one restarts from scratch and says so", () => {
+  const { reconcileColabJob } = require("../../electron/colab/reconciler");
+  const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-p2-failed-"));
+  try {
+    const withManifest = "job_vod_p2_failed_m";
+    writeP2Job(cacheDir, withManifest, {
+      checkpoint: p2Checkpoint(withManifest, "vod_p2", "FAILED", {
+        error_message: "Colab runtime disconnected...",
+      }),
+      manifest: [
+        p2ManifestEntry("whisper.json", "transcribing"),
+        p2ManifestEntry("qwen_raw.json", "analyzing"),
+      ],
+      session: p2Session(),
+    });
+    const rec = reconcileColabJob(withManifest, {
+      fs,
+      path,
+      cacheDir,
+      isJobLive: () => false,
+      nowFn: () => Date.now(),
+    });
+    assert.strictEqual(rec.status, "FAILED");
+    assert.strictEqual(rec.retryFromStage, "validate");
+    assert.strictEqual(rec.retryFromScratch, false);
+    assert.strictEqual(rec.errorMessage, "Colab runtime disconnected...");
+    assert.strictEqual(rec.needsRecovery, false);
+    const withoutManifest = "job_vod_p2_failed_n";
+    writeP2Job(cacheDir, withoutManifest, {
+      checkpoint: p2Checkpoint(withoutManifest, "vod_p2", "FAILED", {
+        error_message: "boom",
+      }),
+    });
+    const rec2 = reconcileColabJob(withoutManifest, {
+      fs,
+      path,
+      cacheDir,
+      isJobLive: () => false,
+      nowFn: () => Date.now(),
+    });
+    assert.strictEqual(rec2.status, "FAILED");
+    assert.strictEqual(rec2.retryFromStage, "transcribe");
+    assert.strictEqual(rec2.retryFromScratch, true);
+  } finally {
+    fs.rmSync(cacheDir, { recursive: true, force: true });
+  }
+});
+
+test("Phase 2 reconciler: valid outputs derive COMPLETED with provenance; COMPLETED stays COMPLETED with missing outputs", () => {
+  const { reconcileColabJob } = require("../../electron/colab/reconciler");
+  const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-p2-derived-"));
+  try {
+    const derivedId = "job_vod_p2_derived";
+    writeP2Job(cacheDir, derivedId, {
+      checkpoint: p2Checkpoint(derivedId, "vod_p2", "RUNNING"),
+      outputs: {
+        candidates: { candidates: [{ candidate_id: "c1" }] },
+        review: { version: 1, job_id: derivedId, candidates: {} },
+      },
+    });
+    const rec = reconcileColabJob(derivedId, {
+      fs,
+      path,
+      cacheDir,
+      isJobLive: () => false,
+      nowFn: () => Date.now(),
+    });
+    assert.strictEqual(rec.status, "COMPLETED");
+    assert.strictEqual(rec.derivedCompleted, true);
+    assert.ok(rec.derivedProvenance.includes("derived from valid outputs"));
+    assert.strictEqual(rec.hasCandidateResults, true);
+    assert.strictEqual(rec.needsRecovery, false);
+    const partialId = "job_vod_p2_partial";
+    writeP2Job(cacheDir, partialId, {
+      checkpoint: p2Checkpoint(partialId, "vod_p2", "RUNNING"),
+      outputs: { candidates: { candidates: [{ candidate_id: "c1" }] } },
+    });
+    const partial = reconcileColabJob(partialId, {
+      fs,
+      path,
+      cacheDir,
+      isJobLive: () => false,
+      nowFn: () => Date.now(),
+    });
+    assert.strictEqual(partial.status, "UNKNOWN", "candidates without review_state never derive COMPLETED");
+    assert.strictEqual(partial.derivedCompleted, false);
+    const doneId = "job_vod_p2_done";
+    writeP2Job(cacheDir, doneId, {
+      checkpoint: p2Checkpoint(doneId, "vod_p2", "COMPLETED"),
+    });
+    const done = reconcileColabJob(doneId, {
+      fs,
+      path,
+      cacheDir,
+      isJobLive: () => false,
+      nowFn: () => Date.now(),
+    });
+    assert.strictEqual(done.status, "COMPLETED", "COMPLETED stays COMPLETED even with outputs deleted");
+    assert.strictEqual(done.hasCandidateResults, false);
+    assert.strictEqual(done.derivedCompleted, false);
+  } finally {
+    fs.rmSync(cacheDir, { recursive: true, force: true });
+  }
+});
+
+test("Phase 2 reconciler: absent backend with source colab means mcp (D-1); corrupt session never offers re-attach; missing .done contents never verify a stage", async () => {
+  const { reconcileColabJob, confirmReattach } = require("../../electron/colab/reconciler");
+  const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-p2-d1-"));
+  try {
+    const mcpId = "job_vod_p2_mcp";
+    writeP2Job(cacheDir, mcpId, {
+      checkpoint: {
+        job_id: mcpId,
+        vod_id: "vod_p2",
+        status: "FAILED",
+        source: "colab",
+        error_message: "boom",
+      },
+    });
+    const mcp = reconcileColabJob(mcpId, {
+      fs,
+      path,
+      cacheDir,
+      isJobLive: () => false,
+      nowFn: () => Date.now(),
+    });
+    assert.strictEqual(mcp.backend, "mcp", "D-1: absent backend plus source colab means mcp");
+    const corruptId = "job_vod_p2_corrupt";
+    writeP2Job(cacheDir, corruptId, {
+      checkpoint: p2Checkpoint(corruptId, "vod_p2", "RUNNING"),
+      session: "{not json",
+    });
+    const corrupt = reconcileColabJob(corruptId, {
+      fs,
+      path,
+      cacheDir,
+      isJobLive: () => false,
+      nowFn: () => Date.now(),
+    });
+    assert.strictEqual(corrupt.status, "UNKNOWN");
+    assert.strictEqual(corrupt.reattachOffer, false, "a corrupt record offers nothing");
+    assert.strictEqual(corrupt.sessionRecord.corrupt, true);
+    const noConfirm = await confirmReattach(corruptId, {
+      fs,
+      path,
+      cacheDir,
+      probe: async () => ({ alive: true, runtimeId: PROBE_BOOT_ID_A, hasOutputs: true }),
+    });
+    assert.strictEqual(noConfirm.confirmed, false);
+    assert.strictEqual(noConfirm.reason, "no-session-record");
+    const doneId = "job_vod_p2_nodone";
+    writeP2Job(cacheDir, doneId, {
+      checkpoint: p2Checkpoint(doneId, "vod_p2", "RUNNING"),
+      manifest: [
+        p2ManifestEntry("whisper.json", "transcribing"),
+        p2ManifestEntry(".done", "done", false),
+      ],
+    });
+    const nodone = reconcileColabJob(doneId, {
+      fs,
+      path,
+      cacheDir,
+      isJobLive: () => false,
+      nowFn: () => Date.now(),
+    });
+    assert.strictEqual(
+      nodone.lastVerifiedStage,
+      "transcribing",
+      "an unverified .done entry never marks the done stage verified",
+    );
+    assert.strictEqual(nodone.retryFromStage, "analyze");
+  } finally {
+    fs.rmSync(cacheDir, { recursive: true, force: true });
+  }
+});
+
+test("Phase 2 analysisOwner: a RUNNING colab checkpoint with a live job blocks, a stale one does not; a live local job blocks; cross-backend duplicate starts reject ALREADY_RUNNING", async () => {
+  const { findAnalysisOwner } = require("../../electron/colab/analysisOwner");
+  const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-p2-owner-"));
+  try {
+    writeP2Job(cacheDir, "job_vod_p2_owner", {
+      checkpoint: {
+        job_id: "job_vod_p2_owner",
+        vod_id: "vod_p2",
+        status: "RUNNING",
+        source: "colab",
+        backend: "cli-wsl",
+        analysis_owner: "colab:job_vod_p2_owner",
+      },
+    });
+    assert.strictEqual(
+      findAnalysisOwner({ fs, path, cacheDir, vodId: "vod_p2", isJobLive: () => true }),
+      "colab:job_vod_p2_owner",
+    );
+    assert.strictEqual(
+      findAnalysisOwner({ fs, path, cacheDir, vodId: "vod_p2", isJobLive: () => false }),
+      null,
+      "a stale RUNNING checkpoint never blocks",
+    );
+    assert.strictEqual(
+      findAnalysisOwner({ fs, path, cacheDir, vodId: "vod_p2", isLocalLive: () => "job_local_1" }),
+      "local",
+    );
+    assert.strictEqual(
+      findAnalysisOwner({ fs, path, cacheDir, vodId: "vod_other", isJobLive: () => true }),
+      null,
+    );
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-p2-owner-run-"));
+    const vodPath = path.join(tmpDir, "slice.mp4");
+    fs.writeFileSync(vodPath, Buffer.from("mp4"));
+    const { createColabCliRunner } = require("../../electron/colab/cliRunner");
+    const cliRunner = createColabCliRunner({
+      cli: {},
+      paths: { ANALYSIS_CACHE_DIR: tmpDir, REPO_ROOT: path.resolve(__dirname, "../..") },
+      checkAnalysisOwner: () => "local",
+    });
+    await assert.rejects(
+      () => cliRunner.startColabJob({ vodId: "vod_p2", vodPath, durationSec: 120 }),
+      (err) => err.code === "ALREADY_RUNNING",
+    );
+    const { createColabAnalysisRunner } = require("../../electron/colab/colabRunner");
+    const mcpRunner = createColabAnalysisRunner({
+      oauth: {},
+      mcp: {},
+      runtimeManager: {},
+      paths: { ANALYSIS_CACHE_DIR: tmpDir },
+      checkAnalysisOwner: () => "colab:job_other",
+    });
+    await assert.rejects(
+      () => mcpRunner.startColabJob({ vodId: "vod_p2", vodPath, durationSec: 120 }),
+      (err) => err.code === "ALREADY_RUNNING",
+    );
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  } finally {
+    fs.rmSync(cacheDir, { recursive: true, force: true });
+  }
+});
+
+test("Phase 2 local start: a live Colab owner blocks vod:start-analysis with ALREADY_RUNNING", async () => {
+  const { registerAnalysisIpc } = require("../../electron/ipc/analysisIpc");
+  const handlers = new Map();
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-p2-local-"));
+  const vodPath = path.join(tmpDir, "vod.mp4");
+  fs.writeFileSync(vodPath, "x");
+  registerAnalysisIpc({
+    ipcMain: { handle: (ch, fn) => handlers.set(ch, fn) },
+    paths: {
+      ANALYSIS_CACHE_DIR: tmpDir,
+      SIDE_CACHE_MODEL_DIR: tmpDir,
+      VENV_INTEL_PYTHON: process.execPath,
+      ANALYSIS_WORKER: path.join(tmpDir, "worker.py"),
+    },
+    registry: {
+      getActiveJobIdForVod: () => null,
+      getWorker: () => null,
+      isProcessLive: () => false,
+      removeWorker: () => {},
+      registerWorker: () => {},
+    },
+    helpers: {
+      assertSafeJobId: (id) => {
+        if (!/^job_[A-Za-z0-9_-]+$/.test(id)) throw new Error("Invalid job ID");
+      },
+      buildWorkerEnv: () => ({}),
+    },
+    log: { error: () => {}, debug: () => {} },
+    checkAnalysisOwner: () => "colab:job_vod_x",
+  });
+  await assert.rejects(
+    () => handlers.get("vod:start-analysis")(null, { vodId: "vod_x", vodPath }),
+    (err) => err.code === "ALREADY_RUNNING",
+  );
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test("Phase 2 free-space preflight: DISK_FULL reports the path and the free-space figure; sufficient space passes; a CLI start fails DISK_FULL before uploading", async () => {
+  const { checkFreeSpace, assertFreeSpace } = require("../../electron/colab/colabRunner");
+  const { EventEmitter } = require("events");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-p2-disk-"));
+  const vodPath = path.join(tmpDir, "slice.mp4");
+  fs.writeFileSync(vodPath, Buffer.from("mp4"));
+  try {
+    const tinyFs = {
+      ...fs,
+      statfsSync: () => ({ bavail: 10, bsize: 4096, bfree: 10 }),
+    };
+    const res = checkFreeSpace(tinyFs, tmpDir, 1024);
+    assert.strictEqual(res.ok, false);
+    assert.strictEqual(res.code, "DISK_FULL");
+    assert.strictEqual(res.path, tmpDir);
+    assert.strictEqual(res.freeBytes, 40960);
+    assert.throws(
+      () => assertFreeSpace(tinyFs, tmpDir, 1024),
+      (err) =>
+        err.code === "DISK_FULL" &&
+        err.message.includes(tmpDir) &&
+        err.message.includes("40.0 KiB"),
+    );
+    const bigFs = {
+      ...fs,
+      statfsSync: () => ({ bavail: 100000000, bsize: 4096, bfree: 100000000 }),
+    };
+    assert.strictEqual(checkFreeSpace(bigFs, tmpDir, 1024).ok, true);
+    assert.strictEqual(
+      checkFreeSpace(fs, tmpDir, 1024).ok,
+      true,
+      "the real fs reports free space for an existing dir",
+    );
+    const { createColabCliRunner } = require("../../electron/colab/cliRunner");
+    const events = [];
+    const calls = { newSession: 0, upload: 0 };
+    const runner = createColabCliRunner({
+      cli: {
+        checkWslAvailable: async () => ({ available: true }),
+        checkCliVersion: async () => ({ installed: true, version: "0.8.1" }),
+        sessions: async () => ({ stdout: "side-other\n" }),
+        newSession: async () => {
+          calls.newSession += 1;
+        },
+        upload: async () => {
+          calls.upload += 1;
+        },
+        uploadChunked: async () => {
+          calls.upload += 1;
+        },
+        install: async () => {},
+        execCode: async () => ({ stdout: "" }),
+        download: async (_s, remote, dest) => {
+          fs.mkdirSync(path.dirname(dest), { recursive: true });
+          fs.writeFileSync(dest, "log");
+        },
+        stop: async () => {},
+      },
+      fs: tinyFs,
+      paths: {
+        ANALYSIS_CACHE_DIR: tmpDir,
+        REPO_ROOT: path.resolve(__dirname, "../.."),
+        VENV_INTEL_PYTHON: process.execPath,
+      },
+      sendToRenderer: (_ch, msg) => events.push(msg),
+      sleepFn: async () => {},
+      pollIntervalMs: 1,
+      maxPolls: 5,
+      spawn: (_exe, _args) => {
+        const proc = new EventEmitter();
+        proc.stdout = new EventEmitter();
+        proc.stderr = new EventEmitter();
+        setImmediate(() => proc.emit("close", 0));
+        return proc;
+      },
+    });
+    await runner.startColabJob({ vodId: "vod_disk", vodPath, durationSec: 120 });
+    for (let i = 0; i < 40; i++) {
+      if (events.some((e) => e.event === "error" || e.event === "complete")) break;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    const errEvent = events.find((e) => e.event === "error");
+    assert.ok(errEvent, "expected an error event for the full disk");
+    assert.strictEqual(errEvent.data.errorCode, "DISK_FULL");
+    assert.ok(errEvent.data.error.includes(tmpDir), "DISK_FULL names the path");
+    assert.strictEqual(calls.upload, 0, "the upload never starts on a full disk");
+    assert.strictEqual(calls.newSession, 1, "provisioning happens before the upload preflight");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Phase 2 heartbeat reset (F9 automated): a power-resume baseline reset forgives one sleep gap but staleness still trips afterwards", () => {
+  const { createHeartbeatTracker } = require("../../electron/colab/colabRunner");
+  let nowMs = 1_000_000;
+  const tracker = createHeartbeatTracker({ nowFn: () => nowMs, staleAfterMs: 60_000 });
+  tracker.observe({
+    stage: "analyzing",
+    percent: 55,
+    message: "Analyzing",
+    heartbeat_at: "2026-12-10T11:00:00Z",
+  });
+  nowMs += 30_000;
+  assert.strictEqual(tracker.check().stale, false);
+  nowMs += 400_000;
+  assert.strictEqual(tracker.check().stale, true, "without a reset the sleep gap trips staleness");
+  tracker.reset();
+  assert.strictEqual(tracker.check().stale, false, "a power-resume reset forgives exactly the gap");
+  assert.strictEqual(tracker.check().minutes, 0);
+  nowMs += 90_000;
+  assert.strictEqual(tracker.check().stale, true, "the tracker keeps working from the new baseline");
+});
+
+test("Phase 2 heartbeat reset (F9 runner): resetHeartbeatBaselines resets the active poll tracker", async () => {
+  const { createColabCliRunner } = require("../../electron/colab/cliRunner");
+  const { EventEmitter } = require("events");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-p2-hbreset-"));
+  const vodPath = path.join(tmpDir, "slice.mp4");
+  fs.writeFileSync(vodPath, Buffer.from("mp4"));
+  const events = [];
+  let sleepCount = 0;
+  let resetResult = null;
+  const runner = createColabCliRunner({
+    cli: {
+      checkWslAvailable: async () => ({ available: true }),
+      checkCliVersion: async () => ({ installed: true, version: "0.8.1" }),
+      sessions: async () => ({ stdout: "side-other\n" }),
+      newSession: async () => {},
+      upload: async () => {},
+      uploadChunked: async () => {},
+      install: async () => {},
+      execCode: async () => ({ stdout: `RUNTIME_ID=${PROBE_BOOT_ID_A}\nLAUNCHED pid=123\n` }),
+      download: async (_s, remote, dest) => {
+        fs.mkdirSync(path.dirname(dest), { recursive: true });
+        if (remote.endsWith("pipeline.log")) {
+          fs.writeFileSync(dest, "log");
+          return;
+        }
+        if (remote.endsWith("progress.json")) {
+          fs.writeFileSync(dest, JSON.stringify({ stage: "done", percent: 100, message: "Done" }));
+          return;
+        }
+        writeValidColabArtifact(dest, path.basename(remote), tmpDir);
+      },
+      stop: async () => {},
+    },
+    paths: {
+      ANALYSIS_CACHE_DIR: tmpDir,
+      REPO_ROOT: path.resolve(__dirname, "../.."),
+      VENV_INTEL_PYTHON: process.execPath,
+    },
+    sendToRenderer: (_ch, msg) => events.push(msg),
+    log: { info: () => {}, warn: () => {}, error: () => {} },
+    sleepFn: async () => {
+      sleepCount += 1;
+      if (sleepCount === 1) resetResult = runner.resetHeartbeatBaselines();
+    },
+    pollIntervalMs: 1,
+    maxPolls: 50,
+    maxResumes: 0,
+    spawn: (_exe, _args) => {
+      const proc = new EventEmitter();
+      proc.stdout = new EventEmitter();
+      proc.stderr = new EventEmitter();
+      setImmediate(() => proc.emit("close", 0));
+      return proc;
+    },
+  });
+  await runner.startColabJob({ vodId: "vod_hbreset", vodPath, durationSec: 120 });
+  for (let i = 0; i < 40; i++) {
+    if (events.some((e) => e.event === "complete" || e.event === "error")) break;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  try {
+    assert.ok(events.some((e) => e.event === "complete"), "job must complete");
+    assert.strictEqual(resetResult, 1, "one active poll tracker is reset mid-run");
+    assert.strictEqual(
+      runner.resetHeartbeatBaselines(),
+      0,
+      "no tracker remains after the job ends",
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Phase 2 quit cleanup (F6 automated): quit cleanup stops sessions within budget and the reconciler derives the state on restart", async () => {
+  const { createQuitCleanupHandler } = require("../../electron/quitCleanup");
+  const { reconcileColabJob } = require("../../electron/colab/reconciler");
+  const stops = [];
+  let quitCalled = false;
+  const handler = createQuitCleanupHandler({
+    cleanupFn: () =>
+      Promise.allSettled([
+        (async () => {
+          stops.push("cli");
+        })(),
+        (async () => {
+          stops.push("mcp");
+        })(),
+      ]),
+    quitFn: () => {
+      quitCalled = true;
+    },
+    timeoutMs: 5000,
+    log: { warn: () => {} },
+  });
+  await handler({ preventDefault: () => {} });
+  assert.deepStrictEqual(stops.sort(), ["cli", "mcp"]);
+  assert.strictEqual(quitCalled, true, "quit proceeds after cleanup");
+  const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-p2-quit-"));
+  try {
+    const jobId = "job_vod_p2_quit";
+    writeP2Job(cacheDir, jobId, {
+      checkpoint: p2Checkpoint(jobId, "vod_p2", "RUNNING"),
+      manifest: [p2ManifestEntry("whisper.json", "transcribing")],
+    });
+    const rec = reconcileColabJob(jobId, {
+      fs,
+      path,
+      cacheDir,
+      isJobLive: () => false,
+      nowFn: () => Date.now(),
+    });
+    assert.strictEqual(rec.status, "UNKNOWN");
+    assert.strictEqual(rec.lastVerifiedStage, "transcribing");
+    assert.strictEqual(rec.retryFromStage, "analyze");
+  } finally {
+    fs.rmSync(cacheDir, { recursive: true, force: true });
+  }
+});
+
+test("Phase 2 IPC: reconcile-job returns reconciled state; reattach-job confirms by probe and resumes; stop-orphaned-runtime needs explicit confirmation", async () => {
+  const { registerColabIpc } = require("../../electron/ipc/colabIpc");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-p2-ipc-"));
+  const vodPath = path.join(tmpDir, "slice.mp4");
+  fs.writeFileSync(vodPath, Buffer.from("mp4"));
+  const jobId = "job_vod_p2_ipc";
+  const sessionName = "side-job-vod-p2-ipc";
+  const jobDir = path.join(tmpDir, jobId);
+  fs.mkdirSync(jobDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(jobDir, "checkpoint.json"),
+    JSON.stringify({
+      job_id: jobId,
+      vod_id: "vod_p2",
+      vod_path: vodPath,
+      status: "RUNNING",
+      source: "colab",
+      backend: "cli-wsl",
+      created_at: p2Iso(0),
+    }),
+  );
+  fs.writeFileSync(
+    path.join(jobDir, "colab_session.json"),
+    JSON.stringify(p2Session({ session_name: sessionName })),
+  );
+  let reattached = null;
+  let stoppedCli = null;
+  const handlers = new Map();
+  registerColabIpc({
+    ipcMain: { handle: (ch, fn) => handlers.set(ch, fn) },
+    paths: { DATA_DIR: tmpDir, ANALYSIS_CACHE_DIR: tmpDir },
+    helpers: {
+      assertSafeJobId: (id) => {
+        if (typeof id !== "string" || !/^job_[a-zA-Z0-9_-]+$/.test(id)) {
+          throw new Error(`Invalid job ID: ${id}`);
+        }
+      },
+    },
+    colabOAuth: { getAuthStatus: () => ({ configured: false }) },
+    colabMcp: {},
+    colabRuntimeManager: { cleanupAll: async () => {}, scheduleIdleCleanup: () => {} },
+    colabRunner: {
+      startColabJob: async () => ({}),
+      cancelColabJob: () => ({ ok: false }),
+      getActiveJobForVod: () => null,
+      getAnyActiveJob: () => null,
+      isJobActive: () => false,
+      reattachColabJob: async () => {
+        reattached = "mcp";
+        return { ok: true, jobId };
+      },
+    },
+    colabCli: {
+      checkWslAvailable: async () => ({ available: true }),
+      checkCliVersion: async () => ({ installed: true, version: "0.8.1" }),
+      usage: async () => ({ stdout: "" }),
+      execCode: async () => ({
+        stdout:
+          `${JSON.stringify({
+            progress_exists: true,
+            listing: ["progress.json"],
+            pipeline_alive: true,
+            runtime_id: PROBE_BOOT_ID_A,
+          })}\n`,
+      }),
+      stop: async (name) => {
+        stoppedCli = name;
+      },
+    },
+    colabCliRunner: {
+      startColabJob: async () => ({}),
+      cancelColabJob: () => ({ ok: false }),
+      getActiveJobForVod: () => null,
+      getAnyActiveJob: () => null,
+      isJobActive: () => false,
+      reattachColabJob: async () => {
+        reattached = "cli";
+        return { ok: true, jobId };
+      },
+    },
+  });
+  try {
+    const rec = await handlers.get("colab:reconcile-job")(null, { jobId });
+    assert.strictEqual(rec.status, "RUNNING");
+    assert.strictEqual(rec.reattachOffer, true);
+    const reattach = await handlers.get("colab:reattach-job")(null, { jobId });
+    assert.strictEqual(reattach.ok, true);
+    assert.strictEqual(reattach.backend, "cli-wsl");
+    assert.strictEqual(reattached, "cli");
+    const unconfirmed = await handlers.get("colab:stop-orphaned-runtime")(null, { jobId });
+    assert.strictEqual(unconfirmed.ok, false);
+    assert.strictEqual(unconfirmed.needsConfirmation, true);
+    assert.strictEqual(stoppedCli, null, "no stop happens without explicit confirmation");
+    const stopped = await handlers.get("colab:stop-orphaned-runtime")(null, {
+      jobId,
+      confirm: true,
+    });
+    assert.strictEqual(stopped.ok, true);
+    assert.strictEqual(stopped.sessionName, sessionName);
+    assert.strictEqual(stoppedCli, sessionName);
+    const startup = await handlers.get("colab:get-startup-reconciliation")(null);
+    assert.strictEqual(startup.jobs.length, 1);
+    assert.strictEqual(startup.jobs[0].jobId, jobId);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Phase 2 listAnalysisJobs: valid outputs derive COMPLETED with provenance; a PAUSED local job passes through unchanged", () => {
+  const { listAnalysisJobs } = require("../../electron/ipc/vodIpc");
+  const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-p2-list-"));
+  try {
+    const derivedDir = path.join(cacheDir, "job_vod_p2_derived");
+    fs.mkdirSync(derivedDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(derivedDir, "checkpoint.json"),
+      JSON.stringify({
+        job_id: "job_vod_p2_derived",
+        vod_id: "vod_p2",
+        status: "RUNNING",
+        source: "colab",
+        backend: "cli-wsl",
+        updated_at: p2Iso(0),
+      }),
+    );
+    fs.writeFileSync(
+      path.join(derivedDir, "candidate_highlights.json"),
+      JSON.stringify({ candidates: [{ candidate_id: "c1" }] }),
+    );
+    fs.writeFileSync(
+      path.join(derivedDir, "review_state.json"),
+      JSON.stringify({ version: 1, job_id: "job_vod_p2_derived", candidates: {} }),
+    );
+    const pausedDir = path.join(cacheDir, "job_vod_p2_paused");
+    fs.mkdirSync(pausedDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(pausedDir, "checkpoint.json"),
+      JSON.stringify({
+        job_id: "job_vod_p2_paused",
+        vod_id: "vod_p2",
+        status: "PAUSED",
+        source: "local",
+        updated_at: p2Iso(0),
+      }),
+    );
+    const jobs = listAnalysisJobs({
+      fs,
+      path,
+      cacheDir,
+      vodId: "vod_p2",
+      isJobLive: () => false,
+    });
+    const derived = jobs.find((j) => j.jobId === "job_vod_p2_derived");
+    assert.strictEqual(derived.status, "COMPLETED");
+    assert.strictEqual(derived.derivedCompleted, true);
+    assert.strictEqual(derived.needsRecovery, false);
+    assert.strictEqual(derived.hasCandidateResults, true);
+    const paused = jobs.find((j) => j.jobId === "job_vod_p2_paused");
+    assert.strictEqual(paused.status, "PAUSED");
+    assert.strictEqual(paused.derivedCompleted, false);
+  } finally {
+    fs.rmSync(cacheDir, { recursive: true, force: true });
+  }
+});
+
+test("Phase 2 MCP launch: the launch writes the .runtime_id marker and persists runtime/session names in the session record", async () => {
+  const { createColabAnalysisRunner } = require("../../electron/colab/colabRunner");
+  const { EventEmitter } = require("events");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-p2-mcp-"));
+  const vodPath = path.join(tmpDir, "slice.mp4");
+  fs.writeFileSync(vodPath, Buffer.from("video"));
+  const events = [];
+  let launchCode = null;
+  let pollCount = 0;
+  const fakeRm = {
+    ensureT4Runtime: async () => ({
+      runtimeName: "runtimes/rt_p2",
+      connectionInfo: { url: "https://rt.example", token: "tok" },
+    }),
+    refreshConnectionInfo: async () => ({ url: "https://rt.example", token: "tok" }),
+    uploadFileToRuntime: async (c) => c,
+    downloadFileFromRuntime: async (c, _remote, dest) => {
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      fs.writeFileSync(dest, "{}");
+      return c;
+    },
+    scheduleIdleCleanup: () => {},
+  };
+  const runner = createColabAnalysisRunner({
+    oauth: { getValidAccessToken: async () => "tok" },
+    mcp: {
+      createSession: async ({ parent }) => ({ name: `${parent}/sessions/s_p2` }),
+      deleteSession: async () => ({}),
+      executeCode: async ({ code }) => {
+        if (code.includes("subprocess.Popen")) {
+          launchCode = code;
+          return { stdout: `RUNTIME_ID=${PROBE_BOOT_ID_A}\nLAUNCHED pid=1` };
+        }
+        pollCount += 1;
+        const prog =
+          pollCount >= 2
+            ? { stage: "done", percent: 100, message: "Done", heartbeat_at: p2Iso(0) }
+            : { stage: "analyzing", percent: 55, message: "Analyzing", heartbeat_at: p2Iso(0) };
+        return { stdout: JSON.stringify({ done: pollCount >= 2, progress: prog }) };
+      },
+    },
+    runtimeManager: fakeRm,
+    paths: {
+      ANALYSIS_CACHE_DIR: tmpDir,
+      REPO_ROOT: path.resolve(__dirname, "../.."),
+      VENV_INTEL_PYTHON: process.execPath,
+    },
+    sendToRenderer: (_ch, msg) => events.push(msg),
+    sleepFn: async () => {},
+    pollIntervalMs: 1,
+    maxPolls: 50,
+    notebookCommit: "bac12611",
+    spawn: (_exe, _args) => {
+      const proc = new EventEmitter();
+      proc.stdout = new EventEmitter();
+      proc.stderr = new EventEmitter();
+      setImmediate(() => proc.emit("close", 0));
+      return proc;
+    },
+  });
+  const { jobId } = await runner.startColabJob({
+    vodId: "vod_mcp_p2",
+    vodPath,
+    durationSec: 180,
+  });
+  for (let i = 0; i < 40; i++) {
+    if (events.some((e) => e.event === "complete" || e.event === "error")) break;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  try {
+    assert.ok(events.some((e) => e.event === "complete"), "MCP job must complete");
+    assert.ok(launchCode && launchCode.includes(".runtime_id"), "launch writes the .runtime_id marker");
+    assert.ok(launchCode.includes("RUNTIME_ID="), "launch prints RUNTIME_ID");
+    const record = JSON.parse(
+      fs.readFileSync(path.join(tmpDir, jobId, "colab_session.json"), "utf8"),
+    );
+    assert.strictEqual(record.backend, "mcp");
+    assert.strictEqual(record.runtime_name, "runtimes/rt_p2");
+    assert.strictEqual(record.session_name, "runtimes/rt_p2/sessions/s_p2");
+    assert.strictEqual(record.runtime_id, PROBE_BOOT_ID_A);
+    assert.strictEqual(record.analysis_owner, `colab:${jobId}`);
+    assert.strictEqual(record.last_stage, "done");
+    const checkpoint = JSON.parse(
+      fs.readFileSync(path.join(tmpDir, jobId, "checkpoint.json"), "utf8"),
+    );
+    assert.strictEqual(checkpoint.analysis_owner, `colab:${jobId}`);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Phase 2 CLI session record: a completed job leaves a record with the launch runtime id, backend, and last stage", async () => {
+  const { sanitizeSessionName } = require("../../electron/colab/cliClient");
+  const result = await runColabResumeScenario({ plan: ["done"], logLines: [] });
+  try {
+    assert.ok(result.completeEvent, "job must complete");
+    const record = JSON.parse(
+      fs.readFileSync(path.join(result.tmpDir, result.jobId, "colab_session.json"), "utf8"),
+    );
+    assert.strictEqual(record.backend, "cli-wsl");
+    assert.strictEqual(record.runtime_id, PROBE_BOOT_ID_A);
+    assert.strictEqual(record.session_name, sanitizeSessionName(result.jobId));
+    assert.strictEqual(record.attempt, 0);
+    assert.strictEqual(record.analysis_owner, `colab:${result.jobId}`);
+    assert.strictEqual(record.last_stage, "done");
+    assert.ok(record.provisioned_at, "provisioned_at is recorded");
+    assert.ok(record.checkpoint_manifest.endsWith("colab_checkpoints.json"));
+    assert.strictEqual(result.checkpoint.analysis_owner, `colab:${result.jobId}`);
+  } finally {
+    fs.rmSync(result.tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Phase 2 CLI re-attach: a probe-confirmed session resumes polling and completes without re-provisioning", async () => {
+  const { createColabCliRunner } = require("../../electron/colab/cliRunner");
+  const { sanitizeSessionName } = require("../../electron/colab/cliClient");
+  const { EventEmitter } = require("events");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-p2-cli-reattach-"));
+  const vodPath = path.join(tmpDir, "slice.mp4");
+  fs.writeFileSync(vodPath, Buffer.from("mp4"));
+  const jobId = "job_vod_p2_reattach";
+  const jobDir = path.join(tmpDir, jobId);
+  fs.mkdirSync(jobDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(jobDir, "checkpoint.json"),
+    JSON.stringify({
+      job_id: jobId,
+      vod_id: "vod_p2",
+      vod_path: vodPath,
+      status: "RUNNING",
+      source: "colab",
+      backend: "cli-wsl",
+      created_at: p2Iso(0),
+    }),
+  );
+  fs.writeFileSync(
+    path.join(jobDir, "colab_session.json"),
+    JSON.stringify(p2Session({ session_name: sanitizeSessionName(jobId) })),
+  );
+  const events = [];
+  const calls = { newSession: 0, upload: 0, install: 0, execCode: 0 };
+  const runner = createColabCliRunner({
+    cli: {
+      checkWslAvailable: async () => ({ available: true }),
+      checkCliVersion: async () => ({ installed: true, version: "0.8.1" }),
+      newSession: async () => {
+        calls.newSession += 1;
+      },
+      upload: async () => {
+        calls.upload += 1;
+      },
+      uploadChunked: async () => {
+        calls.upload += 1;
+      },
+      install: async () => {
+        calls.install += 1;
+      },
+      execCode: async () => {
+        calls.execCode += 1;
+        return { stdout: "" };
+      },
+      download: async (_s, remote, dest) => {
+        fs.mkdirSync(path.dirname(dest), { recursive: true });
+        if (remote.endsWith("progress.json")) {
+          fs.writeFileSync(dest, JSON.stringify({ stage: "done", percent: 100, message: "Done" }));
+          return;
+        }
+        if (remote.endsWith("pipeline.log")) {
+          fs.writeFileSync(dest, "log");
+          return;
+        }
+        writeValidColabArtifact(dest, path.basename(remote), tmpDir);
+      },
+      stop: async () => {},
+    },
+    paths: {
+      ANALYSIS_CACHE_DIR: tmpDir,
+      REPO_ROOT: path.resolve(__dirname, "../.."),
+      VENV_INTEL_PYTHON: process.execPath,
+    },
+    sendToRenderer: (_ch, msg) => events.push(msg),
+    sleepFn: async () => {},
+    pollIntervalMs: 1,
+    maxPolls: 50,
+    spawn: (_exe, _args) => {
+      const proc = new EventEmitter();
+      proc.stdout = new EventEmitter();
+      proc.stderr = new EventEmitter();
+      setImmediate(() => proc.emit("close", 0));
+      return proc;
+    },
+  });
+  const started = await runner.reattachColabJob({ jobId });
+  assert.strictEqual(started.jobId, jobId);
+  for (let i = 0; i < 60; i++) {
+    if (events.some((e) => e.event === "complete" || e.event === "error")) break;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  try {
+    assert.ok(events.some((e) => e.event === "complete"), "re-attached job must complete");
+    assert.strictEqual(calls.newSession, 0, "re-attach never provisions a new session");
+    assert.strictEqual(calls.upload, 0, "re-attach never re-uploads");
+    assert.strictEqual(calls.install, 0, "re-attach never re-installs");
+    assert.strictEqual(calls.execCode, 0, "re-attach never relaunches");
+    const checkpoint = JSON.parse(
+      fs.readFileSync(path.join(jobDir, "checkpoint.json"), "utf8"),
+    );
+    assert.strictEqual(checkpoint.status, "COMPLETED");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+// ---- Phase 3 durability: Drive API off-machine copy --------------------
+
+test("Phase 3 oauth: combined consent requests both scopes, records scopes at exchange, legacy store reports driveScopeGranted false", async () => {
+  const { createColabOAuthManager, ColabAuthError, DRIVE_FILE_SCOPE } = require("../../electron/colab/oauth");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-colab-oauth-p3-"));
+  const fakeSafeStorage = {
+    isEncryptionAvailable: () => true,
+    encryptString: (s) => Buffer.from("ENC:" + Buffer.from(s, "utf8").toString("base64"), "utf8"),
+    decryptString: (b) => {
+      const raw = b.toString("utf8");
+      assert.ok(raw.startsWith("ENC:"));
+      return Buffer.from(raw.slice(4), "base64").toString("utf8");
+    },
+  };
+  const oauth = createColabOAuthManager({
+    userDataDir: tmpDir,
+    safeStorage: fakeSafeStorage,
+    fetchFn: async (_url, init) => {
+      const body = String(init.body || "");
+      if (body.includes("grant_type=authorization_code")) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({ access_token: "access_1", refresh_token: "refresh_1", expires_in: 3600 }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ access_token: "access_refreshed", expires_in: 3600 }),
+      };
+    },
+  });
+  try {
+    oauth.saveOAuthConfig({ clientId: "client-123.apps.googleusercontent.com" });
+    const { authUrl } = oauth.createManualAuthSession();
+    assert.ok(authUrl.includes("scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcolaboratory"));
+    assert.ok(
+      authUrl.includes(encodeURIComponent(DRIVE_FILE_SCOPE)),
+      "consent requests the Drive file scope too",
+    );
+    const status = await oauth.completeManualCode("code_abc");
+    assert.strictEqual(status.authenticated, true);
+    assert.strictEqual(status.driveScopeGranted, true, "scopes recorded at exchange");
+    assert.strictEqual(await oauth.getDriveAccessToken(false), "access_1");
+    assert.strictEqual(await oauth.getDriveAccessToken(true), "access_refreshed");
+
+    // Drive settings round-trip in the same encrypted store.
+    assert.deepStrictEqual(oauth.getDriveSettings(), { enabled: false, folderId: null });
+    assert.deepStrictEqual(oauth.saveDriveSettings({ enabled: true, folderId: "folder-1" }), {
+      enabled: true,
+      folderId: "folder-1",
+    });
+    assert.deepStrictEqual(oauth.getDriveSettings(), { enabled: true, folderId: "folder-1" });
+    assert.throws(
+      () => oauth.saveDriveSettings({ enabled: "yes" }),
+      (err) => err instanceof ColabAuthError && err.code === "INVALID_DRIVE_SETTINGS",
+    );
+    assert.throws(
+      () => oauth.saveDriveSettings({ folderId: "" }),
+      (err) => err instanceof ColabAuthError && err.code === "INVALID_DRIVE_SETTINGS",
+    );
+
+    // Legacy store: a token consented before Phase 3 has no scopes
+    // field, so Drive reports not granted (fail closed) until re-sign-in.
+    const legacyStore = {
+      clientId: "client-123.apps.googleusercontent.com",
+      refreshToken: "refresh_1",
+      accessToken: "access_1",
+      expiresAt: Date.now() + 3600_000,
+    };
+    fs.writeFileSync(
+      path.join(tmpDir, "colab-auth.enc"),
+      fakeSafeStorage.encryptString(JSON.stringify(legacyStore)),
+    );
+    const legacy = createColabOAuthManager({
+      userDataDir: tmpDir,
+      safeStorage: fakeSafeStorage,
+      fetchFn: async () => {
+        throw new Error("must not refresh for the scope check");
+      },
+    });
+    assert.strictEqual(legacy.getAuthStatus().driveScopeGranted, false);
+    assert.strictEqual(legacy.getAuthStatus().authenticated, true);
+    assert.deepStrictEqual(legacy.getDriveSettings(), { enabled: false, folderId: null });
+    await assert.rejects(
+      () => legacy.getDriveAccessToken(false),
+      (err) => err instanceof ColabAuthError && err.code === "DRIVE_SCOPE_MISSING",
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Phase 3 session record: drive_backup_enabled and drive_folder_id validate; old records without them stay valid", () => {
+  const { isValidSessionRecord } = require("../../electron/colab/sessionRecord");
+  assert.strictEqual(isValidSessionRecord({}), true);
+  assert.strictEqual(
+    isValidSessionRecord({ drive_backup_enabled: true, drive_folder_id: "folder-1" }),
+    true,
+  );
+  assert.strictEqual(
+    isValidSessionRecord({ drive_backup_enabled: false, drive_folder_id: null }),
+    true,
+  );
+  assert.strictEqual(isValidSessionRecord({ drive_backup_enabled: "yes" }), false);
+  assert.strictEqual(isValidSessionRecord({ drive_backup_enabled: 1 }), false);
+  assert.strictEqual(isValidSessionRecord({ drive_folder_id: 123 }), false);
+  assert.strictEqual(isValidSessionRecord({ drive_folder_id: "" }), true, "empty string is a string, not a type error");
+});
+
+test("Phase 3 manifest: recordVerifiedArtifact merges Drive info and keeps a prior Drive copy on re-record", () => {
+  const { recordVerifiedArtifact, readCheckpointManifest } = require("../../electron/colab/cliRunner");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-p3-manifest-"));
+  const jobDir = path.join(tmpDir, "job_p3_manifest");
+  fs.mkdirSync(jobDir, { recursive: true });
+  const localPath = path.join(jobDir, "whisper.json");
+  fs.writeFileSync(
+    localPath,
+    JSON.stringify({
+      model: "openai/whisper-large-v3-turbo",
+      language: "indonesian",
+      text: "halo dunia",
+      segments: [{ start_sec: 0, end_sec: 1, text: "halo dunia", words: [] }],
+    }),
+  );
+  try {
+    const first = recordVerifiedArtifact(fs, jobDir, "whisper.json", localPath, "job_p3_manifest", "runtime-1", {
+      file_id: "drive-1",
+      verified: true,
+    });
+    assert.ok(first, "verified artifact records");
+    assert.strictEqual(first.drive_file_id, "drive-1");
+    assert.strictEqual(first.drive_verified, true);
+    // Re-record without Drive info: the known off-machine copy is kept.
+    const second = recordVerifiedArtifact(fs, jobDir, "whisper.json", localPath, "job_p3_manifest", "runtime-1");
+    assert.strictEqual(second.drive_file_id, "drive-1");
+    assert.strictEqual(second.drive_verified, true);
+    // A newer Drive copy replaces the old one.
+    const third = recordVerifiedArtifact(fs, jobDir, "whisper.json", localPath, "job_p3_manifest", "runtime-2", {
+      file_id: "drive-2",
+      verified: false,
+    });
+    assert.strictEqual(third.drive_file_id, "drive-2");
+    assert.strictEqual(third.drive_verified, false);
+    const entries = readCheckpointManifest(fs, jobDir);
+    assert.strictEqual(entries.length, 1);
+    assert.strictEqual(entries[0].drive_file_id, "drive-2");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Phase 3 driveApi: createDriveFolder reuses a listed folder and creates when missing; download writes bytes; meta and 401/404 errors", async () => {
+  const { createDriveFolder, downloadDriveFile, getDriveFileMeta, DriveApiError } = require("../../electron/colab/driveApi");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-p3-driveapi-"));
+  try {
+    const calls = [];
+    const listThenCreate = async (url, init) => {
+      calls.push({ url, method: init.method || "GET" });
+      if (url.includes("/files?q=")) {
+        return { ok: true, status: 200, json: async () => ({ files: [] }) };
+      }
+      if (url.endsWith("/files")) {
+        const body = JSON.parse(init.body);
+        assert.strictEqual(body.mimeType, "application/vnd.google-apps.folder");
+        return { ok: true, status: 200, json: async () => ({ id: "folder-new", name: body.name }) };
+      }
+      throw new Error(`unexpected fetch ${url}`);
+    };
+    assert.strictEqual(
+      await createDriveFolder(listThenCreate, "tok", "SIDE AI Editor Colab backups"),
+      "folder-new",
+    );
+
+    const listHit = async (url) => {
+      if (url.includes("/files?q=")) {
+        return { ok: true, status: 200, json: async () => ({ files: [{ id: "folder-old", name: "x" }] }) };
+      }
+      throw new Error("must not create when the folder is listed");
+    };
+    assert.strictEqual(await createDriveFolder(listHit, "tok", "SIDE AI Editor Colab backups"), "folder-old");
+
+    const dest = path.join(tmpDir, "out", "whisper.json");
+    const downloadFetch = async (url, init) => {
+      assert.ok(url.includes("/files/file-1?alt=media"));
+      assert.strictEqual(init.headers.Authorization, "Bearer tok");
+      return { ok: true, status: 200, arrayBuffer: async () => Buffer.from('{"a":1}') };
+    };
+    assert.deepStrictEqual(await downloadDriveFile(downloadFetch, "tok", "file-1", dest), { bytes: 7 });
+    assert.strictEqual(fs.readFileSync(dest, "utf8"), '{"a":1}');
+    assert.ok(!fs.existsSync(`${dest}.tmp`), "atomic write leaves no temp file");
+
+    const metaFetch = async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ id: "file-1", name: "whisper.json", size: "7", md5Checksum: "abc" }),
+    });
+    assert.deepStrictEqual(await getDriveFileMeta(metaFetch, "tok", "file-1"), {
+      id: "file-1",
+      name: "whisper.json",
+      size: 7,
+      md5Checksum: "abc",
+    });
+
+    const authFetch = async () => ({ ok: false, status: 401, json: async () => ({}) });
+    await assert.rejects(
+      () => getDriveFileMeta(authFetch, "tok", "file-1"),
+      (err) => err instanceof DriveApiError && err.code === "DRIVE_AUTH",
+    );
+    const notFoundFetch = async () => ({ ok: false, status: 404, json: async () => ({}) });
+    await assert.rejects(
+      () => downloadDriveFile(notFoundFetch, "tok", "gone", dest),
+      (err) => err instanceof DriveApiError && err.code === "DRIVE_NOT_FOUND",
+    );
+    await assert.rejects(
+      () => createDriveFolder(listThenCreate, "tok", "   "),
+      (err) => err instanceof DriveApiError,
+    );
+    void calls;
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Phase 3 driveProvision: provisions via upload, deletes the local temp file, never logs the token; upload failure reports unprovisioned", async () => {
+  const { provisionDriveToken } = require("../../electron/colab/driveProvision");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-p3-provision-"));
+  const jobDir = path.join(tmpDir, "job_p3");
+  fs.mkdirSync(jobDir, { recursive: true });
+  const logLines = [];
+  const log = {
+    info: (msg, data) => logLines.push({ level: "info", msg, data }),
+    warn: (msg, data) => logLines.push({ level: "warn", msg, data }),
+    error: (msg, data) => logLines.push({ level: "error", msg, data }),
+  };
+  const token = "secret-drive-token-xyz";
+  try {
+    let uploadedContent = null;
+    let uploadedRemote = null;
+    const ok = await provisionDriveToken({
+      getTokenFn: async () => token,
+      uploadFn: async (localPath, remotePath, sessionName) => {
+        assert.strictEqual(sessionName, "side-job_p3");
+        uploadedContent = fs.readFileSync(localPath, "utf8");
+        uploadedRemote = remotePath;
+      },
+      sessionName: "side-job_p3",
+      remotePath: "/content/.drive_access_token",
+      jobDir,
+      fsApi: fs,
+      log,
+      jobId: "job_p3",
+    });
+    assert.deepStrictEqual(ok, { provisioned: true });
+    assert.strictEqual(uploadedContent, token);
+    assert.strictEqual(uploadedRemote, "/content/.drive_access_token");
+    assert.strictEqual(fs.existsSync(path.join(jobDir, ".drive_access_token.tmp")), false);
+    assert.ok(
+      !JSON.stringify(logLines).includes(token),
+      "the token value must never appear in any log line",
+    );
+    assert.ok(
+      logLines.some((l) => l.msg === "colab_drive_token_provisioned"),
+      "provisioning is logged without the token",
+    );
+
+    const failing = await provisionDriveToken({
+      getTokenFn: async () => token,
+      uploadFn: async () => {
+        throw new Error("upload exploded");
+      },
+      jobDir,
+      fsApi: fs,
+      log,
+      jobId: "job_p3",
+    });
+    assert.strictEqual(failing.provisioned, false);
+    assert.ok(failing.error.includes("upload exploded"));
+    assert.strictEqual(fs.existsSync(path.join(jobDir, ".drive_access_token.tmp")), false);
+
+    const noToken = await provisionDriveToken({
+      getTokenFn: async () => "",
+      uploadFn: async () => {},
+      jobDir,
+      fsApi: fs,
+      log,
+      jobId: "job_p3",
+    });
+    assert.strictEqual(noToken.provisioned, false);
+    assert.strictEqual(fs.existsSync(path.join(jobDir, ".drive_access_token.tmp")), false);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Phase 3 restoreFromDrive: downloads a verified Drive copy, refuses a sha mismatch or a 404", async () => {
+  const { restoreFromDrive } = require("../../electron/colab/cliRunner");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-p3-restore-"));
+  const crypto = require("crypto");
+  try {
+    const content = Buffer.from('{"model":"m","language":"id","text":"halo","segments":[{"start_sec":0,"end_sec":1}]}');
+    // A whisper-shaped payload so the sha check is the only gate here.
+    const sha = crypto.createHash("sha256").update(content).digest("hex");
+    const entry = { drive_file_id: "drive-9", drive_verified: true, sha256: sha };
+    const dest = path.join(tmpDir, "whisper.json");
+    const logLines = [];
+    const log = { info: (m, d) => logLines.push({ m, d }), warn: (m, d) => logLines.push({ m, d }) };
+    const goodFetch = async () => ({ ok: true, status: 200, arrayBuffer: async () => content });
+    const ok = await restoreFromDrive({
+      fetchFn: goodFetch,
+      getDriveAccessToken: async () => "tok",
+      fsApi: fs,
+      log,
+      jobId: "job_p3",
+      fileName: "whisper.json",
+      entry,
+      localPath: dest,
+    });
+    assert.deepStrictEqual(ok, { ok: true });
+    assert.strictEqual(fs.readFileSync(dest, "utf8"), content.toString("utf8"));
+    assert.ok(logLines.some((l) => l.m === "colab_cli_drive_restore" && l.d.ok === true));
+
+    const tampered = await restoreFromDrive({
+      fetchFn: async () => ({ ok: true, status: 200, arrayBuffer: async () => Buffer.from("tampered") }),
+      getDriveAccessToken: async () => "tok",
+      fsApi: fs,
+      log,
+      jobId: "job_p3",
+      fileName: "whisper.json",
+      entry,
+      localPath: path.join(tmpDir, "whisper2.json"),
+    });
+    assert.strictEqual(tampered.ok, false);
+    assert.ok(tampered.reason.includes("sha256"));
+
+    const gone = await restoreFromDrive({
+      fetchFn: async () => ({ ok: false, status: 404, json: async () => ({}) }),
+      getDriveAccessToken: async () => "tok",
+      fsApi: fs,
+      log,
+      jobId: "job_p3",
+      fileName: "whisper.json",
+      entry,
+      localPath: path.join(tmpDir, "whisper3.json"),
+    });
+    assert.strictEqual(gone.ok, false);
+    assert.ok(gone.reason.includes("404"));
+
+    const noDrive = await restoreFromDrive({
+      fetchFn: goodFetch,
+      getDriveAccessToken: async () => "tok",
+      fsApi: fs,
+      log,
+      jobId: "job_p3",
+      fileName: "whisper.json",
+      entry: { sha256: sha },
+      localPath: path.join(tmpDir, "whisper4.json"),
+    });
+    assert.strictEqual(noDrive.ok, false);
+    assert.ok(noDrive.reason.includes("no verified Drive copy"));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Phase 3 CLI poll: prog.drive_backup merges into manifest entries", async () => {
+  const { createColabCliRunner } = require("../../electron/colab/cliRunner");
+  const { EventEmitter } = require("events");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-p3-poll-merge-"));
+  const vodPath = path.join(tmpDir, "slice.mp4");
+  fs.writeFileSync(vodPath, Buffer.from("mp4"));
+  const events = [];
+  const logLines = [];
+  let progressPolls = 0;
+  const runner = createColabCliRunner({
+    cli: {
+      checkWslAvailable: async () => ({ available: true }),
+      checkCliVersion: async () => ({ installed: true, version: "0.8.1" }),
+      sessions: async () => ({ stdout: "side-other\n" }),
+      newSession: async () => {},
+      upload: async () => {},
+      uploadChunked: async () => {},
+      install: async () => {},
+      execCode: async () => ({ stdout: `RUNTIME_ID=${PROBE_BOOT_ID_A}\nLAUNCHED pid=1` }),
+      download: async (_s, remote, dest) => {
+        if (remote.endsWith("pipeline.log")) {
+          fs.mkdirSync(path.dirname(dest), { recursive: true });
+          fs.writeFileSync(dest, "log");
+          return;
+        }
+        fs.mkdirSync(path.dirname(dest), { recursive: true });
+        if (remote.endsWith("progress.json")) {
+          progressPolls += 1;
+          const done = progressPolls >= 2;
+          fs.writeFileSync(
+            dest,
+            JSON.stringify({
+              stage: done ? "done" : "analyzing",
+              percent: done ? 100 : 55,
+              message: "Working",
+              drive_backup: {
+                "whisper.json": { file_id: "drive-whisper", verified: true, uploaded_at: "2026-12-11T00:00:00Z" },
+                "qwen_raw.json": { file_id: "drive-qwen", verified: true, uploaded_at: "2026-12-11T00:00:00Z" },
+              },
+            }),
+          );
+          return;
+        }
+        writeValidColabArtifact(dest, path.basename(remote), tmpDir);
+      },
+      stop: async () => {},
+    },
+    paths: {
+      ANALYSIS_CACHE_DIR: tmpDir,
+      REPO_ROOT: path.resolve(__dirname, "../.."),
+      VENV_INTEL_PYTHON: process.execPath,
+    },
+    sendToRenderer: (_ch, msg) => events.push(msg),
+    log: {
+      info: (msg, data) => logLines.push({ level: "info", msg, data }),
+      warn: (msg, data) => logLines.push({ level: "warn", msg, data }),
+      error: (msg, data) => logLines.push({ level: "error", msg, data }),
+    },
+    sleepFn: async () => {},
+    pollIntervalMs: 1,
+    maxPolls: 50,
+    maxConsecutiveDownloadFailures: 3,
+    maxResumes: 0,
+    spawn: (_exe, _args) => {
+      const proc = new EventEmitter();
+      proc.stdout = new EventEmitter();
+      proc.stderr = new EventEmitter();
+      setImmediate(() => proc.emit("close", 0));
+      return proc;
+    },
+  });
+  const { jobId } = await runner.startColabJob({ vodId: "vod_p3_merge", vodPath, durationSec: 120 });
+  for (let i = 0; i < 60; i++) {
+    if (events.some((e) => e.event === "complete" || e.event === "error")) break;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  try {
+    assert.ok(events.some((e) => e.event === "complete"), "job must complete");
+    const manifest = JSON.parse(
+      fs.readFileSync(path.join(tmpDir, jobId, "colab_checkpoints.json"), "utf8"),
+    );
+    const whisper = manifest.find((e) => path.basename(e.artifact) === "whisper.json");
+    assert.ok(whisper && whisper.verified === true);
+    assert.strictEqual(whisper.drive_file_id, "drive-whisper");
+    assert.strictEqual(whisper.drive_verified, true);
+    const qwen = manifest.find((e) => path.basename(e.artifact) === "qwen_raw.json");
+    assert.strictEqual(qwen.drive_file_id, "drive-qwen");
+    // Drive backup was never enabled for this run: the session record
+    // says so, and the poll merge still recorded the ids the pipeline
+    // reported (the merge is about what the runtime did, not the toggle).
+    const record = JSON.parse(
+      fs.readFileSync(path.join(tmpDir, jobId, "colab_session.json"), "utf8"),
+    );
+    assert.strictEqual(record.drive_backup_enabled, false);
+    assert.strictEqual(record.drive_folder_id, null);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Phase 3 CLI drive enabled: provisions a fresh token per attempt, passes --drive-backup to the pipeline, and never logs the token", async () => {
+  const { createColabCliRunner } = require("../../electron/colab/cliRunner");
+  const { EventEmitter } = require("events");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-p3-cli-drive-"));
+  const vodPath = path.join(tmpDir, "slice.mp4");
+  fs.writeFileSync(vodPath, Buffer.from("mp4"));
+  const events = [];
+  const logLines = [];
+  const token = "drive-token-secret-xyz";
+  let launchCode = null;
+  let tokenUploadContent = null;
+  let tokenUploadRemote = null;
+  const runner = createColabCliRunner({
+    cli: {
+      checkWslAvailable: async () => ({ available: true }),
+      checkCliVersion: async () => ({ installed: true, version: "0.8.1" }),
+      sessions: async () => ({ stdout: "side-other\n" }),
+      newSession: async () => {},
+      upload: async (_s, localWinPath, remotePath) => {
+        if (remotePath === "/content/.drive_access_token") {
+          tokenUploadContent = fs.readFileSync(localWinPath, "utf8");
+          tokenUploadRemote = remotePath;
+        }
+      },
+      uploadChunked: async () => {},
+      install: async () => {},
+      execCode: async (_s, code) => {
+        launchCode = code;
+        return { stdout: `RUNTIME_ID=${PROBE_BOOT_ID_A}\nLAUNCHED pid=1` };
+      },
+      download: async (_s, remote, dest) => {
+        if (remote.endsWith("pipeline.log")) {
+          fs.mkdirSync(path.dirname(dest), { recursive: true });
+          fs.writeFileSync(dest, "log");
+          return;
+        }
+        fs.mkdirSync(path.dirname(dest), { recursive: true });
+        if (remote.endsWith("progress.json")) {
+          fs.writeFileSync(dest, JSON.stringify({ stage: "done", percent: 100, message: "Done" }));
+          return;
+        }
+        writeValidColabArtifact(dest, path.basename(remote), tmpDir);
+      },
+      stop: async () => {},
+    },
+    getDriveAccessToken: async () => token,
+    getDriveSettings: () => ({ enabled: true, folderId: "folder-1" }),
+    paths: {
+      ANALYSIS_CACHE_DIR: tmpDir,
+      REPO_ROOT: path.resolve(__dirname, "../.."),
+      VENV_INTEL_PYTHON: process.execPath,
+    },
+    sendToRenderer: (_ch, msg) => events.push(msg),
+    log: {
+      info: (msg, data) => logLines.push({ level: "info", msg, data }),
+      warn: (msg, data) => logLines.push({ level: "warn", msg, data }),
+      error: (msg, data) => logLines.push({ level: "error", msg, data }),
+    },
+    sleepFn: async () => {},
+    pollIntervalMs: 1,
+    maxPolls: 50,
+    maxConsecutiveDownloadFailures: 3,
+    maxResumes: 0,
+    spawn: (_exe, _args) => {
+      const proc = new EventEmitter();
+      proc.stdout = new EventEmitter();
+      proc.stderr = new EventEmitter();
+      setImmediate(() => proc.emit("close", 0));
+      return proc;
+    },
+  });
+  const { jobId } = await runner.startColabJob({ vodId: "vod_p3_drive", vodPath, durationSec: 120 });
+  for (let i = 0; i < 60; i++) {
+    if (events.some((e) => e.event === "complete" || e.event === "error")) break;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  try {
+    assert.ok(events.some((e) => e.event === "complete"), "job must complete");
+    assert.strictEqual(tokenUploadContent, token, "the fresh token reached the runtime");
+    assert.strictEqual(tokenUploadRemote, "/content/.drive_access_token");
+    assert.ok(launchCode && launchCode.includes("drive_backup.py"), "uploader transmitted in the launch snippet");
+    assert.ok(launchCode.includes("'--drive-backup'"), "pipeline gets --drive-backup");
+    assert.ok(launchCode.includes("'--drive-folder-id'"), "pipeline gets --drive-folder-id");
+    assert.ok(launchCode.includes("folder-1"), "pipeline gets the configured folder id");
+    assert.ok(launchCode.includes("os.chmod('/content/.drive_access_token', 0o600)"), "token file is chmod 600 on the runtime");
+    assert.ok(
+      !JSON.stringify(logLines).includes(token),
+      "the token value must never appear in any log line",
+    );
+    assert.strictEqual(
+      fs.existsSync(path.join(tmpDir, jobId, ".drive_access_token.tmp")),
+      false,
+      "the local temp token file is deleted",
+    );
+    const record = JSON.parse(
+      fs.readFileSync(path.join(tmpDir, jobId, "colab_session.json"), "utf8"),
+    );
+    assert.strictEqual(record.drive_backup_enabled, true);
+    assert.strictEqual(record.drive_folder_id, "folder-1");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Phase 3 MCP drive enabled: uploads drive_backup.py and the token, passes --drive-backup, and logs observed drive_backup file ids", async () => {
+  const { createColabAnalysisRunner } = require("../../electron/colab/colabRunner");
+  const { EventEmitter } = require("events");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-p3-mcp-drive-"));
+  const vodPath = path.join(tmpDir, "slice.mp4");
+  fs.writeFileSync(vodPath, Buffer.from("video"));
+  const events = [];
+  const logLines = [];
+  const token = "drive-token-secret-xyz";
+  let launchCode = null;
+  let pollCount = 0;
+  const uploadedNames = [];
+  const fakeRm = {
+    ensureT4Runtime: async () => ({
+      runtimeName: "runtimes/rt_p3",
+      connectionInfo: { url: "https://rt.example", token: "tok" },
+    }),
+    refreshConnectionInfo: async () => ({ url: "https://rt.example", token: "tok" }),
+    uploadFileToRuntime: async (c, remoteFilename) => {
+      uploadedNames.push(remoteFilename);
+      return c;
+    },
+    downloadFileFromRuntime: async (c, _remote, dest) => {
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      fs.writeFileSync(dest, "{}");
+      return c;
+    },
+    scheduleIdleCleanup: () => {},
+  };
+  const runner = createColabAnalysisRunner({
+    oauth: {
+      getValidAccessToken: async () => "tok",
+      getDriveAccessToken: async () => token,
+      getDriveSettings: () => ({ enabled: true, folderId: "folder-1" }),
+    },
+    mcp: {
+      createSession: async ({ parent }) => ({ name: `${parent}/sessions/s_p3` }),
+      deleteSession: async () => ({}),
+      executeCode: async ({ code }) => {
+        if (code.includes("subprocess.Popen")) {
+          launchCode = code;
+          return { stdout: `RUNTIME_ID=${PROBE_BOOT_ID_A}\nLAUNCHED pid=1` };
+        }
+        pollCount += 1;
+        const prog =
+          pollCount >= 2
+            ? { stage: "done", percent: 100, message: "Done", heartbeat_at: p2Iso(0) }
+            : {
+                stage: "analyzing",
+                percent: 55,
+                message: "Analyzing",
+                heartbeat_at: p2Iso(0),
+                drive_backup: {
+                  "whisper.json": { file_id: "drive-w", verified: true, uploaded_at: "2026-12-11T00:00:00Z" },
+                },
+              };
+        return { stdout: JSON.stringify({ done: pollCount >= 2, progress: prog }) };
+      },
+    },
+    runtimeManager: fakeRm,
+    paths: {
+      ANALYSIS_CACHE_DIR: tmpDir,
+      REPO_ROOT: path.resolve(__dirname, "../.."),
+      VENV_INTEL_PYTHON: process.execPath,
+    },
+    sendToRenderer: (_ch, msg) => events.push(msg),
+    log: {
+      info: (msg, data) => logLines.push({ level: "info", msg, data }),
+      warn: (msg, data) => logLines.push({ level: "warn", msg, data }),
+      error: (msg, data) => logLines.push({ level: "error", msg, data }),
+    },
+    sleepFn: async () => {},
+    pollIntervalMs: 1,
+    maxPolls: 50,
+    notebookCommit: "bac12611",
+    spawn: (_exe, _args) => {
+      const proc = new EventEmitter();
+      proc.stdout = new EventEmitter();
+      proc.stderr = new EventEmitter();
+      setImmediate(() => proc.emit("close", 0));
+      return proc;
+    },
+  });
+  const { jobId } = await runner.startColabJob({ vodId: "vod_mcp_p3", vodPath, durationSec: 180 });
+  for (let i = 0; i < 40; i++) {
+    if (events.some((e) => e.event === "complete" || e.event === "error")) break;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  try {
+    assert.ok(events.some((e) => e.event === "complete"), "MCP job must complete");
+    assert.ok(uploadedNames.includes("drive_backup.py"), "uploader uploaded alongside the pipeline");
+    assert.ok(uploadedNames.includes(".drive_access_token"), "token file uploaded to the runtime");
+    assert.ok(launchCode && launchCode.includes("'--drive-backup'"), "pipeline gets --drive-backup");
+    assert.ok(launchCode.includes("folder-1"), "pipeline gets the configured folder id");
+    const logged = logLines.find((l) => l.msg === "colab_mcp_drive_backup");
+    assert.ok(logged, "observed Drive backup file ids are logged");
+    assert.deepStrictEqual(logged.data.files, { "whisper.json": "drive-w" });
+    assert.ok(
+      !JSON.stringify(logLines).includes(token),
+      "the token value must never appear in any log line",
+    );
+    assert.strictEqual(
+      fs.existsSync(path.join(tmpDir, jobId, ".drive_access_token.tmp")),
+      false,
+      "the local temp token file is deleted",
+    );
+    const record = JSON.parse(
+      fs.readFileSync(path.join(tmpDir, jobId, "colab_session.json"), "utf8"),
+    );
+    assert.strictEqual(record.drive_backup_enabled, true);
+    assert.strictEqual(record.drive_folder_id, "folder-1");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Phase 3 IPC: get-drive-status, set-drive-backup-enabled validation, setup-drive-folder", async () => {
+  const { registerColabIpc } = require("../../electron/ipc/colabIpc");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-p3-ipc-"));
+  const handlers = new Map();
+  let driveSettings = { enabled: false, folderId: null };
+  let driveScopeGranted = true;
+  const driveFetch = async (url, init) => {
+    if (url.includes("/files?q=")) {
+      return { ok: true, status: 200, json: async () => ({ files: [] }) };
+    }
+    if (url.endsWith("/files") && init.method === "POST") {
+      const body = JSON.parse(init.body);
+      assert.strictEqual(body.name, "SIDE AI Editor Colab backups");
+      return { ok: true, status: 200, json: async () => ({ id: "folder-new", name: body.name }) };
+    }
+    throw new Error(`unexpected drive fetch ${url}`);
+  };
+  const register = () =>
+    registerColabIpc({
+      ipcMain: { handle: (ch, fn) => handlers.set(ch, fn) },
+      paths: { DATA_DIR: tmpDir, ANALYSIS_CACHE_DIR: tmpDir },
+      driveFetch,
+      colabOAuth: {
+        getAuthStatus: () => ({ configured: true, authenticated: true, driveScopeGranted }),
+        getDriveSettings: () => ({ ...driveSettings }),
+        saveDriveSettings: (patch) => {
+          driveSettings = { ...driveSettings, ...patch };
+          return { ...driveSettings };
+        },
+        getDriveAccessToken: async () => "tok",
+      },
+      colabMcp: {},
+      colabRuntimeManager: { cleanupAll: async () => {} },
+      colabRunner: { startColabJob: async () => ({}), cancelColabJob: () => ({ ok: false }) },
+      colabCli: { checkWslAvailable: async () => ({ available: true }) },
+      colabCliRunner: { startColabJob: async () => ({}), cancelColabJob: () => ({ ok: false }), cleanupAll: async () => {} },
+    });
+  try {
+    register();
+    assert.deepStrictEqual(await handlers.get("colab:get-drive-status")(), {
+      enabled: false,
+      folderId: null,
+      folderName: "SIDE AI Editor Colab backups",
+      driveScopeGranted: true,
+      authenticated: true,
+    });
+    await assert.rejects(
+      handlers.get("colab:set-drive-backup-enabled")(null, { enabled: "yes" }),
+      /requires \{ enabled: boolean \}/,
+    );
+    await assert.rejects(
+      handlers.get("colab:set-drive-backup-enabled")(null, {}),
+      /requires \{ enabled: boolean \}/,
+    );
+    const enabled = await handlers.get("colab:set-drive-backup-enabled")(null, { enabled: true });
+    assert.strictEqual(enabled.enabled, true);
+    assert.strictEqual(enabled.folderId, null);
+    const setup = await handlers.get("colab:setup-drive-folder")();
+    assert.strictEqual(setup.folderId, "folder-new");
+    assert.strictEqual(setup.enabled, true, "setup keeps the enabled flag");
+    assert.deepStrictEqual(driveSettings, { enabled: true, folderId: "folder-new" });
+
+    // Without Drive scope, folder setup refuses with a re-sign-in hint.
+    driveScopeGranted = false;
+    await assert.rejects(
+      handlers.get("colab:setup-drive-folder")(),
+      /Sign in again to grant Drive/,
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
 
 // Summary runner

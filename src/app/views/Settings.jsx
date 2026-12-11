@@ -2,6 +2,9 @@ import React, { useState, useEffect } from 'react';
 import {
   getAppInfo,
   getColabAuthStatus,
+  getColabDriveStatus,
+  setColabDriveBackupEnabled,
+  setupColabDriveFolder,
   saveColabOAuthConfig,
   startColabOAuth,
   getColabManualAuthUrl,
@@ -22,6 +25,7 @@ export default function Settings() {
   const [colabBackend, setColabBackendState] = useState('mcp');
   const [cliStatus, setCliStatus] = useState(null);
   const [colabStatus, setColabStatus] = useState(null);
+  const [driveStatus, setDriveStatus] = useState(null);
   const [clientId, setClientId] = useState('');
   const [clientSecret, setClientSecret] = useState('');
   const [manualUrl, setManualUrl] = useState('');
@@ -57,6 +61,11 @@ export default function Settings() {
     getColabCliStatus()
       .then((res) => {
         if (active && res) setCliStatus(res);
+      })
+      .catch(() => {});
+    getColabDriveStatus()
+      .then((res) => {
+        if (active && res) setDriveStatus(res);
       })
       .catch(() => {});
     return () => {
@@ -136,6 +145,38 @@ export default function Settings() {
       }
       setColabStatus(res);
       setColabMsg('Signed out from Google Colab MCP.');
+    } catch (err) {
+      setColabMsg(err.message);
+    } finally {
+      setColabBusy(false);
+    }
+  };
+
+  const handleDriveToggle = async () => {
+    setColabBusy(true);
+    setColabMsg(null);
+    try {
+      const res = await setColabDriveBackupEnabled(!driveStatus?.enabled);
+      setDriveStatus(res);
+      setColabMsg(
+        res.enabled
+          ? 'Drive backup turned on. New Colab jobs will also keep an off-machine copy in Google Drive.'
+          : 'Drive backup turned off. Jobs keep working on local durability alone.',
+      );
+    } catch (err) {
+      setColabMsg(err.message);
+    } finally {
+      setColabBusy(false);
+    }
+  };
+
+  const handleSetupDriveFolder = async () => {
+    setColabBusy(true);
+    setColabMsg(null);
+    try {
+      const res = await setupColabDriveFolder();
+      setDriveStatus(res);
+      setColabMsg('Drive backup folder is ready.');
     } catch (err) {
       setColabMsg(err.message);
     } finally {
@@ -383,6 +424,45 @@ export default function Settings() {
           {colabMsg && <p style={styles.note}>{colabMsg}</p>}
             </>
           )}
+
+          <div style={{ borderTop: '1px solid #262626', paddingTop: 12, display: 'flex', flexDirection: 'column', gap: 8 }}>
+            <InfoRow
+              label="Drive Backup"
+              value={driveStatus == null ? 'Checking...' : driveStatus.enabled ? 'On' : 'Off'}
+              highlight={driveStatus?.enabled ? 'ok' : null}
+            />
+            <InfoRow
+              label="Drive Access"
+              value={
+                driveStatus == null
+                  ? 'Checking...'
+                  : !driveStatus.authenticated
+                    ? 'Not signed in'
+                    : !driveStatus.driveScopeGranted
+                      ? 'Needs re-sign-in to grant Drive access'
+                      : driveStatus.folderId
+                        ? `${driveStatus.folderName} (${driveStatus.folderId})`
+                        : 'Signed in with Drive scope; folder not set up yet'
+              }
+              highlight={driveStatus?.driveScopeGranted && driveStatus?.folderId ? 'ok' : driveStatus?.authenticated ? 'error' : null}
+            />
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              <button type="button" disabled={colabBusy} onClick={handleDriveToggle} style={styles.btn}>
+                {driveStatus?.enabled ? 'Turn Drive backup off' : 'Turn Drive backup on'}
+              </button>
+              <button
+                type="button"
+                disabled={colabBusy || !driveStatus?.authenticated || !driveStatus?.driveScopeGranted}
+                onClick={handleSetupDriveFolder}
+                style={styles.btn}
+              >
+                Set up Drive folder
+              </button>
+            </div>
+            <p style={styles.note}>
+              Drive backup is off by default, and jobs work without it: each stage is already saved to this machine as it completes. Turning it on also keeps an off-machine copy of each stage artifact in Google Drive, so a lost runtime can be repaired from Drive on retry.
+            </p>
+          </div>
         </div>
         <p style={styles.note}>
           {colabBackend === 'cli-wsl'

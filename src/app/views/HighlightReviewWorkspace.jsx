@@ -94,6 +94,9 @@ import {
   cancelColabAnalysis,
   getActiveColabJob,
   getLastColabProgress,
+  reconcileColabJob,
+  reattachColabJob,
+  stopOrphanedRuntime,
   selectBgmFile,
   startRender,
   cancelRender,
@@ -530,6 +533,7 @@ export default function HighlightReviewWorkspace() {
           activeJobIdRef.current = colabActive.jobId;
           activeJobVodIdRef.current = selectedVod.id;
           setActiveJobId(colabActive.jobId);
+          setReconciledColab(null);
         } else if (active && active.active) {
           setIsAnalyzing(true);
           setAnalysisStatus("RUNNING");
@@ -543,6 +547,24 @@ export default function HighlightReviewWorkspace() {
           );
           setAnalysisStatus(job?.status || "IDLE");
           setAnalysisStage(job?.status || "");
+          // Phase 2: a RUNNING or UNKNOWN Colab job with no live runner
+          // may be a detached live job (re-attach offer) or an orphan.
+          // Fetch the reconciled state so the workspace can offer the
+          // right action instead of only showing the UNKNOWN notice.
+          const colabJob = selectedVod.analysisJobs?.find(
+            (item) =>
+              item.source === "colab" &&
+              (item.status === "RUNNING" || item.status === "UNKNOWN"),
+          );
+          if (colabJob) {
+            reconcileColabJob(colabJob.jobId)
+              .then((rec) => {
+                if (isCurrent) setReconciledColab(rec);
+              })
+              .catch(() => {});
+          } else {
+            setReconciledColab(null);
+          }
         }
       })
       .catch(() => {});
@@ -559,6 +581,11 @@ export default function HighlightReviewWorkspace() {
   const [analysisStatus, setAnalysisStatus] = useState("IDLE");
   const [analysisSource, setAnalysisSource] = useState("local");
   const [colabErrorInfo, setColabErrorInfo] = useState(null);
+  // Phase 2 durability: reconciled Colab state for a RUNNING/UNKNOWN job
+  // with no live runner (detached live job or orphan), with the re-attach
+  // offer and the ask-first orphaned-runtime stop.
+  const [reconciledColab, setReconciledColab] = useState(null);
+  const [reattachBusy, setReattachBusy] = useState(false);
 
   // Render Execution Controls
   const [renderEngine, setRenderEngine] = useState(DEFAULT_UI_RENDER_ENGINE);
@@ -1293,6 +1320,58 @@ export default function HighlightReviewWorkspace() {
       setIsAnalyzing(false);
       setAnalysisStatus("FAILED");
       setError(`Failed to resume analysis: ${err.message}`);
+    }
+  };
+
+  // Phase 2: re-attach to a detached live Colab job. The main process
+  // probes first and resumes polling only when the runtime id matches
+  // the session record; a refusal surfaces here as an error, never as a
+  // silent no-op.
+  const handleReattachColab = async () => {
+    if (!reconciledColab || reattachBusy) return;
+    setReattachBusy(true);
+    setError(null);
+    try {
+      const res = await reattachColabJob(reconciledColab.jobId);
+      if (res && res.ok) {
+        setIsAnalyzing(true);
+        setAnalysisStatus("RUNNING");
+        setAnalysisSource("colab");
+        setReconciledColab(null);
+      } else {
+        setError(
+          res?.error ||
+            "Re-attach was refused: the probe could not confirm the runtime identity.",
+        );
+      }
+    } catch (err) {
+      setError(`Re-attach failed: ${err.message}`);
+    } finally {
+      setReattachBusy(false);
+    }
+  };
+
+  // Phase 2: stop an orphaned runtime, ask-first. Stopping destroys any
+  // progress that was never checkpointed, so the user confirms in the
+  // dialog and the main process confirms again with confirm: true.
+  const handleStopOrphanedRuntime = async () => {
+    if (!reconciledColab) return;
+    const confirmed = window.confirm(
+      "Stop the orphaned Colab runtime? Any progress that was never checkpointed will be lost.",
+    );
+    if (!confirmed) return;
+    try {
+      const res = await stopOrphanedRuntime(reconciledColab.jobId, true);
+      if (res && res.ok) {
+        setReconciledColab(null);
+        setAnalysisStatus("UNKNOWN");
+      } else if (res && res.needsConfirmation) {
+        setError("Stopping the runtime needs explicit confirmation.");
+      } else {
+        setError(res?.error || "Could not stop the orphaned runtime.");
+      }
+    } catch (err) {
+      setError(`Could not stop the orphaned runtime: ${err.message}`);
     }
   };
 
@@ -2112,6 +2191,37 @@ export default function HighlightReviewWorkspace() {
             This analysis job record could not be read (missing or corrupt
             checkpoint). Start a new analysis from the menu to replace it.
           </span>
+        </div>
+      )}
+
+      {reconciledColab?.reattachOffer && (
+        <div style={styles.analysisPartialNotice} role="alert">
+          <AlertCircle size={16} aria-hidden="true" />
+          <span style={{ flex: 1 }}>
+            {reconciledColab.health === "ORPHANED"
+              ? "This Colab job may still be running on its runtime, but the app lost track of it. Re-attach resumes polling the same session after a probe confirms the runtime identity."
+              : "This Colab job is detached from a live runtime. Re-attach resumes polling the same session after a probe confirms the runtime identity."}
+            {reconciledColab.lastVerifiedStage
+              ? ` Last verified stage: ${reconciledColab.lastVerifiedStage}.`
+              : " No verified stage artifacts exist yet."}
+          </span>
+          <button
+            type="button"
+            onClick={handleReattachColab}
+            style={styles.retryBtn}
+            disabled={reattachBusy}
+          >
+            {reattachBusy ? "Re-attaching..." : "Re-attach"}
+          </button>
+          {reconciledColab.orphaned && (
+            <button
+              type="button"
+              onClick={handleStopOrphanedRuntime}
+              style={styles.retryBtn}
+            >
+              Stop runtime
+            </button>
+          )}
         </div>
       )}
 

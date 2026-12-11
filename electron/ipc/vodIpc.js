@@ -4,6 +4,7 @@ const fsDefault = require("fs");
 const pathDefault = require("path");
 const cryptoDefault = require("crypto");
 const { spawn: spawnDefault } = require("child_process");
+const { reconcileColabJob } = require("../colab/reconciler");
 
 function readJsonFile(fs, filePath) {
   try {
@@ -23,6 +24,9 @@ function listAnalysisJobs({
   // local worker registry and both Colab runners. When absent, RUNNING is
   // reported as-is (old behavior): the function cannot know liveness.
   isJobLive,
+  // Optional clock for the reconciler (defaults to Date.now). Tests inject
+  // a fixed clock so heartbeat freshness is deterministic.
+  nowFn,
 } = {}) {
   if (
     typeof cacheDir !== "string" ||
@@ -99,14 +103,55 @@ function listAnalysisJobs({
             "This job was still marked RUNNING when the app restarted, but no live analysis job was found for it. Its outcome is unknown: start a new analysis to replace it.";
         }
       }
+      // Phase 2: when liveness is wired, the reconciler derives the state
+      // from durable sources (registry, manifest, session record, local
+      // outputs) instead of the single stale-RUNNING rule above. It adds
+      // the derived-COMPLETED rule (valid outputs on disk with no terminal
+      // checkpoint), the detached-live re-attach offer, and the orphaned
+      // state. When liveness is not wired, the old behavior above stands.
+      let health = status === "COMPLETED" ? "HEALTHY" : "UNKNOWN";
+      let derivedCompleted = false;
+      let lastVerifiedStage = null;
+      let retryFromStage = null;
+      let retryFromScratch = true;
+      let reattachOffer = false;
+      if (typeof isJobLive === "function") {
+        try {
+          const rec = reconcileColabJob(entry.name, {
+            fs,
+            path,
+            cacheDir,
+            isJobLive,
+            nowFn,
+          });
+          status = rec.status;
+          health = rec.health;
+          derivedCompleted = rec.derivedCompleted;
+          lastVerifiedStage = rec.lastVerifiedStage;
+          retryFromStage = rec.retryFromStage;
+          retryFromScratch = rec.retryFromScratch;
+          reattachOffer = rec.reattachOffer;
+          needsRecovery = rec.needsRecovery;
+          errorMessage = rec.errorMessage;
+        } catch {
+          // A reconciler failure keeps the pre-computed status: a list
+          // call must never fail because one job cannot be reconciled.
+        }
+      }
       return {
         jobId: entry.name,
         status,
+        health,
         updatedAt: typeof updatedAt === "string" ? updatedAt : null,
         hasCandidateResults: fs.existsSync(
           path.join(jobDir, "candidate_highlights.json"),
         ),
         needsRecovery,
+        derivedCompleted,
+        lastVerifiedStage,
+        retryFromStage,
+        retryFromScratch,
+        reattachOffer,
         source:
           checkpoint && typeof checkpoint.source === "string"
             ? checkpoint.source

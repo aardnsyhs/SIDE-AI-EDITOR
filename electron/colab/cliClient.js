@@ -99,9 +99,18 @@ function classifyCliError(text, exitCode) {
     return err;
   }
 
+  // Live 2026-12-10 (job mxhl0p9k): the CLI reports a lost session as
+  // "[colab] Session '...' appears to be lost (404/401). Cleaning up."
+  // That wording must map to RUNTIME_CRASH here, before the
+  // classifyColabError fallback, whose 401 rule would otherwise win and
+  // misclassify it as TOKEN_EXPIRED. Only "appears to be lost" with
+  // session context matches; bare "404" or bare "lost" do not.
   if (
     lower.includes("session") &&
-    (lower.includes("not found") || lower.includes("does not exist") || lower.includes("no active session"))
+    (lower.includes("not found") ||
+      lower.includes("does not exist") ||
+      lower.includes("no active session") ||
+      lower.includes("appears to be lost"))
   ) {
     return new ColabMcpError(
       "RUNTIME_CRASH",
@@ -453,32 +462,71 @@ function createColabCliClient(opts = {}) {
       const partRemotePaths = partLocalPaths.map((_p, i) =>
         partRemotePath(remotePath, i, partLocalPaths.length),
       );
+
+      // One full upload pass: each part gets up to 3 attempts (1s between
+      // attempts), then the parts are reassembled on the runtime. A
+      // reassembly verification failure retries the whole pass once; a
+      // part that fails 3 times aborts the job, as before.
       let uploadedBytes = 0;
-      for (let i = 0; i < partLocalPaths.length; i += 1) {
-        await upload(sessionName, partLocalPaths[i], partRemotePaths[i], {
-          timeoutMs: timeoutMsPerChunk,
-          onChild,
-        });
-        uploadedBytes += partSizes[i];
-        if (typeof onProgress === "function") {
-          onProgress({
-            uploadedBytes,
-            totalBytes: size,
-            chunkIndex: i,
-            chunkCount: partLocalPaths.length,
-          });
+      async function attemptFullUpload() {
+        uploadedBytes = 0;
+        for (let i = 0; i < partLocalPaths.length; i += 1) {
+          let lastPartError = null;
+          for (let attempt = 0; attempt < 3; attempt += 1) {
+            try {
+              await upload(sessionName, partLocalPaths[i], partRemotePaths[i], {
+                timeoutMs: timeoutMsPerChunk,
+                onChild,
+              });
+              lastPartError = null;
+              break;
+            } catch (partErr) {
+              lastPartError = partErr;
+              if (attempt < 2) {
+                await new Promise((resolve) => setTimeout(resolve, 1000));
+              }
+            }
+          }
+          if (lastPartError) throw lastPartError;
+          uploadedBytes += partSizes[i];
+          if (typeof onProgress === "function") {
+            onProgress({
+              uploadedBytes,
+              totalBytes: size,
+              chunkIndex: i,
+              chunkCount: partLocalPaths.length,
+            });
+          }
         }
+
+        await execCode(
+          sessionName,
+          buildReassembleCode({
+            targetPath: remotePath,
+            partPaths: partRemotePaths,
+            expectedSize: size,
+          }),
+          { timeoutMs: 120_000, onChild },
+        );
       }
 
-      await execCode(
-        sessionName,
-        buildReassembleCode({
-          targetPath: remotePath,
-          partPaths: partRemotePaths,
-          expectedSize: size,
-        }),
-        { timeoutMs: 120_000, onChild },
-      );
+      let reassemblyFailed = false;
+      try {
+        await attemptFullUpload();
+      } catch (uploadErr) {
+        // Only a reassembly failure earns a full re-upload: the exec
+        // step is the only part of the pass that can fail after every
+        // part uploaded fine. A part failure already used its 3 attempts.
+        reassemblyFailed = Boolean(
+          uploadErr &&
+            typeof uploadErr.message === "string" &&
+            /reassembled size mismatch/i.test(uploadErr.message),
+        );
+        if (!reassemblyFailed) throw uploadErr;
+      }
+      if (reassemblyFailed) {
+        await attemptFullUpload();
+      }
       return { chunked: true, chunkCount: partLocalPaths.length, totalBytes: size };
     } finally {
       try {

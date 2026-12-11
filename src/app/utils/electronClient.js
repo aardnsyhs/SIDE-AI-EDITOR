@@ -1228,6 +1228,56 @@ function createElectronClient(options = {}) {
     onAnalysisEvent: (cb) => subscribe("onAnalysisEvent", cb),
     onMenuImportVod: (cb) => subscribe("onMenuImportVod", cb),
 
+    getColabDriveStatus: () =>
+      invokeValidated("getColabDriveStatus", [], {
+        allowMissing: true,
+        fallback: () => ({
+          enabled: false,
+          folderId: null,
+          folderName: "SIDE AI Editor Colab backups",
+          driveScopeGranted: false,
+          authenticated: false,
+        }),
+        validate: (res) => {
+          if (
+            !isPlainObject(res) ||
+            typeof res.enabled !== "boolean" ||
+            typeof res.driveScopeGranted !== "boolean" ||
+            typeof res.authenticated !== "boolean"
+          )
+            failMalformed("getColabDriveStatus", "expected Drive status object");
+          return res;
+        },
+      }),
+
+    setColabDriveBackupEnabled: (enabled) =>
+      invokeValidated("setColabDriveBackupEnabled", [enabled], {
+        validate: (res) => {
+          if (
+            !isPlainObject(res) ||
+            typeof res.enabled !== "boolean" ||
+            typeof res.driveScopeGranted !== "boolean" ||
+            typeof res.authenticated !== "boolean"
+          )
+            failMalformed("setColabDriveBackupEnabled", "expected Drive status object");
+          return res;
+        },
+      }),
+
+    setupColabDriveFolder: () =>
+      invokeValidated("setupColabDriveFolder", [], {
+        validate: (res) => {
+          if (
+            !isPlainObject(res) ||
+            typeof res.enabled !== "boolean" ||
+            typeof res.driveScopeGranted !== "boolean" ||
+            typeof res.authenticated !== "boolean"
+          )
+            failMalformed("setupColabDriveFolder", "expected Drive status object");
+          return res;
+        },
+      }),
+
     getColabAuthStatus: () =>
       invokeValidated("getColabAuthStatus", [], {
         allowMissing: true,
@@ -1314,6 +1364,20 @@ function createElectronClient(options = {}) {
           jobId: null,
           vodId: null,
           backend: null,
+          status: null,
+          health: null,
+          reconciled: false,
+          hasCandidateResults: false,
+          needsRecovery: false,
+          errorMessage: null,
+          lastVerifiedStage: null,
+          retryFromStage: null,
+          retryFromScratch: true,
+          derivedCompleted: false,
+          canReattach: false,
+          reattachOffer: false,
+          reattachNeedsProbe: false,
+          orphaned: false,
         }),
         validate: (res) => {
           if (
@@ -1321,11 +1385,17 @@ function createElectronClient(options = {}) {
             typeof res.active !== "boolean" ||
             (res.jobId !== null && !isNonEmptyString(res.jobId)) ||
             (res.vodId !== null && !isNonEmptyString(res.vodId)) ||
-            (res.backend !== null && !isNonEmptyString(res.backend))
+            (res.backend !== null && !isNonEmptyString(res.backend)) ||
+            (res.status !== null &&
+              res.status !== undefined &&
+              typeof res.status !== "string") ||
+            (res.health !== null &&
+              res.health !== undefined &&
+              typeof res.health !== "string")
           )
             failMalformed(
               "getActiveColabJob",
-              "expected { active, jobId, vodId, backend }",
+              "expected { active, jobId, vodId, backend, status, health }",
             );
           if (res.active && !isNonEmptyString(res.jobId)) {
             failMalformed(
@@ -1333,6 +1403,65 @@ function createElectronClient(options = {}) {
               "active Colab job requires non-empty jobId",
             );
           }
+          return res;
+        },
+      }),
+
+    // Phase 2 durability: reconciled state, re-attach, orphaned-runtime
+    // stop (ask-first), and the startup reconciliation snapshot.
+    reconcileColabJob: (jobId) =>
+      invokeValidated("reconcileColabJob", [jobId], {
+        validate: (res) => {
+          if (
+            !isPlainObject(res) ||
+            !isNonEmptyString(res.jobId) ||
+            !isNonEmptyString(res.status) ||
+            !isNonEmptyString(res.health)
+          )
+            failMalformed(
+              "reconcileColabJob",
+              "expected reconciled job { jobId, status, health }",
+            );
+          return res;
+        },
+      }),
+
+    reattachColabJob: (jobId) =>
+      invokeValidated("reattachColabJob", [jobId], {
+        validate: (res) => {
+          if (
+            !isPlainObject(res) ||
+            typeof res.ok !== "boolean" ||
+            !isNonEmptyString(res.jobId)
+          )
+            failMalformed("reattachColabJob", "expected { ok, jobId }");
+          return res;
+        },
+      }),
+
+    stopOrphanedRuntime: (jobId, confirm) =>
+      invokeValidated("stopOrphanedRuntime", [jobId, confirm], {
+        validate: (res) => {
+          if (
+            !isPlainObject(res) ||
+            typeof res.ok !== "boolean" ||
+            !isNonEmptyString(res.jobId)
+          )
+            failMalformed("stopOrphanedRuntime", "expected { ok, jobId }");
+          return res;
+        },
+      }),
+
+    getStartupReconciliation: () =>
+      invokeValidated("getStartupReconciliation", [], {
+        allowMissing: true,
+        fallback: () => ({ ranAt: new Date().toISOString(), jobs: [] }),
+        validate: (res) => {
+          if (!isPlainObject(res) || !Array.isArray(res.jobs))
+            failMalformed(
+              "getStartupReconciliation",
+              "expected { ranAt, jobs }",
+            );
           return res;
         },
       }),

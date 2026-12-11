@@ -71,6 +71,21 @@ function registerAnalysisIpc(ctx) {
       registry.removeWorker(existingJobId, vodId);
     }
 
+    // Phase 2 per-VOD analysisOwner lock: a live Colab analysis for the
+    // same VOD rejects with ALREADY_RUNNING, closing the local-versus-
+    // Colab concurrency gap. Wired by main.js after the Colab IPC
+    // registers; when unwired, only the local registry above applies.
+    if (typeof ctx.checkAnalysisOwner === "function") {
+      const owner = ctx.checkAnalysisOwner(vodId);
+      if (owner) {
+        const err = new Error(
+          `An analysis is already running for this VOD (owner: ${owner}). Wait for it to finish or cancel it first.`,
+        );
+        err.code = "ALREADY_RUNNING";
+        throw err;
+      }
+    }
+
     if (resumeJobId) {
       assertSafeJobId(resumeJobId);
       const resumeChkPath = path.join(
@@ -140,6 +155,9 @@ function registerAnalysisIpc(ctx) {
       has_video: hasVideo !== false,
       cache_root: ANALYSIS_CACHE_DIR,
       model_dir: SIDE_CACHE_MODEL_DIR,
+      // Phase 2: this job owns the VOD for local analysis. The lock is
+      // checked (above) before start and recorded here durably.
+      analysis_owner: "local",
     };
     const argsPath = path.join(jobDir, files.WORKER_ARGS);
     fs.writeFileSync(argsPath, JSON.stringify(argsData, null, 2), "utf8");

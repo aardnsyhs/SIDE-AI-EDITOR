@@ -1,6 +1,6 @@
 'use strict';
 
-const { app, BrowserWindow, ipcMain, dialog, Menu, protocol, shell, safeStorage } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, Menu, protocol, shell, safeStorage, powerMonitor } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
@@ -526,6 +526,37 @@ if (app && typeof app.whenReady === 'function') {
         colabCtrl.runtimeManager.cleanupAll(colabCtrl.mcp),
         colabCtrl.cliRunner.cleanupAll(),
       ]);
+    // Phase 2: the local worker start path shares the same per-VOD owner
+    // checker the Colab runners use, so a live Colab job blocks a local
+    // start for the same VOD and vice versa. Read at call time by
+    // analysisIpc, like isAnalysisJobLive above.
+    ctx.checkAnalysisOwner = colabCtrl.checkAnalysisOwner;
+    // Phase 2: reconcile jobs that were RUNNING when the app last ran.
+    // Results are surfaced (via colab:get-startup-reconciliation and the
+    // review workspace), never silently applied as FAILED or COMPLETED.
+    if (typeof colabCtrl.runStartupReconciliation === "function") {
+      try {
+        colabCtrl.runStartupReconciliation();
+      } catch (err) {
+        log.warn("colab_startup_reconciliation_failed", err && err.message);
+      }
+    }
+    // Phase 2 power-resume (spec Section 3.9): a sleep gap over 300 s
+    // must not false-positive PIPELINE_TIMEOUT. Reset the heartbeat
+    // tracker baselines on both runners so the gap counts as unobserved.
+    if (powerMonitor && typeof powerMonitor.on === "function") {
+      powerMonitor.on("resume", () => {
+        let reset = { cli: 0, mcp: 0 };
+        try {
+          if (typeof colabCtrl.resetHeartbeatBaselines === "function") {
+            reset = colabCtrl.resetHeartbeatBaselines();
+          }
+        } catch (err) {
+          log.warn("colab_power_resume_reset_failed", err && err.message);
+        }
+        log.info("colab_power_resume_heartbeat_reset", reset);
+      });
+    }
     createWindow();
   });
 

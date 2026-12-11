@@ -345,3 +345,271 @@ keep the old behavior and never trip.
   `COMPLETED`, and the checkpoint file is not rewritten by the read.
   Liveness comes from the local worker registry and both Colab
   runners, wired in `main.js` as `ctx.isAnalysisJobLive`.
+
+## 10. Phase 1 durability contract (2026-12-10)
+
+Durability contract for the CLI backend (Phase 1 only; Phase 2
+reconciler/session record and Phase 3 Drive API are out of scope).
+
+- Checkpoint manifest: `<jobDir>/colab_checkpoints.json`, written
+  atomically (temp + replace). One entry per stage artifact with
+  stage, artifact (runtime path), local_path, bytes, sha256,
+  downloaded_at (ISO-8601 UTC), runtime_id (provenance only), and
+  verified (bool). A stage counts as DONE for resume purposes when
+  its entry exists and verified is true.
+- Checkpointed: `whisper.json`, `qwen_raw.json`, `candidates.json`,
+  `.done`, final `progress.json`. Not checkpointed: extracted frames,
+  `temp_16k.wav`, model weights. The poll loop downloads each stage
+  artifact on the first poll that observes the stage advance
+  (`analyzing` -> `whisper.json`, `validating` -> `qwen_raw.json`,
+  `done` -> `candidates.json` + `.done` + final `progress.json`) and
+  verifies it immediately (JSON parse + expected keys + byte
+  count/SHA-256 + `.done` contents: `job_id` match, candidates count
+  a finite number >= 0). A checkpoint-download failure never fails
+  the job; the next poll retries, and the final download is a
+  verification/repair pass that skips verified local copies.
+- Resume: `--resume-from-stage` (`transcribe` / `analyze` /
+  `validate`) in `worker/colab_pipeline.py` (mirrored minimally in
+  the notebook). `analyze` restores a validated `whisper.json` and
+  skips Whisper, re-extracts frames, and re-runs Qwen. `validate`
+  restores `whisper.json` + `qwen_raw.json` and rebuilds candidates
+  with no model load. Any restored artifact that fails validation
+  falls back to the earlier stage. The hook is drafted in the analyze
+  stage and stored as `hook_text` in `qwen_raw.json` (with
+  `frame_times_sec` and `duration_sec`), so validate resume needs no
+  model. `whisper.json` and `qwen_raw.json` carry no `job_id`; their
+  identity binding is the manifest, and `job_id` matching applies
+  only to `candidates.json` and `.done`.
+- Retry budget: only `RUNTIME_CRASH` triggers an automatic resume,
+  at most 2 resumes per job, each on a fresh session
+  (`side-<jobId>-r<N>`) with the video re-uploaded, deps
+  re-installed, and verified artifacts restored. Before every
+  provision, a `colab sessions` listing check fails closed on a
+  session-name collision. Cancel stops the loop.
+- Upload: each chunk part retries up to 3 times (1s between
+  attempts); a reassembly verification failure retries the full
+  chunked upload once.
+- Probe: when the state probe is inconclusive, a WSL liveness check
+  reports `WSL_MISSING` with install guidance instead of a Colab
+  error when WSL itself is dead. The classifier maps the live
+  session-lost wording ("appears to be lost") to `RUNTIME_CRASH`
+  before the 401 rule can claim it as `TOKEN_EXPIRED`.
+- Peak memory: the pipeline records `peak_host_rss_mb`,
+  `peak_gpu_allocated_mb`, and `peak_gpu_reserved_mb` in
+  `progress.json` before each model load, so the next failure can
+  distinguish GPU OOM from host-RAM OOM.
+- Window of vulnerability: the runner learns a stage completed only
+  on the next poll (at most 30s later) plus the download time. A
+  runtime death inside that window loses the stage, which is then
+  re-run, not the whole job.
+
+## 11. Phase 2 durability contract (2026-12-11)
+
+Reconciler + session record (Phase 2). No push, no snapshot; the
+work is stacked unpushed with Phase 1 for a combined push at the
+end (decision 2026-12-11 12:20 WIB).
+
+- Session record: `<jobDir>/colab_session.json`, written atomically
+  (temp + replace), best-effort (a write failure is logged, never
+  fails a running job). Fields: `runtime_id`, `session_name`,
+  `runtime_name`, `attempt`, `backend` (`cli-wsl` or `mcp`),
+  `provisioned_at`, `last_seen_at`, `last_stage`,
+  `last_heartbeat_at`, `checkpoint_manifest`,
+  `analysis_owner`. Written at provision/session creation, updated
+  on launch (runtime id) and on every successful poll
+  (`last_seen_at`, `last_stage`, `last_heartbeat_at`). Parsing is
+  fail-closed: a missing or corrupt record is UNKNOWN, never a
+  favorable state, and a corrupt record is discarded on update,
+  never merged.
+- Runtime identity on both backends: the MCP launch writes the same
+  `/content/output/.runtime_id` marker as the CLI launch and prints
+  `RUNTIME_ID`, so both backends produce the same runtime identity.
+  The MCP runner also persists its server-assigned
+  `runtime_name`/`session_name` in the session record at launch
+  (before Phase 2 they were memory-only, so old MCP jobs cannot be
+  re-attached).
+- Reconciler (`electron/colab/reconciler.js`, pure read, never
+  writes, never probes): derives health/state from durable sources
+  in this order: (1) live runner registry, (2) checkpoint manifest
+  plus `checkpoint.json` plus local stage artifacts, (3) session
+  record, (4) a live state probe ONLY on explicit user action
+  (Retry / Re-attach) or on app startup for jobs that were RUNNING.
+  Never a background probe loop. Health enum: HEALTHY, DEGRADED,
+  RESTARTED, DEAD, ORPHANED, UNKNOWN.
+- Derived states: RUNNING with a live runner (HEALTHY); RUNNING
+  detached-live with a fresh heartbeat (re-attach offered, confirmed
+  only when a probe proves the session alive AND the runtime id
+  matches the session record; fail-closed on mismatch (RESTARTED),
+  dead session (DEAD), inconclusive probe, or unverifiable id);
+  UNKNOWN/ORPHANED with a stale heartbeat (recovery notice plus last
+  verified stage from the manifest; an orphan can still be probed
+  for re-attach); UNKNOWN with no session record (recovery notice
+  plus last verified stage); RUNNING with valid outputs on disk
+  (`candidate_highlights.json` and `review_state.json` both parse
+  to expected shapes) but no terminal checkpoint (derives COMPLETED
+  with a provenance note that the status was derived, not
+  checkpointed); FAILED with a manifest (Retry resumes from the last
+  verified stage); FAILED without a manifest (Retry restarts from
+  scratch and says so); COMPLETED stays COMPLETED even if outputs
+  are later missing (surfaces `hasCandidateResults: false`, never
+  downgrades); a terminal job never offers re-attach. Local statuses
+  the reconciler does not own (PAUSED, PARTIAL, COMPLETED_EMPTY)
+  pass through unchanged. Startup reconciliation surfaces results,
+  never silently applies FAILED/COMPLETED.
+- Backend default (D-1): MCP checkpoints carry no `backend` field;
+  an absent `backend` plus `source: "colab"` means `mcp`.
+- AnalysisOwner lock (`electron/colab/analysisOwner.js`): one
+  `analysis_owner` per vodId (`local` or `colab:<jobId>`), recorded
+  in the checkpoint and in the session record, checked by both
+  Colab runners AND the local worker start path
+  (`vod:start-analysis`) before start. A second analysis for the
+  same VOD while one is live is rejected with `ALREADY_RUNNING`
+  regardless of backend. A stale RUNNING checkpoint (job not live)
+  never blocks. This closes the local-versus-Colab concurrency gap.
+- Re-attach: single attempt, no auto-resume. The runner resumes
+  polling the same session (no re-provision, no re-upload, no
+  re-install, no relaunch). A `RUNTIME_CRASH` during re-attach
+  fails FAILED; Retry resumes from the manifest stage.
+- Orphaned runtimes: ask-first, always. Stopping an orphaned
+  runtime requires explicit user confirmation (`confirm: true`);
+  without it the IPC handler returns `needsConfirmation: true` and
+  stops nothing. An orphan is never stopped silently and never left
+  running silently without being surfaced.
+- Power-resume: `main.js` listens for `powerMonitor` `resume` and
+  calls `resetHeartbeatBaselines()` on both runners, resetting all
+  active heartbeat trackers so a sleep gap over 300 s does not
+  false-positive `PIPELINE_TIMEOUT`. The reset forgives exactly one
+  gap; staleness still trips afterwards.
+- Free-space preflight: `checkFreeSpace`/`assertFreeSpace` in
+  `colabRunner.js` (shared by both runners) before upload (VOD size
+  plus 256 MiB headroom) and before final download (CLI: manifest
+  byte sum; MCP: 64 MiB estimate, since the MCP path has no
+  manifest). A full disk fails with `DISK_FULL` naming the path and
+  the free-space figure. When `statfsSync` is unavailable the check
+  passes unchecked (`checked: false`) rather than blocking jobs.
+- IPC: `colab:get-active-job` and `listAnalysisJobs` return the
+  reconciled state instead of the registry alone.
+  `colab:reconcile-job` (pure read), `colab:reattach-job` (probe
+  then resume), `colab:stop-orphaned-runtime` (ask-first),
+  `colab:get-startup-reconciliation` (lazy run). All four channels
+  are also in `preload.js`, `src/types/electron-api.d.ts`, and
+  `src/app/utils/electronClient.js`. The UI shows the reconciled
+  state in `HighlightReviewWorkspace.jsx` with a Re-attach button
+  for detached live jobs and a confirm-first Stop runtime button
+  for orphans.
+- Assumption revisions against the design (Phase 1 changed the
+  worktree after the design was written): A8 is FALSE for CLI after
+  Phase 1 (the CLI manifest already verifies `.done` contents:
+  `job_id` match, candidates count finite >= 0; the MCP path is
+  still existence-only), so the reconciler uses manifest-verified
+  entries, never bare `.done` existence. A9 is FALSE for CLI after
+  Phase 1 (resume-from-artifacts exists: `deriveResumeStage`,
+  restore, `--resume-from-stage`, resume loop); the MCP path still
+  has no reattach/resume-from-artifacts (only in-attempt poll
+  resume). A1-A7 and A10 hold as written.
+- Live gates F6/F9 on real Windows/Colab are DEFERRED until the
+  combined push exists; only automated VM-level versions are in
+  scope for Phase 2.
+
+## 12. Phase 3 durability contract (2026-12-11)
+
+Drive API off-machine copy (Phase 3). No push, no snapshot; the
+work is stacked unpushed with Phases 1-2 for a combined push at
+the end (decision 2026-12-11 12:20 WIB). Setup steps for Mazino:
+`docs/drive-backup-setup.md`. Drive backup is OFF by default until
+he enables it in Settings and re-consents; Phase 1 local
+durability works without any Drive setup.
+
+- Upload side is the PIPELINE (runtime-side), not the runner. Only
+  a runtime-side upload closes the up-to-30 s poll window (design
+  Section 2.2): the pipeline uploads each artifact the moment it
+  is written. A runner-side upload after local download would add
+  nothing for reclaim durability, because the local copy already
+  exists by then.
+- Auth: a SHORT-LIVED access token is provisioned to the runtime
+  at launch (`electron/colab/driveProvision.js`, shared by both
+  runners). The refresh token NEVER leaves the local machine (it
+  stays in safeStorage). The provisioned token is 1 h,
+  `drive.file`-scoped, never logged anywhere, and dies with the
+  ephemeral runtime. If it expires mid-run, Drive backup degrades
+  non-fatally (logged) while Phase 1 local durability continues.
+- Scope: `https://www.googleapis.com/auth/drive.file` (least
+  privilege: only files the app creates). One consent requests
+  both scopes (Colab + `drive.file`); `getAuthStatus` reports
+  `driveScopeGranted`, fail-closed for pre-Phase-3 tokens until
+  the user re-signs in.
+- Upload (`worker/drive_backup.py`, stdlib urllib only): resumable
+  upload per stage artifact, 1 MiB chunks, 308 resume via status
+  query, verification after each upload (200/201 plus file id
+  plus a confirming `files.get`: id + size + md5Checksum when
+  reported). Retry (spec R-1, per the upload guide; live
+  resolution deferred): 5xx and network errors retry on the SAME
+  session URI with exponential backoff (max 3 attempts, status
+  re-queried first); 4xx including 403 abandons the session URI
+  and restarts with a NEW session URI (max 2 restarts); 401
+  returns an auth error immediately. All failures return a
+  structured `{ok: false, error, code}` dict and never raise into
+  the pipeline. Bounded 60 s timeout per HTTP call.
+- Pipeline args: `--drive-backup`, `--drive-token-file` (default
+  `/content/.drive_access_token`), `--drive-folder-id` (default
+  None, `DRIVE_FOLDER_ID` env fallback). After each artifact write
+  (`whisper.json`, `qwen_raw.json`, `candidates.json`, `.done`,
+  final `progress.json`) the pipeline backs it up and records the
+  result in a `drive_backup` map in `progress.json` (`{artifact:
+  {file_id, verified, uploaded_at} | {error, code}}`). The
+  heartbeat refresh preserves the map. Drive backup failure is
+  always non-fatal.
+- Token provisioning: fresh token per attempt (including resume
+  attempts); re-attach skips provisioning. CLI transmits
+  `worker/drive_backup.py` via base64 in the launch snippet and
+  chmod 600 the token file there; MCP uploads `drive_backup.py`
+  alongside `colab_pipeline.py` and the token file the same way.
+  Both runners pass `--drive-backup` / `--drive-token-file` /
+  `--drive-folder-id` only when provisioning succeeded.
+- Manifest: entries gain optional `drive_file_id` and
+  `drive_verified`. The CLI poll loop merges
+  `prog.drive_backup[fileName]` into the entry when recording;
+  a re-record keeps a previously recorded Drive copy when the new
+  recording carries none. Old entries without these fields mean
+  "no Drive copy".
+- Restore from Drive (CLI only): when a needed local copy is
+  missing or fails sha256 and the manifest entry has a verified
+  `drive_file_id`, the CLI downloads it via `driveApi`, verifies
+  sha256, then uploads it to the runtime through the existing
+  restore path. `colab_cli_drive_restore` lines are logged. The
+  MCP path has no manifest and no restore; its poll loop only logs
+  observed `prog.drive_backup` file ids
+  (`colab_mcp_drive_backup`). That gap is recorded, not silent.
+- Session record: optional `drive_backup_enabled` (bool) and
+  `drive_folder_id` (string or null), written at provision from
+  the job's Drive settings.
+- Settings + IPC: `colab:get-drive-status` (enabled, folderId,
+  driveScopeGranted, authenticated),
+  `colab:set-drive-backup-enabled` (validated `{enabled:
+  boolean}`), `colab:setup-drive-folder` (creates/reuses the
+  folder `SIDE AI Editor Colab backups` via `driveApi`, stores
+  the id, returns status). All three are in `preload.js`,
+  `src/types/electron-api.d.ts`, and
+  `src/app/utils/electronClient.js`. Settings shows a Drive backup
+  section under the Colab section: toggle, status line (scope
+  granted vs needs re-sign-in), folder name/id, "Set up Drive
+  folder" button, and a note that backup is off by default and
+  jobs work without it.
+- What the app stores where: the refresh token stays in
+  safeStorage-encrypted `colab-auth.enc` (with the recorded
+  consent scopes and the Drive backup settings); only a 1 h
+  access token ever goes to the runtime, at
+  `/content/.drive_access_token` (chmod 600), and it dies with
+  the runtime.
+- Notebook: Cell 1 gains only a short comment that Drive API
+  backup is an in-app feature and the manual path already persists
+  outputs to the mounted Drive (best-effort). The uploader is NOT
+  duplicated into the notebook; the manual path's durability story
+  is the mount copy plus Phase 1 resume.
+- Gates: automated tests only (new
+  `tests/test_colab_durability_phase3.py` plus new Electron tests
+  in `tests/electron/run_tests.js`). Live proof is still owed: a
+  real Drive-backed job end to end, and the live 403 behavior
+  (spec R-1) is UNKNOWN until a live run exercises it. The 750
+  GB/day cap wording for a personal Google One account is UNKNOWN
+  (design R-3) and irrelevant at this workload.
