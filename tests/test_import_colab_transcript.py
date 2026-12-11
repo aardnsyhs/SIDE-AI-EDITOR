@@ -359,6 +359,9 @@ def test_shift_candidate_shifts_word_timings() -> None:
         "candidate_id": "colab-subslice_180s_002-001",
         "window_start_sec": 0.0,
         "window_end_sec": 180.0,
+        "attention_line": "kamu berani menantang aku sekarang",
+        "attention_start_sec": 12.5,
+        "attention_offset_sec": 0.5,
         "speech_segments": [
             {
                 "start_sec": 10.0,
@@ -379,6 +382,9 @@ def test_shift_candidate_shifts_word_timings() -> None:
     assert seg["words"][1] == {"word": "aku", "start_sec": 190.35, "end_sec": 190.6}
     assert shifted["provenance"]["slice_job_id"] == "subslice_180s_002"
     assert shifted["provenance"]["slice_offset_sec"] == 180.0
+    # Absolute attention start rebases; the core-relative offset does not.
+    assert shifted["attention_start_sec"] == 192.5
+    assert shifted["attention_offset_sec"] == 0.5
 
 
 def test_merge_then_import_end_to_end(tmp_path: Path) -> None:

@@ -7687,26 +7687,58 @@ function writeValidColabArtifact(dest, fileName, cacheDir) {
       ],
     };
   } else if (fileName === "qwen_raw.json") {
+    // Real schema v2 shape, attention fields included: the live
+    // mxj2srbr job was thrown away at final download because the
+    // runner whitelist lacked attention_line/attention_start_detik
+    // while the pipeline writes them in the mirror and every slice.
+    const parsed = {
+      kategori_utama: "grup",
+      skor: { lucu: 1, grup: 8, romantis: 0, konfrontasi: 2, aksi: 0, kejar_kejaran: 0, polisi: 0 },
+      layak_render: true,
+      ringkasan_visual: "grup ngobrol",
+      hud_verbatim: [],
+      hud_events: [],
+      proper_noun_corrections: [],
+      momen_mulai_detik: 12,
+      momen_selesai_detik: 42,
+      attention_line: "kamu berani menantang aku sekarang",
+      attention_start_detik: 12.5,
+      limitations: [],
+    };
     content = {
       model: "Qwen/Qwen2.5-VL-7B-Instruct",
       quantization: "4-bit",
-      raw: "{}",
-      parsed: {
-        kategori_utama: "seru",
-        skor: { lucu: 1, seru: 8, romantis: 0 },
-        layak_render: true,
-        ringkasan_visual: "aksi",
-        hud_verbatim: [],
-        hud_events: [],
-        proper_noun_corrections: [],
-      },
+      raw: JSON.stringify(parsed),
+      parsed,
+      hook_text: "Berani menantang?",
+      frame_times_sec: [18, 54, 90, 126, 162],
+      duration_sec: 180,
+      schema_version: 2,
+      complete: true,
+      slice_sec: 180,
+      slice_overlap_sec: 30,
+      n_frames: 5,
+      slices: [
+        {
+          slice_index: 0,
+          slice_start_sec: 0,
+          slice_end_sec: 180,
+          raw: JSON.stringify(parsed),
+          parsed,
+          hook_text: "Berani menantang?",
+          frame_times_sec: [18, 54, 90, 126, 162],
+          timings_sec: { qwen_generate_sec: 30 },
+        },
+      ],
+      timings_sec: { pipeline_total_sec: 60 },
+      model_timings: { whisper: null, qwen: null },
     };
   } else if (fileName === "candidates.json") {
     content = {
       job_id: jobId,
       vod_id: jobId,
       generator_version: "colab-plane1-v2",
-      candidates: [{ candidate_id: `colab-${jobId}-001` }],
+      candidates: [{ candidate_id: `colab-${jobId}-001`, attention_line: "kamu berani menantang aku sekarang", attention_start_sec: 12.5, attention_offset_sec: 0.5 }],
       summary: { total: 1, layak_render: true },
     };
   } else if (fileName === ".done") {
@@ -8241,6 +8273,8 @@ async function runColabResumeScenario({
               hud_verbatim: [],
               hud_events: [],
               proper_noun_corrections: [],
+              attention_line: "kamu berani menantang aku sekarang",
+              attention_start_detik: 12.5,
             };
             const sliceEntry = (i) => ({
               slice_index: i,
@@ -8588,7 +8622,7 @@ test("Phase 1 checkpoint download: creates colab_jobs/<jobId>/output on a fresh 
         job_id: jobId,
         vod_id: jobId,
         generator_version: "colab-plane1-v2",
-        candidates: [{ candidate_id: `colab-${jobId}-001` }],
+        candidates: [{ candidate_id: `colab-${jobId}-001`, attention_line: "kamu berani menantang aku sekarang", attention_start_sec: 12.5, attention_offset_sec: 0.5 }],
         summary: { total: 1, layak_render: true },
       };
     } else if (fileName === ".done") {
@@ -13180,6 +13214,180 @@ test("integration: crop guides default off, word sync and null candidate fields 
   assert.ok(!queueHtml.includes("CONCORDANT"));
 });
 
+
+test("qwen_raw verification accepts real schema v2 attention fields, partial and complete (mxj2srbr regression)", () => {
+  const { verifyArtifactObject } = require("../../electron/colab/cliRunner");
+  const parsed = {
+    kategori_utama: "grup",
+    skor: { lucu: 1, grup: 8, romantis: 0, konfrontasi: 2, aksi: 0, kejar_kejaran: 0, polisi: 0 },
+    layak_render: true,
+    ringkasan_visual: "grup ngobrol",
+    hud_verbatim: ["chat"],
+    hud_events: ["HUD_CHAT_LOG"],
+    proper_noun_corrections: [{ asli: "bastian", koreksi: "Bastian" }],
+    momen_mulai_detik: 12,
+    momen_selesai_detik: 42,
+    attention_line: "kamu berani menantang aku sekarang",
+    attention_start_detik: 12.5,
+    limitations: ["catatan"],
+  };
+  const slice = (i) => ({
+    slice_index: i,
+    slice_start_sec: i * 150,
+    slice_end_sec: i * 150 + 180,
+    raw: JSON.stringify(parsed),
+    parsed,
+    hook_text: "Berani menantang?",
+    frame_times_sec: [18, 54, 90, 126, 162],
+    timings_sec: { qwen_generate_sec: 30, prompt_tokens: 4000 },
+  });
+  const base = {
+    model: "Qwen/Qwen2.5-VL-7B-Instruct",
+    quantization: "4-bit",
+    raw: JSON.stringify(parsed),
+    parsed,
+    hook_text: "Berani menantang?",
+    frame_times_sec: [18, 54, 90, 126, 162],
+    duration_sec: 411.3,
+    schema_version: 2,
+    slice_sec: 180,
+    slice_overlap_sec: 30,
+    n_frames: 5,
+    timings_sec: { pipeline_total_sec: 300 },
+    model_timings: { whisper: null, qwen: null },
+  };
+  assert.deepStrictEqual(
+    verifyArtifactObject("qwen_raw.json", { ...base, complete: true, slices: [slice(0), slice(1), slice(2)] }, "job_attention"),
+    { ok: true },
+    "complete file with attention fields verifies",
+  );
+  assert.deepStrictEqual(
+    verifyArtifactObject("qwen_raw.json", { ...base, complete: false, slices: [slice(0)] }, "job_attention"),
+    { ok: true },
+    "partial file with attention fields verifies",
+  );
+  // Typed validation, not blanket allow-all.
+  for (const bad of [
+    { ...parsed, attention_line: 42 },
+    { ...parsed, attention_line: "   " },
+    { ...parsed, attention_start_detik: "12.5" },
+    { ...parsed, attention_start_detik: -1 },
+    { ...parsed, momen_mulai_detik: Number.NaN },
+    { ...parsed, field_baru_tidak_dikenal: true },
+    { ...parsed, hud_events: ["HUD_TIDAK_VALID"] },
+  ]) {
+    const result = verifyArtifactObject(
+      "qwen_raw.json",
+      { ...base, complete: true, parsed: bad, slices: [slice(0)] },
+      "job_attention",
+    );
+    assert.strictEqual(result.ok, false, JSON.stringify(bad));
+  }
+  // Drift inside slices[].parsed is caught too, not only the mirror.
+  const driftedSlice = slice(0);
+  driftedSlice.parsed = { ...parsed, attention_start_detik: "nanti" };
+  assert.strictEqual(
+    verifyArtifactObject("qwen_raw.json", { ...base, complete: false, slices: [driftedSlice] }, "job_attention").ok,
+    false,
+  );
+});
+
+test("local recovery imports a recent FAILED job whose pipeline finished (mxj2srbr)", async () => {
+  const { createColabCliRunner } = require("../../electron/colab/cliRunner");
+  const { EventEmitter } = require("events");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-colab-recover-"));
+  const vodPath = path.join(tmpDir, "slice.mp4");
+  fs.writeFileSync(vodPath, Buffer.from("mp4"));
+  const oldJobId = "job_vod_recover_mxj2srbr";
+  const jobDir = path.join(tmpDir, oldJobId);
+  const outputDir = path.join(jobDir, "colab_jobs", oldJobId, "output");
+  fs.mkdirSync(outputDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(jobDir, "checkpoint.json"),
+    JSON.stringify({
+      job_id: oldJobId,
+      vod_id: "vod_recover",
+      vod_path: vodPath,
+      status: "FAILED",
+      source: "colab",
+      backend: "cli-wsl",
+      created_at: new Date().toISOString(),
+    }),
+  );
+  for (const fileName of ["candidates.json", "whisper.json", ".done", "progress.json"]) {
+    writeValidColabArtifact(path.join(outputDir, fileName), fileName, tmpDir);
+  }
+  // candidates/.done carry the job id from the checkpoint dir scan;
+  // rewrite them bound to the old job exactly as the pipeline wrote.
+  for (const fileName of ["candidates.json", ".done"]) {
+    const filePath = path.join(outputDir, fileName);
+    const data = JSON.parse(fs.readFileSync(filePath, "utf8"));
+    data.job_id = oldJobId;
+    if (fileName === "candidates.json") {
+      data.vod_id = oldJobId;
+      data.candidates[0].candidate_id = `colab-${oldJobId}-001`;
+    }
+    fs.writeFileSync(filePath, JSON.stringify(data));
+  }
+  const events = [];
+  const spawnCalls = [];
+  let newSessions = 0;
+  const runner = createColabCliRunner({
+    cli: {
+      checkWslAvailable: async () => ({ available: true }),
+      checkCliVersion: async () => ({ installed: true, version: "0.8.1" }),
+      sessions: async () => ({ stdout: "side-other\n" }),
+      newSession: async () => { newSessions += 1; },
+      upload: async () => {},
+      uploadChunked: async () => {},
+      install: async () => {},
+      execCode: async () => ({}),
+      download: async () => {},
+      stop: async () => {},
+    },
+    paths: {
+      ANALYSIS_CACHE_DIR: tmpDir,
+      REPO_ROOT: path.resolve(__dirname, "../.."),
+      VENV_INTEL_PYTHON: process.execPath,
+    },
+    sendToRenderer: (_ch, msg) => events.push(msg),
+    log: { info: () => {}, warn: () => {}, error: () => {} },
+    sleepFn: async () => {},
+    pollIntervalMs: 1,
+    spawn: (_exe, args) => {
+      spawnCalls.push(path.basename(args[0]));
+      const proc = new EventEmitter();
+      proc.stdout = new EventEmitter();
+      proc.stderr = new EventEmitter();
+      proc.kill = () => {};
+      setImmediate(() => proc.emit("close", 0));
+      return proc;
+    },
+  });
+  try {
+    const started = await runner.startColabJob({
+      vodId: "vod_recover",
+      vodPath,
+      durationSec: 411.3,
+    });
+    assert.strictEqual(started.ok, true);
+    assert.strictEqual(started.jobId, oldJobId, "recovery reuses the finished job");
+    assert.strictEqual(started.recovered, true);
+    assert.strictEqual(newSessions, 0, "no Colab session provisioned for recovery");
+    assert.deepStrictEqual(spawnCalls, [
+      "merge_colab_candidates.py",
+      "import_colab_transcript.py",
+    ]);
+    const checkpoint = JSON.parse(
+      fs.readFileSync(path.join(jobDir, "checkpoint.json"), "utf8"),
+    );
+    assert.strictEqual(checkpoint.status, "COMPLETED");
+    assert.ok(events.some((e) => e.event === "complete"));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 test("integration: taxonomy checkpoint validation and metadata pass-through", () => {
   const { verifyArtifactObject } = require("../../electron/colab/cliRunner");
   const skor = {
@@ -13199,7 +13407,32 @@ test("integration: taxonomy checkpoint validation and metadata pass-through", ()
         quantization: "4bit",
         raw: "{}",
         complete: false,
-        slices: [{ slice_index: 0 }],
+        duration_sec: 411.3,
+        schema_version: 2,
+        slices: [
+          {
+            slice_index: 0,
+            slice_start_sec: 0,
+            slice_end_sec: 180,
+            raw: "{}",
+            parsed: {
+              kategori_utama: kategori,
+              skor,
+              layak_render: true,
+              ringkasan_visual: "grup ngobrol",
+              hud_verbatim: [],
+              hud_events: [],
+              proper_noun_corrections: [],
+              momen_mulai_detik: 12,
+              momen_selesai_detik: 42,
+              attention_line: "kamu berani menantang aku sekarang",
+              attention_start_detik: 12.5,
+            },
+            hook_text: "",
+            frame_times_sec: [18, 54, 90, 126, 162],
+            timings_sec: {},
+          },
+        ],
         parsed: {
           kategori_utama: kategori,
           skor,
@@ -13210,6 +13443,8 @@ test("integration: taxonomy checkpoint validation and metadata pass-through", ()
           proper_noun_corrections: [],
           momen_mulai_detik: 12,
           momen_selesai_detik: 42,
+          attention_line: "kamu berani menantang aku sekarang",
+          attention_start_detik: 12.5,
         },
       },
       "job_taxonomy",

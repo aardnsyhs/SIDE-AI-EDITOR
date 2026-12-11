@@ -70,6 +70,9 @@ TIME_FIELDS = (
     "suggested_trim_in_sec", "suggested_trim_out_sec",
     "trim_start_sec", "trim_end_sec",
     "original_start_sec", "original_end_sec",
+    # Absolute attention-beat start (schema v2); attention_offset_sec is
+    # relative to core start and stays unchanged.
+    "attention_start_sec",
 )
 # Fields that are durations / margins, not absolute times: left unchanged.
 # window_duration_sec, original_duration, pre/post margins stay as-is.

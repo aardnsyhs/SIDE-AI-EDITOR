@@ -96,17 +96,21 @@ function lastVerifiedStage(entries) {
 }
 
 // Pure resume-stage derivation from verified manifest entries, mirroring
-// the CLI runner: candidates.json verified means validate, else
-// qwen_raw.json verified means validate, else whisper.json verified means
-// analyze, else transcribe from scratch.
+// the CLI runner deriveResumeStage: candidates.json verified means
+// validate, else a COMPLETE qwen_raw.json verified means validate, else
+// whisper.json verified (or a partial qwen_raw.json, whose finished
+// slices analyze reuses) means analyze, else transcribe from scratch.
+// A partial qwen_raw.json must never derive validate.
 function deriveRetryStage(entries) {
   const verified = (fileName) => {
     const entry = manifestEntryFor(entries, fileName);
     return !!entry && entry.verified === true;
   };
   if (verified("candidates.json")) return "validate";
-  if (verified("qwen_raw.json")) return "validate";
+  const qwen = manifestEntryFor(entries, "qwen_raw.json");
+  if (qwen && qwen.verified === true && qwen.complete !== false) return "validate";
   if (verified("whisper.json")) return "analyze";
+  if (qwen && qwen.verified === true) return "analyze";
   return "transcribe";
 }
 

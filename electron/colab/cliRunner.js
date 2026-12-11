@@ -84,12 +84,27 @@ const QWEN_PARSED_KEYS = [
   "hud_events",
   "proper_noun_corrections",
 ];
-// Optional parsed keys: Qwen-localized moment bounds (schema v2) and
-// pipeline-appended limitations. Legacy checkpoints without them stay
-// valid; partial qwen_raw.json (complete=false, slices[]) also verifies
-// here by its top-level first-slice mirror, and the pipeline itself
-// downgrades validate to analyze for missing slices.
-const QWEN_OPTIONAL_KEYS = ["momen_mulai_detik", "momen_selesai_detik", "limitations"];
+// Optional parsed keys: Qwen-localized moment bounds and the validated
+// attention beat (schema v2), plus pipeline-appended limitations.
+// This list must mirror QWEN_OPTIONAL_KEYS in worker/colab_pipeline.py:
+// the live job mxj2srbr completed analyzing, then final download threw
+// the whole run away because attention_line/attention_start_detik were
+// missing here. Legacy checkpoints without them stay valid; partial
+// qwen_raw.json (complete=false, slices[]) verifies by the same parsed
+// shape in the top-level mirror and every slices[] entry.
+const QWEN_OPTIONAL_KEYS = [
+  "momen_mulai_detik",
+  "momen_selesai_detik",
+  "attention_line",
+  "attention_start_detik",
+  "limitations",
+];
+const QWEN_HUD_EVENTS = [
+  "HUD_KILL_FEED",
+  "HUD_MONEY_TRANSFER",
+  "HUD_POLICE_DISPATCH",
+  "HUD_CHAT_LOG",
+];
 // Observed clip taxonomy; "seru" is the legacy category from
 // pre-taxonomy checkpoints and stays accepted on restore.
 const QWEN_CATEGORIES = [
@@ -138,6 +153,23 @@ function sanitizeModelTimingsForLog(value) {
     Number.isSafeInteger(count) && count >= 0 ? count : null;
   const downloadStatus = (status) =>
     ["ok", "failed", "unavailable"].includes(status) ? status : null;
+  // Qwen placement evidence (device map, dtype, attention backend).
+  // Short identifier-shaped strings only; anything else is null, so a
+  // hostile or broken worker cannot push free text into the log.
+  const placementToken = (token) =>
+    typeof token === "string" && /^[a-z][a-z0-9_.]{0,31}$/.test(token)
+      ? token
+      : null;
+  const deviceList = (devices) =>
+    Array.isArray(devices) &&
+    devices.length > 0 &&
+    devices.length <= 8 &&
+    devices.every(
+      (device) =>
+        typeof device === "string" && /^[a-z]+(:[0-9]+)?$/.test(device),
+    )
+      ? [...devices]
+      : null;
   const fields = {};
   let sawModel = false;
   for (const model of ["whisper", "qwen"]) {
@@ -154,6 +186,17 @@ function sanitizeModelTimingsForLog(value) {
         typeof entry.load_includes_download === "boolean"
           ? entry.load_includes_download
           : null;
+      if (model === "qwen") {
+        fields.qwenDeviceMapAllCuda =
+          typeof entry.device_map_all_cuda === "boolean"
+            ? entry.device_map_all_cuda
+            : null;
+        fields.qwenDeviceMapDevices = deviceList(entry.device_map_devices);
+        fields.qwenModelDtype = placementToken(entry.model_dtype);
+        fields.qwenAttnImplementation = placementToken(
+          entry.attn_implementation,
+        );
+      }
     } else if (entry === null) {
       sawModel = true;
       fields[`${prefix}DownloadMs`] = null;
@@ -162,6 +205,12 @@ function sanitizeModelTimingsForLog(value) {
       fields[`${prefix}SnapshotBytes`] = null;
       fields[`${prefix}DownloadStatus`] = null;
       fields[`${prefix}LoadIncludesDownload`] = null;
+      if (model === "qwen") {
+        fields.qwenDeviceMapAllCuda = null;
+        fields.qwenDeviceMapDevices = null;
+        fields.qwenModelDtype = null;
+        fields.qwenAttnImplementation = null;
+      }
     }
   }
   return sawModel ? fields : null;
@@ -194,6 +243,7 @@ function sanitizeSliceTimingForLog(value) {
   const count = (n) => (Number.isSafeInteger(n) && n >= 0 ? n : null);
   const spec = [
     ["frame_extract_sec", "frameExtractSec", seconds],
+    ["frame_wait_sec", "frameWaitSec", seconds],
     ["qwen_generate_sec", "qwenGenerateSec", seconds],
     ["hook_generate_sec", "hookGenerateSec", seconds],
     ["prompt_tokens", "promptTokens", count],
@@ -210,6 +260,92 @@ function sanitizeSliceTimingForLog(value) {
     }
   }
   return sawField ? fields : null;
+}
+
+/**
+ * Validate one parsed Qwen object (top-level mirror or a slices[]
+ * entry) against the producer schema in worker/colab_pipeline.py
+ * (normalize_qwen_parsed / _validate_qwen_parsed_shape). Strict on
+ * keys and types, fail closed: a checkpoint written by a finished
+ * pipeline stage always carries real types, so a string score or an
+ * unknown key means the file was not written by that stage.
+ */
+function verifyQwenParsed(parsed, label) {
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { ok: false, reason: `${label} has no parsed object` };
+  }
+  const extra = Object.keys(parsed).filter(
+    (k) => !QWEN_PARSED_KEYS.includes(k) && !QWEN_OPTIONAL_KEYS.includes(k),
+  );
+  if (extra.length > 0) {
+    return { ok: false, reason: `${label} parsed has unexpected keys: ${extra.join(",")}` };
+  }
+  for (const key of QWEN_PARSED_KEYS) {
+    if (!(key in parsed)) {
+      return { ok: false, reason: `${label} parsed is missing ${key}` };
+    }
+  }
+  if (!QWEN_CATEGORIES.includes(parsed.kategori_utama)) {
+    return { ok: false, reason: `${label} parsed has an invalid kategori_utama` };
+  }
+  if (
+    !parsed.skor ||
+    typeof parsed.skor !== "object" ||
+    Array.isArray(parsed.skor) ||
+    Object.keys(parsed.skor).length === 0 ||
+    !Object.entries(parsed.skor).every(
+      ([k, v]) => QWEN_SCORE_KEYS.includes(k) && isFiniteNumber(v) && v >= 0 && v <= 10,
+    )
+  ) {
+    return { ok: false, reason: `${label} parsed has invalid skor values` };
+  }
+  if (typeof parsed.layak_render !== "boolean") {
+    return { ok: false, reason: `${label} parsed layak_render is not a boolean` };
+  }
+  if (typeof parsed.ringkasan_visual !== "string") {
+    return { ok: false, reason: `${label} parsed ringkasan_visual is not a string` };
+  }
+  // Element types of hud_verbatim/limitations are unvalidated by the
+  // producer (normalize_qwen_parsed checks list-ness only), so this
+  // verifier must not be stricter than the pipeline that wrote the
+  // file: that inversion is what killed job mxj2srbr.
+  if (!Array.isArray(parsed.hud_verbatim)) {
+    return { ok: false, reason: `${label} parsed hud_verbatim is not a list` };
+  }
+  if (
+    !Array.isArray(parsed.hud_events) ||
+    !parsed.hud_events.every((ev) => QWEN_HUD_EVENTS.includes(ev))
+  ) {
+    return { ok: false, reason: `${label} parsed hud_events has an invalid event` };
+  }
+  if (
+    !Array.isArray(parsed.proper_noun_corrections) ||
+    !parsed.proper_noun_corrections.every(
+      (corr) =>
+        corr &&
+        typeof corr === "object" &&
+        !Array.isArray(corr) &&
+        typeof corr.koreksi === "string" &&
+        corr.koreksi.length > 0,
+    )
+  ) {
+    return { ok: false, reason: `${label} parsed proper_noun_corrections is invalid` };
+  }
+  for (const key of ["momen_mulai_detik", "momen_selesai_detik", "attention_start_detik"]) {
+    if (key in parsed && !(isFiniteNumber(parsed[key]) && parsed[key] >= 0)) {
+      return { ok: false, reason: `${label} parsed ${key} is not a finite number >= 0` };
+    }
+  }
+  if (
+    "attention_line" in parsed &&
+    !(typeof parsed.attention_line === "string" && parsed.attention_line.trim())
+  ) {
+    return { ok: false, reason: `${label} parsed attention_line is not a non-empty string` };
+  }
+  if ("limitations" in parsed && !Array.isArray(parsed.limitations)) {
+    return { ok: false, reason: `${label} parsed limitations is not a list` };
+  }
+  return { ok: true };
 }
 
 /**
@@ -234,15 +370,21 @@ function verifyArtifactObject(fileName, data, jobId) {
     if (!Array.isArray(data.segments) || data.segments.length === 0) {
       return { ok: false, reason: "whisper.json has no segments" };
     }
-    const hasTimed = data.segments.some(
+    // Producer shape (build_speech_segments): every segment carries
+    // finite bounds, text, and a words list. Extra segment keys are
+    // tolerated: restored checkpoints can carry them through.
+    const segmentsValid = data.segments.every(
       (s) =>
         s &&
         typeof s === "object" &&
+        !Array.isArray(s) &&
         isFiniteNumber(s.start_sec) &&
-        isFiniteNumber(s.end_sec),
+        isFiniteNumber(s.end_sec) &&
+        typeof s.text === "string" &&
+        (s.words === undefined || Array.isArray(s.words)),
     );
-    if (!hasTimed) {
-      return { ok: false, reason: "whisper.json has no timed segment" };
+    if (!segmentsValid) {
+      return { ok: false, reason: "whisper.json has an invalid segment" };
     }
     return { ok: true };
   }
@@ -256,37 +398,64 @@ function verifyArtifactObject(fileName, data, jobId) {
     if (typeof data.raw !== "string" || !data.raw.trim()) {
       return { ok: false, reason: "qwen_raw.json has empty raw output" };
     }
-    const parsed = data.parsed;
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      return { ok: false, reason: "qwen_raw.json has no parsed object" };
-    }
-    const extra = Object.keys(parsed).filter(
-      (k) => !QWEN_PARSED_KEYS.includes(k) && !QWEN_OPTIONAL_KEYS.includes(k),
-    );
-    if (extra.length > 0) {
-      return { ok: false, reason: `qwen_raw.json parsed has unexpected keys: ${extra.join(",")}` };
-    }
-    for (const key of QWEN_PARSED_KEYS) {
-      if (!(key in parsed)) {
-        return { ok: false, reason: `qwen_raw.json parsed is missing ${key}` };
-      }
-    }
-    if (!QWEN_CATEGORIES.includes(parsed.kategori_utama)) {
-      return { ok: false, reason: "qwen_raw.json parsed has an invalid kategori_utama" };
+    const topParsed = verifyQwenParsed(data.parsed, "qwen_raw.json");
+    if (!topParsed.ok) return topParsed;
+    if ("complete" in data && typeof data.complete !== "boolean") {
+      return { ok: false, reason: "qwen_raw.json complete is not a boolean" };
     }
     if (
-      !parsed.skor ||
-      typeof parsed.skor !== "object" ||
-      Array.isArray(parsed.skor) ||
-      Object.keys(parsed.skor).length === 0 ||
-      !Object.entries(parsed.skor).every(
-        ([k, v]) => QWEN_SCORE_KEYS.includes(k) && isFiniteNumber(v) && v >= 0 && v <= 10,
-      )
+      "duration_sec" in data &&
+      !(isFiniteNumber(data.duration_sec) && data.duration_sec > 0)
     ) {
-      return { ok: false, reason: "qwen_raw.json parsed has invalid skor values" };
+      return { ok: false, reason: "qwen_raw.json duration_sec is not a finite number > 0" };
     }
-    if (typeof parsed.layak_render !== "boolean") {
-      return { ok: false, reason: "qwen_raw.json parsed layak_render is not a boolean" };
+    // Schema v2 slices[]: every entry carries the same parsed shape as
+    // the top-level mirror. Validating only the mirror let drift hide
+    // in slices[].parsed (and, inverted, let the mirror's attention
+    // fields kill a finished job). Legacy files without slices[] stay
+    // valid as single-slice results.
+    if ("slices" in data && data.slices !== undefined) {
+      if (!Array.isArray(data.slices) || data.slices.length === 0) {
+        return { ok: false, reason: "qwen_raw.json slices is not a non-empty list" };
+      }
+      const seen = new Set();
+      for (const entry of data.slices) {
+        if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+          return { ok: false, reason: "qwen_raw.json slice entry is not an object" };
+        }
+        if (
+          !Number.isInteger(entry.slice_index) ||
+          entry.slice_index < 0 ||
+          seen.has(entry.slice_index)
+        ) {
+          return { ok: false, reason: "qwen_raw.json slice_index is invalid or duplicated" };
+        }
+        seen.add(entry.slice_index);
+        if (
+          !isFiniteNumber(entry.slice_start_sec) ||
+          !isFiniteNumber(entry.slice_end_sec) ||
+          entry.slice_end_sec <= entry.slice_start_sec
+        ) {
+          return { ok: false, reason: "qwen_raw.json slice bounds are invalid" };
+        }
+        if (typeof entry.raw !== "string" || !entry.raw.trim()) {
+          return { ok: false, reason: "qwen_raw.json slice has empty raw output" };
+        }
+        const sliceParsed = verifyQwenParsed(
+          entry.parsed,
+          `qwen_raw.json slice ${entry.slice_index}`,
+        );
+        if (!sliceParsed.ok) return sliceParsed;
+        if (typeof entry.hook_text !== "string") {
+          return { ok: false, reason: "qwen_raw.json slice hook_text is not a string" };
+        }
+        if (
+          !Array.isArray(entry.frame_times_sec) ||
+          !entry.frame_times_sec.every((t) => isFiniteNumber(t))
+        ) {
+          return { ok: false, reason: "qwen_raw.json slice frame_times_sec is invalid" };
+        }
+      }
     }
     return { ok: true };
   }
@@ -296,6 +465,21 @@ function verifyArtifactObject(fileName, data, jobId) {
     }
     if (!Array.isArray(data.candidates) || data.candidates.length === 0) {
       return { ok: false, reason: "candidates.json has no candidates" };
+    }
+    // Deep candidate validation belongs to the importer; here only the
+    // identity every producer candidate carries is checked, and extra
+    // producer fields (attention trio, slice timings) are tolerated.
+    if (
+      !data.candidates.every(
+        (c) =>
+          c &&
+          typeof c === "object" &&
+          !Array.isArray(c) &&
+          typeof c.candidate_id === "string" &&
+          c.candidate_id.length > 0,
+      )
+    ) {
+      return { ok: false, reason: "candidates.json has a candidate without candidate_id" };
     }
     return { ok: true };
   }
@@ -878,6 +1062,10 @@ function createColabCliRunner(opts) {
     : 30_000;
 
   const activeJobs = new Map();
+  // Synchronous per-VOD start guard: recovery scan and the duration
+  // probe await before the new job registers in activeJobs, so two
+  // concurrent starts could otherwise both pass the duplicate check.
+  const startingVods = new Set();
   const activeSessions = new Set();
 
   // Phase 3: Drive backup settings for this runner, from the OAuth
@@ -2339,7 +2527,9 @@ function createColabCliRunner(opts) {
       // manifest (sha256 + JSON shape + job_id rules) is never
       // re-downloaded. Anything missing or unverifiable is downloaded
       // (up to 3 attempts, as before) and verified; a file that still
-      // cannot be verified fails the job naming the artifact.
+      // cannot be verified fails the job naming the artifact, with one
+      // exception below for qwen_raw.json alone.
+      const finalDownloadFailures = [];
       for (const fileName of ["candidates.json", "whisper.json", "qwen_raw.json", ".done", "progress.json"]) {
         const localPath = path.join(sliceOutputDir, fileName);
         const localChecked = verifyLocalArtifact(fsApi, jobDir, fileName, localPath, jobId);
@@ -2423,6 +2613,25 @@ function createColabCliRunner(opts) {
           if (attempt < 2) await sleepFn(1000);
         }
         if (!verified) {
+          finalDownloadFailures.push({ fileName, error: lastDownloadError });
+        }
+      }
+      if (finalDownloadFailures.length > 0) {
+        // Recovery: qwen_raw.json is provenance/checkpoint data, not an
+        // import input. When candidates.json, whisper.json, .done and
+        // progress.json (stage done) all verified locally, the pipeline
+        // provably finished validate on the runtime (it writes those
+        // after the complete qwen_raw.json), so a qwen_raw copy that
+        // fails shape verification here is verifier drift or a corrupt
+        // copy, never a reason to throw away a finished analysis
+        // (live job mxj2srbr). Proceed to merge/import with a loud
+        // warning; qwen_raw stays unrecorded in the manifest. Any other
+        // artifact failure still fails the job.
+        const onlyQwenFailed =
+          finalDownloadFailures.length === 1 &&
+          finalDownloadFailures[0].fileName === "qwen_raw.json";
+        if (!onlyQwenFailed) {
+          const { fileName, error: lastDownloadError } = finalDownloadFailures[0];
           // Preserve the classified cause (DNS, HTTP, session lost)
           // so the plain job message names it; the file name and the
           // full diagnostic stay in detail for logs.
@@ -2441,6 +2650,17 @@ function createColabCliRunner(opts) {
               }`,
             },
           );
+        }
+        if (log && typeof log.warn === "function") {
+          log.warn("colab_cli_qwen_raw_unverified_proceeding", {
+            jobId,
+            vodId,
+            reason: redactSensitiveText(
+              finalDownloadFailures[0].error
+                ? finalDownloadFailures[0].error.message
+                : "unknown error",
+            ),
+          });
         }
       }
       logStageTiming("download", finalDownloadStartedAt, "ok", {
@@ -2552,6 +2772,131 @@ function createColabCliRunner(opts) {
     }
   }
 
+
+  // Recovery for a job whose pipeline finished on the runtime but whose
+  // final download verification failed (live job mxj2srbr: done stage
+  // reached, candidates/whisper/.done/progress already local, only the
+  // qwen_raw.json copy was rejected by a stale verifier whitelist).
+  // On the next start for the same VOD, a recent FAILED cli-wsl job
+  // whose import-critical artifacts verify locally is merged/imported
+  // locally instead of paying a full Colab rerun. qwen_raw.json is not
+  // required: it is provenance, and candidates/.done/progress(done)
+  // prove the pipeline completed validate. The 24h window keeps a
+  // deliberate re-analysis days later from silently resurrecting stale
+  // candidates. Returns the recovered jobId, or null to start fresh.
+  async function recoverLocalCompletedJob({ vodId, vodPath }) {
+    const cacheDir = paths.ANALYSIS_CACHE_DIR;
+    let entries;
+    try {
+      entries = fsApi.readdirSync(cacheDir, { withFileTypes: true });
+    } catch {
+      return null;
+    }
+    let best = null;
+    for (const entry of entries) {
+      if (!entry.isDirectory() || !/^job_[A-Za-z0-9_-]+$/.test(entry.name)) continue;
+      const jobDir = path.join(cacheDir, entry.name);
+      let checkpoint;
+      try {
+        checkpoint = JSON.parse(
+          fsApi.readFileSync(path.join(jobDir, "checkpoint.json"), "utf8"),
+        );
+      } catch {
+        continue;
+      }
+      if (
+        !checkpoint ||
+        checkpoint.status !== "FAILED" ||
+        checkpoint.backend !== "cli-wsl" ||
+        checkpoint.vod_id !== vodId ||
+        checkpoint.vod_path !== vodPath ||
+        checkpoint.job_id !== entry.name
+      ) {
+        continue;
+      }
+      const createdMs = Date.parse(checkpoint.created_at || "");
+      if (!Number.isFinite(createdMs) || Date.now() - createdMs > 24 * 60 * 60 * 1000) {
+        continue;
+      }
+      const outputDir = path.join(jobDir, "colab_jobs", entry.name, "output");
+      const artifactsOk = ["candidates.json", "whisper.json", ".done", "progress.json"].every(
+        (fileName) =>
+          verifyLocalArtifact(fsApi, jobDir, fileName, path.join(outputDir, fileName), entry.name, {
+            skipManifestSha: true,
+          }).ok,
+      );
+      if (!artifactsOk) continue;
+      if (!best || createdMs > best.createdMs) {
+        best = { jobId: entry.name, jobDir, createdMs, createdAt: checkpoint.created_at };
+      }
+    }
+    if (!best) return null;
+    const { jobId, jobDir, createdAt } = best;
+    const cancelState = {
+      canceled: false,
+      activeChild: null,
+      activeChildren: new Set(),
+      sessionName: sanitizeSessionName(jobId),
+      vodId,
+    };
+    activeJobs.set(jobId, cancelState);
+    try {
+      const repoRoot = paths.REPO_ROOT || path.resolve(__dirname, "..", "..");
+      const pythonExe =
+        paths.VENV_INTEL_PYTHON && fsApi.existsSync(paths.VENV_INTEL_PYTHON)
+          ? paths.VENV_INTEL_PYTHON
+          : "python";
+      const mergedPath = path.join(jobDir, "colab_merged.json");
+      const trackChild = (proc) => {
+        cancelState.activeChild = proc;
+        if (proc) cancelState.activeChildren.add(proc);
+      };
+      emitProgress(jobId, vodId, {
+        stage: "COLAB_IMPORTING",
+        status: "RUNNING",
+        percent: 94,
+        message: "CLI (WSL): recovering completed Colab analysis from local artifacts...",
+      });
+      await runPythonWorker(
+        spawnFn,
+        pythonExe,
+        [
+          path.join(repoRoot, "worker", "merge_colab_candidates.py"),
+          path.join(jobDir, "colab_jobs"),
+          "--vod-id",
+          vodId,
+          "-o",
+          mergedPath,
+        ],
+        repoRoot,
+        { timeoutMs: 300_000, onChild: trackChild },
+      );
+      await runPythonWorker(
+        spawnFn,
+        pythonExe,
+        [path.join(repoRoot, "worker", "import_colab_transcript.py"), mergedPath, "--job-dir", jobDir],
+        repoRoot,
+        { timeoutMs: 300_000, onChild: trackChild },
+      );
+      if (log && typeof log.info === "function") {
+        log.info("colab_cli_local_recovery_completed", { jobId, vodId });
+      }
+      reportJobOutcome({ jobId, vodId, vodPath, jobDir, createdAt });
+      return jobId;
+    } catch (err) {
+      if (log && typeof log.warn === "function") {
+        log.warn("colab_cli_local_recovery_failed", {
+          jobId,
+          vodId,
+          error: redactSensitiveText(err.detail || err.message),
+        });
+      }
+      return null;
+    } finally {
+      activeJobs.delete(jobId);
+    }
+  }
+
   async function startColabJob({ vodId, vodPath, durationSec }) {
     if (!vodId || !vodPath) {
       throw new Error("vodId and vodPath are required for Colab CLI analysis.");
@@ -2559,18 +2904,29 @@ function createColabCliRunner(opts) {
     if (!fsApi.existsSync(vodPath)) {
       throw new Error(`VOD file not found: ${vodPath}`);
     }
-    if (getActiveJobForVod(vodId)) {
+    if (getActiveJobForVod(vodId) || startingVods.has(vodId)) {
       throw new ColabMcpError(
         "ALREADY_RUNNING",
         "A Colab analysis is already running for this VOD. Wait for it to finish or cancel it first.",
       );
     }
+    startingVods.add(vodId);
+    try {
+      return await startColabJobGuarded({ vodId, vodPath, durationSec });
+    } finally {
+      startingVods.delete(vodId);
+    }
+  }
+
+  async function startColabJobGuarded({ vodId, vodPath, durationSec }) {
     // Phase 2 per-VOD analysisOwner lock: a live local or other-backend
     // analysis for the same VOD rejects with ALREADY_RUNNING.
     if (typeof opts.checkAnalysisOwner === "function") {
       const owner = opts.checkAnalysisOwner(vodId);
       if (owner) throw buildAlreadyRunningError(owner, vodId);
     }
+    const recoveredJobId = await recoverLocalCompletedJob({ vodId, vodPath });
+    if (recoveredJobId) return { ok: true, jobId: recoveredJobId, recovered: true };
     // Generate the job identity and register it BEFORE the first await: the
     // duration probe below yields, so a concurrent start for the same VOD
     // could otherwise slip past the guard above and collide on the jobId.
