@@ -487,6 +487,14 @@ HEARTBEAT_INTERVAL_SEC = 30.0
 # One lock for every progress.json write (write_progress and the heartbeat
 # refresh) so a heartbeat refresh can never clobber a newer stage write.
 _PROGRESS_LOCK = threading.Lock()
+# Identity of the job that owns progress.json. A reused runtime can
+# still hold a previous job's progress.json (live job mxj9937j
+# surfaced the previous job's byte-identical OOM detail while its own
+# stage was transcribing); every write carries job_id so the runner
+# can refuse foreign progress, and the last non-error stage so a
+# failure names the stage that actually failed.
+_PROGRESS_JOB_ID: str | None = None
+_CURRENT_STAGE: str | None = None
 
 
 def _utc_now_iso() -> str:
@@ -499,8 +507,12 @@ def write_progress(
 ) -> None:
     if not progress_path:
         return
+    global _CURRENT_STAGE
+    if stage != "error":
+        _CURRENT_STAGE = stage
     now = _utc_now_iso()
     payload = {
+        "job_id": _PROGRESS_JOB_ID,
         "stage": stage,
         "percent": percent,
         "message": message,
@@ -1101,8 +1113,17 @@ class StageTimings:
 # only these keeps the measured download equivalent to what
 # from_pretrained would fetch, instead of pulling unrelated repository
 # artifacts (for example alternate weight formats) into the timing.
+# Weight shards only in the layout the pinned loaders consume:
+# single-file model.safetensors (Whisper fp16, 3.09 GB) or sharded
+# model-00001-of-00002.safetensors (Qwen). A bare "*.safetensors"
+# also pulled Whisper's fp32 variant shards
+# (model.fp32-00001/2-of-00002.safetensors, 6.17 GB) that the fp16
+# loader never reads: live job mxj9937j downloaded 9.27 GB and spent
+# 384s before transcribing. Variant files (fp32/fp16/bf16 suffixes)
+# are deliberately not matched.
 MODEL_SNAPSHOT_ALLOW_PATTERNS = (
-    "*.safetensors",
+    "model.safetensors",
+    "model-*-of-*.safetensors",
     "*.json",
     "*.txt",
     "*.jinja",
@@ -2910,6 +2931,11 @@ def run_pipeline(args: argparse.Namespace) -> int:
     assert video_path.exists(), f"Video tidak ditemukan: {video_path}"
 
     job_id = args.job_id or video_path.stem
+    global _PROGRESS_JOB_ID
+    _PROGRESS_JOB_ID = job_id
+    # Overwrite any stale progress.json from a previous job on a
+    # reused runtime before the runner's first poll can read it.
+    write_progress(progress_path, "starting", 1, "Pipeline starting...")
     # Quality-affecting knobs stay at current defaults unless the
     # operator explicitly configures them (n_frames 5, slice 180/30).
     n_frames = int(getattr(args, "n_frames", None) or N_FRAMES)
@@ -3200,11 +3226,18 @@ def run_pipeline(args: argparse.Namespace) -> int:
             wp("transcribing", 15, "Whisper snapshot ready, loading model...")
             try:
                 with timings.measure("whisper_load_sec"):
+                    # fp16 weights 3.09 GB; sdpa avoids eager
+                    # attention materialization. Peak budget on
+                    # 14.56 GiB: weights ~3.1 GB + chunk-30 word
+                    # timestamp activations/KV a few GB, far below
+                    # capacity; gpu_peak_after_transcribe records
+                    # the measured peak on the next live run.
                     stt_model = AutoModelForSpeechSeq2Seq.from_pretrained(
                         model_id,
                         dtype=torch.float16,
                         low_cpu_mem_usage=True,
                         device_map="cuda",
+                        attn_implementation="sdpa",
                     )
                     stt_processor = AutoProcessor.from_pretrained(model_id)
                     pipe = pipeline(
@@ -3230,6 +3263,9 @@ def run_pipeline(args: argparse.Namespace) -> int:
             if model_timings["whisper"] is not None:
                 model_timings["whisper"]["transcribe_sec"] = timings.get(
                     "whisper_transcribe_sec"
+                )
+                model_timings["whisper"]["gpu_peak_after_transcribe"] = (
+                    gpu_memory_evidence(torch)
                 )
             word_items = []
             untimed_word_count = 0
@@ -3924,7 +3960,15 @@ def main() -> int:
         out = Path(args.output_dir)
         out.mkdir(parents=True, exist_ok=True)
         prog = Path(args.progress_file) if args.progress_file else (out / "progress.json")
-        write_progress(prog, "error", 0, str(exc), error=str(exc))
+        write_progress(
+            prog,
+            "error",
+            0,
+            str(exc),
+            error=str(exc),
+            failed_stage=_CURRENT_STAGE,
+            error_at=_utc_now_iso(),
+        )
         raise
 
 

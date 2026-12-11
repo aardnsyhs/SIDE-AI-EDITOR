@@ -1210,7 +1210,10 @@ function createColabCliRunner(opts) {
       // One plain sentence for checkpoint and renderer; the full
       // redacted diagnostic (raw stderr/traceback) goes to log.error
       // only, never to checkpoint.json or the UI.
-      const safeMessage = plainColabErrorMessage(code, { backend: "cli-wsl" });
+      const safeMessage = plainColabErrorMessage(code, {
+        backend: "cli-wsl",
+        stage: (error && error.failedStage) || null,
+      });
       const detail = redactSensitiveText(
         (error && (error.detail || error.message)) || String(error),
       );
@@ -2317,9 +2320,27 @@ function createColabCliRunner(opts) {
           }
           // Only a valid, readable progress.json resets the failure streak:
           // a file that downloads but does not parse is still a failure.
+          // Foreign progress (previous job on a reused runtime)
+          // must never fail or advance this job: live mxj9937j
+          // surfaced the previous job's byte-identical OOM detail.
+          // Legacy progress without job_id is accepted.
+          if (prog.job_id && prog.job_id !== jobId) {
+            consecutiveDlErrors += 1;
+            if (poll >= 2 && consecutiveDlErrors >= maxConsecutiveDlErrors) {
+              throw new ColabMcpError(
+                "COLAB_MCP_ERROR",
+                "Colab progress.json belongs to a different job; refusing stale progress.",
+              );
+            }
+            continue;
+          }
           consecutiveDlErrors = 0;
           if (prog.stage === "error") {
-            throw classifyCliError(prog.error || prog.message || "Colab worker failed.", 1);
+            throw classifyCliError(
+              prog.error || prog.message || "Colab worker failed.",
+              1,
+              { stage: prog.failed_stage || lastObservedStage || null },
+            );
           }
           heartbeat.observe(prog);
           // Phase 3: remember the pipeline's Drive backup map so the

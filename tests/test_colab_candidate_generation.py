@@ -980,7 +980,9 @@ def test_measure_model_download_reports_delta_and_snapshot_bytes(tmp_path, monke
         "openai/whisper-large-v3-turbo", timings, "whisper_download_sec"
     )
     assert seen["repo_id"] == "openai/whisper-large-v3-turbo"
-    assert "*.safetensors" in seen["allow_patterns"]
+    assert "*.safetensors" not in seen["allow_patterns"]
+    assert "model.safetensors" in seen["allow_patterns"]
+    assert "model-*-of-*.safetensors" in seen["allow_patterns"]
     assert "*.json" in seen["allow_patterns"]
     assert "*.bin" not in seen["allow_patterns"]
     assert "*.msgpack" not in seen["allow_patterns"]
@@ -1451,3 +1453,29 @@ def test_heat_signals_and_whisper_allowlist() -> None:
     notebook = NOTEBOOK_PATH.read_text(encoding="utf-8")
     assert "WHISPER_MODEL_KEY" in notebook and "large-v3" in notebook
     assert "_heat_signals" in notebook
+
+
+def test_snapshot_allow_patterns_exclude_whisper_fp32_variant_shards() -> None:
+    """Live mxj9937j: bare *.safetensors pulled Whisper fp32 shards.
+
+    openai/whisper-large-v3 hosts model.safetensors (fp16, 3.09 GB)
+    plus model.fp32-00001/2-of-00002.safetensors (6.17 GB) the fp16
+    loader never reads; the download measured 9.27 GB. Qwen sharded
+    layouts must still match.
+    """
+    import fnmatch
+
+    from worker.colab_pipeline import MODEL_SNAPSHOT_ALLOW_PATTERNS
+
+    def allowed(name):
+        return any(fnmatch.fnmatch(name, pat) for pat in MODEL_SNAPSHOT_ALLOW_PATTERNS)
+
+    assert allowed("model.safetensors")
+    assert allowed("model-00001-of-00002.safetensors")
+    assert allowed("config.json")
+    assert allowed("preprocessor_config.json")
+    assert allowed("tokenizer.json")
+    assert not allowed("model.fp32-00001-of-00002.safetensors")
+    assert not allowed("model.fp32-00002-of-00002.safetensors")
+    assert not allowed("pytorch_model.bin")
+    assert not allowed("flax_model.msgpack")

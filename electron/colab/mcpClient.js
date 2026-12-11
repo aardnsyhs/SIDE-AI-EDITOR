@@ -32,7 +32,7 @@ class ColabMcpError extends Error {
     // only: message stays a plain user-facing sentence, and checkpoint
     // or renderer surfaces must never read detail.
     if (options && typeof options === "object") {
-      for (const field of ["commandName", "operation", "sessionName", "timeoutMs"]) {
+      for (const field of ["commandName", "operation", "sessionName", "timeoutMs", "failedStage"]) {
         if (options[field] !== undefined) this[field] = options[field];
       }
       if (options.detail !== undefined && options.detail !== null) {
@@ -49,7 +49,7 @@ class ColabMcpError extends Error {
  * err.detail and reaches log.error only. The CLI backend gets the WSL
  * wording for DNS and sign-in, because that is where the fix happens.
  */
-function plainColabErrorMessage(code, { backend = null } = {}) {
+function plainColabErrorMessage(code, { backend = null, stage = null } = {}) {
   const cli = backend === "cli-wsl";
   if (/^HTTP_5\d\d$/.test(String(code || ""))) {
     return `Server Colab bermasalah (${String(code).replace("HTTP_", "HTTP ")}), tunggu sebentar lalu jalankan ulang.`;
@@ -59,8 +59,17 @@ function plainColabErrorMessage(code, { backend = null } = {}) {
       return cli
         ? "DNS gagal di WSL, periksa koneksi atau jalankan ulang."
         : "DNS gagal, periksa koneksi atau jalankan ulang.";
-    case "GPU_OOM":
-      return "Memori GPU Colab habis saat analisis, coba lagi atau pilih Whisper large-v3-turbo di Settings lalu jalankan ulang.";
+    case "GPU_OOM": {
+      // Name the stage that actually failed: a transcribing-stage
+      // OOM must not present as an analyzing failure (mxj9937j).
+      const where =
+        stage === "transcribing"
+          ? "saat transkripsi"
+          : stage === "analyzing"
+            ? "saat analisis"
+            : "saat analisis";
+      return `Memori GPU Colab habis ${where}, coba lagi atau pilih Whisper large-v3-turbo di Settings lalu jalankan ulang.`;
+    }
     case "FAILED_PRECONDITION":
       return "Kapasitas GPU Colab tidak tersedia, coba lagi nanti.";
     case "RESOURCE_EXHAUSTED":

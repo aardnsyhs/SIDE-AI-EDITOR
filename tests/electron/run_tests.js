@@ -7027,6 +7027,19 @@ test("Colab CLI (WSL2): toWslPath, sanitizeSessionName, classifyCliError, cliRun
   assert.strictEqual(loginErr.loginUrl, "https://accounts.google.com/o/oauth2/auth?foo=1");
   assert.strictEqual(classifyCliError("FAILED_PRECONDITION: no GPU capacity", 1).code, "FAILED_PRECONDITION");
   assert.strictEqual(classifyCliError("RESOURCE_EXHAUSTED 429", 1).code, "RESOURCE_EXHAUSTED");
+  // Sequential jobs: failure detail and stage come from that job's
+  // own runtime output, never carried from the previous job
+  // (live mxj9937j surfaced mxj8j1k4's byte-identical OOM detail).
+  const oomA = classifyCliError("CUDA out of memory. 14.20 GiB allocated job A", 1, { stage: "analyzing" });
+  const oomB = classifyCliError("CUDA out of memory. 3.40 GiB allocated job B", 1, { stage: "transcribing" });
+  assert.strictEqual(oomA.code, "GPU_OOM");
+  assert.strictEqual(oomB.code, "GPU_OOM");
+  assert.ok(oomA.detail.includes("job A") && !oomA.detail.includes("job B"));
+  assert.ok(oomB.detail.includes("job B") && !oomB.detail.includes("job A"));
+  assert.strictEqual(oomA.failedStage, "analyzing");
+  assert.strictEqual(oomB.failedStage, "transcribing");
+  assert.ok(oomA.message.includes("saat analisis"));
+  assert.ok(oomB.message.includes("saat transkripsi"));
 
   // 4. cliClient command building via mocked wsl.exe spawn
   const wslCalls = [];

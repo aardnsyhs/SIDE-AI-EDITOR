@@ -79,15 +79,20 @@ function shellQuote(arg) {
   return "'" + s.replace(/'/g, "'\\''") + "'";
 }
 
-function classifyCliError(text, exitCode) {
+function classifyCliError(text, exitCode, { stage = null } = {}) {
   const raw = String(text || "").trim();
   const lower = raw.toLowerCase();
   // Message is the plain sentence; raw stderr/traceback is detail for
   // logs only, never the user-facing message.
   const plain = (code, detail) =>
-    new ColabMcpError(code, plainColabErrorMessage(code, { backend: "cli-wsl" }), {
-      detail: detail === undefined ? raw : detail,
-    });
+    new ColabMcpError(
+      code,
+      plainColabErrorMessage(code, { backend: "cli-wsl", stage }),
+      {
+        detail: detail === undefined ? raw : detail,
+        failedStage: stage || undefined,
+      },
+    );
 
   if (
     lower.includes("wsl.exe") &&
@@ -152,7 +157,9 @@ function classifyCliError(text, exitCode) {
   // Backend wording for the codes whose fix differs on the CLI path.
   classified.message = plainColabErrorMessage(classified.code, {
     backend: "cli-wsl",
+    stage,
   });
+  if (stage) classified.failedStage = stage;
   return classified;
 }
 
