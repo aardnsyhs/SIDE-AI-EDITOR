@@ -7,7 +7,8 @@ Runs on a Google Colab T4 GPU runtime without Drive mount:
    whole input (30s chunking + normalization), while CPU frame extraction
    for the first slice overlaps on a prefetch thread.
 3. Unloads Whisper, loads the selected Qwen VLM 4-bit once, and scores
-   each 180s slice (30s overlap) from 5 frames + top 40% HUD crops plus
+   each 180s slice (30s overlap) from 5 compact frames + shrunk top
+   HUD crops plus
    that slice's timestamped transcript only. qwen_raw.json is checkpointed
    after every slice (complete=false) so an interrupted analyze resumes
    per slice instead of re-running finished slices.
@@ -51,7 +52,182 @@ PROPER_NOUNS = ["Bastian", "Bonar", "Batavia", "Cecilia", "Grimm", "Capo", "Rex"
 LOWER_TO_PROPER = {n.lower(): n for n in PROPER_NOUNS}
 LAYAK_MIN_SCORE = 6.0
 N_FRAMES = 5
-FRAME_W, FRAME_H = 960, 540
+# Visual-token budget (live jobs mxj7wt88/mxj8j1k4): Qwen3 bnb-4bit
+# prefill with 5 full 960x540 frames + 5 duplicate-pixel 960x216 HUD
+# crops allocated 14.20 GiB on a 14.56 GiB T4 and OOM'd allocating
+# another 128 MiB, even after expandable_segments cut fragmentation.
+# The transient peak is the first slice main generate prefill: vision
+# encode + LM prefill activations + all-position logits + KV cache.
+# Compact is therefore the default: same 5 timestamps and HUD crops,
+# at 768x432 + 768x160. Qwen3 visual tokens fall 3600 -> 2280
+# (-1320, -36.7%); modelled saving is >1 GiB across logits
+# (1320 x 151936 vocab x 2 bytes = 0.37 GiB), KV cache (~0.18 GiB),
+# and vision/prefill activations, targeting peak below 13.5 GiB.
+# Standard restores the old geometry for larger GPUs; reduced is the
+# loud one-shot OOM retry (3 frames, no HUD crops). HUD text remains
+# in full frames at lower effective resolution in compact/reduced,
+# so hud_verbatim recall can drop; that tradeoff is recorded in
+# provenance instead of hidden.
+FRAME_W, FRAME_H = 768, 432
+HUD_W, HUD_H = 768, 160
+VISUAL_PROFILES = {
+    "compact": {
+        "frame_width": 768,
+        "frame_height": 432,
+        "hud_width": 768,
+        "hud_height": 160,
+        "hud_crops": True,
+        "max_frames": None,
+    },
+    "standard": {
+        "frame_width": 960,
+        "frame_height": 540,
+        "hud_width": 960,
+        "hud_height": 216,
+        "hud_crops": True,
+        "max_frames": None,
+    },
+    "reduced": {
+        "frame_width": 640,
+        "frame_height": 352,
+        "hud_width": 0,
+        "hud_height": 0,
+        "hud_crops": False,
+        "max_frames": 3,
+    },
+}
+DEFAULT_VISUAL_PROFILE = "compact"
+GPU_CAPACITY_GIB = 14.56
+GPU_PEAK_TARGET_GIB = 13.5
+# Live standard-profile allocated peak evidence (mxj8j1k4).
+STANDARD_PROFILE_ALLOCATED_GIB = 14.20
+
+
+def resolve_visual_profile(selection=None) -> dict:
+    """Resolve a visual profile key; unknown values fail closed."""
+    raw = str(selection or "").strip().lower()
+    if not raw:
+        raw = DEFAULT_VISUAL_PROFILE
+    if raw not in VISUAL_PROFILES:
+        raise ValueError(
+            "--visual-profile must be one of "
+            + ", ".join(sorted(VISUAL_PROFILES))
+            + f", got {selection!r}."
+        )
+    return {"key": raw, **VISUAL_PROFILES[raw]}
+
+
+def _visual_grid_tokens(width: int, height: int, image_patch_size: int) -> int:
+    """Merged visual tokens for one image on the model vision grid."""
+    factor = image_patch_size * 2
+    return max(1, round(width / factor)) * max(1, round(height / factor))
+
+
+def estimate_visual_tokens(
+    visual_config: dict, n_frames: int, image_patch_size: int
+) -> int:
+    """Estimated merged visual tokens for one slice prompt."""
+    count = int(n_frames)
+    if visual_config.get("max_frames"):
+        count = min(count, int(visual_config["max_frames"]))
+    per_frame = _visual_grid_tokens(
+        int(visual_config["frame_width"]),
+        int(visual_config["frame_height"]),
+        image_patch_size,
+    )
+    if visual_config.get("hud_crops"):
+        per_frame += _visual_grid_tokens(
+            int(visual_config["hud_width"]),
+            int(visual_config["hud_height"]),
+            image_patch_size,
+        )
+    return count * per_frame
+
+
+def visual_config_record(
+    visual_config: dict,
+    n_frames: int,
+    image_patch_size: int,
+    *,
+    requested_profile: str | None = None,
+    oom_retry: bool = False,
+) -> dict:
+    """Provenance record for the effective per-slice visual input."""
+    count = int(n_frames)
+    if visual_config.get("max_frames"):
+        count = min(count, int(visual_config["max_frames"]))
+    return {
+        "profile": visual_config["key"],
+        "requested_profile": requested_profile or visual_config["key"],
+        "frame_count": count,
+        "frame_width": int(visual_config["frame_width"]),
+        "frame_height": int(visual_config["frame_height"]),
+        "hud_crop_count": count if visual_config.get("hud_crops") else 0,
+        "hud_width": int(visual_config["hud_width"]),
+        "hud_height": int(visual_config["hud_height"]),
+        "estimated_visual_tokens": estimate_visual_tokens(
+            visual_config, n_frames, image_patch_size
+        ),
+        "oom_retry": bool(oom_retry),
+    }
+
+
+def estimate_qwen_memory_budget(
+    visual_config: dict, n_frames: int, image_patch_size: int
+) -> dict:
+    """Modelled Qwen peak against the 14.56 GiB worst-case T4.
+
+    Anchored to the live standard-profile allocated peak (14.20 GiB,
+    mxj8j1k4). Savings per removed visual token: all-position fp16
+    logits (151936 vocab), KV cache (36 layers x 8 KV heads x 128
+    head dim x K+V x fp16), and a conservative vision/prefill
+    activation allowance. This is an estimate for config selection,
+    not a guarantee; the OOM retry is the safety net and live peak
+    evidence in model_timings is the proof.
+    """
+    standard_tokens = estimate_visual_tokens(
+        resolve_visual_profile("standard"), n_frames, image_patch_size
+    )
+    tokens = estimate_visual_tokens(visual_config, n_frames, image_patch_size)
+    removed = max(0, standard_tokens - tokens)
+    logits_gib = removed * 151936 * 2 / 1024**3
+    kv_gib = removed * 36 * 8 * 128 * 2 * 2 / 1024**3
+    activation_gib = removed * 0.35 / 1024  # ~0.35 MiB/token allowance
+    projected = STANDARD_PROFILE_ALLOCATED_GIB - logits_gib - kv_gib - activation_gib
+    return {
+        "capacity_gib": GPU_CAPACITY_GIB,
+        "peak_target_gib": GPU_PEAK_TARGET_GIB,
+        "standard_visual_tokens": standard_tokens,
+        "visual_tokens": tokens,
+        "visual_tokens_removed": removed,
+        "standard_allocated_gib_live": STANDARD_PROFILE_ALLOCATED_GIB,
+        "modelled_saving_gib": round(logits_gib + kv_gib + activation_gib, 3),
+        "projected_peak_gib": round(projected, 3),
+        "transient_peak_stage": "first_slice_main_generate_prefill",
+    }
+
+
+def is_cuda_oom(exc: BaseException) -> bool:
+    """True for CUDA allocator OOM, by class name or message."""
+    return "outofmemory" in type(exc).__name__.lower() or (
+        "cuda out of memory" in str(exc).lower()
+    )
+
+
+def run_with_oom_retry(primary_fn, reduced_fn, *, on_oom=None):
+    """Run primary; on CUDA OOM clear via on_oom and retry reduced once.
+
+    Returns (result, oom_retry). A second OOM propagates so the job
+    fails with the honest GPU_OOM classification upstream.
+    """
+    try:
+        return primary_fn(), False
+    except Exception as exc:
+        if not is_cuda_oom(exc):
+            raise
+        if on_oom is not None:
+            on_oom(exc)
+        return reduced_fn(), True
 # Structured Qwen JSON output is small (scores, category, bounds,
 # attention line, short summary, capped HUD list, corrections), so
 # 640 new tokens bounds runaway generation without truncating a
@@ -1977,7 +2153,10 @@ def build_candidates_from_slices(
                     "speech_coverage_pct": speech_coverage,
                     "speech_segment_count": len(window_segments),
                     "speech_word_count": word_count,
-                    "visual_frames_sampled": len(result.get("frame_times_sec") or []),
+                    "visual_frames_sampled": (
+                        (result.get("visual_config") or {}).get("frame_count")
+                        or len(result.get("frame_times_sec") or [])
+                    ),
                     "hud_lines_observed": len(hud_real),
                     "concordance_level": concordance,
                     "missing_modalities": [
@@ -1996,6 +2175,11 @@ def build_candidates_from_slices(
                     "slice_end_sec": slice_end,
                     "core_source": core_source,
                     "frame_times_sec": result.get("frame_times_sec") or [],
+                    **(
+                        {"visual_config": result["visual_config"]}
+                        if result.get("visual_config")
+                        else {}
+                    ),
                     "qwen_kategori": parsed["kategori_utama"],
                     "qwen_skor": parsed["skor"],
                     "qwen_layak_render": bool(parsed["layak_render"]),
@@ -2115,14 +2299,29 @@ def validate_outputs(output_dir: Path, untimed_word_count: int) -> None:
         raise AssertionError(f"Self-check gagal: {failed} (untimed={untimed_word_count})")
 
 
-def frame_outputs(img: Image.Image) -> tuple[Image.Image, Image.Image]:
-    """Resize a full-res RGB frame to the Qwen input sizes (full frame + top-40% HUD crop)."""
-    full = img.resize((FRAME_W, FRAME_H))
-    hud = img.crop((0, 0, img.width, int(img.height * 0.40))).resize((FRAME_W, int(FRAME_H * 0.40)))
+def frame_outputs(
+    img: Image.Image, visual_config: dict | None = None
+) -> tuple[Image.Image, Image.Image]:
+    """Resize a frame to the profile sizes (full frame + top HUD crop).
+
+    The HUD crop is the top 40% of the source, resized to the profile
+    HUD size. Reduced profile still returns a crop image so callers
+    keep one shape; message building omits it when hud_crops is off.
+    """
+    config = visual_config or resolve_visual_profile()
+    full = img.resize((int(config["frame_width"]), int(config["frame_height"])))
+    hud_w = int(config["hud_width"]) or int(config["frame_width"])
+    hud_h = int(config["hud_height"]) or int(config["frame_height"] * 0.40)
+    hud = img.crop((0, 0, img.width, int(img.height * 0.40))).resize((hud_w, hud_h))
     return full, hud
 
 
-def extract_frame_ffmpeg(video_path: Path, t: float, timeout_sec: int = 20) -> Image.Image | None:
+def extract_frame_ffmpeg(
+    video_path: Path,
+    t: float,
+    timeout_sec: int = 20,
+    visual_config: dict | None = None,
+) -> Image.Image | None:
     """Extract one frame with the ffmpeg CLI, scaled to the Qwen input size.
 
     Fallback when OpenCV cannot decode the video (e.g. AV1 VODs: the native
@@ -2130,13 +2329,14 @@ def extract_frame_ffmpeg(video_path: Path, t: float, timeout_sec: int = 20) -> I
     "Missing Sequence Header"). The system ffmpeg decodes AV1 via dav1d.
     The scale filter runs before PNG encode so a native-res (for example
     1440p) frame is never written and re-read just for frame_outputs to
-    resize it to FRAME_W x FRAME_H anyway. Returns None on any failure;
+    resize it to the profile frame size anyway. Returns None on failure;
     the caller keeps the fail-closed assert.
     """
     from PIL import Image
 
     with tempfile.TemporaryDirectory(prefix="side-frame-") as tmp:
         out = Path(tmp) / "frame.png"
+        config = visual_config or resolve_visual_profile()
         cmd = [
             "ffmpeg",
             "-y",
@@ -2145,7 +2345,7 @@ def extract_frame_ffmpeg(video_path: Path, t: float, timeout_sec: int = 20) -> I
             "-i",
             str(video_path),
             "-vf",
-            f"scale={FRAME_W}:{FRAME_H}",
+            f"scale={int(config['frame_width'])}:{int(config['frame_height'])}",
             "-frames:v",
             "1",
             str(out),
@@ -2179,6 +2379,7 @@ def fill_missing_frames(
     hud_crops: list[Image.Image],
     frame_times: list[float],
     target_times: list[float],
+    visual_config: dict | None = None,
 ) -> tuple[list[Image.Image], list[Image.Image], list[float]]:
     """Fill timestamps OpenCV missed with ffmpeg-CLI frames, sorted by time."""
     have = {round(float(t), 2) for t in frame_times}
@@ -2190,10 +2391,10 @@ def fill_missing_frames(
         f" fallback ke ffmpeg untuk {len(missing)} frame..."
     )
     for t in missing:
-        img = extract_frame_ffmpeg(video_path, t)
+        img = extract_frame_ffmpeg(video_path, t, visual_config=visual_config)
         if img is None:
             continue
-        full, hud = frame_outputs(img)
+        full, hud = frame_outputs(img, visual_config)
         frames.append(full)
         hud_crops.append(hud)
         frame_times.append(round(float(t), 2))
@@ -2373,6 +2574,11 @@ def slice_results_from_qwen_raw(data: dict, duration_override: float | None = No
                 "hook_text": entry.get("hook_text") or "",
                 "frame_times_sec": entry.get("frame_times_sec") or [],
                 "timings_sec": entry.get("timings_sec") or {},
+                **(
+                    {"visual_config": entry["visual_config"]}
+                    if isinstance(entry.get("visual_config"), dict)
+                    else {}
+                ),
             }
             for entry in sorted(slices, key=lambda e: e["slice_index"])
         ]
@@ -2512,10 +2718,17 @@ def build_qwen_user_prompt(
     duration_sec: float,
     frame_times: list[float],
     transcript_text: str,
+    hud_crops: bool = True,
 ) -> str:
     """Per-slice Qwen prompt: observed category, separate layak rule."""
     frame_labels = ", ".join(f"t={t:.1f}s" for t in frame_times)
-    return f"""Analisis slice {slice_start_sec:.1f} sampai {slice_end_sec:.1f} detik dari video {duration_sec:.1f} detik ini. Ada {len(frame_times)} frame pada {frame_labels} (detik absolut dari awal video), masing-masing dikirim sebagai full frame + crop HUD atas.
+    visual_desc = (
+        "masing-masing dikirim sebagai full frame + crop HUD atas"
+        if hud_crops
+        else "masing-masing dikirim sebagai full frame saja (tanpa crop HUD; "
+        "teks HUD hanya dari full frame)"
+    )
+    return f"""Analisis slice {slice_start_sec:.1f} sampai {slice_end_sec:.1f} detik dari video {duration_sec:.1f} detik ini. Ada {len(frame_times)} frame pada {frame_labels} (detik absolut dari awal video), {visual_desc}.
 
 Transkrip Whisper slice ini dengan timestamp absolut (sumber kebenaran, JANGAN diubah isinya):
 {transcript_text}
@@ -2564,7 +2777,15 @@ def _video_path_key(video_path) -> str:
     return os.path.abspath(str(video_path))
 
 
-def extract_slice_frames(video_path, slice_start_sec, slice_end_sec, n_frames, cv2_module, image_module):
+def extract_slice_frames(
+    video_path,
+    slice_start_sec,
+    slice_end_sec,
+    n_frames,
+    cv2_module,
+    image_module,
+    visual_config=None,
+):
     """Extract n_frames evenly spaced inside one slice (absolute times).
 
     CPU work with its own VideoCapture, so it can run in a prefetch
@@ -2589,7 +2810,7 @@ def extract_slice_frames(video_path, slice_start_sec, slice_end_sec, n_frames, c
                 if not ret:
                     continue
                 rgb = cv2_module.cvtColor(frame, cv2_module.COLOR_BGR2RGB)
-                full, hud = frame_outputs(image_module.fromarray(rgb))
+                full, hud = frame_outputs(image_module.fromarray(rgb), visual_config)
                 frames.append(full)
                 hud_crops.append(hud)
                 frame_times.append(round(float(t), 2))
@@ -2597,7 +2818,12 @@ def extract_slice_frames(video_path, slice_start_sec, slice_end_sec, n_frames, c
             cap.release()
     opencv_frame_count = len(frames)
     frames, hud_crops, frame_times = fill_missing_frames(
-        Path(video_path), frames, hud_crops, frame_times, target_times
+        Path(video_path),
+        frames,
+        hud_crops,
+        frame_times,
+        target_times,
+        visual_config=visual_config,
     )
     if opencv_frame_count == 0 and len(frames) == n_frames and not skip_opencv:
         with _OPENCV_UNDECODABLE_LOCK:
@@ -2608,6 +2834,63 @@ def extract_slice_frames(video_path, slice_start_sec, slice_end_sec, n_frames, c
         )
     assert len(frames) == n_frames, f"Hanya dapat {len(frames)}/{n_frames} frame."
     return frames, hud_crops, frame_times
+
+
+def select_visual_inputs(frames, hud_crops, frame_times, visual_config: dict):
+    """Resize/select extracted frames to a (possibly reduced) profile.
+
+    Used by the OOM retry: no re-extraction, existing PIL frames are
+    downscaled, frame count is capped evenly (first/middle/last for
+    5 -> 3), and HUD crops are dropped when the profile disables them.
+    """
+    count = len(frames)
+    max_frames = visual_config.get("max_frames")
+    if max_frames and count > int(max_frames):
+        keep = int(max_frames)
+        indices = sorted(
+            {round(i * (count - 1) / max(keep - 1, 1)) for i in range(keep)}
+        )
+    else:
+        indices = list(range(count))
+    size = (int(visual_config["frame_width"]), int(visual_config["frame_height"]))
+    selected_frames = [
+        frames[i] if frames[i].size == size else frames[i].resize(size)
+        for i in indices
+    ]
+    if visual_config.get("hud_crops"):
+        hud_size = (int(visual_config["hud_width"]), int(visual_config["hud_height"]))
+        selected_hud = [
+            hud_crops[i] if hud_crops[i].size == hud_size else hud_crops[i].resize(hud_size)
+            for i in indices
+        ]
+    else:
+        selected_hud = []
+    return selected_frames, selected_hud, [frame_times[i] for i in indices]
+
+
+def build_slice_messages(
+    system_prompt: str,
+    frames,
+    hud_crops,
+    frame_times,
+    user_prompt: str,
+    visual_config: dict,
+) -> list[dict]:
+    """Chat messages for one slice at the effective visual profile."""
+    content = []
+    for position, (img, t) in enumerate(zip(frames, frame_times, strict=True)):
+        content.append({"type": "text", "text": f"Frame pada t={t:.1f}s — full frame:"})
+        content.append({"type": "image", "image": img})
+        if visual_config.get("hud_crops"):
+            content.append(
+                {"type": "text", "text": f"Frame pada t={t:.1f}s — crop HUD atas:"}
+            )
+            content.append({"type": "image", "image": hud_crops[position]})
+    content.append({"type": "text", "text": user_prompt})
+    return [
+        {"role": "system", "content": [{"type": "text", "text": system_prompt}]},
+        {"role": "user", "content": content},
+    ]
 
 
 @_with_heartbeat
@@ -2643,6 +2926,10 @@ def run_pipeline(args: argparse.Namespace) -> int:
     whisper_config = resolve_whisper_model(
         getattr(args, "whisper_model", None)
         or os.environ.get("SIDE_WHISPER_MODEL")
+    )
+    visual_config = resolve_visual_profile(
+        getattr(args, "visual_profile", None)
+        or os.environ.get("SIDE_VISUAL_PROFILE")
     )
 
     model_timings: dict[str, dict | None] = {"whisper": None, "qwen": None}
@@ -2861,6 +3148,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
                 n_frames,
                 cv2,
                 Image,
+                visual_config=visual_config,
             )
             return result, time.monotonic() - start
 
@@ -3039,6 +3327,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
                 "slice_sec": slice_sec,
                 "slice_overlap_sec": slice_overlap_sec,
                 "n_frames": n_frames,
+                "visual_profile": visual_config["key"],
                 "slices": [
                     {
                         "slice_index": entry["slice_index"],
@@ -3049,6 +3338,11 @@ def run_pipeline(args: argparse.Namespace) -> int:
                         "hook_text": entry.get("hook_text") or "",
                         "frame_times_sec": entry.get("frame_times_sec") or [],
                         "timings_sec": entry.get("timings_sec") or {},
+                        **(
+                            {"visual_config": entry["visual_config"]}
+                            if entry.get("visual_config")
+                            else {}
+                        ),
                     }
                     for entry in ordered
                 ],
@@ -3093,6 +3387,13 @@ def run_pipeline(args: argparse.Namespace) -> int:
             model_timings["qwen"] = measure_model_download(
                 qwen_model_id, timings, "qwen_download_sec"
             )
+            if model_timings["qwen"] is not None:
+                model_timings["qwen"]["visual_budget"] = estimate_qwen_memory_budget(
+                    visual_config, n_frames, vlm_config["image_patch_size"]
+                )
+                model_timings["qwen"]["visual_config"] = visual_config_record(
+                    visual_config, n_frames, vlm_config["image_patch_size"]
+                )
             wp("analyzing", 55, "Qwen snapshot ready, loading model...")
             # Fresh peak counters so Qwen evidence is not polluted by
             # the Whisper peak; also release any cached blocks the
@@ -3182,7 +3483,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
                 if model_timings.get("qwen") is not None:
                     # Peak counters now include this generate, so the
                     # per-slice qwen_raw checkpoint carries the real
-                    # 5-frame + 5-HUD-crop VRAM footprint.
+                    # effective-profile VRAM footprint.
                     model_timings["qwen"].update(gpu_memory_evidence(torch))
                 text_out = vlm_processor.decode(
                     out_ids, skip_special_tokens=True
@@ -3217,60 +3518,102 @@ def run_pipeline(args: argparse.Namespace) -> int:
                 transcript_text = slice_transcript_text(
                     speech_segments, plan["slice_start_sec"], plan["slice_end_sec"]
                 )
-                user_prompt = build_qwen_user_prompt(
-                    plan["slice_start_sec"],
-                    plan["slice_end_sec"],
-                    duration_sec,
-                    frame_times,
-                    transcript_text,
-                )
-                content = []
-                for img, hud, t in zip(frames, hud_crops, frame_times, strict=True):
-                    content.append({"type": "text", "text": f"Frame pada t={t:.1f}s — full frame:"})
-                    content.append({"type": "image", "image": img})
-                    content.append({"type": "text", "text": f"Frame pada t={t:.1f}s — crop HUD atas:"})
-                    content.append({"type": "image", "image": hud})
-                content.append({"type": "text", "text": user_prompt})
-                messages = [
-                    {"role": "system", "content": [{"type": "text", "text": system_prompt}]},
-                    {"role": "user", "content": content},
-                ]
-
                 retry_count = 0
                 gen_stats_start = len(qwen_gen_stats)
+                effective_visual = visual_config
+                effective_frame_times = frame_times
 
-                def _retry_qwen_json(
-                    bad_raw: str,
-                    _messages=messages,
-                    _gen_stats_start=gen_stats_start,
-                ) -> str:
+                def _attempt_slice(
+                    attempt_config,
+                    _frames=frames,
+                    _hud_crops=hud_crops,
+                    _frame_times=frame_times,
+                    _plan=plan,
+                    _transcript_text=transcript_text,
+                ):
+                    """Main generate + JSON repair at one visual profile."""
                     nonlocal retry_count
-                    retry_count += 1
-                    # Text-only syntax repair by default; the 10
-                    # images are re-sent only when the raw looks
-                    # truncated (see build_qwen_json_retry_messages).
-                    # This is the one retry repair_and_parse_qwen_json
-                    # allows, and it goes through _generate_qwen so
-                    # its tokens count in the slice stats either way.
-                    main_call = (
-                        qwen_gen_stats[_gen_stats_start]
-                        if len(qwen_gen_stats) > _gen_stats_start
-                        else {}
+                    sel_frames, sel_hud, sel_times = select_visual_inputs(
+                        _frames, _hud_crops, _frame_times, attempt_config
                     )
-                    retry_msgs, used_images = build_qwen_json_retry_messages(
-                        bad_raw,
-                        _messages,
-                        generated_tokens=main_call.get("generated_tokens"),
+                    user_prompt = build_qwen_user_prompt(
+                        _plan["slice_start_sec"],
+                        _plan["slice_end_sec"],
+                        duration_sec,
+                        sel_times,
+                        _transcript_text,
+                        hud_crops=bool(attempt_config.get("hud_crops")),
                     )
+                    attempt_messages = build_slice_messages(
+                        system_prompt,
+                        sel_frames,
+                        sel_hud,
+                        sel_times,
+                        user_prompt,
+                        attempt_config,
+                    )
+                    stats_start = len(qwen_gen_stats)
+
+                    def _retry_qwen_json(bad_raw: str) -> str:
+                        nonlocal retry_count
+                        retry_count += 1
+                        main_call = (
+                            qwen_gen_stats[stats_start]
+                            if len(qwen_gen_stats) > stats_start
+                            else {}
+                        )
+                        retry_msgs, used_images = build_qwen_json_retry_messages(
+                            bad_raw,
+                            attempt_messages,
+                            generated_tokens=main_call.get("generated_tokens"),
+                        )
+                        print(
+                            "[qwen_json_repair] retry "
+                            + (
+                                "full-image (raw looks truncated)"
+                                if used_images
+                                else "text-only"
+                            )
+                        )
+                        return _generate_qwen(
+                            retry_msgs,
+                            max_new_tokens=QWEN_MAX_NEW_TOKENS,
+                            do_sample=True,
+                            temperature=0.2,
+                        )
+
+                    raw = _generate_qwen(
+                        attempt_messages, max_new_tokens=QWEN_MAX_NEW_TOKENS
+                    )
+                    parsed_attempt, raw = repair_and_parse_qwen_json(
+                        raw, retry_fn=_retry_qwen_json
+                    )
+                    return parsed_attempt, raw, sel_times
+
+                def _on_slice_oom(exc, _index=index) -> None:
+                    # Loud, never silent: progress + log name the
+                    # reduction, provenance records it per slice.
+                    released = release_cuda_memory(torch)
                     print(
-                        "[qwen_json_repair] retry "
-                        + ("full-image (raw looks truncated)" if used_images else "text-only")
+                        f"[memory] CUDA OOM slice {_index + 1} profile "
+                        f"{visual_config['key']}: {exc}; retrying once "
+                        f"with reduced visual profile. gpu={released}"
                     )
-                    return _generate_qwen(
-                        retry_msgs,
-                        max_new_tokens=QWEN_MAX_NEW_TOKENS,
-                        do_sample=True,
-                        temperature=0.2,
+                    wp(
+                        "analyzing",
+                        55 + int(35 * len(slice_results) / max(len(slices), 1)),
+                        f"CUDA OOM slice {_index + 1}, retry visual reduced "
+                        "(3 frame, tanpa crop HUD)...",
+                        slices_completed=len(slice_results),
+                        slices_total=len(slices),
+                        visual_oom_retry=True,
+                        visual_config=visual_config_record(
+                            resolve_visual_profile("reduced"),
+                            n_frames,
+                            vlm_config["image_patch_size"],
+                            requested_profile=visual_config["key"],
+                            oom_retry=True,
+                        ),
                     )
 
                 # Announce the slice before the long generate so a
@@ -3281,15 +3624,40 @@ def run_pipeline(args: argparse.Namespace) -> int:
                     "analyzing",
                     55 + int(35 * len(slice_results) / max(len(slices), 1)),
                     f"Qwen slice {index + 1}/{len(slices)} generating "
-                    f"({plan['slice_start_sec']:.0f}-{plan['slice_end_sec']:.0f}s)...",
+                    f"({plan['slice_start_sec']:.0f}-{plan['slice_end_sec']:.0f}s, "
+                    f"visual {visual_config['key']})...",
                     slices_completed=len(slice_results),
                     slices_total=len(slices),
+                    visual_config=visual_config_record(
+                        visual_config, n_frames, vlm_config["image_patch_size"]
+                    ),
                 )
                 gen_start = time.monotonic()
-                raw_output = _generate_qwen(messages, max_new_tokens=QWEN_MAX_NEW_TOKENS)
-                qwen_parsed, raw_output = repair_and_parse_qwen_json(
-                    raw_output, retry_fn=_retry_qwen_json
+                if visual_config["key"] == "reduced":
+                    qwen_parsed, raw_output, effective_frame_times = _attempt_slice(
+                        visual_config
+                    )
+                    oom_retry = False
+                else:
+                    (qwen_parsed, raw_output, effective_frame_times), oom_retry = (
+                        run_with_oom_retry(
+                            lambda: _attempt_slice(visual_config),
+                            lambda: _attempt_slice(
+                                resolve_visual_profile("reduced")
+                            ),
+                            on_oom=_on_slice_oom,
+                        )
+                    )
+                if oom_retry:
+                    effective_visual = resolve_visual_profile("reduced")
+                slice_visual_record = visual_config_record(
+                    effective_visual,
+                    n_frames,
+                    vlm_config["image_patch_size"],
+                    requested_profile=visual_config["key"],
+                    oom_retry=oom_retry,
                 )
+                slice_timings["visual_oom_retry"] = oom_retry
                 qwen_parsed = normalize_qwen_parsed(qwen_parsed)
                 slice_timings["qwen_generate_sec"] = round(time.monotonic() - gen_start, 3)
                 timings.record("qwen_generate_sec", slice_timings["qwen_generate_sec"])
@@ -3366,8 +3734,9 @@ def run_pipeline(args: argparse.Namespace) -> int:
                     "raw": raw_output,
                     "parsed": qwen_parsed,
                     "hook_text": hook_text,
-                    "frame_times_sec": frame_times,
+                    "frame_times_sec": effective_frame_times,
                     "timings_sec": slice_timings,
+                    "visual_config": slice_visual_record,
                 }
                 # Incremental checkpoint: a crash after this slice
                 # resumes from here instead of re-running every slice.
@@ -3509,6 +3878,15 @@ def main() -> int:
         default=N_FRAMES,
         help="Frames sampled per slice (default 5). Lower values trade HUD/visual "
         "evidence for speed; change only with measured quality comparison.",
+    )
+    ap.add_argument(
+        "--visual-profile",
+        default=None,
+        choices=sorted(VISUAL_PROFILES),
+        help="Visual input profile: compact (default, 5x768x432 + shrunk "
+        "HUD crops, fits 14.56 GiB T4), standard (5x960x540 + HUD crops, "
+        "larger GPUs), reduced (3x640x352, no HUD crops; also the OOM "
+        "retry). Also read from SIDE_VISUAL_PROFILE.",
     )
     ap.add_argument(
         "--slice-sec",

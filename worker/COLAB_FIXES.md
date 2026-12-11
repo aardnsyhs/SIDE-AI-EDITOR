@@ -638,3 +638,18 @@ several evidence fields were placeholders.
   Notebook mirror: same helpers, taxonomy, slicing, checkpoint and
   timings; frame prefetch overlaps Qwen generate (cells run
   sequentially, so Whisper overlap is CLI-pipeline only).
+
+## Visual-token budget and OOM retry (2026-12-12, jobs mxj7wt88/mxj8j1k4)
+
+Qwen3 bnb-4bit prefill at 5x960x540 + 5x960x216 HUD crops allocated
+14.20 GiB on a 14.56 GiB T4 and OOM'd; expandable_segments alone did
+not fix it. Default visual profile is now compact: 5x768x432 frames
++ 5x768x160 HUD crops, Qwen3 visual tokens 3600 -> 2280 (-36.7%),
+modelled peak below 13.5 GiB. `--visual-profile standard` (or
+`SIDE_VISUAL_PROFILE=standard`, notebook `VISUAL_PROFILE`) restores
+the old geometry for larger GPUs. A CUDA OOM during a slice retries
+that slice once at reduced (3x640x352, no HUD crops), loudly in
+progress/log, with effective visual_config in qwen_raw and candidate
+provenance. HUD text remains in full frames at lower effective
+resolution, so hud_verbatim recall can drop; live peak evidence in
+model_timings is the proof still owed.

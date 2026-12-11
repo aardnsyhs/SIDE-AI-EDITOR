@@ -13,6 +13,7 @@ actual prompt messages the pipeline builds.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import re
 import subprocess
@@ -499,6 +500,7 @@ def colab_fakes_411(monkeypatch, tmp_path):
     }
     fake_torch = types.ModuleType("torch")
     fake_torch.float16 = "float16"
+    fake_torch.inference_mode = contextlib.nullcontext
     fake_torch.cuda = SimpleNamespace(
         is_available=lambda: True,
         empty_cache=lambda: None,

@@ -22,6 +22,8 @@ import worker.colab_pipeline as pipeline_mod
 from worker.colab_pipeline import (
     FRAME_H,
     FRAME_W,
+    HUD_H,
+    HUD_W,
     QWEN_MAX_NEW_TOKENS,
     build_qwen_json_retry_messages,
     draft_hook_text,
@@ -195,12 +197,12 @@ class _FakeCv2:
 
 
 def _fill_all(monkeypatch) -> None:
-    def fake_fill(video_path, frames, hud_crops, frame_times, target_times):
+    def fake_fill(video_path, frames, hud_crops, frame_times, target_times, visual_config=None):
         have = {round(float(t), 2) for t in frame_times}
         for t in target_times:
             if round(float(t), 2) not in have:
                 frames.append(Image.new("RGB", (FRAME_W, FRAME_H)))
-                hud_crops.append(Image.new("RGB", (FRAME_W, int(FRAME_H * 0.40))))
+                hud_crops.append(Image.new("RGB", (HUD_W, HUD_H)))
                 frame_times.append(round(float(t), 2))
         order = sorted(range(len(frame_times)), key=lambda k: frame_times[k])
         return (

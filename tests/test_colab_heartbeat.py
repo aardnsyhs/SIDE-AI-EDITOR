@@ -335,7 +335,8 @@ def test_notebook_cell4_frame_helpers_still_match_pipeline() -> None:
     pipeline = (REPO_ROOT / "worker" / "colab_pipeline.py").read_text(encoding="utf-8")
     assert "_extract_frame_ffmpeg" in cell4 and "extract_frame_ffmpeg" in pipeline
     assert '"-frames:v", "1"' in cell4
-    assert "(FRAME_W, FRAME_H)" in cell4
+    assert 'config["frame_width"]' in cell4
+    assert "_run_with_oom_retry" in cell4
     assert "int(img.height * 0.40)" in cell4
     assert "assert len(frames) == N_FRAMES" in cell4
     assert "assert len(frames) == n_frames" in pipeline

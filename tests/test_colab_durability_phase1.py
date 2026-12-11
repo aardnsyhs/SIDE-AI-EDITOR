@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import contextlib
 import json
 import subprocess
 import sys
@@ -294,6 +295,7 @@ def colab_fakes(monkeypatch):
 
     fake_torch = types.ModuleType("torch")
     fake_torch.float16 = "float16"
+    fake_torch.inference_mode = contextlib.nullcontext
     fake_torch.cuda = SimpleNamespace(
         is_available=lambda: True,
         empty_cache=lambda: None,

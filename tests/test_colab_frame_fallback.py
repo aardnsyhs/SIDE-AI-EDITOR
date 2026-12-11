@@ -20,6 +20,8 @@ from PIL import Image
 from worker.colab_pipeline import (
     FRAME_H,
     FRAME_W,
+    HUD_H,
+    HUD_W,
     N_FRAMES,
     extract_frame_ffmpeg,
     fill_missing_frames,
@@ -89,7 +91,7 @@ def test_frame_outputs_geometry_and_hud_content() -> None:
     img.paste(top, (0, 0))
     full, hud = frame_outputs(img)
     assert full.size == (FRAME_W, FRAME_H)
-    assert hud.size == (FRAME_W, int(FRAME_H * 0.40))
+    assert hud.size == (HUD_W, HUD_H)
     assert full.getpixel((480, 100)) == (255, 0, 0)
     assert full.getpixel((480, 400)) == (0, 0, 255)
     assert hud.getpixel((480, 100)) == (255, 0, 0)
@@ -133,15 +135,15 @@ def test_fill_missing_frames_fills_all_via_ffmpeg(mp4_video: Path) -> None:
     assert len(hud_crops) == N_FRAMES
     assert frame_times == [round(t, 2) for t in target_times]
     assert all(f.size == (FRAME_W, FRAME_H) for f in frames)
-    assert all(h.size == (FRAME_W, int(FRAME_H * 0.40)) for h in hud_crops)
+    assert all(h.size == (HUD_W, HUD_H) for h in hud_crops)
 
 
 def test_fill_missing_frames_partial_keeps_order(mp4_video: Path) -> None:
     target_times = [(i + 0.5) * FIXTURE_DURATION / N_FRAMES for i in range(N_FRAMES)]
     first = Image.new("RGB", (FRAME_W, FRAME_H), (255, 0, 0))
     last = Image.new("RGB", (FRAME_W, FRAME_H), (0, 0, 255))
-    first_hud = Image.new("RGB", (FRAME_W, int(FRAME_H * 0.40)), (255, 0, 0))
-    last_hud = Image.new("RGB", (FRAME_W, int(FRAME_H * 0.40)), (0, 0, 255))
+    first_hud = Image.new("RGB", (HUD_W, HUD_H), (255, 0, 0))
+    last_hud = Image.new("RGB", (HUD_W, HUD_H), (0, 0, 255))
     frames, hud_crops, frame_times = fill_missing_frames(
         mp4_video,
         [first, last],
@@ -158,7 +160,7 @@ def test_fill_missing_frames_partial_keeps_order(mp4_video: Path) -> None:
 def test_fill_missing_frames_noop_when_complete(mp4_video: Path) -> None:
     target_times = [(i + 0.5) * FIXTURE_DURATION / N_FRAMES for i in range(N_FRAMES)]
     frames = [Image.new("RGB", (FRAME_W, FRAME_H)) for _ in range(N_FRAMES)]
-    hud_crops = [Image.new("RGB", (FRAME_W, int(FRAME_H * 0.40))) for _ in range(N_FRAMES)]
+    hud_crops = [Image.new("RGB", (HUD_W, HUD_H)) for _ in range(N_FRAMES)]
     frame_times = [round(t, 2) for t in target_times]
     out_frames, out_hud, out_times = fill_missing_frames(
         mp4_video, frames, hud_crops, frame_times, target_times
