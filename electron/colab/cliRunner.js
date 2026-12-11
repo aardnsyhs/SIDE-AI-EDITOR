@@ -296,9 +296,29 @@ function manifestEntryFor(entries, fileName) {
 }
 
 /**
+ * Completeness metadata for a qwen_raw.json payload. Schema v2 writes
+ * complete=false after every finished slice and complete=true only when
+ * every slice is done; legacy single-slice files carry neither field
+ * and count as complete. slices_completed is how many finished slices
+ * the file carries, the monotonic measure partial downloads compare.
+ */
+function qwenCheckpointMeta(data) {
+  if (!data || typeof data !== "object" || Array.isArray(data)) return null;
+  const slices = Array.isArray(data.slices) ? data.slices : null;
+  return {
+    complete: data.complete !== false,
+    slices_completed: slices ? slices.length : 1,
+  };
+}
+
+/**
  * Pure resume-stage derivation from manifest entries: candidates.json
- * verified -> validate; else qwen_raw.json verified -> validate; else
- * whisper.json verified -> analyze; else transcribe (full run).
+ * verified -> validate; else a COMPLETE qwen_raw.json verified ->
+ * validate; else whisper.json verified (or a partial qwen_raw.json,
+ * whose finished slices analyze reuses) -> analyze; else transcribe.
+ * A partial qwen_raw.json must never derive validate: the pipeline
+ * would only downgrade it back to analyze, and the planned-skip log
+ * would claim analyzing was skipped when it was not.
  */
 function deriveResumeStage(entries) {
   const verified = (fileName) => {
@@ -306,8 +326,10 @@ function deriveResumeStage(entries) {
     return !!entry && entry.verified === true;
   };
   if (verified("candidates.json")) return "validate";
-  if (verified("qwen_raw.json")) return "validate";
+  const qwen = manifestEntryFor(entries, "qwen_raw.json");
+  if (qwen && qwen.verified === true && qwen.complete !== false) return "validate";
   if (verified("whisper.json")) return "analyze";
+  if (qwen && qwen.verified === true) return "analyze";
   return "transcribe";
 }
 
@@ -327,7 +349,10 @@ function computeEffectiveResumeStage(requestedStage, restored) {
     return "transcribe";
   }
   if (requestedStage === "analyze") {
-    return has("whisper.json") ? "analyze" : "transcribe";
+    // A restored partial qwen_raw.json alone still earns analyze: the
+    // pipeline re-transcribes, then reuses the finished slices instead
+    // of paying Qwen for them again.
+    return has("whisper.json") || has("qwen_raw.json") ? "analyze" : "transcribe";
   }
   return "transcribe";
 }
@@ -343,7 +368,7 @@ function skippedStagesForStage(stage) {
  * match when an entry exists) plus its JSON shape and job_id rules.
  * Returns { ok: true, entry } or { ok: false, reason }.
  */
-function verifyLocalArtifact(fsApi, jobDir, fileName, localPath, jobId) {
+function verifyLocalArtifact(fsApi, jobDir, fileName, localPath, jobId, opts = {}) {
   let buf;
   try {
     buf = fsApi.readFileSync(localPath);
@@ -360,11 +385,20 @@ function verifyLocalArtifact(fsApi, jobDir, fileName, localPath, jobId) {
   }
   const shape = verifyArtifactObject(fileName, data, jobId);
   if (!shape.ok) return shape;
-  const entry = manifestEntryFor(readCheckpointManifest(fsApi, jobDir), fileName);
-  if (entry && entry.sha256 && entry.sha256 !== sha) {
-    return { ok: false, reason: `${fileName} sha256 does not match the manifest` };
+  // A fresh download is the new source of truth for its artifact: its
+  // sha256 legitimately differs from the manifest entry it replaces
+  // (a partial qwen_raw.json grows slice by slice). Callers verifying
+  // a download they just fetched pass skipManifestSha; callers
+  // verifying the durable local copy keep the manifest check.
+  if (!opts.skipManifestSha) {
+    const entry = manifestEntryFor(readCheckpointManifest(fsApi, jobDir), fileName);
+    if (entry && entry.sha256 && entry.sha256 !== sha) {
+      return { ok: false, reason: `${fileName} sha256 does not match the manifest` };
+    }
   }
-  return { ok: true, sha, bytes: bytes.length };
+  const result = { ok: true, sha, bytes: bytes.length };
+  if (fileName === "qwen_raw.json") result.qwenMeta = qwenCheckpointMeta(data);
+  return result;
 }
 
 /**
@@ -375,9 +409,11 @@ function verifyLocalArtifact(fsApi, jobDir, fileName, localPath, jobId) {
  * carries a Drive copy keeps it when the new recording has no Drive
  * info, so a later re-record never drops a known off-machine copy.
  */
-function recordVerifiedArtifact(fsApi, jobDir, fileName, localPath, jobId, runtimeId, driveInfo) {
+function recordVerifiedArtifact(fsApi, jobDir, fileName, localPath, jobId, runtimeId, driveInfo, opts = {}) {
   const stage = (CHECKPOINT_ARTIFACTS.find((a) => a.fileName === fileName) || {}).stage || "done";
-  const checked = verifyLocalArtifact(fsApi, jobDir, fileName, localPath, jobId);
+  const checked = verifyLocalArtifact(fsApi, jobDir, fileName, localPath, jobId, {
+    skipManifestSha: opts.freshDownload === true,
+  });
   if (!checked.ok) return null;
   const entries = readCheckpointManifest(fsApi, jobDir);
   const previous = manifestEntryFor(entries, fileName);
@@ -391,6 +427,10 @@ function recordVerifiedArtifact(fsApi, jobDir, fileName, localPath, jobId, runti
     runtime_id: runtimeId || null,
     verified: true,
   };
+  if (checked.qwenMeta) {
+    entry.complete = checked.qwenMeta.complete;
+    entry.slices_completed = checked.qwenMeta.slices_completed;
+  }
   if (driveInfo && typeof driveInfo.file_id === "string" && driveInfo.file_id) {
     entry.drive_file_id = driveInfo.file_id;
     entry.drive_verified = driveInfo.verified === true;
@@ -1105,14 +1145,25 @@ function createColabCliRunner(opts) {
     let lastPollStage = null;
     let lastModelTimingFields = null;
 
-    // Download one stage artifact right after the poll observes its
-    // stage complete, verify it, and record it in the manifest. A
-    // failure here never fails the job: the next poll retries, and the
-    // final-download repair pass is the last chance.
+    // Download one stage artifact when the poll observes it exists (a
+    // completed stage, or a partial qwen_raw.json that grew), verify
+    // it, and record it in the manifest. The download lands on a temp
+    // path first: a failed or stale download must never clobber the
+    // durable local copy a resume would restore. A failure here never
+    // fails the job: the next poll retries, and the final-download
+    // repair pass is the last chance.
     async function downloadAndRecordCheckpoint(fileName, stage, runtimeId, driveInfo) {
       const localPath = path.join(sliceOutputDir, fileName);
+      const tempPath = `${localPath}.download.tmp`;
       const downloadStartedAt = monotonicNow();
       checkpointDownloadCount += 1;
+      const discardTemp = () => {
+        try {
+          fsApi.unlinkSync(tempPath);
+        } catch {
+          // Already gone; the durable copy is what matters.
+        }
+      };
       try {
         // The real colab CLI does not create the destination directory:
         // on a fresh job colab_jobs/<jobId>/output does not exist yet
@@ -1120,7 +1171,7 @@ function createColabCliRunner(opts) {
         // fails with ENOENT until the final repair pass (live bug,
         // job mxiokgvy 2026-12-11).
         fsApi.mkdirSync(sliceOutputDir, { recursive: true });
-        await cli.download(sessionName, `/content/output/${fileName}`, localPath, {
+        await cli.download(sessionName, `/content/output/${fileName}`, tempPath, {
           timeoutMs: 120_000,
           onChild: trackChild,
           // Next poll plus the final repair pass own the retry cadence.
@@ -1129,6 +1180,7 @@ function createColabCliRunner(opts) {
         });
       } catch (err) {
         checkpointDownloadMs += monotonicNow() - downloadStartedAt;
+        discardTemp();
         if (log && typeof log.warn === "function") {
           log.warn("colab_cli_checkpoint_download_failed", {
             jobId,
@@ -1141,17 +1193,11 @@ function createColabCliRunner(opts) {
         return { ok: false, reason: `download failed: ${redactSensitiveText(err.message)}` };
       }
       checkpointDownloadMs += monotonicNow() - downloadStartedAt;
-      const recorded = recordVerifiedArtifact(
-        fsApi,
-        jobDir,
-        fileName,
-        localPath,
-        jobId,
-        runtimeId,
-        driveInfo || null,
-      );
-      if (!recorded) {
-        const checked = verifyLocalArtifact(fsApi, jobDir, fileName, localPath, jobId);
+      const checked = verifyLocalArtifact(fsApi, jobDir, fileName, tempPath, jobId, {
+        skipManifestSha: true,
+      });
+      if (!checked.ok) {
+        discardTemp();
         if (log && typeof log.warn === "function") {
           log.warn("colab_cli_checkpoint_verify_failed", {
             jobId,
@@ -1161,6 +1207,47 @@ function createColabCliRunner(opts) {
           });
         }
         return { ok: false, reason: checked.reason || "verification failed" };
+      }
+      // Monotonic guard for partial qwen_raw.json: never replace the
+      // durable copy with one carrying fewer finished slices (a stale
+      // read, or a replaced runtime that restarted analyze from zero).
+      if (fileName === "qwen_raw.json" && checked.qwenMeta) {
+        const existing = manifestEntryFor(readCheckpointManifest(fsApi, jobDir), fileName);
+        const existingSlices =
+          existing && existing.verified === true && Number.isFinite(existing.slices_completed)
+            ? existing.slices_completed
+            : 0;
+        const existingComplete =
+          !!existing && existing.verified === true && existing.complete !== false;
+        if (
+          existingSlices > checked.qwenMeta.slices_completed ||
+          (existingComplete && !checked.qwenMeta.complete)
+        ) {
+          discardTemp();
+          return { ok: true, entry: existing, keptExisting: true };
+        }
+      }
+      fsApi.renameSync(tempPath, localPath);
+      const recorded = recordVerifiedArtifact(
+        fsApi,
+        jobDir,
+        fileName,
+        localPath,
+        jobId,
+        runtimeId,
+        driveInfo || null,
+        { freshDownload: true },
+      );
+      if (!recorded) {
+        if (log && typeof log.warn === "function") {
+          log.warn("colab_cli_checkpoint_verify_failed", {
+            jobId,
+            vodId,
+            fileName,
+            reason: "verification failed after download",
+          });
+        }
+        return { ok: false, reason: "verification failed after download" };
       }
       return { ok: true, entry: recorded };
     }
@@ -1534,8 +1621,13 @@ function createColabCliRunner(opts) {
         const restoreStartedAt = monotonicNow();
         if (resumeStage !== "transcribe") {
           const entries = readCheckpointManifest(fsApi, jobDir);
+          // Analyze restores the partial qwen_raw.json too when one is
+          // recorded: its finished slices are the whole point of the
+          // per-slice checkpoint. Without a qwen entry the restore
+          // loop below simply skips it as unverified.
+          const qwenEntry = manifestEntryFor(entries, "qwen_raw.json");
           const needed =
-            resumeStage === "validate"
+            resumeStage === "validate" || (qwenEntry && qwenEntry.verified === true)
               ? ["whisper.json", "qwen_raw.json"]
               : ["whisper.json"];
           // Phase A: decide which artifacts have a verified local copy
@@ -1984,12 +2076,35 @@ function createColabCliRunner(opts) {
             // (the pipeline writes it before the next progress write), so
             // download it now. Completed but unverified artifacts are
             // retried on the next poll; a failure never fails the job.
+            // During analyzing the pipeline also rewrites qwen_raw.json
+            // (complete=false) after every finished slice and reports
+            // slices_completed in progress; pull that partial as soon
+            // as it grows, or a reclaim loses every finished slice
+            // (live job mxj1purn: 9m25s into analyzing, checkpoint
+            // downloads still 1, whisper only).
             const stageOrder = ["transcribing", "analyzing", "validating", "done"];
             const stageIdx = stageOrder.indexOf(prog.stage);
             if (stageIdx >= 1) {
               const completed = [{ fileName: "whisper.json", stage: "transcribing" }];
               if (stageIdx >= 2) {
                 completed.push({ fileName: "qwen_raw.json", stage: "analyzing" });
+              } else if (prog.stage === "analyzing") {
+                const entriesNow = readCheckpointManifest(fsApi, jobDir);
+                const qwenEntry = manifestEntryFor(entriesNow, "qwen_raw.json");
+                const recordedSlices =
+                  qwenEntry && qwenEntry.verified === true && Number.isFinite(qwenEntry.slices_completed)
+                    ? qwenEntry.slices_completed
+                    : 0;
+                let reportedSlices = Number.isFinite(prog.slices_completed)
+                  ? prog.slices_completed
+                  : null;
+                if (reportedSlices === null && typeof prog.message === "string") {
+                  const match = prog.message.match(/Qwen slice (\d+)\/\d+ done/);
+                  if (match) reportedSlices = Number(match[1]);
+                }
+                if (reportedSlices !== null && reportedSlices > recordedSlices) {
+                  completed.push({ fileName: "qwen_raw.json", stage: "analyzing" });
+                }
               }
               if (stageIdx >= 3) {
                 completed.push(
@@ -2001,7 +2116,15 @@ function createColabCliRunner(opts) {
               const entries = readCheckpointManifest(fsApi, jobDir);
               for (const item of completed) {
                 const existing = manifestEntryFor(entries, item.fileName);
-                if (existing && existing.verified) continue;
+                // A verified partial qwen_raw.json never satisfies:
+                // during analyzing it is only queued when progress
+                // reports more finished slices than recorded, and at
+                // validating/done the complete file must replace it.
+                const satisfied =
+                  existing &&
+                  existing.verified &&
+                  !(item.fileName === "qwen_raw.json" && existing.complete === false);
+                if (satisfied) continue;
                 if (item.fileName === "progress.json") {
                   // Already on disk at progressLocalPath: copy it into
                   // the output dir and record it, no extra download.
@@ -2009,7 +2132,7 @@ function createColabCliRunner(opts) {
                   try {
                     fsApi.mkdirSync(sliceOutputDir, { recursive: true });
                     fsApi.writeFileSync(dest, fsApi.readFileSync(progressLocalPath));
-                    recordVerifiedArtifact(fsApi, jobDir, "progress.json", dest, jobId, launchRuntimeId, lastDriveBackup["progress.json"] || null);
+                    recordVerifiedArtifact(fsApi, jobDir, "progress.json", dest, jobId, launchRuntimeId, lastDriveBackup["progress.json"] || null, { freshDownload: true });
                   } catch (err) {
                     if (log && typeof log.warn === "function") {
                       log.warn("colab_cli_checkpoint_download_failed", {
@@ -2093,7 +2216,15 @@ function createColabCliRunner(opts) {
       for (const fileName of ["candidates.json", "whisper.json", "qwen_raw.json", ".done", "progress.json"]) {
         const localPath = path.join(sliceOutputDir, fileName);
         const localChecked = verifyLocalArtifact(fsApi, jobDir, fileName, localPath, jobId);
-        if (localChecked.ok) {
+        // A durable partial qwen_raw.json verifies against its own
+        // manifest entry, but the pipeline is done: only the complete
+        // file satisfies this pass.
+        const localPartialQwen =
+          fileName === "qwen_raw.json" &&
+          localChecked.ok &&
+          localChecked.qwenMeta &&
+          !localChecked.qwenMeta.complete;
+        if (localChecked.ok && !localPartialQwen) {
           recordVerifiedArtifact(fsApi, jobDir, fileName, localPath, jobId, launchRuntimeId, lastDriveBackup[fileName] || null);
           continue;
         }
@@ -2103,11 +2234,12 @@ function createColabCliRunner(opts) {
         let verified = false;
         for (let attempt = 0; attempt < 3; attempt += 1) {
           if (cancelState.canceled) return { canceled: true };
+          const tempPath = `${localPath}.download.tmp`;
           try {
             await cli.download(
               sessionName,
               `/content/output/${fileName}`,
-              localPath,
+              tempPath,
               {
                 onChild: trackChild,
                 // This loop already allows 3 attempts per file; the
@@ -2116,25 +2248,49 @@ function createColabCliRunner(opts) {
                 isCanceled: () => cancelState.canceled,
               },
             );
-            const recorded = recordVerifiedArtifact(
-              fsApi,
-              jobDir,
-              fileName,
-              localPath,
-              jobId,
-              launchRuntimeId,
-              lastDriveBackup[fileName] || null,
-            );
-            if (recorded) {
-              verified = true;
-              lastDownloadError = null;
-              break;
+            const checkedDownload = verifyLocalArtifact(fsApi, jobDir, fileName, tempPath, jobId, {
+              skipManifestSha: true,
+            });
+            const stillPartial =
+              fileName === "qwen_raw.json" &&
+              checkedDownload.ok &&
+              checkedDownload.qwenMeta &&
+              !checkedDownload.qwenMeta.complete;
+            if (checkedDownload.ok && !stillPartial) {
+              fsApi.renameSync(tempPath, localPath);
+              const recorded = recordVerifiedArtifact(
+                fsApi,
+                jobDir,
+                fileName,
+                localPath,
+                jobId,
+                launchRuntimeId,
+                lastDriveBackup[fileName] || null,
+                { freshDownload: true },
+              );
+              if (recorded) {
+                verified = true;
+                lastDownloadError = null;
+                break;
+              }
             }
-            const checked = verifyLocalArtifact(fsApi, jobDir, fileName, localPath, jobId);
+            try {
+              fsApi.unlinkSync(tempPath);
+            } catch {
+              // Temp already gone; the durable copy is untouched.
+            }
+            const checked = stillPartial
+              ? { ok: false, reason: "qwen_raw.json is still partial (complete=false) after pipeline done" }
+              : checkedDownload;
             lastDownloadError = new Error(
               `downloaded ${fileName} failed verification: ${checked.reason || "unknown reason"}`,
             );
           } catch (downloadErr) {
+            try {
+              fsApi.unlinkSync(tempPath);
+            } catch {
+              // Temp already gone; the durable copy is untouched.
+            }
             lastDownloadError = downloadErr;
           }
           if (attempt < 2) await sleepFn(1000);
@@ -2613,6 +2769,7 @@ module.exports = {
   readCheckpointManifest,
   writeCheckpointManifest,
   verifyArtifactObject,
+  qwenCheckpointMeta,
   recordVerifiedArtifact,
   sanitizeModelTimingsForLog,
   restoreFromDrive,

@@ -740,6 +740,44 @@ def test_analyze_resume_reuses_partial_slices(tmp_path, colab_fakes_411) -> None
     assert len(qwen_raw["slices"]) == 3
 
 
+def test_slice_done_progress_reports_slices_completed(
+    tmp_path, colab_fakes_411, monkeypatch
+) -> None:
+    # The runner downloads the partial qwen_raw.json when progress
+    # reports a higher slices_completed than it has recorded, so the
+    # slice-done progress write must carry the count (live job
+    # mxj1purn lost finished slices because nothing signaled growth).
+    out = tmp_path / "output"
+    out.mkdir(parents=True)
+    (out / "whisper.json").write_text(
+        json.dumps(
+            {
+                "model": "openai/whisper-large-v3-turbo",
+                "language": "indonesian",
+                "text": "dialog pada",
+                "segments": make_segments(),
+            }
+        ),
+        encoding="utf-8",
+    )
+    partial = qwen_raw_payload(
+        False,
+        [slice_result(0, 0, 180, make_parsed("lucu", 8.0, (20.0, 70.0)), hook="hook satu")],
+    )
+    (out / "qwen_raw.json").write_text(json.dumps(partial), encoding="utf-8")
+    seen: list[tuple[str, int | None, int | None]] = []
+    real_write_progress = pipeline_mod.write_progress
+
+    def capturing_write_progress(progress_path, stage, percent, message, **extra):
+        seen.append((stage, extra.get("slices_completed"), extra.get("slices_total")))
+        return real_write_progress(progress_path, stage, percent, message, **extra)
+
+    monkeypatch.setattr(pipeline_mod, "write_progress", capturing_write_progress)
+    assert run_pipeline(_make_args(tmp_path, resume_from_stage="analyze")) == 0
+    slice_done = [s for s in seen if s[1] is not None]
+    assert slice_done == [("analyzing", 2, 3), ("analyzing", 3, 3)]
+
+
 # ---------------------------------------------------------------------------
 # Model download/load timing
 # ---------------------------------------------------------------------------

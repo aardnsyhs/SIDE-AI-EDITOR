@@ -1932,6 +1932,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
 
     # Restore decisions first: they decide whether frame extraction can
     # overlap Whisper and whether Qwen loads at all.
+    requested_resume_stage = resume_stage
     restored_whisper = None
     if resume_stage in ("analyze", "validate"):
         restored_whisper = load_restored_whisper(output_dir)
@@ -1941,7 +1942,10 @@ def run_pipeline(args: argparse.Namespace) -> int:
 
     restored_qwen = None
     qwen_complete = False
-    if resume_stage in ("analyze", "validate"):
+    # Load the qwen checkpoint on the REQUESTED stage, not the
+    # whisper-downgraded one: re-transcribing must not throw away the
+    # finished slices a partial qwen_raw.json carries.
+    if requested_resume_stage in ("analyze", "validate"):
         restored_qwen = load_restored_qwen(output_dir)
         if restored_qwen is not None:
             qwen_complete = qwen_raw_is_complete(restored_qwen)
@@ -2377,6 +2381,11 @@ def run_pipeline(args: argparse.Namespace) -> int:
                     percent,
                     f"Qwen slice {index + 1}/{len(slices)} done "
                     f"({plan['slice_start_sec']:.0f}-{plan['slice_end_sec']:.0f}s).",
+                    # The runner polls progress and downloads the partial
+                    # qwen_raw.json as soon as this count grows, so a
+                    # reclaim loses at most the slice in flight.
+                    slices_completed=len(slice_results),
+                    slices_total=len(slices),
                 )
             write_qwen_raw(complete=True)
             maybe_backup_drive("qwen_raw.json", output_dir / "qwen_raw.json")

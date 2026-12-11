@@ -8164,7 +8164,18 @@ async function runColabResumeScenario({
         }
       },
       upload: async (session, local, remote, uploadOpts) => {
-        uploads.push({ session, local, remote });
+        // Snapshot restore payloads at upload time: the local copy is
+        // overwritten later (partial qwen_raw.json becomes complete),
+        // so assertions need what actually went to the fresh runtime.
+        let content = null;
+        if (remote.startsWith("/content/output/")) {
+          try {
+            content = fs.readFileSync(local, "utf8");
+          } catch {
+            content = null;
+          }
+        }
+        uploads.push({ session, local, remote, content });
         calls.push(`upload:${remote}`);
         if (restoreFailures && remote.startsWith("/content/output/")) {
           return restoreClient.upload(session, local, remote, uploadOpts || {});
@@ -8192,7 +8203,11 @@ async function runColabResumeScenario({
         // State probe: a crashing attempt throws the real session-lost
         // error, built by the real classifier, not a hand-picked code.
         const attempt = newSessionNames.length;
-        if (plan[attempt - 1] === "crash" || plan[attempt - 1] === "crash-validate") {
+        if (
+          plan[attempt - 1] === "crash" ||
+          plan[attempt - 1] === "crash-validate" ||
+          plan[attempt - 1] === "crash-partial"
+        ) {
           throw classifyCliError(
             "[colab] Session 'side-job-x' appears to be lost (404/401). Cleaning up.",
             1,
@@ -8213,11 +8228,58 @@ async function runColabResumeScenario({
           return;
         }
         if (!remote.endsWith("progress.json")) {
+          // crash-partial: attempt 1 serves the partial qwen_raw.json
+          // the pipeline wrote after slice 1 of 3 (complete=false);
+          // the resumed attempt serves the complete file.
+          if (path.basename(remote) === "qwen_raw.json" && plan.includes("crash-partial")) {
+            const attempt = newSessionNames.length;
+            const parsed = {
+              kategori_utama: "grup",
+              skor: { lucu: 1, grup: 8 },
+              layak_render: true,
+              ringkasan_visual: "grup ngobrol",
+              hud_verbatim: [],
+              hud_events: [],
+              proper_noun_corrections: [],
+            };
+            const sliceEntry = (i) => ({
+              slice_index: i,
+              slice_start_sec: i * 150,
+              slice_end_sec: i * 150 + 180,
+              raw: "{}",
+              parsed,
+              hook_text: "",
+              frame_times_sec: [i * 150 + 10],
+              timings_sec: {},
+            });
+            const complete = attempt >= 2;
+            fs.mkdirSync(path.dirname(dest), { recursive: true });
+            fs.writeFileSync(
+              dest,
+              JSON.stringify({
+                model: "Qwen/Qwen2.5-VL-7B-Instruct",
+                quantization: "4-bit",
+                raw: "{}",
+                parsed,
+                hook_text: "",
+                frame_times_sec: [10],
+                duration_sec: 411.3,
+                schema_version: 2,
+                complete,
+                slices: complete ? [sliceEntry(0), sliceEntry(1), sliceEntry(2)] : [sliceEntry(0)],
+              }),
+            );
+            return;
+          }
           writeValidColabArtifact(dest, path.basename(remote), tmpDir);
           return;
         }
         const attempt = newSessionNames.length;
-        if (plan[attempt - 1] === "crash" || plan[attempt - 1] === "crash-validate") {
+        if (
+          plan[attempt - 1] === "crash" ||
+          plan[attempt - 1] === "crash-validate" ||
+          plan[attempt - 1] === "crash-partial"
+        ) {
           // Per-attempt counter: every crashing attempt observes one
           // successful poll, then 3 failures that trigger the probe.
           if (attempt !== lastCrashAttempt) {
@@ -8229,7 +8291,17 @@ async function runColabResumeScenario({
             fs.mkdirSync(path.dirname(dest), { recursive: true });
             const stage =
               plan[attempt - 1] === "crash-validate" ? "validating" : "analyzing";
-            fs.writeFileSync(dest, JSON.stringify({ stage, percent: 55 }));
+            const progress =
+              plan[attempt - 1] === "crash-partial"
+                ? {
+                    stage,
+                    percent: 66,
+                    message: "Qwen slice 1/3 done (0-180s).",
+                    slices_completed: 1,
+                    slices_total: 3,
+                  }
+                : { stage, percent: 55 };
+            fs.writeFileSync(dest, JSON.stringify(progress));
             return;
           }
           throw new Error("File or directory not found: /content/output/progress.json");
@@ -8662,6 +8734,64 @@ test("Phase 1 resume: RUNTIME_CRASH after a whisper checkpoint resumes as side-<
   }
 });
 
+test("Partial checkpoint: reclaim after slice 1 of 3 downloads the partial during polling and resume restores it for reuse", async () => {
+  const logLines = [];
+  const result = await runColabResumeScenario({
+    plan: ["crash-partial", "done"],
+    logLines,
+  });
+  try {
+    assert.ok(result.completeEvent, "resumed job must complete");
+    assert.strictEqual(result.checkpoint.status, "COMPLETED");
+    // The partial was pulled during analyzing, before the reclaim:
+    // qwen_raw.json downloads once as partial, once as complete.
+    const qwenDownloads = result.downloadCalls.filter((r) =>
+      r.endsWith("/qwen_raw.json"),
+    );
+    assert.strictEqual(qwenDownloads.length, 2, "partial during poll + complete at done");
+    // Resume derives analyze (not validate) from a partial checkpoint.
+    const resumeLine = logLines.find((l) => l.msg === "colab_cli_resume_attempt");
+    assert.ok(resumeLine, "resume is logged");
+    assert.strictEqual(resumeLine.data.resumeStage, "analyze");
+    assert.deepStrictEqual(resumeLine.data.plannedSkippedStages, ["transcribing"]);
+    assert.ok(
+      result.launchCodes[1].code.includes("--resume-from-stage") &&
+        result.launchCodes[1].code.includes("analyze"),
+      "resume launch passes --resume-from-stage analyze",
+    );
+    // Both whisper and the 1-slice partial qwen_raw.json restore to
+    // the fresh runtime, so the pipeline reuses slice 1 and only runs
+    // slices 2-3 (pipeline-side reuse is covered in
+    // test_analyze_resume_reuses_partial_slices).
+    const whisperRestore = result.uploads.find(
+      (u) => u.remote === "/content/output/whisper.json",
+    );
+    assert.ok(whisperRestore, "whisper.json restored");
+    const qwenRestore = result.uploads.find(
+      (u) => u.remote === "/content/output/qwen_raw.json",
+    );
+    assert.ok(qwenRestore, "partial qwen_raw.json restored");
+    assert.strictEqual(qwenRestore.session, result.newSessionNames[1]);
+    const restoredQwen = JSON.parse(qwenRestore.content);
+    assert.strictEqual(restoredQwen.complete, false, "restored file is the partial");
+    assert.strictEqual(restoredQwen.slices.length, 1, "restored partial carries slice 1");
+    assert.strictEqual(restoredQwen.slices[0].slice_index, 0);
+    // Final manifest records the complete file, all 3 slices.
+    const manifest = JSON.parse(
+      fs.readFileSync(path.join(result.tmpDir, result.jobId, "colab_checkpoints.json"), "utf8"),
+    );
+    const qwen = manifest.find((e) => path.basename(e.artifact) === "qwen_raw.json");
+    assert.ok(qwen && qwen.verified === true, "qwen_raw.json verified");
+    assert.strictEqual(qwen.complete, true);
+    assert.strictEqual(qwen.slices_completed, 3);
+    const localQwen = JSON.parse(fs.readFileSync(qwen.local_path, "utf8"));
+    assert.strictEqual(localQwen.complete, true, "local copy is the complete file");
+    assert.strictEqual(localQwen.slices.length, 3);
+  } finally {
+    fs.rmSync(result.tmpDir, { recursive: true, force: true });
+  }
+});
+
 test("Phase 1 retry budget: two RUNTIME_CRASHes resume twice, the third fails the job with no third resume", async () => {
   const logLines = [];
   const result = await runColabResumeScenario({
@@ -8777,6 +8907,24 @@ test("Phase 1 deriveResumeStage: pure mapping over verified manifest entries", a
       entry("candidates.json", true),
     ]),
     "validate",
+  );
+  // A partial qwen_raw.json (complete=false) derives analyze, never
+  // validate, with or without a whisper checkpoint beside it.
+  const partialQwen = { ...entry("qwen_raw.json", true), complete: false, slices_completed: 1 };
+  assert.strictEqual(deriveResumeStage([entry("whisper.json", true), partialQwen]), "analyze");
+  assert.strictEqual(deriveResumeStage([partialQwen]), "analyze");
+  const completeQwen = { ...entry("qwen_raw.json", true), complete: true, slices_completed: 3 };
+  assert.strictEqual(deriveResumeStage([entry("whisper.json", true), completeQwen]), "validate");
+  // Effective stage: analyze with only the partial restored stays
+  // analyze (pipeline re-transcribes, then reuses finished slices).
+  const { computeEffectiveResumeStage } = require("../../electron/colab/cliRunner");
+  assert.strictEqual(
+    computeEffectiveResumeStage("analyze", { "whisper.json": false, "qwen_raw.json": true }),
+    "analyze",
+  );
+  assert.strictEqual(
+    computeEffectiveResumeStage("analyze", { "whisper.json": false, "qwen_raw.json": false }),
+    "transcribe",
   );
 });
 
