@@ -37,6 +37,8 @@ const {
 const {
   createColabCliRunner,
   sanitizeModelTimingsForLog,
+  mergeModelTimingFields,
+  sanitizeSliceTimingForLog,
 } = require("../../electron/colab/cliRunner");
 const {
   classifyColabError,
@@ -419,6 +421,13 @@ async function testRunnerOverlapEarlyStopAndTimings(tmpDir) {
   assert.strictEqual(pollTiming.data.qwenLoadMs, 9100);
   assert.strictEqual(pollTiming.data.qwenDownloadedBytes, 16600000000);
   assert.strictEqual(pollTiming.data.qwenSnapshotBytes, 16600000000);
+  assert.strictEqual(pollTiming.data.whisperDownloadStatus, "ok");
+  assert.strictEqual(pollTiming.data.whisperLoadIncludesDownload, false);
+  assert.strictEqual(pollTiming.data.qwenDownloadStatus, "ok");
+  assert.strictEqual(pollTiming.data.qwenLoadIncludesDownload, false);
+  const modelTimingLogs = logLines.filter((l) => l.msg === "colab_cli_model_timing");
+  assert.strictEqual(modelTimingLogs.length, 1);
+  assert.strictEqual(modelTimingLogs[0].data.whisperDownloadStatus, "ok");
   // Remote progress is untrusted: malformed measurements become null,
   // and legacy progress without model_timings adds no invented fields.
   assert.strictEqual(sanitizeModelTimingsForLog(undefined), null);
@@ -437,10 +446,14 @@ async function testRunnerOverlapEarlyStopAndTimings(tmpDir) {
       whisperLoadMs: null,
       whisperDownloadedBytes: null,
       whisperSnapshotBytes: null,
+      whisperDownloadStatus: null,
+      whisperLoadIncludesDownload: null,
       qwenDownloadMs: null,
       qwenLoadMs: null,
       qwenDownloadedBytes: null,
       qwenSnapshotBytes: null,
+      qwenDownloadStatus: null,
+      qwenLoadIncludesDownload: null,
     },
   );
   const stopTiming = timings.find((l) => l.data.stage === "stop");
@@ -1012,6 +1025,223 @@ async function testMcpReadRetryAndContentsTransfer(tmpDir) {
   console.log("PASS MCP read retry, probe retry, contents transfer retry");
 }
 
+function testTimingSanitizeAndMergeUnits() {
+  // Status and load flag are validated, not passed through raw.
+  const sanitized = sanitizeModelTimingsForLog({
+    whisper: {
+      download_sec: 12.5,
+      load_sec: 3,
+      downloaded_bytes: 200,
+      snapshot_bytes: 100,
+      download_status: "ok",
+      load_includes_download: false,
+    },
+    qwen: {
+      download_sec: 1,
+      load_sec: null,
+      downloaded_bytes: 10,
+      snapshot_bytes: 10,
+      download_status: "bogus",
+      load_includes_download: "no",
+    },
+  });
+  assert.strictEqual(sanitized.whisperDownloadStatus, "ok");
+  assert.strictEqual(sanitized.whisperLoadIncludesDownload, false);
+  assert.strictEqual(sanitized.qwenDownloadStatus, null);
+  assert.strictEqual(sanitized.qwenLoadIncludesDownload, null);
+  // Later nulls never erase earned records; non-null (incl. false) wins.
+  const merged = mergeModelTimingFields(sanitized, {
+    whisperDownloadMs: null,
+    whisperDownloadStatus: null,
+    whisperLoadIncludesDownload: null,
+    qwenDownloadStatus: "failed",
+    qwenLoadIncludesDownload: true,
+  });
+  assert.strictEqual(merged.whisperDownloadMs, 12500);
+  assert.strictEqual(merged.whisperDownloadStatus, "ok");
+  assert.strictEqual(merged.whisperLoadIncludesDownload, false);
+  assert.strictEqual(merged.qwenDownloadStatus, "failed");
+  assert.strictEqual(merged.qwenLoadIncludesDownload, true);
+  // Slice timing whitelist: numeric fields only, honest nulls.
+  assert.strictEqual(sanitizeSliceTimingForLog(null), null);
+  assert.strictEqual(sanitizeSliceTimingForLog({ unrelated: 1 }), null);
+  assert.deepStrictEqual(
+    sanitizeSliceTimingForLog({
+      frame_extract_sec: 1.5,
+      qwen_generate_sec: 90,
+      prompt_tokens: 4590,
+      generated_tokens: 210,
+      qwen_retry_count: 1,
+      generation_tokens_per_sec: 2.333,
+      hook_generate_sec: "fast",
+      evil: "x",
+    }),
+    {
+      frameExtractSec: 1.5,
+      qwenGenerateSec: 90,
+      hookGenerateSec: null,
+      promptTokens: 4590,
+      generatedTokens: 210,
+      qwenRetryCount: 1,
+      generationTokensPerSec: 2.333,
+    },
+  );
+  console.log("PASS timing sanitize and merge units");
+}
+
+async function testRunnerTimingLogsOnChange(tmpDir) {
+  const vodPath = path.join(tmpDir, "timing-logs.mp4");
+  fs.writeFileSync(vodPath, Buffer.from("mp4"));
+  const logLines = [];
+  const whisperTiming = {
+    download_sec: 12.5,
+    load_sec: 3,
+    downloaded_bytes: 200,
+    snapshot_bytes: 100,
+    download_status: "ok",
+    load_includes_download: false,
+  };
+  const sliceOne = {
+    frame_extract_sec: 1,
+    qwen_generate_sec: 90,
+    prompt_tokens: 4590,
+    generated_tokens: 210,
+    qwen_retry_count: 0,
+    generation_tokens_per_sec: 2.333,
+  };
+  const progressSequence = [
+    {
+      stage: "analyzing",
+      percent: 66,
+      message: "Qwen slice 1/3 done (0-180s).",
+      slices_completed: 1,
+      slices_total: 3,
+      slice_timings: sliceOne,
+      model_timings: { whisper: whisperTiming, qwen: null },
+    },
+    // Identical timing payload: must dedupe, no second log lines.
+    {
+      stage: "analyzing",
+      percent: 66,
+      message: "Qwen slice 1/3 done (0-180s).",
+      slices_completed: 1,
+      slices_total: 3,
+      slice_timings: sliceOne,
+      model_timings: { whisper: whisperTiming, qwen: null },
+    },
+    {
+      stage: "analyzing",
+      percent: 77,
+      message: "Qwen slice 2/3 done (150-330s).",
+      slices_completed: 2,
+      slices_total: 3,
+      slice_timings: { ...sliceOne, generated_tokens: 180, qwen_retry_count: 1 },
+      // Whisper nulls must not erase the earned record; qwen appears.
+      model_timings: {
+        whisper: null,
+        qwen: {
+          download_sec: 45,
+          load_sec: 9,
+          downloaded_bytes: 1000,
+          snapshot_bytes: 1000,
+          download_status: "ok",
+          load_includes_download: false,
+        },
+      },
+    },
+  ];
+  let progressPolls = 0;
+  const runner = createColabCliRunner({
+    cli: {
+      checkWslAvailable: async () => ({ available: true }),
+      checkCliVersion: async () => ({ installed: true, version: "0.8.1" }),
+      sessions: async () => ({ stdout: "side-other\n" }),
+      newSession: async () => {},
+      uploadChunked: async () => {},
+      install: async () => {},
+      upload: async () => {},
+      execCode: async () => ({ stdout: "RUNTIME_ID=12345678-abcd\n" }),
+      download: async (_s, remote, dest) => {
+        const base = path.basename(remote);
+        if (base === "progress.json" && progressPolls < progressSequence.length) {
+          const payload = progressSequence[progressPolls];
+          progressPolls += 1;
+          fs.mkdirSync(path.dirname(dest), { recursive: true });
+          fs.writeFileSync(
+            dest,
+            JSON.stringify({
+              ...payload,
+              heartbeat_at: new Date().toISOString(),
+              updated_at: new Date().toISOString(),
+            }),
+          );
+          return;
+        }
+        writeArtifact(dest, base);
+      },
+      stop: async () => {},
+    },
+    paths: {
+      ANALYSIS_CACHE_DIR: tmpDir,
+      REPO_ROOT: path.resolve(__dirname, "../.."),
+      VENV_INTEL_PYTHON: process.execPath,
+    },
+    sendToRenderer: () => {},
+    log: {
+      info: (msg, data) => logLines.push({ msg, data }),
+      warn: (msg, data) => logLines.push({ msg, data }),
+      error: (msg, data) => logLines.push({ msg, data }),
+    },
+    sleepFn: async () => {},
+    pollIntervalMs: 1,
+    notebookCommit: "bac12611",
+    spawn: (_exe, _args) => {
+      const proc = new EventEmitter();
+      proc.stdout = new EventEmitter();
+      proc.stderr = new EventEmitter();
+      setImmediate(() => proc.emit("close", 0));
+      return proc;
+    },
+  });
+  const { jobId } = await runner.startColabJob({
+    vodId: "vod_timing_logs",
+    vodPath,
+    durationSec: 411,
+  });
+  for (let i = 0; i < 200 && runner.isJobActive(jobId); i += 1) await sleep(20);
+  assert.ok(!runner.isJobActive(jobId), "job finished");
+
+  const modelLogs = logLines.filter((l) => l.msg === "colab_cli_model_timing");
+  // Poll 1 earns whisper, poll 2 dedupes, poll 3 adds qwen while
+  // keeping whisper, done poll overwrites with final values.
+  assert.strictEqual(modelLogs.length, 3, JSON.stringify(modelLogs));
+  assert.strictEqual(modelLogs[0].data.whisperDownloadStatus, "ok");
+  assert.strictEqual(modelLogs[0].data.qwenDownloadStatus, null);
+  assert.strictEqual(modelLogs[1].data.whisperDownloadedBytes, 200);
+  assert.strictEqual(modelLogs[1].data.whisperDownloadStatus, "ok");
+  assert.strictEqual(modelLogs[1].data.qwenDownloadStatus, "ok");
+  assert.strictEqual(modelLogs[1].data.qwenLoadIncludesDownload, false);
+  // downloaded 200 > snapshot 100 * 1.05 warns exactly once.
+  const warns = logLines.filter(
+    (l) => l.msg === "colab_cli_model_timing_bytes_mismatch",
+  );
+  assert.strictEqual(warns.length, 1);
+  assert.strictEqual(warns[0].data.model, "whisper");
+  assert.strictEqual(warns[0].data.downloadedBytes, 200);
+  assert.strictEqual(warns[0].data.snapshotBytes, 100);
+  // One slice timing log per new slice, deduped on the repeat poll.
+  const sliceLogs = logLines.filter((l) => l.msg === "colab_cli_slice_timing");
+  assert.strictEqual(sliceLogs.length, 2, JSON.stringify(sliceLogs));
+  assert.strictEqual(sliceLogs[0].data.slicesCompleted, 1);
+  assert.strictEqual(sliceLogs[0].data.promptTokens, 4590);
+  assert.strictEqual(sliceLogs[0].data.generatedTokens, 210);
+  assert.strictEqual(sliceLogs[0].data.qwenRetryCount, 0);
+  assert.strictEqual(sliceLogs[1].data.slicesCompleted, 2);
+  assert.strictEqual(sliceLogs[1].data.generatedTokens, 180);
+  assert.strictEqual(sliceLogs[1].data.qwenRetryCount, 1);
+  console.log("PASS runner timing logs on change, dedupe, byte mismatch warn");
+}
+
 (async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-colab-efficiency-"));
   try {
@@ -1026,7 +1256,9 @@ async function testMcpReadRetryAndContentsTransfer(tmpDir) {
     await testRunnerInstallFailureAbortsUpload(tmpDir);
     await testRunnerUploadFirstPrecedenceAndMcpPlain(tmpDir);
     await testMcpReadRetryAndContentsTransfer(tmpDir);
-    console.log("\n11 passed, 0 failed");
+    testTimingSanitizeAndMergeUnits();
+    await testRunnerTimingLogsOnChange(tmpDir);
+    console.log("\n13 passed, 0 failed");
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

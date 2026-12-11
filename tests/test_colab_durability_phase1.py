@@ -683,7 +683,8 @@ def test_notebook_cell6_restores_qwen_and_stores_hook() -> None:
     assert '"hook_text": hook_text' in cell6
     assert '"frame_times_sec": frame_times' in cell6
     assert '"duration_sec": round(duration_sec, 3)' in cell6
-    assert "max_new_tokens=1200" in cell6
+    assert "max_new_tokens=QWEN_MAX_NEW_TOKENS" in cell6
+    assert "max_new_tokens=1200" not in cell6
     assert "repair_and_parse_qwen_json" in cell6
 
 

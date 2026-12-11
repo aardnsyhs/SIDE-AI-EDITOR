@@ -26,6 +26,7 @@ from PIL import Image
 
 import worker.colab_pipeline as pipeline_mod
 from worker.colab_pipeline import (
+    QWEN_MAX_NEW_TOKENS,
     QWEN_SCORE_KEYS,
     StageTimings,
     build_candidates_from_slices,
@@ -34,6 +35,7 @@ from worker.colab_pipeline import (
     normalize_qwen_parsed,
     plan_slices,
     qwen_raw_is_complete,
+    record_peak_memory,
     refine_core_bounds,
     run_pipeline,
     scenario_for_qwen,
@@ -421,6 +423,8 @@ class _FakeInputs(dict):
 
 
 class _FakeGenIds:
+    shape = (25,)
+
     def __getitem__(self, key):
         return self
 
@@ -479,6 +483,7 @@ def colab_fakes_411(monkeypatch, tmp_path):
         "frames": 0,
         "prompts": [],
         "model_downloads": [],
+        "generate_kwargs": [],
     }
     fake_torch = types.ModuleType("torch")
     fake_torch.float16 = "float16"
@@ -511,7 +516,12 @@ def colab_fakes_411(monkeypatch, tmp_path):
         @classmethod
         def from_pretrained(cls, *args, **kwargs):
             calls["qwen_load"] += 1
-            return SimpleNamespace(generate=lambda **kw: _FakeGenIds())
+
+            def _generate(**kw):
+                calls["generate_kwargs"].append(kw)
+                return _FakeGenIds()
+
+            return SimpleNamespace(generate=_generate)
 
     def _fake_pipeline(task, model=None, tokenizer=None, feature_extractor=None, dtype=None):
         chunks = []
@@ -534,11 +544,23 @@ def colab_fakes_411(monkeypatch, tmp_path):
     def _fake_snapshot_download(repo_id, allow_patterns=None):
         calls["model_downloads"].append((repo_id, tuple(allow_patterns or ())))
         repo_dir = hf_cache / f"models--{repo_id.replace('/', '--')}"
+        blobs = repo_dir / "blobs"
         snapshot = repo_dir / "snapshots" / "test-revision"
+        blobs.mkdir(parents=True, exist_ok=True)
         snapshot.mkdir(parents=True, exist_ok=True)
         size = 1024 if "whisper" in repo_id else 4096
-        (snapshot / "model.safetensors").write_bytes(b"x" * size)
-        (snapshot / "config.json").write_text("{}", encoding="utf-8")
+        # Real HF layout: physical files under blobs/, snapshot
+        # entries are symlinks into blobs/. Byte accounting must
+        # count each downloaded byte once, not once per link.
+        (blobs / "model-blob").write_bytes(b"x" * size)
+        (blobs / "config-blob").write_text("{}", encoding="utf-8")
+        for name, blob in (
+            ("model.safetensors", "model-blob"),
+            ("config.json", "config-blob"),
+        ):
+            link = snapshot / name
+            if not link.exists():
+                link.symlink_to(blobs / blob)
         return str(snapshot)
 
     huggingface_hub = types.ModuleType("huggingface_hub")
@@ -639,6 +661,23 @@ def test_run_pipeline_411s_slices_once_loaded_models(tmp_path, colab_fakes_411) 
     assert qwen_raw["model_timings"]["qwen"]["snapshot_bytes"] == 4098
     assert qwen_raw["model_timings"]["qwen"]["load_sec"] >= 0
     assert qwen_raw["model_timings"]["qwen"]["load_includes_download"] is False
+    # Generation cap: slice JSON calls use the shared constant, hook
+    # calls keep their small cap, and no call pays repetition_penalty.
+    assert QWEN_MAX_NEW_TOKENS == 640
+    caps = [kw["max_new_tokens"] for kw in calls["generate_kwargs"]]
+    assert caps.count(QWEN_MAX_NEW_TOKENS) == 3
+    assert all(cap in (QWEN_MAX_NEW_TOKENS, 64) for cap in caps)
+    assert all("repetition_penalty" not in kw for kw in calls["generate_kwargs"])
+    # Per-slice token accounting from the fake tensors (prompt shape
+    # 10, generated shape 25, no retry). Tokens/sec is null when the
+    # fake generate rounds to zero seconds, positive otherwise.
+    for entry in qwen_raw["slices"]:
+        slice_timings = entry["timings_sec"]
+        assert slice_timings["prompt_tokens"] == 10
+        assert slice_timings["generated_tokens"] == 25
+        assert slice_timings["qwen_retry_count"] == 0
+        tps = slice_timings["generation_tokens_per_sec"]
+        assert tps is None or tps > 0
 
     data = json.loads((out / "candidates.json").read_text(encoding="utf-8"))
     candidates = data["candidates"]
@@ -765,17 +804,41 @@ def test_slice_done_progress_reports_slices_completed(
         [slice_result(0, 0, 180, make_parsed("lucu", 8.0, (20.0, 70.0)), hook="hook satu")],
     )
     (out / "qwen_raw.json").write_text(json.dumps(partial), encoding="utf-8")
-    seen: list[tuple[str, int | None, int | None]] = []
+    seen: list[dict] = []
     real_write_progress = pipeline_mod.write_progress
 
     def capturing_write_progress(progress_path, stage, percent, message, **extra):
-        seen.append((stage, extra.get("slices_completed"), extra.get("slices_total")))
+        seen.append(
+            {
+                "stage": stage,
+                "message": message,
+                "slices_completed": extra.get("slices_completed"),
+                "slices_total": extra.get("slices_total"),
+                "slice_timings": extra.get("slice_timings"),
+            }
+        )
         return real_write_progress(progress_path, stage, percent, message, **extra)
 
     monkeypatch.setattr(pipeline_mod, "write_progress", capturing_write_progress)
     assert run_pipeline(_make_args(tmp_path, resume_from_stage="analyze")) == 0
-    slice_done = [s for s in seen if s[1] is not None]
+    slice_done = [
+        (s["stage"], s["slices_completed"], s["slices_total"])
+        for s in seen
+        if s["slices_completed"] is not None and " done " in s["message"]
+    ]
     assert slice_done == [("analyzing", 2, 3), ("analyzing", 3, 3)]
+    # Before each slice generate, progress names the slice in flight
+    # with the current completed count (1 restored, then 2).
+    generating = [s for s in seen if " generating " in s["message"]]
+    assert [s["slices_completed"] for s in generating] == [1, 2]
+    assert "Qwen slice 2/3 generating" in generating[0]["message"]
+    assert "Qwen slice 3/3 generating" in generating[1]["message"]
+    # Slice-done writes carry that slice's timing fields.
+    done_writes = [s for s in seen if " done " in s["message"]]
+    for write in done_writes:
+        assert write["slice_timings"]["prompt_tokens"] == 10
+        assert write["slice_timings"]["generated_tokens"] == 25
+        assert write["slice_timings"]["qwen_retry_count"] == 0
 
 
 # ---------------------------------------------------------------------------
@@ -793,10 +856,16 @@ def test_measure_model_download_reports_delta_and_snapshot_bytes(tmp_path, monke
     def fake_snapshot_download(repo_id, allow_patterns=None):
         seen["repo_id"] = repo_id
         seen["allow_patterns"] = tuple(allow_patterns or ())
+        blobs = repo_dir / "blobs"
         snapshot = repo_dir / "snapshots" / "rev"
         snapshot.mkdir(parents=True)
-        (snapshot / "model.safetensors").write_bytes(b"x" * 1024)
-        (snapshot / "config.json").write_text("{}", encoding="utf-8")
+        # Real HF layout: physical blobs, snapshot symlinks to them.
+        # Counting the whole repo dir with follow-links would report
+        # 2052 downloaded bytes for this 1026 byte snapshot.
+        (blobs / "model-blob").write_bytes(b"x" * 1024)
+        (blobs / "config-blob").write_text("{}", encoding="utf-8")
+        (snapshot / "model.safetensors").symlink_to(blobs / "model-blob")
+        (snapshot / "config.json").symlink_to(blobs / "config-blob")
         return str(snapshot)
 
     hub = types.ModuleType("huggingface_hub")
@@ -854,6 +923,73 @@ def test_measure_model_download_unavailable_reports_null(monkeypatch) -> None:
     assert timings.get("whisper_download_sec") is None
 
 
+def test_measure_model_download_dedupe_fallback_without_blobs(tmp_path, monkeypatch) -> None:
+    # Nonstandard cache with no blobs dir: the whole-repo delta must
+    # still dedupe by inode, so a second link to one physical file
+    # is not counted as extra downloaded bytes.
+    hf_cache = tmp_path / "hf-cache"
+    repo_dir = hf_cache / "models--openai--whisper-large-v3-turbo"
+
+    def fake_snapshot_download(repo_id, allow_patterns=None):
+        snapshot = repo_dir / "snapshots" / "rev"
+        shared = repo_dir / "shared"
+        snapshot.mkdir(parents=True)
+        shared.mkdir(parents=True)
+        (snapshot / "model.safetensors").write_bytes(b"x" * 1024)
+        (shared / "config.json").write_text("{}", encoding="utf-8")
+        (snapshot / "config.json").symlink_to(shared / "config.json")
+        return str(snapshot)
+
+    hub = types.ModuleType("huggingface_hub")
+    hub.snapshot_download = fake_snapshot_download
+    hub.constants = SimpleNamespace(HF_HUB_CACHE=str(hf_cache))
+    monkeypatch.setitem(sys.modules, "huggingface_hub", hub)
+
+    result = measure_model_download(
+        "openai/whisper-large-v3-turbo", StageTimings(), "whisper_download_sec"
+    )
+    assert result["download_status"] == "ok"
+    assert result["downloaded_bytes"] == 1026
+    assert result["snapshot_bytes"] == 1026
+
+
+def test_record_peak_memory_preserves_timing_fields(tmp_path) -> None:
+    progress = tmp_path / "progress.json"
+    progress.write_text(
+        json.dumps(
+            {
+                "stage": "transcribing",
+                "timings_sec": {"whisper_download_sec": 12.5},
+                "model_timings": {"whisper": {"download_status": "ok"}, "qwen": None},
+            }
+        ),
+        encoding="utf-8",
+    )
+    # Bare call merges earned timings from the existing progress file.
+    record_peak_memory(progress, "analyzing", 55, "Running Qwen...")
+    payload = json.loads(progress.read_text(encoding="utf-8"))
+    assert payload["timings_sec"] == {"whisper_download_sec": 12.5}
+    assert payload["model_timings"]["whisper"]["download_status"] == "ok"
+    # Fresh extras win over the merged copy.
+    record_peak_memory(
+        progress,
+        "analyzing",
+        55,
+        "Running Qwen...",
+        timings_sec={"qwen_download_sec": 3.0},
+        model_timings={"whisper": None, "qwen": {"download_status": "ok"}},
+    )
+    payload = json.loads(progress.read_text(encoding="utf-8"))
+    assert payload["timings_sec"] == {"qwen_download_sec": 3.0}
+    assert payload["model_timings"]["qwen"]["download_status"] == "ok"
+
+
+def test_qwen_prompt_caps_hud_and_escapes_attention_quotes() -> None:
+    prompt = build_qwen_user_prompt(0.0, 180.0, 411.3, [18.0], "[0.0-8.0] halo")
+    assert "hud_verbatim, MAKSIMAL 6 item" in prompt
+    assert 'escape tanda kutipnya di dalam JSON (tulis \\")' in prompt
+
+
 # ---------------------------------------------------------------------------
 # Notebook mirror
 # ---------------------------------------------------------------------------
@@ -879,8 +1015,19 @@ def test_notebook_mirrors_taxonomy_slicing_and_honesty() -> None:
         "downloaded_bytes",
         "snapshot_bytes",
         '"model_timings": dict(MODEL_TIMINGS)',
+        "QWEN_MAX_NEW_TOKENS = 640",
+        "max_new_tokens=QWEN_MAX_NEW_TOKENS",
+        "MAKSIMAL 6 item",
+        "_physical_path_size_bytes",
+        "_cache_downloaded_bytes_delta",
+        '"prompt_tokens"',
+        '"generated_tokens"',
+        '"qwen_retry_count"',
+        '"generation_tokens_per_sec"',
     ):
         assert token in source, token
+    assert "max_new_tokens=1200" not in source
+    assert "repetition_penalty=" not in source
     assert '"suggested_crop_offset_x": 0.50' not in source
     assert '"audio_coverage_pct": 1.0' not in source
 

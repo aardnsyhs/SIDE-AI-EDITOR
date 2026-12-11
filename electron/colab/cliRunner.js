@@ -136,6 +136,8 @@ function sanitizeModelTimingsForLog(value) {
     isFiniteNumber(seconds) && seconds >= 0 ? Math.round(seconds * 1000) : null;
   const bytes = (count) =>
     Number.isSafeInteger(count) && count >= 0 ? count : null;
+  const downloadStatus = (status) =>
+    ["ok", "failed", "unavailable"].includes(status) ? status : null;
   const fields = {};
   let sawModel = false;
   for (const model of ["whisper", "qwen"]) {
@@ -147,15 +149,67 @@ function sanitizeModelTimingsForLog(value) {
       fields[`${prefix}LoadMs`] = secondsToMs(entry.load_sec);
       fields[`${prefix}DownloadedBytes`] = bytes(entry.downloaded_bytes);
       fields[`${prefix}SnapshotBytes`] = bytes(entry.snapshot_bytes);
+      fields[`${prefix}DownloadStatus`] = downloadStatus(entry.download_status);
+      fields[`${prefix}LoadIncludesDownload`] =
+        typeof entry.load_includes_download === "boolean"
+          ? entry.load_includes_download
+          : null;
     } else if (entry === null) {
       sawModel = true;
       fields[`${prefix}DownloadMs`] = null;
       fields[`${prefix}LoadMs`] = null;
       fields[`${prefix}DownloadedBytes`] = null;
       fields[`${prefix}SnapshotBytes`] = null;
+      fields[`${prefix}DownloadStatus`] = null;
+      fields[`${prefix}LoadIncludesDownload`] = null;
     }
   }
   return sawModel ? fields : null;
+}
+
+// Merge sanitized model timing fields across polls: a later poll
+// carrying nulls (for example a progress write that lost the timing
+// fields, or a model not measured yet) must not erase a record an
+// earlier poll already earned. Non-null values always win, including
+// false for loadIncludesDownload.
+function mergeModelTimingFields(previous, next) {
+  if (!next) return previous || null;
+  if (!previous) return { ...next };
+  const merged = { ...previous };
+  for (const [key, value] of Object.entries(next)) {
+    if (value !== null && value !== undefined) merged[key] = value;
+    else if (!(key in merged)) merged[key] = null;
+  }
+  return merged;
+}
+
+// Per-slice timing from progress.json slice_timings (remote output,
+// so whitelist numeric fields only). Seconds and tokens/sec stay
+// floats; token and retry counts must be safe integers. Invalid or
+// missing measurements become null, never invented zeroes. Returns
+// null when the payload carries none of the known fields.
+function sanitizeSliceTimingForLog(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const seconds = (n) => (isFiniteNumber(n) && n >= 0 ? n : null);
+  const count = (n) => (Number.isSafeInteger(n) && n >= 0 ? n : null);
+  const spec = [
+    ["frame_extract_sec", "frameExtractSec", seconds],
+    ["qwen_generate_sec", "qwenGenerateSec", seconds],
+    ["hook_generate_sec", "hookGenerateSec", seconds],
+    ["prompt_tokens", "promptTokens", count],
+    ["generated_tokens", "generatedTokens", count],
+    ["qwen_retry_count", "qwenRetryCount", count],
+    ["generation_tokens_per_sec", "generationTokensPerSec", seconds],
+  ];
+  const fields = {};
+  let sawField = false;
+  for (const [sourceKey, logKey, validate] of spec) {
+    if (sourceKey in value) {
+      sawField = true;
+      fields[logKey] = validate(value[sourceKey]);
+    }
+  }
+  return sawField ? fields : null;
 }
 
 /**
@@ -1144,6 +1198,9 @@ function createColabCliRunner(opts) {
     let pollOutcome = "error";
     let lastPollStage = null;
     let lastModelTimingFields = null;
+    let lastModelTimingSignature = null;
+    const warnedByteMismatchSignatures = new Set();
+    let lastSliceTimingSignature = null;
 
     // Download one stage artifact when the poll observes it exists (a
     // completed stage, or a partial qwen_raw.json that grew), verify
@@ -2029,7 +2086,77 @@ function createColabCliRunner(opts) {
             lastDriveBackup = prog.drive_backup;
           }
           const modelTimingFields = sanitizeModelTimingsForLog(prog.model_timings);
-          if (modelTimingFields) lastModelTimingFields = modelTimingFields;
+          if (modelTimingFields) {
+            lastModelTimingFields = mergeModelTimingFields(
+              lastModelTimingFields,
+              modelTimingFields,
+            );
+            // Log as soon as a model timing record is earned or
+            // changes during polling, not only in the final poll
+            // timing line: a reclaim mid-analyzing used to leave no
+            // timing evidence at all. Identical polls dedupe.
+            const signature = JSON.stringify(lastModelTimingFields);
+            if (signature !== lastModelTimingSignature) {
+              lastModelTimingSignature = signature;
+              if (log && typeof log.info === "function") {
+                log.info("colab_cli_model_timing", {
+                  jobId,
+                  vodId,
+                  ...lastModelTimingFields,
+                });
+              }
+              for (const model of ["whisper", "qwen"]) {
+                const downloaded = lastModelTimingFields[`${model}DownloadedBytes`];
+                const snapshot = lastModelTimingFields[`${model}SnapshotBytes`];
+                if (
+                  Number.isSafeInteger(downloaded) &&
+                  Number.isSafeInteger(snapshot) &&
+                  snapshot > 0 &&
+                  downloaded > snapshot * 1.05
+                ) {
+                  const warnSignature = `${model}:${downloaded}:${snapshot}`;
+                  if (!warnedByteMismatchSignatures.has(warnSignature)) {
+                    warnedByteMismatchSignatures.add(warnSignature);
+                    if (log && typeof log.warn === "function") {
+                      log.warn("colab_cli_model_timing_bytes_mismatch", {
+                        jobId,
+                        vodId,
+                        model,
+                        downloadedBytes: downloaded,
+                        snapshotBytes: snapshot,
+                      });
+                    }
+                  }
+                }
+              }
+            }
+          }
+          const sliceTimingFields = sanitizeSliceTimingForLog(prog.slice_timings);
+          if (sliceTimingFields) {
+            const slicesCompleted = Number.isSafeInteger(prog.slices_completed)
+              ? prog.slices_completed
+              : null;
+            const slicesTotal = Number.isSafeInteger(prog.slices_total)
+              ? prog.slices_total
+              : null;
+            const signature = JSON.stringify({
+              slicesCompleted,
+              slicesTotal,
+              ...sliceTimingFields,
+            });
+            if (signature !== lastSliceTimingSignature) {
+              lastSliceTimingSignature = signature;
+              if (log && typeof log.info === "function") {
+                log.info("colab_cli_slice_timing", {
+                  jobId,
+                  vodId,
+                  slicesCompleted,
+                  slicesTotal,
+                  ...sliceTimingFields,
+                });
+              }
+            }
+          }
           // Phase 2: session record follows every successful poll, so a
           // restart can tell a detached live job from a dead one. The
           // heartbeat field is only patched when the poll carried one, so
@@ -2772,6 +2899,8 @@ module.exports = {
   qwenCheckpointMeta,
   recordVerifiedArtifact,
   sanitizeModelTimingsForLog,
+  mergeModelTimingFields,
+  sanitizeSliceTimingForLog,
   restoreFromDrive,
   probeCliRuntimeState,
   CHECKPOINT_ARTIFACTS,

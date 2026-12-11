@@ -44,6 +44,12 @@ LOWER_TO_PROPER = {n.lower(): n for n in PROPER_NOUNS}
 LAYAK_MIN_SCORE = 6.0
 N_FRAMES = 5
 FRAME_W, FRAME_H = 960, 540
+# Structured Qwen JSON output is small (scores, category, bounds,
+# attention line, short summary, capped HUD list, corrections), so
+# 640 new tokens bounds runaway generation without truncating a
+# valid object. The old 1200 cap let a looping slice burn roughly
+# double the decode time before the JSON repair retry paid again.
+QWEN_MAX_NEW_TOKENS = 640
 # Long inputs are sliced inside one session: Whisper and Qwen each load
 # once, Qwen scores each 180s slice, and candidates are refined to
 # bounded 15-88.5s windows (+1.5s hook = 90s total). The 30s overlap keeps a moment that crosses a
@@ -596,6 +602,64 @@ def _path_size_bytes(path: Path) -> int | None:
         return None
 
 
+def _physical_path_size_bytes(path: Path) -> int | None:
+    """Physical bytes under path, counting each inode once.
+
+    Hugging Face cache layout stores each file once under blobs/ and
+    links it from snapshots/<rev>/. Following links over the whole
+    repo cache dir therefore counts every downloaded byte twice
+    (live evidence: downloaded_bytes was exactly 2x snapshot_bytes).
+    Dedupe by (st_dev, st_ino) so hard links and snapshot symlinks
+    to one blob count once. Missing path is zero; any unreadable
+    entry makes the measurement null, same honesty rule as
+    _path_size_bytes.
+    """
+    try:
+        if not path.exists():
+            return 0
+        seen: set[tuple[int, int]] = set()
+        total = 0
+        entries = [path] if path.is_file() else list(path.rglob("*"))
+        for entry in entries:
+            if not entry.is_file():
+                continue
+            stat = entry.stat()
+            key = (stat.st_dev, stat.st_ino)
+            if key in seen:
+                continue
+            seen.add(key)
+            total += stat.st_size
+        return total
+    except OSError:
+        return None
+
+
+def _cache_downloaded_bytes_delta(
+    cache_dir: Path,
+    blobs_before: int | None,
+    dedupe_before: int | None,
+) -> int | None:
+    """Downloaded bytes since the before measurements, or None.
+
+    Preferred surface is the physical blobs/ dir: new blobs are the
+    bytes actually transferred. When no blobs dir exists after the
+    download (nonstandard cache layout), fall back to the inode
+    deduped whole-repo delta. A blobs dir that appears during the
+    download counts from zero, because pre-existing snapshot files
+    were not transferred by this call.
+    """
+    blobs_dir = cache_dir / "blobs"
+    if blobs_dir.exists():
+        blobs_after = _physical_path_size_bytes(blobs_dir)
+        if blobs_after is None or blobs_before is None:
+            return None
+        return max(0, blobs_after - blobs_before)
+    dedupe_after = _physical_path_size_bytes(cache_dir)
+    if dedupe_after is None or dedupe_before is None:
+        return None
+    return max(0, dedupe_after - dedupe_before)
+
+
 def _hf_repo_cache_dir(model_id: str) -> Path:
     """Hugging Face cache directory for one model repository."""
     cache_dir: Path | None = None
@@ -651,7 +715,11 @@ def measure_model_download(
         return result
 
     cache_dir = _hf_repo_cache_dir(model_id)
-    bytes_before = _path_size_bytes(cache_dir)
+    blobs_dir = cache_dir / "blobs"
+    # Absent blobs dir before the download is a real zero for the
+    # blobs delta; an existing but unreadable one stays null.
+    blobs_before = _physical_path_size_bytes(blobs_dir) if blobs_dir.exists() else 0
+    dedupe_before = _physical_path_size_bytes(cache_dir)
     started = time.monotonic()
     snapshot_path: Path | None = None
     try:
@@ -672,9 +740,9 @@ def measure_model_download(
     finally:
         elapsed = time.monotonic() - started
         result["download_sec"] = timings.record(timing_name, elapsed)
-        bytes_after = _path_size_bytes(cache_dir)
-        if bytes_before is not None and bytes_after is not None:
-            result["downloaded_bytes"] = max(0, bytes_after - bytes_before)
+        result["downloaded_bytes"] = _cache_downloaded_bytes_delta(
+            cache_dir, blobs_before, dedupe_before
+        )
         if snapshot_path is not None:
             result["snapshot_bytes"] = _path_size_bytes(snapshot_path)
     print(
@@ -1710,11 +1778,29 @@ def peak_memory_fields() -> dict:
     return fields
 
 
-def record_peak_memory(progress_path: Path | None, stage: str, percent: int, message: str) -> None:
+def record_peak_memory(
+    progress_path: Path | None, stage: str, percent: int, message: str, **extra
+) -> None:
     """Write a progress update carrying the current peak memory fields.
     Runs right before a model load, so the next failure can distinguish
-    GPU OOM from host-RAM OOM."""
-    write_progress(progress_path, stage, percent, message, **peak_memory_fields())
+    GPU OOM from host-RAM OOM.
+
+    Timing fields must survive this write: a bare progress rewrite
+    here used to wipe model_timings/timings_sec earned by earlier
+    stages, so the runner polling during the load saw nulls and the
+    final record could lose the Whisper download timing. Callers
+    pass fresh timings via extra; anything not passed is merged
+    from the existing progress.json when readable.
+    """
+    merged = dict(extra)
+    if progress_path is not None:
+        with contextlib.suppress(OSError, ValueError):
+            existing = json.loads(progress_path.read_text(encoding="utf-8"))
+            if isinstance(existing, dict):
+                for key in ("timings_sec", "model_timings"):
+                    if key not in merged and existing.get(key) is not None:
+                        merged[key] = existing[key]
+    write_progress(progress_path, stage, percent, message, **peak_memory_fields(), **merged)
 
 
 def _derive_video_duration_sec(video_path: Path) -> float | None:
@@ -1749,14 +1835,14 @@ Transkrip Whisper slice ini dengan timestamp absolut (sumber kebenaran, JANGAN d
 
 Tugas:
 1. Deskripsikan lokasi dan aksi karakter secara singkat (1-2 kalimat).
-2. Ekstrak teks HUD/chat yang TERLIHAT JELAS saja, verbatim, ke dalam list hud_verbatim. Jika tidak terbaca, tulis "tidak terbaca". Jangan menebak angka uang atau nama.
+2. Ekstrak teks HUD/chat yang TERLIHAT JELAS saja, verbatim, ke dalam list hud_verbatim, MAKSIMAL 6 item (pilih yang paling jelas dan relevan). Jika tidak terbaca, tulis "tidak terbaca". Jangan menebak angka uang atau nama.
 3. Petakan bukti HUD ke kategori berikut HANYA jika ada bukti visualnya: HUD_KILL_FEED, HUD_MONEY_TRANSFER, HUD_POLICE_DISPATCH, HUD_CHAT_LOG. Jika tidak ada, list kosong.
 4. Usulkan koreksi proper noun HANYA dari allowlist ini: {PROPER_NOUNS}. Format: {{"asli": "bonar", "koreksi": "Bonar"}}. Jangan koreksi kata lain.
 5. Beri skor 0.0 sampai 10.0 untuk tiap kategori: lucu (komedi), grup (interaksi 3+ karakter: nongkrong, bercanda bareng, rapat geng), romantis (bucin/pendekatan), konfrontasi (adu mulut, ancaman, ketegangan antar karakter), aksi (tembak-menembak/perkelahian), kejar_kejaran (pursuit kendaraan), polisi (encounter polisi: razia, tilang, penangkapan, negosiasi dengan polisi). 0 berarti tidak ada unsur itu sama sekali, 10 berarti sangat kuat.
 6. Tentukan kategori_utama dari kategori yang PALING TERAMATI di slice ini, WALAUPUN skornya rendah. Gunakan "netral" HANYA jika tidak ada kategori di atas yang teramati sama sekali. Skor rendah bukan alasan mengganti kategori teramati menjadi netral.
 7. layak_render true HANYA jika skor tertinggi minimal {LAYAK_MIN_SCORE} dan kategori_utama bukan netral. Ini keputusan terpisah dari kategori_utama.
 8. Tentukan momen terbaik slice ini: momen_mulai_detik dan momen_selesai_detik dalam detik absolut dari awal video, di dalam rentang slice {slice_start_sec:.1f}-{slice_end_sec:.1f}, durasi 15 sampai 83.5 detik. Pilih momen TERPENDEK yang utuh (awal konflik sampai punchline/penyelesaian): target 20-45 detik, di atas 60 detik HANYA jika arc dialognya memang tidak bisa dipotong lebih pendek. Jangan memanjangkan momen sampai batas maksimum.
-9. Dari TRANSKRIP dialog slice ini, pilih SATU baris dialog terkuat yang paling menarik perhatian viewer di detik-detik pertama (konflik, ancaman, punchline, pengungkapan, atau pertanyaan menggantung) — baris yang bisa membuka klip tanpa pemanasan datar. Salin baris itu VERBATIM dari transkrip ke attention_line dan tulis detik absolut mulai baris itu ke attention_start_detik. Jika tidak ada dialog, attention_line string kosong dan attention_start_detik 0.
+9. Dari TRANSKRIP dialog slice ini, pilih SATU baris dialog terkuat yang paling menarik perhatian viewer di detik-detik pertama (konflik, ancaman, punchline, pengungkapan, atau pertanyaan menggantung) — baris yang bisa membuka klip tanpa pemanasan datar. Salin baris itu VERBATIM dari transkrip ke attention_line dan tulis detik absolut mulai baris itu ke attention_start_detik. Jika baris itu mengandung tanda kutip ganda, escape tanda kutipnya di dalam JSON (tulis \\") agar JSON tetap valid. Jika tidak ada dialog, attention_line string kosong dan attention_start_detik 0.
 
 Balas HANYA dalam JSON valid dengan persis key berikut, tanpa teks lain di luar JSON:
 {{
@@ -2049,7 +2135,14 @@ def run_pipeline(args: argparse.Namespace) -> int:
                 )
 
             model_id = "openai/whisper-large-v3-turbo"
-            record_peak_memory(progress_path, "transcribing", 15, "Extracting 16kHz audio and running Whisper large-v3-turbo...")
+            record_peak_memory(
+                progress_path,
+                "transcribing",
+                15,
+                "Extracting 16kHz audio and running Whisper large-v3-turbo...",
+                timings_sec=timings.snapshot(),
+                model_timings=model_timings,
+            )
             model_timings["whisper"] = measure_model_download(
                 model_id, timings, "whisper_download_sec"
             )
@@ -2214,7 +2307,14 @@ def run_pipeline(args: argparse.Namespace) -> int:
                 bnb_4bit_compute_dtype=torch.float16,
                 bnb_4bit_use_double_quant=True,
             )
-            record_peak_memory(progress_path, "analyzing", 55, "Running Qwen2.5-VL-7B-Instruct...")
+            record_peak_memory(
+                progress_path,
+                "analyzing",
+                55,
+                "Running Qwen2.5-VL-7B-Instruct...",
+                timings_sec=timings.snapshot(),
+                model_timings=model_timings,
+            )
             qwen_model_id = "Qwen/Qwen2.5-VL-7B-Instruct"
             model_timings["qwen"] = measure_model_download(
                 qwen_model_id, timings, "qwen_download_sec"
@@ -2240,14 +2340,50 @@ def run_pipeline(args: argparse.Namespace) -> int:
                 "Jangan mengubah isi dialog — transkrip Whisper adalah sumber kebenaran."
             )
 
-            def _generate_qwen(msgs, max_new_tokens=1200):
+            # Per-call generation stats (prompt/generated tokens and
+            # generate seconds) recorded in a closure list so the
+            # draft_hook_text generate_fn contract stays "returns str".
+            # Each slice reads the window of calls it made (main plus
+            # any JSON repair retry); hook calls land after that
+            # window and stay out of the slice token counts.
+            qwen_gen_stats: list[dict] = []
+
+            def _generate_qwen(msgs, max_new_tokens=QWEN_MAX_NEW_TOKENS, do_sample=False, temperature=None):
                 t_in = vlm_processor.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
                 imgs, vids = process_vision_info(msgs)
                 inp = vlm_processor(
                     text=[t_in], images=imgs, videos=vids, padding=True, return_tensors="pt"
                 ).to("cuda")
-                gen_ids = vlm_model.generate(**inp, max_new_tokens=max_new_tokens, do_sample=False, repetition_penalty=1.15)
+                # No repetition_penalty: on structured JSON it taxes
+                # every repeated key/quote token and slows decode for
+                # no quality gain. Greedy main call, sampled retry.
+                generate_kwargs: dict = {
+                    "max_new_tokens": max_new_tokens,
+                    "do_sample": do_sample,
+                }
+                if do_sample and temperature is not None:
+                    generate_kwargs["temperature"] = temperature
+                prompt_tokens = None
+                with contextlib.suppress(Exception):
+                    prompt_tokens = int(inp.input_ids.shape[1])
+                gen_started = time.monotonic()
+                gen_ids = vlm_model.generate(**inp, **generate_kwargs)
+                gen_seconds = time.monotonic() - gen_started
                 out_ids = gen_ids[0, inp.input_ids.shape[1] :]
+                generated_tokens = None
+                with contextlib.suppress(Exception):
+                    generated_tokens = int(out_ids.shape[0])
+                if generated_tokens is None:
+                    with contextlib.suppress(Exception):
+                        generated_tokens = len(out_ids)
+                qwen_gen_stats.append(
+                    {
+                        "prompt_tokens": prompt_tokens,
+                        "generated_tokens": generated_tokens,
+                        "seconds": round(gen_seconds, 3),
+                        "max_new_tokens": max_new_tokens,
+                    }
+                )
                 return vlm_processor.decode(out_ids, skip_special_tokens=True).strip()
 
             for plan in slices:
@@ -2258,7 +2394,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
                 following = next_needed_slice(after_index=index)
                 if following is not None:
                     start_frame_prefetch(following)
-                slice_timings: dict[str, float] = {}
+                slice_timings: dict = {}
                 (frames, hud_crops, frame_times), frame_sec = frame_futures.pop(index).result()
                 slice_timings["frame_extract_sec"] = round(frame_sec, 3)
                 timings.record("frame_extract_sec", frame_sec)
@@ -2285,7 +2421,11 @@ def run_pipeline(args: argparse.Namespace) -> int:
                     {"role": "user", "content": content},
                 ]
 
+                retry_count = 0
+
                 def _retry_qwen_json(bad_raw: str, _messages=messages) -> str:
+                    nonlocal retry_count
+                    retry_count += 1
                     retry_msgs = _messages + [
                         {"role": "assistant", "content": [{"type": "text", "text": bad_raw}]},
                         {
@@ -2298,22 +2438,58 @@ def run_pipeline(args: argparse.Namespace) -> int:
                             ],
                         },
                     ]
-                    t_in = vlm_processor.apply_chat_template(retry_msgs, tokenize=False, add_generation_prompt=True)
-                    imgs, vids = process_vision_info(retry_msgs)
-                    inp = vlm_processor(
-                        text=[t_in], images=imgs, videos=vids, padding=True, return_tensors="pt"
-                    ).to("cuda")
-                    gen_ids = vlm_model.generate(**inp, max_new_tokens=1200, do_sample=True, temperature=0.2, repetition_penalty=1.15)
-                    return vlm_processor.decode(gen_ids[0, inp.input_ids.shape[1] :], skip_special_tokens=True).strip()
+                    return _generate_qwen(
+                        retry_msgs,
+                        max_new_tokens=QWEN_MAX_NEW_TOKENS,
+                        do_sample=True,
+                        temperature=0.2,
+                    )
 
+                # Announce the slice before the long generate so a
+                # poller can tell which slice is in flight and how
+                # many are already checkpointed, instead of watching
+                # a stale analyzing message for minutes.
+                wp(
+                    "analyzing",
+                    55 + int(35 * len(slice_results) / max(len(slices), 1)),
+                    f"Qwen slice {index + 1}/{len(slices)} generating "
+                    f"({plan['slice_start_sec']:.0f}-{plan['slice_end_sec']:.0f}s)...",
+                    slices_completed=len(slice_results),
+                    slices_total=len(slices),
+                )
+                gen_stats_start = len(qwen_gen_stats)
                 gen_start = time.monotonic()
-                raw_output = _generate_qwen(messages, max_new_tokens=1200)
+                raw_output = _generate_qwen(messages, max_new_tokens=QWEN_MAX_NEW_TOKENS)
                 qwen_parsed, raw_output = repair_and_parse_qwen_json(
                     raw_output, retry_fn=_retry_qwen_json
                 )
                 qwen_parsed = normalize_qwen_parsed(qwen_parsed)
                 slice_timings["qwen_generate_sec"] = round(time.monotonic() - gen_start, 3)
                 timings.record("qwen_generate_sec", slice_timings["qwen_generate_sec"])
+                # Token accounting for this slice (main + retry calls
+                # only, hook excluded). Honest nulls when a count
+                # could not be read from the tensors.
+                slice_calls = qwen_gen_stats[gen_stats_start:]
+                prompt_counts = [c["prompt_tokens"] for c in slice_calls]
+                generated_counts = [c["generated_tokens"] for c in slice_calls]
+                slice_timings["prompt_tokens"] = (
+                    sum(prompt_counts)
+                    if slice_calls and all(c is not None for c in prompt_counts)
+                    else None
+                )
+                slice_timings["generated_tokens"] = (
+                    sum(generated_counts)
+                    if slice_calls and all(c is not None for c in generated_counts)
+                    else None
+                )
+                slice_timings["qwen_retry_count"] = retry_count
+                gen_seconds_total = sum(c["seconds"] for c in slice_calls)
+                slice_timings["generation_tokens_per_sec"] = (
+                    round(slice_timings["generated_tokens"] / gen_seconds_total, 3)
+                    if slice_timings["generated_tokens"] is not None
+                    and gen_seconds_total > 0
+                    else None
+                )
 
                 # Hook only for layak slices, scoped to the refined
                 # core transcript; non-layak candidates keep an honest
@@ -2386,6 +2562,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
                     # reclaim loses at most the slice in flight.
                     slices_completed=len(slice_results),
                     slices_total=len(slices),
+                    slice_timings=dict(slice_timings),
                 )
             write_qwen_raw(complete=True)
             maybe_backup_drive("qwen_raw.json", output_dir / "qwen_raw.json")
