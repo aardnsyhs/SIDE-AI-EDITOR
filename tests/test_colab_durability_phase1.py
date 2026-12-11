@@ -343,6 +343,9 @@ def colab_fakes(monkeypatch):
     transformers.Qwen2_5_VLForConditionalGeneration = _FakeQwenModel
     transformers.pipeline = _fake_pipeline
     monkeypatch.setitem(sys.modules, "transformers", transformers)
+    # No snapshot_download in this fake: model download measurement is
+    # unavailable and must stay null instead of touching the network.
+    monkeypatch.setitem(sys.modules, "huggingface_hub", types.ModuleType("huggingface_hub"))
 
     cv2 = types.ModuleType("cv2")
     cv2.CAP_PROP_FPS = 5

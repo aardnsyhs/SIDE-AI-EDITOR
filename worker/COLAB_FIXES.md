@@ -617,10 +617,17 @@ several evidence fields were placeholders.
   missing slices. Validate resume requires complete; partial downgrades
   to analyze. Legacy single-slice qwen_raw.json still restores.
 - Efficiency: per-stage timings (install, import, duration probe, audio
-  extract, Whisper load/transcribe, frame extract, Qwen load/generate,
-  hook generate, candidate build, validate, pipeline total) ride in
-  progress.json, qwen_raw.json and the candidates summary, with
-  per-slice timings in each slice entry and candidate provenance. CPU
+  extract, Whisper download/load/transcribe, frame extract, Qwen
+  download/load/generate, hook generate, candidate build, validate,
+  pipeline total) ride in progress.json, qwen_raw.json and the
+  candidates summary, with per-slice timings in each slice entry and
+  candidate provenance. Model download is measured by prefetching the
+  runtime-file snapshot before the unchanged from_pretrained load;
+  `model_timings` records download/load seconds, downloaded
+  cache-delta bytes, snapshot bytes and status per model, with null
+  for unavailable measurements and `load_includes_download` marking
+  the fallback path. The CLI runner repeats validated model timings
+  on the poll `colab_cli_stage_timing` line. CPU
   frame extraction for the next slice prefetches on one thread while
   the GPU runs Whisper (first slice) or the previous slice's Qwen
   generate; one slice ahead bounds memory. Hooks are drafted only for

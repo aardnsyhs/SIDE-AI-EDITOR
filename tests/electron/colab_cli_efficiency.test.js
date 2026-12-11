@@ -34,7 +34,10 @@ const {
   normalizeUploadConcurrency,
   MAX_UPLOAD_CONCURRENCY,
 } = require("../../electron/colab/cliClient");
-const { createColabCliRunner } = require("../../electron/colab/cliRunner");
+const {
+  createColabCliRunner,
+  sanitizeModelTimingsForLog,
+} = require("../../electron/colab/cliRunner");
 const {
   classifyColabError,
   createColabMcpClient,
@@ -280,7 +283,37 @@ function writeArtifact(dest, fileName) {
     },
     "candidates.json": { job_id: jobId, candidates: [{ candidate_id: "c1" }] },
     ".done": { job_id: jobId, candidates: 1 },
-    "progress.json": { stage: "done", percent: 100, message: "Done" },
+    "progress.json": {
+      stage: "done",
+      percent: 100,
+      message: "Done",
+      timings_sec: {
+        whisper_download_sec: 12.345,
+        whisper_load_sec: 3.2,
+        qwen_download_sec: 45.678,
+        qwen_load_sec: 9.1,
+      },
+      model_timings: {
+        whisper: {
+          model_id: "openai/whisper-large-v3-turbo",
+          download_sec: 12.345,
+          load_sec: 3.2,
+          downloaded_bytes: 1620000000,
+          snapshot_bytes: 1620000000,
+          download_status: "ok",
+          load_includes_download: false,
+        },
+        qwen: {
+          model_id: "Qwen/Qwen2.5-VL-7B-Instruct",
+          download_sec: 45.678,
+          load_sec: 9.1,
+          downloaded_bytes: 16600000000,
+          snapshot_bytes: 16600000000,
+          download_status: "ok",
+          load_includes_download: false,
+        },
+      },
+    },
   };
   fs.writeFileSync(dest, JSON.stringify(bodies[fileName]));
 }
@@ -378,6 +411,38 @@ async function testRunnerOverlapEarlyStopAndTimings(tmpDir) {
   assert.strictEqual(uploadTiming.data.concurrency, 3);
   const pollTiming = timings.find((l) => l.data.stage === "poll");
   assert.ok(pollTiming.data.pollCount >= 1);
+  assert.strictEqual(pollTiming.data.whisperDownloadMs, 12345);
+  assert.strictEqual(pollTiming.data.whisperLoadMs, 3200);
+  assert.strictEqual(pollTiming.data.whisperDownloadedBytes, 1620000000);
+  assert.strictEqual(pollTiming.data.whisperSnapshotBytes, 1620000000);
+  assert.strictEqual(pollTiming.data.qwenDownloadMs, 45678);
+  assert.strictEqual(pollTiming.data.qwenLoadMs, 9100);
+  assert.strictEqual(pollTiming.data.qwenDownloadedBytes, 16600000000);
+  assert.strictEqual(pollTiming.data.qwenSnapshotBytes, 16600000000);
+  // Remote progress is untrusted: malformed measurements become null,
+  // and legacy progress without model_timings adds no invented fields.
+  assert.strictEqual(sanitizeModelTimingsForLog(undefined), null);
+  assert.deepStrictEqual(
+    sanitizeModelTimingsForLog({
+      whisper: {
+        download_sec: -1,
+        load_sec: "3",
+        downloaded_bytes: 1.5,
+        snapshot_bytes: -2,
+      },
+      qwen: null,
+    }),
+    {
+      whisperDownloadMs: null,
+      whisperLoadMs: null,
+      whisperDownloadedBytes: null,
+      whisperSnapshotBytes: null,
+      qwenDownloadMs: null,
+      qwenLoadMs: null,
+      qwenDownloadedBytes: null,
+      qwenSnapshotBytes: null,
+    },
+  );
   const stopTiming = timings.find((l) => l.data.stage === "stop");
   assert.strictEqual(stopTiming.data.early, true);
   console.log("PASS runner overlap, early stop once, stage timings");

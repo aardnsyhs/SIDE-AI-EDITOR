@@ -416,7 +416,15 @@ reconciler/session record and Phase 3 Drive API are out of scope).
   monotonic durationMs, outcome; overlapped stages flagged), and the
   chunked upload logs `colab_cli_upload_chunked_timing` with attempts
   and throughput, so the next live run yields a measured per-stage
-  breakdown. Poll interval stays 30s until that breakdown exists.
+  breakdown. The pipeline prefetches each model snapshot separately
+  from `from_pretrained`, so progress.json carries `model_timings`
+  (Whisper/Qwen download seconds, load seconds, downloaded cache-delta
+  bytes, snapshot bytes, status; null when unmeasurable) and the poll
+  stage timing line repeats the validated values as
+  `whisperDownloadMs`, `whisperLoadMs`, `whisperDownloadedBytes`,
+  `whisperSnapshotBytes`, `qwenDownloadMs`, `qwenLoadMs`,
+  `qwenDownloadedBytes`, and `qwenSnapshotBytes`. Poll interval stays
+  30s until that breakdown exists.
   Warm runtime reuse across jobs is NOT implemented: it needs an
   explicit idle-TTL lifecycle, /content and token wipe between jobs,
   install-state verification, and reclaim/quota handling that the

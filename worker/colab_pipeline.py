@@ -531,18 +531,22 @@ class StageTimings:
     """Per-stage wall-clock timings for progress.json and logs.
 
     Only stages the pipeline itself can observe are recorded (install,
-    audio extract, model load, transcribe, per-slice frame extraction /
-    Qwen generate / hook, candidate build). Provision, upload and
-    download happen in the runner and are not claimed here.
+    audio extract, model download/load, transcribe, per-slice frame
+    extraction / Qwen generate / hook, candidate build). Provision,
+    upload and download happen in the runner and are not claimed here.
     """
 
     def __init__(self) -> None:
         self._started = time.monotonic()
         self._values: dict[str, float] = {}
 
-    def record(self, name: str, seconds: float) -> None:
+    def record(self, name: str, seconds: float) -> float:
         self._values[name] = round(self._values.get(name, 0.0) + max(0.0, seconds), 3)
         print(f"[timing] {name}={seconds:.2f}s cumulative={self._values[name]:.2f}s")
+        return self._values[name]
+
+    def get(self, name: str) -> float | None:
+        return self._values.get(name)
 
     @contextlib.contextmanager
     def measure(self, name: str):
@@ -554,6 +558,132 @@ class StageTimings:
 
     def snapshot(self) -> dict:
         return {**self._values, "pipeline_total_sec": round(time.monotonic() - self._started, 3)}
+
+
+# Runtime files Transformers needs for the two pinned models. Prefetching
+# only these keeps the measured download equivalent to what
+# from_pretrained would fetch, instead of pulling unrelated repository
+# artifacts (for example alternate weight formats) into the timing.
+MODEL_SNAPSHOT_ALLOW_PATTERNS = (
+    "*.safetensors",
+    "*.json",
+    "*.txt",
+    "*.jinja",
+    "*.model",
+    "*.tiktoken",
+)
+
+
+def _path_size_bytes(path: Path) -> int | None:
+    """Total regular-file bytes under path, or None if not measurable.
+
+    A missing path is measurable as zero. Snapshot entries are usually
+    symlinks into the Hugging Face blob store, so file sizes follow
+    links. Any unreadable entry makes the whole measurement null rather
+    than presenting a partial byte count as exact.
+    """
+    try:
+        if not path.exists():
+            return 0
+        if path.is_file():
+            return path.stat().st_size
+        total = 0
+        for entry in path.rglob("*"):
+            if entry.is_file():
+                total += entry.stat().st_size
+        return total
+    except OSError:
+        return None
+
+
+def _hf_repo_cache_dir(model_id: str) -> Path:
+    """Hugging Face cache directory for one model repository."""
+    cache_dir: Path | None = None
+    try:
+        from huggingface_hub import constants as hf_constants
+
+        configured = getattr(hf_constants, "HF_HUB_CACHE", None) or getattr(
+            hf_constants, "HUGGINGFACE_HUB_CACHE", None
+        )
+        if configured:
+            cache_dir = Path(configured)
+    except Exception:
+        cache_dir = None
+    if cache_dir is None:
+        if os.environ.get("HF_HUB_CACHE"):
+            cache_dir = Path(os.environ["HF_HUB_CACHE"])
+        elif os.environ.get("HF_HOME"):
+            cache_dir = Path(os.environ["HF_HOME"]) / "hub"
+        elif os.environ.get("XDG_CACHE_HOME"):
+            cache_dir = Path(os.environ["XDG_CACHE_HOME"]) / "huggingface" / "hub"
+        else:
+            cache_dir = Path.home() / ".cache" / "huggingface" / "hub"
+    return cache_dir / f"models--{model_id.replace('/', '--')}"
+
+
+def measure_model_download(
+    model_id: str, timings: StageTimings, timing_name: str
+) -> dict:
+    """Prefetch one model snapshot and measure download time and bytes.
+
+    The subsequent from_pretrained call is unchanged and reuses the
+    Hugging Face cache, so its measured load time excludes the network
+    transfer. Measurement is best-effort: if snapshot_download is
+    unavailable or fails, the pipeline still proceeds to the original
+    from_pretrained path and reports null or failed status honestly.
+    """
+    result: dict = {
+        "model_id": model_id,
+        "download_sec": None,
+        "load_sec": None,
+        "downloaded_bytes": None,
+        "snapshot_bytes": None,
+        "download_status": "unavailable",
+        "load_includes_download": True,
+    }
+    try:
+        from huggingface_hub import snapshot_download
+    except Exception as exc:
+        print(
+            f"[model_timing] {model_id} download measurement unavailable "
+            f"({type(exc).__name__}); load timing may include download."
+        )
+        return result
+
+    cache_dir = _hf_repo_cache_dir(model_id)
+    bytes_before = _path_size_bytes(cache_dir)
+    started = time.monotonic()
+    snapshot_path: Path | None = None
+    try:
+        snapshot_path = Path(
+            snapshot_download(
+                repo_id=model_id,
+                allow_patterns=list(MODEL_SNAPSHOT_ALLOW_PATTERNS),
+            )
+        )
+        result["download_status"] = "ok"
+        result["load_includes_download"] = False
+    except Exception as exc:
+        result["download_status"] = "failed"
+        print(
+            f"[model_timing] {model_id} snapshot prefetch failed "
+            f"({type(exc).__name__}); falling back to from_pretrained download."
+        )
+    finally:
+        elapsed = time.monotonic() - started
+        result["download_sec"] = timings.record(timing_name, elapsed)
+        bytes_after = _path_size_bytes(cache_dir)
+        if bytes_before is not None and bytes_after is not None:
+            result["downloaded_bytes"] = max(0, bytes_after - bytes_before)
+        if snapshot_path is not None:
+            result["snapshot_bytes"] = _path_size_bytes(snapshot_path)
+    print(
+        f"[model_timing] {model_id} status={result['download_status']} "
+        f"download_sec={result['download_sec']} "
+        f"downloaded_bytes={result['downloaded_bytes']} "
+        f"snapshot_bytes={result['snapshot_bytes']}"
+    )
+    return result
 
 
 def plan_slices(
@@ -1708,9 +1838,17 @@ def run_pipeline(args: argparse.Namespace) -> int:
     )
     assert 1 <= n_frames <= 10, f"--n-frames harus 1-10, dapat {n_frames}"
 
+    model_timings: dict[str, dict | None] = {"whisper": None, "qwen": None}
+
     def wp(stage: str, percent: int, message: str, **extra) -> None:
         write_progress(
-            progress_path, stage, percent, message, timings_sec=timings.snapshot(), **extra
+            progress_path,
+            stage,
+            percent,
+            message,
+            timings_sec=timings.snapshot(),
+            model_timings=model_timings,
+            **extra,
         )
 
     # Phase 3 Drive backup: off by default. After each artifact write,
@@ -1908,21 +2046,30 @@ def run_pipeline(args: argparse.Namespace) -> int:
 
             model_id = "openai/whisper-large-v3-turbo"
             record_peak_memory(progress_path, "transcribing", 15, "Extracting 16kHz audio and running Whisper large-v3-turbo...")
-            with timings.measure("whisper_load_sec"):
-                stt_model = AutoModelForSpeechSeq2Seq.from_pretrained(
-                    model_id,
-                    dtype=torch.float16,
-                    low_cpu_mem_usage=True,
-                    device_map="cuda",
-                )
-                stt_processor = AutoProcessor.from_pretrained(model_id)
-                pipe = pipeline(
-                    "automatic-speech-recognition",
-                    model=stt_model,
-                    tokenizer=stt_processor.tokenizer,
-                    feature_extractor=stt_processor.feature_extractor,
-                    dtype=torch.float16,
-                )
+            model_timings["whisper"] = measure_model_download(
+                model_id, timings, "whisper_download_sec"
+            )
+            wp("transcribing", 15, "Whisper snapshot ready, loading model...")
+            try:
+                with timings.measure("whisper_load_sec"):
+                    stt_model = AutoModelForSpeechSeq2Seq.from_pretrained(
+                        model_id,
+                        dtype=torch.float16,
+                        low_cpu_mem_usage=True,
+                        device_map="cuda",
+                    )
+                    stt_processor = AutoProcessor.from_pretrained(model_id)
+                    pipe = pipeline(
+                        "automatic-speech-recognition",
+                        model=stt_model,
+                        tokenizer=stt_processor.tokenizer,
+                        feature_extractor=stt_processor.feature_extractor,
+                        dtype=torch.float16,
+                    )
+            finally:
+                if model_timings["whisper"] is not None:
+                    model_timings["whisper"]["load_sec"] = timings.get("whisper_load_sec")
+            wp("transcribing", 15, "Whisper loaded, transcribing...")
             with timings.measure("whisper_transcribe_sec"):
                 result = pipe(
                     audio_wav,
@@ -2030,6 +2177,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
                     for entry in ordered
                 ],
                 "timings_sec": timings.snapshot(),
+                "model_timings": model_timings,
             }
             tmp = output_dir / "qwen_raw.json.tmp"
             tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -2063,13 +2211,23 @@ def run_pipeline(args: argparse.Namespace) -> int:
                 bnb_4bit_use_double_quant=True,
             )
             record_peak_memory(progress_path, "analyzing", 55, "Running Qwen2.5-VL-7B-Instruct...")
-            with timings.measure("qwen_load_sec"):
-                vlm_model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
-                    "Qwen/Qwen2.5-VL-7B-Instruct",
-                    quantization_config=bnb_config,
-                    device_map="auto",
-                )
-                vlm_processor = AutoProcessor.from_pretrained("Qwen/Qwen2.5-VL-7B-Instruct")
+            qwen_model_id = "Qwen/Qwen2.5-VL-7B-Instruct"
+            model_timings["qwen"] = measure_model_download(
+                qwen_model_id, timings, "qwen_download_sec"
+            )
+            wp("analyzing", 55, "Qwen snapshot ready, loading model...")
+            try:
+                with timings.measure("qwen_load_sec"):
+                    vlm_model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
+                        qwen_model_id,
+                        quantization_config=bnb_config,
+                        device_map="auto",
+                    )
+                    vlm_processor = AutoProcessor.from_pretrained(qwen_model_id)
+            finally:
+                if model_timings["qwen"] is not None:
+                    model_timings["qwen"]["load_sec"] = timings.get("qwen_load_sec")
+            wp("analyzing", 55, "Qwen loaded, scoring slices...")
 
             system_prompt = (
                 "Kamu adalah editor TikTok/Shorts @side.ox, spesialis GTA V Roleplay FiveM Indonesia. "
@@ -2263,6 +2421,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
             "layak_count": layak_count,
             "slices": len(slice_results),
             "timings_sec": timings.snapshot(),
+            "model_timings": model_timings,
         },
     }
     (output_dir / "candidates.json").write_text(

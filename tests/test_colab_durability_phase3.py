@@ -392,6 +392,7 @@ def minimal_model_fakes(monkeypatch):
         setattr(transformers, name, object)
     transformers.pipeline = lambda *args, **kwargs: None
     monkeypatch.setitem(sys.modules, "transformers", transformers)
+    monkeypatch.setitem(sys.modules, "huggingface_hub", types.ModuleType("huggingface_hub"))
     cv2 = types.ModuleType("cv2")
     cv2.VideoCapture = lambda path: SimpleNamespace(release=lambda: None)
     monkeypatch.setitem(sys.modules, "cv2", cv2)

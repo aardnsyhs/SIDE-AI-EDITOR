@@ -27,8 +27,10 @@ from PIL import Image
 import worker.colab_pipeline as pipeline_mod
 from worker.colab_pipeline import (
     QWEN_SCORE_KEYS,
+    StageTimings,
     build_candidates_from_slices,
     build_qwen_user_prompt,
+    measure_model_download,
     normalize_qwen_parsed,
     plan_slices,
     qwen_raw_is_complete,
@@ -470,8 +472,14 @@ class _FakeProcessor:
 
 
 @pytest.fixture()
-def colab_fakes_411(monkeypatch):
-    calls = {"whisper_load": 0, "qwen_load": 0, "frames": 0, "prompts": []}
+def colab_fakes_411(monkeypatch, tmp_path):
+    calls = {
+        "whisper_load": 0,
+        "qwen_load": 0,
+        "frames": 0,
+        "prompts": [],
+        "model_downloads": [],
+    }
     fake_torch = types.ModuleType("torch")
     fake_torch.float16 = "float16"
     fake_torch.cuda = SimpleNamespace(
@@ -520,6 +528,23 @@ def colab_fakes_411(monkeypatch):
     transformers.Qwen2_5_VLForConditionalGeneration = _FakeQwenModel
     transformers.pipeline = _fake_pipeline
     monkeypatch.setitem(sys.modules, "transformers", transformers)
+
+    hf_cache = tmp_path / "hf-cache"
+
+    def _fake_snapshot_download(repo_id, allow_patterns=None):
+        calls["model_downloads"].append((repo_id, tuple(allow_patterns or ())))
+        repo_dir = hf_cache / f"models--{repo_id.replace('/', '--')}"
+        snapshot = repo_dir / "snapshots" / "test-revision"
+        snapshot.mkdir(parents=True, exist_ok=True)
+        size = 1024 if "whisper" in repo_id else 4096
+        (snapshot / "model.safetensors").write_bytes(b"x" * size)
+        (snapshot / "config.json").write_text("{}", encoding="utf-8")
+        return str(snapshot)
+
+    huggingface_hub = types.ModuleType("huggingface_hub")
+    huggingface_hub.snapshot_download = _fake_snapshot_download
+    huggingface_hub.constants = SimpleNamespace(HF_HUB_CACHE=str(hf_cache))
+    monkeypatch.setitem(sys.modules, "huggingface_hub", huggingface_hub)
 
     cv2 = types.ModuleType("cv2")
     cv2.CAP_PROP_FPS = 5
@@ -584,6 +609,10 @@ def test_run_pipeline_411s_slices_once_loaded_models(tmp_path, colab_fakes_411) 
     out = tmp_path / "output"
     assert calls["whisper_load"] == 1
     assert calls["qwen_load"] == 1
+    assert [repo_id for repo_id, _patterns in calls["model_downloads"]] == [
+        "openai/whisper-large-v3-turbo",
+        "Qwen/Qwen2.5-VL-7B-Instruct",
+    ]
     assert calls["frames"] == 15  # 5 frames x 3 slices, extracted once each
 
     qwen_raw = json.loads((out / "qwen_raw.json").read_text(encoding="utf-8"))
@@ -594,6 +623,22 @@ def test_run_pipeline_411s_slices_once_loaded_models(tmp_path, colab_fakes_411) 
     assert "qwen_generate_sec" in qwen_raw["timings_sec"]
     assert "whisper_transcribe_sec" in qwen_raw["timings_sec"]
     assert "frame_extract_sec" in qwen_raw["timings_sec"]
+    for timing_name in (
+        "whisper_download_sec",
+        "whisper_load_sec",
+        "qwen_download_sec",
+        "qwen_load_sec",
+    ):
+        assert qwen_raw["timings_sec"][timing_name] >= 0
+    assert qwen_raw["model_timings"]["whisper"]["download_status"] == "ok"
+    assert qwen_raw["model_timings"]["whisper"]["downloaded_bytes"] == 1026
+    assert qwen_raw["model_timings"]["whisper"]["snapshot_bytes"] == 1026
+    assert qwen_raw["model_timings"]["whisper"]["load_sec"] >= 0
+    assert qwen_raw["model_timings"]["qwen"]["download_status"] == "ok"
+    assert qwen_raw["model_timings"]["qwen"]["downloaded_bytes"] == 4098
+    assert qwen_raw["model_timings"]["qwen"]["snapshot_bytes"] == 4098
+    assert qwen_raw["model_timings"]["qwen"]["load_sec"] >= 0
+    assert qwen_raw["model_timings"]["qwen"]["load_includes_download"] is False
 
     data = json.loads((out / "candidates.json").read_text(encoding="utf-8"))
     candidates = data["candidates"]
@@ -613,11 +658,13 @@ def test_run_pipeline_411s_slices_once_loaded_models(tmp_path, colab_fakes_411) 
     assert candidates[2]["hook_text"]
     assert data["summary"]["layak_count"] == 2
     assert data["summary"]["slices"] == 3
+    assert data["summary"]["model_timings"] == qwen_raw["model_timings"]
     done = json.loads((out / ".done").read_text(encoding="utf-8"))
     assert done == {"job_id": JOB_ID, "candidates": 3, "layak_render": True}
     progress = json.loads((out / "progress.json").read_text(encoding="utf-8"))
     assert progress["stage"] == "done"
     assert "pipeline_total_sec" in progress["timings_sec"]
+    assert progress["model_timings"] == qwen_raw["model_timings"]
     # Slice prompts carry only that slice's transcript.
     slice_prompts = [p for p in calls["prompts"] if "Analisis slice" in p]
     assert len(slice_prompts) == 3
@@ -651,9 +698,11 @@ def test_validate_resume_from_complete_slices_skips_models(tmp_path, colab_fakes
     assert run_pipeline(_make_args(tmp_path, resume_from_stage="validate")) == 0
     assert calls["whisper_load"] == 0
     assert calls["qwen_load"] == 0
+    assert calls["model_downloads"] == []
     assert calls["frames"] == 0
     data = json.loads((out / "candidates.json").read_text(encoding="utf-8"))
     assert len(data["candidates"]) == 3
+    assert data["summary"]["model_timings"] == {"whisper": None, "qwen": None}
     assert data["candidates"][1]["scenario"] == "GROUP_INTERACTION"
 
 
@@ -680,12 +729,91 @@ def test_analyze_resume_reuses_partial_slices(tmp_path, colab_fakes_411) -> None
     assert run_pipeline(_make_args(tmp_path, resume_from_stage="analyze")) == 0
     assert calls["whisper_load"] == 0
     assert calls["qwen_load"] == 1
+    assert [repo_id for repo_id, _patterns in calls["model_downloads"]] == [
+        "Qwen/Qwen2.5-VL-7B-Instruct"
+    ]
     assert calls["frames"] == 10  # only slices 1 and 2 extracted
     slice_prompts = [p for p in calls["prompts"] if "Analisis slice" in p]
     assert len(slice_prompts) == 2
     qwen_raw = json.loads((out / "qwen_raw.json").read_text(encoding="utf-8"))
     assert qwen_raw["complete"] is True
     assert len(qwen_raw["slices"]) == 3
+
+
+# ---------------------------------------------------------------------------
+# Model download/load timing
+# ---------------------------------------------------------------------------
+
+
+def test_measure_model_download_reports_delta_and_snapshot_bytes(tmp_path, monkeypatch) -> None:
+    hf_cache = tmp_path / "hf-cache"
+    repo_dir = hf_cache / "models--openai--whisper-large-v3-turbo"
+    (repo_dir / "blobs").mkdir(parents=True)
+    (repo_dir / "blobs" / "existing").write_bytes(b"x" * 100)
+    seen = {}
+
+    def fake_snapshot_download(repo_id, allow_patterns=None):
+        seen["repo_id"] = repo_id
+        seen["allow_patterns"] = tuple(allow_patterns or ())
+        snapshot = repo_dir / "snapshots" / "rev"
+        snapshot.mkdir(parents=True)
+        (snapshot / "model.safetensors").write_bytes(b"x" * 1024)
+        (snapshot / "config.json").write_text("{}", encoding="utf-8")
+        return str(snapshot)
+
+    hub = types.ModuleType("huggingface_hub")
+    hub.snapshot_download = fake_snapshot_download
+    hub.constants = SimpleNamespace(HF_HUB_CACHE=str(hf_cache))
+    monkeypatch.setitem(sys.modules, "huggingface_hub", hub)
+
+    timings = StageTimings()
+    result = measure_model_download(
+        "openai/whisper-large-v3-turbo", timings, "whisper_download_sec"
+    )
+    assert seen["repo_id"] == "openai/whisper-large-v3-turbo"
+    assert "*.safetensors" in seen["allow_patterns"]
+    assert "*.json" in seen["allow_patterns"]
+    assert "*.bin" not in seen["allow_patterns"]
+    assert "*.msgpack" not in seen["allow_patterns"]
+    assert result["download_status"] == "ok"
+    assert result["download_sec"] == timings.get("whisper_download_sec")
+    assert result["downloaded_bytes"] == 1026
+    assert result["snapshot_bytes"] == 1026
+    assert result["load_includes_download"] is False
+
+
+def test_measure_model_download_failure_is_honest_and_non_fatal(tmp_path, monkeypatch) -> None:
+    hub = types.ModuleType("huggingface_hub")
+
+    def fail_snapshot_download(repo_id, allow_patterns=None):
+        raise RuntimeError("network down")
+
+    hub.snapshot_download = fail_snapshot_download
+    hub.constants = SimpleNamespace(HF_HUB_CACHE=str(tmp_path / "hf-cache"))
+    monkeypatch.setitem(sys.modules, "huggingface_hub", hub)
+
+    timings = StageTimings()
+    result = measure_model_download(
+        "Qwen/Qwen2.5-VL-7B-Instruct", timings, "qwen_download_sec"
+    )
+    assert result["download_status"] == "failed"
+    assert result["download_sec"] == timings.get("qwen_download_sec")
+    assert result["downloaded_bytes"] == 0
+    assert result["snapshot_bytes"] is None
+    assert result["load_includes_download"] is True
+
+
+def test_measure_model_download_unavailable_reports_null(monkeypatch) -> None:
+    monkeypatch.setitem(sys.modules, "huggingface_hub", types.ModuleType("huggingface_hub"))
+    timings = StageTimings()
+    result = measure_model_download(
+        "openai/whisper-large-v3-turbo", timings, "whisper_download_sec"
+    )
+    assert result["download_status"] == "unavailable"
+    assert result["download_sec"] is None
+    assert result["downloaded_bytes"] is None
+    assert result["snapshot_bytes"] is None
+    assert timings.get("whisper_download_sec") is None
 
 
 # ---------------------------------------------------------------------------
@@ -706,6 +834,13 @@ def test_notebook_mirrors_taxonomy_slicing_and_honesty() -> None:
         "build_candidates_from_slices",
         "momen_mulai_detik",
         '"complete"',
+        "MODEL_TIMINGS",
+        "snapshot_download",
+        "whisper_download_sec",
+        "qwen_download_sec",
+        "downloaded_bytes",
+        "snapshot_bytes",
+        '"model_timings": dict(MODEL_TIMINGS)',
     ):
         assert token in source, token
     assert '"suggested_crop_offset_x": 0.50' not in source

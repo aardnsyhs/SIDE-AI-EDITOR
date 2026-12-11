@@ -126,6 +126,38 @@ function isFiniteNumber(value) {
   return typeof value === "number" && Number.isFinite(value);
 }
 
+// Pipeline progress is remote-worker output, so model timing fields are
+// validated before they reach structured logs. Seconds become integer
+// milliseconds to match the runner stage timing surface; unavailable
+// measurements stay null instead of becoming invented zeroes.
+function sanitizeModelTimingsForLog(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const secondsToMs = (seconds) =>
+    isFiniteNumber(seconds) && seconds >= 0 ? Math.round(seconds * 1000) : null;
+  const bytes = (count) =>
+    Number.isSafeInteger(count) && count >= 0 ? count : null;
+  const fields = {};
+  let sawModel = false;
+  for (const model of ["whisper", "qwen"]) {
+    const entry = value[model];
+    const prefix = model === "whisper" ? "whisper" : "qwen";
+    if (entry && typeof entry === "object" && !Array.isArray(entry)) {
+      sawModel = true;
+      fields[`${prefix}DownloadMs`] = secondsToMs(entry.download_sec);
+      fields[`${prefix}LoadMs`] = secondsToMs(entry.load_sec);
+      fields[`${prefix}DownloadedBytes`] = bytes(entry.downloaded_bytes);
+      fields[`${prefix}SnapshotBytes`] = bytes(entry.snapshot_bytes);
+    } else if (entry === null) {
+      sawModel = true;
+      fields[`${prefix}DownloadMs`] = null;
+      fields[`${prefix}LoadMs`] = null;
+      fields[`${prefix}DownloadedBytes`] = null;
+      fields[`${prefix}SnapshotBytes`] = null;
+    }
+  }
+  return sawModel ? fields : null;
+}
+
 /**
  * Validate one downloaded stage artifact by its parsed JSON shape.
  * Returns { ok: true } or { ok: false, reason }. Fail closed: anything
@@ -1071,6 +1103,7 @@ function createColabCliRunner(opts) {
     let pollCount = 0;
     let pollOutcome = "error";
     let lastPollStage = null;
+    let lastModelTimingFields = null;
 
     // Download one stage artifact right after the poll observes its
     // stage complete, verify it, and record it in the manifest. A
@@ -1903,6 +1936,8 @@ function createColabCliRunner(opts) {
           ) {
             lastDriveBackup = prog.drive_backup;
           }
+          const modelTimingFields = sanitizeModelTimingsForLog(prog.model_timings);
+          if (modelTimingFields) lastModelTimingFields = modelTimingFields;
           // Phase 2: session record follows every successful poll, so a
           // restart can tell a detached live job from a dead one. The
           // heartbeat field is only patched when the poll carried one, so
@@ -2220,6 +2255,7 @@ function createColabCliRunner(opts) {
             checkpointDownloads: checkpointDownloadCount,
             checkpointDownloadMs: Math.round(checkpointDownloadMs),
             lastStage: lastPollStage,
+            ...(lastModelTimingFields || {}),
           },
         );
       }
@@ -2578,6 +2614,7 @@ module.exports = {
   writeCheckpointManifest,
   verifyArtifactObject,
   recordVerifiedArtifact,
+  sanitizeModelTimingsForLog,
   restoreFromDrive,
   probeCliRuntimeState,
   CHECKPOINT_ARTIFACTS,
