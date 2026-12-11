@@ -6,13 +6,13 @@
     "font_size_px": 54,
     "text_color": "#FFFFFF",
     "stroke_color": "#000000",
-    "stroke_width_px": 6.0,
+    "stroke_width_px": 0,
     "shadow": {
       "enabled": true,
-      "offset_x_px": 3,
-      "offset_y_px": 3,
-      "blur_px": 4,
-      "color": "rgba(0, 0, 0, 0.70)"
+      "offset_x_px": 2,
+      "offset_y_px": 2,
+      "blur_px": 2,
+      "color": "rgba(0, 0, 0, 0.45)"
     },
     "casing": "UPPERCASE",
     "alignment": "center",
@@ -40,15 +40,13 @@
   },
   "mode1_bumbu": {
     "active_word_color": "#FFD60A",
-    "emphasis_overshoot_pct": 118,
+    "active_pop_scale_pct": 106,
+    "active_pop_ms": 100,
+    "emphasis_overshoot_pct": 115,
     "emphasis_scale_pct": 112,
-    "emphasis_pop_ms": 140,
+    "emphasis_pop_ms": 100,
     "max_emphasis_words_per_clip": 2,
-    "headline_font_size_px": 34,
-    "headline_anchor_y": 150,
-    "headline_opacity": 0.92,
-    "headline_fade_ms": 250,
-    "hook_fade_in_ms": 60,
-    "hook_fade_out_ms": 180
+    "hook_fade_in_ms": 0,
+    "hook_fade_out_ms": 0
   }
 }

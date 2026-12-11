@@ -63,7 +63,7 @@ def test_single_source_of_truth_configs():
     assert typo["subtitles"]["font_family"] == "Bungee Regular"
     assert typo["subtitles"]["anchor_y"] == 1562
     assert typo["subtitles"]["font_size_px"] == 54
-    assert typo["subtitles"]["stroke_width_px"] == 6.0
+    assert typo["subtitles"]["stroke_width_px"] == 0  # no black outline (Mazino 2026-12-11)
 
     audio = get_audio_config()
     assert audio["mastering"]["integrated_lufs"] == -16.0
@@ -238,9 +238,8 @@ def test_resolve_subtitle_cards_omitted_uses_legacy_chunking():
         ],
     }
     cards = resolve_subtitle_cards(cand, trim_start=10.0, trim_end=15.0, fps=60)
-    assert len(cards) == 2
-    assert cards[0]["text"] == "SATU DUA TIGA EMPAT"
-    assert cards[1]["text"] == "LIMA ENAM"
+    assert len(cards) == 1  # canonical grouping: 6 words, one card
+    assert cards[0]["text"] == "SATU DUA TIGA EMPAT LIMA ENAM"
 
 
 def test_resolve_subtitle_cards_populated_overrides_speech_segments():
@@ -351,7 +350,7 @@ def test_remotion_props_use_typography_ssot():
     overrides = props["typographyOverrides"]
     assert props["watermarkText"] == "[ SIDE ] • oX"
     assert overrides["subtitleFontSize"] == 54.0
-    assert overrides["subtitleStrokeWidth"] == 6.0
+    assert overrides["subtitleStrokeWidth"] == 0
     assert overrides["subtitleShadow"] is True
     assert overrides["watermarkFontSize"] == 38.0
     assert overrides["watermarkOpacity"] == 0.90
@@ -388,10 +387,11 @@ def test_ass_generation_uses_typography_config_and_converts_alpha(tmp_path, monk
         ass_path=str(ass_default),
     )
     default_txt = ass_default.read_text(encoding="utf-8")
-    assert "Style: Subtitle,Bungee Regular,139,&H00FFFFFF,&H00000000,&H00000000,&H4D000000,0,0,0,0,100,100,0,0,1,3,3,5,80,80,0,1" in default_txt
+    # No outline: OutlineColour transparent, Outline 0, soft shadow depth 2, BackColour alpha 0.45.
+    assert "Style: Subtitle,Bungee Regular,139,&H00FFFFFF,&H00000000,&HFF000000,&H8C000000,0,0,0,0,100,100,0,0,1,0,2,5,80,80,0,1" in default_txt
     assert "Style: Watermark,Montserrat,46.32,&H1AFFFFFF,&H00000000,&H00000000,&H00000000,-1,0,0,0,100,100,3.04,0,1,0,0,5,80,80,0,1" in default_txt
     assert "{\\pos(540,428)}[ SIDE ] • oX" in default_txt
-    assert "{\\pos(540,1562)}HELLO" in default_txt
+    assert "{\\pos(540,1562)\\blur2}HELLO" in default_txt
 
     # Mutated config scales subtitle and watermark ASS sizes independently without fixed constants
     import copy
@@ -532,8 +532,8 @@ def test_ass_multiline_natural_wrap_and_line_height(tmp_path, monkeypatch):
     txt = ass_file.read_text(encoding="utf-8")
     assert "WrapStyle: 1" in txt
     # 54px * 1.2 line_height = 64.8px pitch -> centered around Y=1562 (+/- 32.4px)
-    assert "{\\pos(540,1529.6)}RINGGU AMA SUI DANZO LAGI" in txt
-    assert "{\\pos(540,1594.4)}NGEJAR" in txt
+    assert "{\\pos(540,1529.6)\\blur2}RINGGU AMA SUI DANZO LAGI" in txt
+    assert "{\\pos(540,1594.4)\\blur2}NGEJAR" in txt
 
     # Explicit line_height config change dynamically shifts vertical line pitch
     import copy
@@ -550,8 +550,8 @@ def test_ass_multiline_natural_wrap_and_line_height(tmp_path, monkeypatch):
     )
     tall_txt = ass_tall.read_text(encoding="utf-8")
     # 54 * 1.5 = 81.0 -> 1562 +/- 40.5 = 1521.5 and 1602.5
-    assert "{\\pos(540,1521.5)}RINGGU AMA SUI DANZO LAGI" in tall_txt
-    assert "{\\pos(540,1602.5)}NGEJAR" in tall_txt
+    assert "{\\pos(540,1521.5)\\blur2}RINGGU AMA SUI DANZO LAGI" in tall_txt
+    assert "{\\pos(540,1602.5)\\blur2}NGEJAR" in tall_txt
 
 
 def test_ass_explicit_newline_and_single_word_overflow(tmp_path):
@@ -567,8 +567,8 @@ def test_ass_explicit_newline_and_single_word_overflow(tmp_path):
         ass_path=str(ass_exp),
     )
     exp_txt = ass_exp.read_text(encoding="utf-8")
-    assert "{\\pos(540,1529.6)}SATU DUA" in exp_txt
-    assert "{\\pos(540,1594.4)}TIGA EMPAT" in exp_txt
+    assert "{\\pos(540,1529.6)\\blur2}SATU DUA" in exp_txt
+    assert "{\\pos(540,1594.4)\\blur2}TIGA EMPAT" in exp_txt
 
     # Single oversized token without spaces breaks safely inside max_width_px
     broken = wrap_subtitle_lines("A" * 40, measure_fn, 920.0)
@@ -1050,3 +1050,83 @@ def test_render_orchestrator_subprocess_outside_repo_cwd_and_without_pythonpath(
         ev.get("event") == "error" and "Source VOD file not found" in str(ev.get("message", ""))
         for ev in events
     ), f"Expected structured handoff validation error past module init; stdout={run_res.stdout!r}, stderr={run_res.stderr!r}"
+
+
+def test_render_candidate_hook_segment_prepended_real_render(tmp_path):
+    """Synthetic real render: hook segment first, then clip, duration adds up."""
+    import subprocess
+
+    if shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None:
+        pytest.skip("ffmpeg/ffprobe not available")
+    source = tmp_path / "synthetic_source.mp4"
+    gen = subprocess.run(
+        [
+            "ffmpeg", "-y", "-v", "error",
+            "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=30:duration=6",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=6",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest",
+            str(source),
+        ],
+        capture_output=True, text=True, timeout=120,
+    )
+    assert gen.returncode == 0, gen.stderr[-500:]
+
+    cand = {
+        "candidate_id": "cand_hook_segment",
+        # Non-zero trim: seeked input timestamps must not collapse the
+        # silent hook segment (adelay NOPTS regression).
+        "trim_start_sec": 1.0,
+        "trim_end_sec": 5.0,
+        "crop_9_16": {"x_offset_pct": 0.5},
+        "hook_text": "KENAPA DIA KABUR SEKARANG?",
+        "subtitle_cards": [
+            {"id": "c1", "startFrame": 15, "endFrame": 120, "text": "EARLY CARD"},
+        ],
+    }
+    res = render_candidate(
+        candidate=cand,
+        source_path=str(source),
+        output_dir=tmp_path / "renders",
+        job_id="job_hook_segment",
+        engine="ffmpeg",
+        encoder_pref="cpu",
+        allow_short_fixture=True,
+    )
+    assert res["status"] == "SUCCESS"
+    # Duration metadata accounts the prepended hook: 1.5 + 4.0 clip.
+    assert res["hook_duration_sec"] == pytest.approx(1.5)
+    assert res["clip_duration_sec"] == pytest.approx(4.0)
+    assert res["duration_sec"] == pytest.approx(5.5)
+    assert res["mode1_bumbu"]["hook_duration_sec"] == pytest.approx(1.5)
+    # SFX on render timeline: transition pop at hook end.
+    assert 1.5 in res["mode1_bumbu"]["sfx_times_sec"]
+
+    probe = subprocess.run(
+        [
+            "ffprobe", "-v", "error", "-show_entries", "format=duration",
+            "-of", "default=noprint_wrappers=1:nokey=1", res["output_path"],
+        ],
+        capture_output=True, text=True, timeout=60,
+    )
+    assert probe.returncode == 0, probe.stderr[-500:]
+    assert float(probe.stdout.strip()) == pytest.approx(5.5, abs=0.15)
+
+    # No dialogue under the hook: mean volume of the first 1.4s is silence
+    # (the transition SFX pop lands at 1.5s, outside this window), while
+    # the clip segment carries the 440 Hz tone.
+    def mean_volume(start: float, dur: float) -> float:
+        out = subprocess.run(
+            [
+                "ffmpeg", "-ss", str(start), "-t", str(dur),
+                "-i", res["output_path"], "-af", "volumedetect",
+                "-f", "null", "-",
+            ],
+            capture_output=True, text=True, timeout=60,
+        )
+        for line in out.stderr.splitlines():
+            if "mean_volume:" in line:
+                return float(line.rsplit(":", 1)[1].strip().split()[0])
+        raise AssertionError(f"volumedetect missing in {out.stderr[-500:]}")
+
+    assert mean_volume(0.0, 1.4) < -60.0
+    assert mean_volume(2.0, 2.0) > -40.0

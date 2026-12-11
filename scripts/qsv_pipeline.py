@@ -63,7 +63,7 @@ def build_qsv_command(input_vod: str, output_path: str, start_time: str = None, 
     if duration:
         cmd.extend(["-t", str(duration)])
     
-    # Shared 3-band graph builder: same geometry, Mode 1 push-in/punch,
+    # Shared 3-band graph builder: same geometry, Mode 1 gentle push-in,
     # grade and vignette as the orchestrator fused path, in one pass.
     try:
         duration_sec = float(duration) if duration is not None else None

@@ -39,10 +39,10 @@
     "pause_swell_threshold_s": 0.8
   },
   "sfx_pops": {
-    "peak_amplitude": 0.16,
+    "peak_amplitude": 0.10,
     "decay_per_sec": 26.0,
     "start_hz": 880,
     "end_hz": 360,
-    "duration_sec": 0.2
+    "duration_sec": 0.18
   }
 }

@@ -32,7 +32,11 @@ STATUS_INDETERMINATE = "INDETERMINATE"
 
 PRODUCTION_MIN_DURATION_SEC = 15.0
 PRODUCTION_MAX_DURATION_SEC = 90.0
-DURATION_PRECISION_EPSILON_SEC = 1e-4
+# Container quantization tolerance: one 60fps video frame (16.7ms) plus one
+# 48kHz AAC frame (21.3ms) plus MP4 timescale rounding can push a render
+# trimmed to exactly a bound slightly past it in ffprobe format duration.
+DURATION_TOLERANCE_SEC = 0.05
+DURATION_PRECISION_EPSILON_SEC = DURATION_TOLERANCE_SEC
 BITRATE_TOLERANCE_RATIO = 0.05
 
 
@@ -330,8 +334,14 @@ def evaluate_duration(
 ) -> dict[str, Any]:
     """
     Validates Gate 7 output media duration (15.0 to 90.0 seconds in production mode).
-    Short fixtures (< 15.0 s) pass ONLY when allow_short_fixture=True explicitly.
-    Durations > 90.0 s always FAIL regardless of override.
+
+    Semantics: gate 7 measures the total rendered container duration
+    (ffprobe format duration), which is clip + prepended hook segment when a
+    hook is present. Bounds are inclusive with DURATION_TOLERANCE_SEC of
+    container quantization tolerance on each side, so a 90.0s candidate with
+    a 1.5s hook (91.5s total) fails and candidate selection must cap the
+    clip at 90.0 - hook_duration_sec. Short fixtures (< 15.0 s) pass ONLY
+    when allow_short_fixture=True explicitly; over-max always FAILs.
     """
     fmt = probe.get("format") if isinstance(probe, dict) else None
     raw_dur = fmt.get("duration") if isinstance(fmt, dict) else None
@@ -348,6 +358,8 @@ def evaluate_duration(
             "duration_sec": duration_sec,
             "min_sec": min_sec,
             "max_sec": max_sec,
+            "tolerance_sec": DURATION_TOLERANCE_SEC,
+            "semantics": "total_rendered_container_duration_including_hook",
             "error": f"Invalid or non-positive media duration: {raw_dur!r}",
         }
 
@@ -379,10 +391,57 @@ def evaluate_duration(
         "duration_sec": round(duration_sec, 6),
         "min_sec": min_sec,
         "max_sec": max_sec,
+        "tolerance_sec": DURATION_TOLERANCE_SEC,
+        "semantics": "total_rendered_container_duration_including_hook",
     }
     if reason:
         out["reason"] = reason
     return out
+
+
+def evaluate_audio_bitrate_packets(
+    packets: list[dict[str, Any]],
+    average_bps: float | None,
+    target_bps: float,
+    sample_rate_hz: int = 48000,
+) -> dict[str, Any]:
+    """
+    Judges AAC bitrate allocation from packet sizes.
+
+    The native AAC encoder at -b:a 192k is average-bitrate: silent frames
+    (the 1.5s prepended hook, dialogue pauses) use almost no bits, so the
+    stream average of a correctly encoded short clip falls below 192k
+    (measured 177.7k for 1.5s silence in 20s, 141k on a mostly-silent
+    synthetic). The p95 per-frame bitrate still reflects the configured
+    allocation (measured ~202k at 192k vs ~103k at 96k), so a below-bound
+    average passes only when p95 frame bitrate proves 192k allocation and
+    the average does not exceed the upper bound.
+    """
+    sizes: list[int] = []
+    for packet in packets or []:
+        if isinstance(packet, dict):
+            size = _to_finite_int(packet.get("size"))
+            if size is not None and size > 0:
+                sizes.append(size)
+    if not sizes or average_bps is None or not math.isfinite(average_bps):
+        return {"valid": False, "packet_count": len(sizes), "reason": "no audio packet evidence"}
+    sizes.sort()
+    frame_sec = 1024.0 / float(sample_rate_hz)
+    p95_size = sizes[min(len(sizes) - 1, int(len(sizes) * 0.95))]
+    p95_bps = p95_size * 8.0 / frame_sec
+    min_bps = target_bps * (1.0 - BITRATE_TOLERANCE_RATIO)
+    max_bps = target_bps * (1.0 + BITRATE_TOLERANCE_RATIO)
+    valid = bool(average_bps <= max_bps and p95_bps >= min_bps)
+    return {
+        "valid": valid,
+        "packet_count": len(sizes),
+        "average_bps": round(average_bps, 1),
+        "p95_frame_bps": round(p95_bps, 1),
+        "target_bps": target_bps,
+        "min_bps": round(min_bps, 1),
+        "max_bps": round(max_bps, 1),
+        "basis": "p95_aac_frame_bitrate_allocation",
+    }
 
 
 def parse_ebur128_summary(stderr_text: str) -> dict[str, Any]:
@@ -760,13 +819,14 @@ def _verify_configuration_compliance_with(
         "watermark_anchor_y_428": wm.get("anchor_y") == 428,
         "subtitle_font_bungee": sub.get("font_family") == "Bungee Regular",
         "subtitle_font_size_54": sub.get("font_size_px") == 54,
-        "subtitle_stroke_width_6": sub.get("stroke_width_px") == 6.0,
+        "subtitle_stroke_width_0_no_outline": sub.get("stroke_width_px") == 0,
         "subtitle_paint_order_enforced": 'paintOrder: "stroke fill"' in sub_code,
         "subtitle_shadow_enabled": shadow.get("enabled") is True,
-        "subtitle_shadow_directional": (
-            shadow.get("offset_x_px") == 3
-            and shadow.get("offset_y_px") == 3
-            and shadow.get("blur_px") == 4
+        "subtitle_shadow_soft_directional": (
+            shadow.get("offset_x_px") == 2
+            and shadow.get("offset_y_px") == 2
+            and shadow.get("blur_px") == 2
+            and shadow.get("color") == "rgba(0, 0, 0, 0.45)"
         ),
         "subtitle_anchor_y_1562": sub.get("anchor_y") == 1562,
         "audio_config_48khz_stereo_aac": (

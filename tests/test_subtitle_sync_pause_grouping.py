@@ -132,3 +132,237 @@ def test_word_exactly_at_absorbed_threshold_does_not_break():
     words = [("polisi", 10.2, 11.0), ("datang", 11.2, 12.0), ("cepat", 12.2, 13.5)]
     cards = importer.build_subtitle_cards([_segment(words)])
     assert [c["text"] for c in cards] == ["polisi datang cepat"]
+
+
+# --- Card end cap across silence + preview/export parity (2026-12-11) ---
+# Live defect: "ITU BERAPA YA? TERIMA KASIH," stayed ~20s across
+# silence, then ~11s had no captions; export subtitles also differed
+# from preview subtitles. Expected values mirror the JS tests in
+# tests/electron/subtitle_sync_pause_grouping.test.js exactly.
+
+
+def test_segment_final_word_absorbing_silence_does_not_stick_card():
+    cards = importer.build_subtitle_cards(
+        [
+            _segment(
+                [
+                    ("itu", 10.0, 10.2),
+                    ("berapa", 10.2, 10.55),
+                    ("ya", 10.55, 10.75),
+                    ("terima", 10.75, 11.05),
+                    # DTW absorbed the following silence into the
+                    # segment-final word; no next word exists for the
+                    # pause-break grouping to see.
+                    ("kasih", 11.05, 31.05),
+                ]
+            ),
+            _segment(
+                [("lanjut", 42.0, 42.3), ("lagi", 42.3, 42.55), ("bro", 42.55, 42.8)]
+            ),
+        ]
+    )
+    assert cards[0]["end_sec"] == 11.85
+    assert cards[0]["words"][4]["end_sec"] == 11.85
+    assert cards[1]["start_sec"] == 42.0
+
+
+def test_wordless_segment_with_silence_tail_caps_card_duration():
+    cards = importer.build_subtitle_cards(
+        [
+            {
+                "start_sec": 10.0,
+                "end_sec": 35.0,
+                "text": "itu berapa ya terima kasih",
+            }
+        ]
+    )
+    assert len(cards) == 1
+    assert cards[0]["end_sec"] == 15.0
+    # Interpolated words stay inside the capped card.
+    assert cards[0]["words"][-1]["end_sec"] == 15.0
+
+
+def _legacy_stuck_card():
+    return {
+        "id": "sub-1",
+        "start_sec": 110.0,
+        "end_sec": 131.0,
+        "text": "itu berapa ya terima kasih",
+        "source": "ai",
+        "emphasis_words": ["KASIH"],
+        "words": [
+            {"word": "itu", "start_sec": 110.0, "end_sec": 110.2},
+            {"word": "berapa", "start_sec": 110.2, "end_sec": 110.55},
+            {"word": "ya", "start_sec": 110.55, "end_sec": 110.75},
+            {"word": "terima", "start_sec": 110.75, "end_sec": 111.05},
+            {
+                "word": "kasih",
+                "start_sec": 111.05,
+                "end_sec": 111.4,
+                "emphasis": True,
+            },
+        ],
+    }
+
+
+def test_legacy_card_caps_at_last_word_plus_hold():
+    legacy = _legacy_stuck_card()
+    assert importer.card_display_end_sec(legacy) == 111.65
+    display = importer.normalize_subtitle_cards_for_display([legacy])
+    assert display[0]["end_sec"] == 111.65
+    assert display[0]["text"] == "ITU BERAPA YA TERIMA KASIH"
+
+
+def test_legacy_card_spanning_internal_pause_splits():
+    legacy = {
+        "id": "sub-1",
+        "start_sec": 10.0,
+        "end_sec": 31.0,
+        "text": "bang tunggu dulu itu mobil",
+        "source": "ai",
+        "words": [
+            {"word": "bang", "start_sec": 10.0, "end_sec": 10.22},
+            {"word": "tunggu", "start_sec": 10.22, "end_sec": 10.48},
+            {"word": "dulu", "start_sec": 10.48, "end_sec": 10.7},
+            {"word": "itu", "start_sec": 30.0, "end_sec": 30.2},
+            {"word": "mobil", "start_sec": 30.2, "end_sec": 30.5},
+        ],
+    }
+    display = importer.normalize_subtitle_cards_for_display([legacy])
+    assert [
+        (c["id"], c["start_sec"], c["end_sec"], c["text"]) for c in display
+    ] == [
+        ("sub-1", 10.0, 10.95, "BANG TUNGGU DULU"),
+        ("sub-1-p2", 30.0, 30.75, "ITU MOBIL"),
+    ]
+
+
+def test_edited_text_drops_stale_words_and_manual_untouched():
+    edited = {
+        "id": "sub-1",
+        "start_sec": 10.0,
+        "end_sec": 11.4,
+        "text": "teks hasil edit final",
+        "source": "ai",
+        "words": [
+            {"word": "itu", "start_sec": 10.0, "end_sec": 10.2},
+            {"word": "berapa", "start_sec": 10.2, "end_sec": 10.55},
+            {"word": "ya", "start_sec": 10.55, "end_sec": 10.75},
+        ],
+    }
+    manual = {
+        "id": "sub-manual-1",
+        "start_sec": 118.0,
+        "end_sec": 122.0,
+        "text": "sirine keras",
+        "source": "manual",
+    }
+    display = importer.normalize_subtitle_cards_for_display([edited, manual])
+    assert "words" not in display[0]
+    assert display[0]["text"] == "TEKS HASIL EDIT FINAL"
+    assert display[1]["end_sec"] == 122.0
+
+
+def _ass_subtitle_events(ass_text):
+    """Parse (start, end, plain_text) for Subtitle Dialogue events."""
+    import re
+
+    events = []
+    for line in ass_text.splitlines():
+        if not line.startswith("Dialogue:"):
+            continue
+        fields = line.split(",", 9)
+        if len(fields) < 10 or fields[3] != "Subtitle":
+            continue
+
+        def _sec(stamp):
+            h, m, s = stamp.split(":")
+            return int(h) * 3600 + int(m) * 60 + float(s)
+
+        plain = re.sub(r"\{[^}]*\}", "", fields[9]).strip()
+        events.append((_sec(fields[1]), _sec(fields[2]), plain))
+    return events
+
+
+def test_ass_events_match_display_sequence_and_hook_shift(tmp_path):
+    """Same input -> same card sequence/timings in preview data and ASS.
+
+    The handoff sequence is the canonical display sequence shifted to
+    clip-relative seconds (what projectSubtitleCardsForHandoff emits);
+    the ASS builder must render exactly those cards, with no event
+    spanning the silence after the capped card. A prepended hook is a
+    pure +hookDuration shift of the same sequence, with no card
+    suppressed for starting inside the old hook window.
+    """
+    from scripts import typography_utils
+
+    stored = [
+        _legacy_stuck_card(),
+        {
+            "id": "sub-2",
+            "start_sec": 115.0,
+            "end_sec": 116.0,
+            "text": "lanjut lagi bro",
+            "source": "ai",
+            "words": [
+                {"word": "lanjut", "start_sec": 115.0, "end_sec": 115.3},
+                {"word": "lagi", "start_sec": 115.3, "end_sec": 115.55},
+                {"word": "bro", "start_sec": 115.55, "end_sec": 115.8},
+            ],
+        },
+    ]
+    preview = importer.normalize_subtitle_cards_for_display(stored)
+    clip_cards = importer.shift_subtitle_cards(preview, -110.0)
+    for card in clip_cards:
+        card["startFrame"] = round(card["start_sec"] * 60)
+        card["endFrame"] = round(card["end_sec"] * 60)
+        for i, w in enumerate(card.get("words") or []):
+            w["token_index"] = i
+
+    resolved = typography_utils.resolve_subtitle_cards(
+        {"subtitle_cards": clip_cards}, 110.0, 125.0
+    )
+    assert [c["text"] for c in resolved] == [c["text"] for c in preview]
+    assert [(c["startFrame"], c["endFrame"]) for c in resolved] == [
+        (c["startFrame"], c["endFrame"]) for c in clip_cards
+    ]
+
+    ass_path = tmp_path / "parity.ass"
+    typography_utils.create_ass_subtitle_file(
+        resolved, "[ SIDE ] • oX", 15.0, str(ass_path), hook_text=""
+    )
+    events = _ass_subtitle_events(ass_path.read_text(encoding="utf-8"))
+    assert events, "expected subtitle events"
+    # Every event text is one of the preview cards, verbatim.
+    assert {text for _, _, text in events} == {c["text"] for c in preview}
+    # Card 1 spans exactly its capped window (frame-quantized); the
+    # silence between its end and card 2 has no subtitle event.
+    card1 = [e for e in events if e[2] == preview[0]["text"]]
+    assert min(e[0] for e in card1) == 0.0
+    assert abs(max(e[1] for e in card1) - clip_cards[0]["end_sec"]) <= 0.02
+    assert not any(
+        clip_cards[0]["end_sec"] + 0.02 < start < clip_cards[1]["start_sec"] - 0.02
+        for start, _, _ in events
+    )
+
+    # Hook prepend: shift by 1.5s; the card that started at clip 0
+    # (inside the old hook window) survives at 1.5s, unsuppressed.
+    shifted = importer.shift_subtitle_cards(clip_cards, 1.5)
+    resolved_shifted = typography_utils.resolve_subtitle_cards(
+        {"subtitle_cards": shifted}, 110.0, 126.5
+    )
+    ass_shifted = tmp_path / "parity_hook.ass"
+    typography_utils.create_ass_subtitle_file(
+        resolved_shifted,
+        "[ SIDE ] • oX",
+        16.5,
+        str(ass_shifted),
+        hook_text="",
+    )
+    shifted_events = _ass_subtitle_events(
+        ass_shifted.read_text(encoding="utf-8")
+    )
+    assert {text for _, _, text in shifted_events} == {
+        c["text"] for c in preview
+    }
+    assert min(start for start, _, _ in shifted_events) == 1.5

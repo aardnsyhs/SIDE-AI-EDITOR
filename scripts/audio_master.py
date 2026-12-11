@@ -165,7 +165,7 @@ def build_bgm_input_args(bgm_path: str, duration_sec: float, bgm_duration_sec: f
 
 
 SFX_POP_DEFAULTS = {
-    "peak_amplitude": 0.16,
+    "peak_amplitude": 0.10,
     "decay_per_sec": 26.0,
     "start_hz": 880.0,
     "end_hz": 360.0,
@@ -207,7 +207,7 @@ def build_sfx_pop_chain(
     repo) at the given clip-relative times. Returns a filter_complex fragment
     producing [out_label] trimmed to duration_sec, or "" when no times.
     Each pop: sine sweeping start_hz->end_hz with exponential decay, peak
-    amplitude from config (~-16 dBFS at the default 0.16), delayed into place.
+    amplitude from config (~-20 dBFS at the default 0.10), delayed into place.
     """
     times = sorted({round(float(t), 3) for t in (sfx_times_sec or []) if 0.0 <= float(t) < duration_sec})
     times = times[:MAX_SFX_POPS]

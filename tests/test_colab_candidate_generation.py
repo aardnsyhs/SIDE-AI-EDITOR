@@ -1,6 +1,6 @@
 """Regression tests for Colab candidate generation, taxonomy, honesty.
 
-Covers: 180s slicing with overlap inside one session, bounded 15-90s
+Covers: 180s slicing with overlap inside one session, bounded 15-88.5s (+hook)
 candidates for a 411.3s input, absolute timestamp offsets, overlap
 dedupe, group interaction preserved at low score, placeholder honesty
 (no invented crop/acoustic/coverage values), per-slice checkpoint
@@ -710,3 +710,149 @@ def test_notebook_mirrors_taxonomy_slicing_and_honesty() -> None:
         assert token in source, token
     assert '"suggested_crop_offset_x": 0.50' not in source
     assert '"audio_coverage_pct": 1.0' not in source
+
+
+# ---------------------------------------------------------------------------
+# Hook grounding, shorter cores, attention-beat opening (2026-12-11)
+# ---------------------------------------------------------------------------
+
+from worker.colab_pipeline import (  # noqa: E402
+    build_hook_prompt,
+    draft_hook_text,
+    validate_attention_beat,
+)
+
+
+def _attention_segments() -> list[dict]:
+    segments = [
+        {
+            "start_sec": float(t),
+            "end_sec": float(t + 8),
+            "text": f"dialog santai nomor {t}",
+            "words": [],
+        }
+        for t in range(0, 180, 10)
+    ]
+    segments.append(
+        {
+            "start_sec": 100.0,
+            "end_sec": 106.0,
+            "text": "kamu berani menantang aku sekarang",
+            "words": [
+                {"word": "kamu", "start_sec": 100.0, "end_sec": 100.5},
+                {"word": "berani", "start_sec": 100.5, "end_sec": 101.0},
+            ],
+        }
+    )
+    return segments
+
+
+def test_hook_prompt_grounds_in_core_transcript_and_attention_line() -> None:
+    prompt = build_hook_prompt(
+        "pacarnya marah karena ditinggal pergi",
+        "grafiti filsafat di dinding gang",
+        attention_line="kamu berani menantang aku sekarang",
+    )
+    # Core transcript is the primary source and precedes visual context.
+    assert prompt.index("Transkrip dialog inti klip (sumber utama hook):") < prompt.index("Ringkasan visual (konteks lokasi saja):")
+    assert "pacarnya marah karena ditinggal pergi" in prompt
+    assert "kamu berani menantang aku sekarang" in prompt
+    assert "ABAIKAN tulisan, grafiti" in prompt
+    assert "Maksimal 10 kata" in prompt
+
+
+def test_draft_hook_without_core_transcript_is_honest_empty() -> None:
+    calls = []
+    hook = draft_hook_text(
+        "   ",
+        "grafiti filsafat di dinding gang",
+        lambda msgs, max_new_tokens=64: calls.append(msgs) or "hook grafiti",
+        frames=[object()],
+    )
+    assert hook == ""
+    assert calls == []
+
+
+def test_long_unjustified_moment_shortens_to_60s_core() -> None:
+    # Score 7 (< 8.0 justify threshold): 110s Qwen moment -> 60s core,
+    # window <= 65s, nowhere near the 90s cap.
+    parsed = make_parsed("grup", 7.0, moment=(20.0, 130.0))
+    core_start, core_end, source = refine_core_bounds(
+        0.0, 180.0, parsed, make_segments(180.0), 180.0
+    )
+    assert source == "qwen_moment_shortened"
+    assert core_end - core_start == pytest.approx(60.0)
+
+
+def test_long_justified_moment_keeps_up_to_83_5s_core() -> None:
+    # Score 9 + dense speech (8s per 10s = 0.8 coverage >= 0.35):
+    # long arc kept, capped at 83.5s so window+hook fits 90s with context.
+    parsed = make_parsed("grup", 9.0, moment=(20.0, 130.0))
+    core_start, core_end, source = refine_core_bounds(
+        0.0, 180.0, parsed, make_segments(180.0), 180.0
+    )
+    assert source == "qwen_moment"
+    assert core_end - core_start == pytest.approx(83.5)
+
+
+def test_fallback_cores_are_45s_speech_30s_no_speech() -> None:
+    parsed = make_parsed("grup", 7.0)
+    start, end, source = refine_core_bounds(
+        0.0, 180.0, parsed, make_segments(180.0), 180.0
+    )
+    assert source == "speech_density"
+    assert end - start == pytest.approx(45.0)
+    start, end, source = refine_core_bounds(0.0, 180.0, parsed, [], 180.0)
+    assert source == "slice_center_no_speech"
+    assert end - start == pytest.approx(30.0)
+
+
+def test_late_attention_beat_reanchors_core_opening() -> None:
+    parsed = make_parsed("konfrontasi", 7.0, moment=(20.0, 130.0))
+    parsed["attention_line"] = "kamu berani menantang aku sekarang"
+    parsed["attention_start_detik"] = 999.0  # raw Qwen time is never trusted
+    segments = _attention_segments()
+    beat = validate_attention_beat(parsed, segments, 0.0, 180.0)
+    assert beat == (100.0, "kamu berani menantang aku sekarang")
+    core_start, core_end, _source = refine_core_bounds(
+        0.0, 180.0, parsed, segments, 180.0
+    )
+    # Opens 2s before the beat, keeps the 130s payoff end: 32s core.
+    assert core_start == pytest.approx(98.0)
+    assert core_end == pytest.approx(130.0)
+    candidates = build_candidates_from_slices(
+        [slice_result(0, 0, 180, parsed, hook="berani menantang dia?")],
+        segments,
+        180.0,
+        JOB_ID,
+        {"worker_commit": "abc"},
+    )
+    cand = candidates[0]
+    assert cand["attention_line"] == "kamu berani menantang aku sekarang"
+    assert cand["attention_start_sec"] == pytest.approx(100.0)
+    assert cand["attention_offset_sec"] == pytest.approx(2.0)
+    assert cand["window_start_sec"] >= cand["core_start_sec"] - 3.0
+    assert cand["window_duration_sec"] <= 37.0
+
+
+def test_invalid_attention_line_falls_back_safely() -> None:
+    parsed = make_parsed("konfrontasi", 7.0, moment=(20.0, 130.0))
+    parsed["attention_line"] = "grafiti filsafat dinding kota tua"
+    parsed["attention_start_detik"] = 100.0
+    segments = _attention_segments()
+    assert validate_attention_beat(parsed, segments, 0.0, 180.0) is None
+    core_start, core_end, source = refine_core_bounds(
+        0.0, 180.0, parsed, segments, 180.0
+    )
+    # Prior shorter-core logic, no crash, no invented beat.
+    assert source == "qwen_moment_shortened"
+    assert core_end - core_start == pytest.approx(60.0)
+    candidates = build_candidates_from_slices(
+        [slice_result(0, 0, 180, parsed)], segments, 180.0, JOB_ID,
+        {"worker_commit": "abc"},
+    )
+    assert "attention_line" not in candidates[0]
+    assert any(
+        "attention_line Qwen tidak terverifikasi" in note
+        for note in candidates[0]["limitations"]
+    )

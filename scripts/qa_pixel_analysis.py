@@ -32,6 +32,133 @@ STATUS_INDETERMINATE = _qa_media_probe.STATUS_INDETERMINATE
 MAX_QA_WORKER_THREADS = 4
 
 
+def _integral_image(values: list[list[float]]) -> list[list[float]]:
+    """Summed-area table with a zero border; values are row-major floats."""
+    from itertools import accumulate
+
+    integral: list[list[float]] = [[0.0] * (len(values[0]) + 1) if values else [0.0]]
+    for row in values:
+        pref = [0.0, *accumulate(row)]
+        integral.append([a + b for a, b in zip(integral[-1], pref, strict=True)])
+    return integral
+
+
+def _patch_mean(
+    integral: list[list[float]],
+    region_x0: int,
+    region_y0: int,
+    center_x: int,
+    center_y: int,
+    half: int,
+) -> float | None:
+    """Mean over a square patch around an absolute center, clipped to the region."""
+    height = len(integral) - 1
+    width = len(integral[0]) - 1
+    x0 = max(0, center_x - half - region_x0)
+    x1 = min(width, center_x + half + 1 - region_x0)
+    y0 = max(0, center_y - half - region_y0)
+    y1 = min(height, center_y + half + 1 - region_y0)
+    if x1 <= x0 or y1 <= y0:
+        return None
+    total = integral[y1][x1] - integral[y0][x1] - integral[y1][x0] + integral[y0][x0]
+    return total / float((x1 - x0) * (y1 - y0))
+
+
+def _directional_background(
+    integral: list[list[float]],
+    region_x0: int,
+    region_y0: int,
+    x: int,
+    y: int,
+    dist: int,
+    half: int,
+) -> float:
+    """
+    Background estimate from patches above/below/left/right of a pixel.
+
+    The blur bands behind ASS text are smooth (gblur sigma=12), while glyphs
+    are sharp. Patches along the text line are glyph-contaminated and patches
+    across a blurred background edge straddle it, so the second-smallest of
+    the four directional means tracks the local background in both cases:
+    for a glyph pixel the two across-line patches are clean background, and
+    for a background pixel on a gradient two patches sit near the center
+    value. An absolute brightness threshold cannot do this: on a bright
+    blurred sky the background itself passes any white-text threshold and
+    the measured bounding box saturates to the whole scan window.
+    """
+    means = [
+        m
+        for m in (
+            _patch_mean(integral, region_x0, region_y0, x, y - dist, half),
+            _patch_mean(integral, region_x0, region_y0, x, y + dist, half),
+            _patch_mean(integral, region_x0, region_y0, x - dist, y, half),
+            _patch_mean(integral, region_x0, region_y0, x + dist, y, half),
+        )
+        if m is not None
+    ]
+    if not means:
+        return 0.0
+    means.sort()
+    return means[1] if len(means) > 1 else means[0]
+
+
+def _label_mask_components(
+    mask_runs: list[list[tuple[int, int]]],
+    y_offset: int,
+) -> list[dict[str, Any]]:
+    """8-connected components over per-row inclusive x-runs (run-length union-find)."""
+    parent: list[int] = []
+    runs: list[tuple[int, int, int]] = []  # (y, x0, x1)
+
+    def find(node: int) -> int:
+        root = node
+        while parent[root] != root:
+            root = parent[root]
+        while parent[node] != root:
+            parent[node], node = root, parent[node]
+        return root
+
+    prev_row: list[int] = []
+    for row_idx, row_runs in enumerate(mask_runs):
+        cur_row: list[int] = []
+        for x0, x1 in row_runs:
+            node = len(runs)
+            runs.append((y_offset + row_idx, x0, x1))
+            parent.append(node)
+            for prev in prev_row:
+                _, px0, px1 = runs[prev]
+                if px0 <= x1 + 1 and x0 <= px1 + 1:
+                    ra, rb = find(node), find(prev)
+                    if ra != rb:
+                        parent[rb] = ra
+            cur_row.append(node)
+        prev_row = cur_row
+
+    grouped: dict[int, list[tuple[int, int, int]]] = {}
+    for node, run in enumerate(runs):
+        grouped.setdefault(find(node), []).append(run)
+
+    components: list[dict[str, Any]] = []
+    for comp_runs in grouped.values():
+        xs0 = min(r[1] for r in comp_runs)
+        xs1 = max(r[2] for r in comp_runs)
+        ys0 = min(r[0] for r in comp_runs)
+        ys1 = max(r[0] for r in comp_runs)
+        components.append(
+            {
+                "runs": comp_runs,
+                "area": sum(r[2] - r[1] + 1 for r in comp_runs),
+                "x": [xs0, xs1],
+                "y": [ys0, ys1],
+                "width_px": xs1 - xs0 + 1,
+                "height_px": ys1 - ys0 + 1,
+                "centroid_y": sum(r[0] * (r[2] - r[1] + 1) for r in comp_runs)
+                / max(1, sum(r[2] - r[1] + 1 for r in comp_runs)),
+            }
+        )
+    return components
+
+
 def _load_json(rel_path: str, base_dir: Path | None = None) -> dict[str, Any]:
     root = BASE_DIR if base_dir is None else Path(base_dir)
     return _config_loader.load_json(rel_path, base_dir=root)
@@ -245,15 +372,23 @@ def resolve_subtitle_metadata(
     candidate_id: str | None = None,
     fps: float = 60.0,
     video_duration_sec: float | None = None,
+    hook_duration_sec: float | None = None,
 ) -> dict[str, Any]:
     """
     Resolves subtitle presence metadata explicitly from cards, a metadata JSON file,
     or a render handoff candidate. Never infers empty subtitles from missing metadata.
+
+    Cards are clip-relative. A hook is a prepended segment, so a card at clip
+    time t appears at t + hook_duration_sec in the rendered file; the hook
+    duration comes from the explicit argument or the metadata payload /
+    handoff candidate ``hook_duration_sec`` field and is applied here so
+    sampled timestamps land on the rendered timeline.
     """
     raw_cards: Any = None
     source_desc: str | None = None
     trim_start: float | None = None
     trim_end: float | None = None
+    payload_hook_sec: Any = None
 
     if subtitle_cards is not None:
         raw_cards = subtitle_cards
@@ -280,6 +415,7 @@ def resolve_subtitle_metadata(
             raw_cards = payload["subtitle_cards"]
             trim_start = _qa_media_probe._to_finite_float(payload.get("trim_start_sec"))
             trim_end = _qa_media_probe._to_finite_float(payload.get("trim_end_sec"))
+            payload_hook_sec = payload.get("hook_duration_sec")
         else:
             return {
                 "state": "INVALID",
@@ -336,6 +472,7 @@ def resolve_subtitle_metadata(
         raw_cards = cand["subtitle_cards"]
         trim_start = _qa_media_probe._to_finite_float(cand.get("trim_start_sec"))
         trim_end = _qa_media_probe._to_finite_float(cand.get("trim_end_sec"))
+        payload_hook_sec = cand.get("hook_duration_sec")
     else:
         return {
             "state": "MISSING",
@@ -354,9 +491,27 @@ def resolve_subtitle_metadata(
             "error": f"subtitle_cards must be a JSON list, got {type(raw_cards).__name__}",
         }
 
+    hook_raw = hook_duration_sec if hook_duration_sec is not None else payload_hook_sec
+    hook_sec = 0.0
+    if hook_raw is not None:
+        parsed_hook = _qa_media_probe._to_finite_float(hook_raw)
+        if parsed_hook is None or parsed_hook < 0.0 or parsed_hook > 10.0:
+            return {
+                "state": "INVALID",
+                "status": STATUS_FAIL,
+                "source": source_desc,
+                "error": f"hook_duration_sec must be finite within [0, 10]s, got {hook_raw!r}",
+            }
+        hook_sec = parsed_hook
+
+    clip_duration_sec = (
+        video_duration_sec - hook_sec
+        if (video_duration_sec is not None and video_duration_sec > hook_sec)
+        else video_duration_sec
+    )
     normalized: list[dict[str, Any]] = []
     for item in raw_cards:
-        card, err, skipped = _normalize_card(item, fps, video_duration_sec, trim_start, trim_end)
+        card, err, skipped = _normalize_card(item, fps, clip_duration_sec, trim_start, trim_end)
         if err:
             return {
                 "state": "INVALID",
@@ -377,6 +532,13 @@ def resolve_subtitle_metadata(
                 "error": f"Overlapping subtitle cards at index {idx} and {idx + 1}",
             }
 
+    if hook_sec > 0.0:
+        for card in normalized:
+            card["start_sec"] = round(card["start_sec"] + hook_sec, 6)
+            card["end_sec"] = round(card["end_sec"] + hook_sec, 6)
+            if video_duration_sec is not None and video_duration_sec > 0:
+                card["end_sec"] = min(card["end_sec"], round(video_duration_sec, 6))
+
     state = "EXPLICIT_EMPTY" if len(normalized) == 0 else "POPULATED"
     return {
         "state": state,
@@ -384,6 +546,7 @@ def resolve_subtitle_metadata(
         "source": source_desc,
         "cards": normalized,
         "card_count": len(normalized),
+        "hook_duration_sec": hook_sec,
     }
 
 
@@ -478,15 +641,24 @@ def select_subtitle_sample_timestamps(
 
 
 def _is_valid_subtitle_line_box(lb: dict[str, Any], scale: float) -> bool:
-    """Validates core glyph-body height against calibrated Bungee metrics."""
+    """
+    Validates core glyph-body height against calibrated Bungee metrics.
+
+    A settled emphasis word renders at 112% and its pop peaks at 115-118%
+    for ~100ms (config/typography.json mode1_bumbu), so a correctly rendered
+    line measures core 42-45px / total 44-47px at 54px font size; the caps
+    below admit that pop while an oversized font (64px, core ~46-48px on
+    every word) still fails. Core rows are counted at >=40% of peak row
+    fill so a single popping word does not define the line height.
+    """
     total_h = int(lb["height_px"])
     core_h = int(lb.get("core_height_px", total_h))
     peak = int(lb.get("peak_fill_px", 0))
     if peak >= round(56 * scale):
         return (
-            round(33 * scale) <= core_h <= round(44 * scale)
-            and total_h <= round(50 * scale)
-            and (total_h - core_h) <= round(12 * scale)
+            round(33 * scale) <= core_h <= round(45 * scale)
+            and total_h <= round(52 * scale)
+            and (total_h - core_h) <= round(14 * scale)
         )
     return round(33 * scale) <= total_h <= round(49 * scale)
 
@@ -524,6 +696,7 @@ def _analyze_frame_pixels_with(
     expected_subtitle_present: bool,
     typo_cfg: dict[str, Any] | None = None,
     layout_cfg: dict[str, Any] | None = None,
+    expected_text: str | None = None,
     *,
     typo_loader: Callable[[], dict[str, Any]] | None = None,
     layout_loader: Callable[[], dict[str, Any]] | None = None,
@@ -549,22 +722,79 @@ def _analyze_frame_pixels_with(
     top_blur = layout["bands"]["top_blur"]
     bottom_blur = layout["bands"]["bottom_blur"]
 
-    # 1. Watermark detection centered near watermark.anchor_y
+    # 1. Watermark detection centered near watermark.anchor_y.
+    # The watermark is white at 0.90 opacity over the blurred top band. On a
+    # bright blurred background (sky, pale building) the background itself is
+    # brighter than any absolute white threshold, so glyphs are isolated by
+    # local contrast against directional background patches and kept only as
+    # glyph-sized connected components. Measured on the real ASS render
+    # (Montserrat 38px, spacing 3.04): 9 components, bbox 258-261 x 33-35,
+    # center ~(539, 429.5) across dark, bright, gradient and edge backgrounds.
     wm_anchor_y = int(wm_cfg["anchor_y"])
     wm_y0 = max(0, wm_anchor_y - 23)
     wm_y1 = min(height, wm_anchor_y + 27)
     wm_x0 = max(0, (width // 2) - 190)
     wm_x1 = min(width, (width // 2) + 190)
 
-    wm_pixels: dict[tuple[int, int], float] = {}
+    reg_x0 = max(0, wm_x0 - 30)
+    reg_x1 = min(width, wm_x1 + 30)
+    reg_y0 = max(0, wm_y0 - 30)
+    reg_y1 = min(height, wm_y1 + 30)
+    lum_values: list[list[float]] = []
+    for y in range(reg_y0, reg_y1):
+        row = rows[y]
+        lum_values.append(
+            [
+                0.299 * row[x * 3] + 0.587 * row[x * 3 + 1] + 0.114 * row[x * 3 + 2]
+                for x in range(reg_x0, reg_x1)
+            ]
+        )
+    lum_integral = _integral_image(lum_values)
+
+    wm_mask_runs: list[list[tuple[int, int]]] = []
     for y in range(wm_y0, wm_y1):
         row = rows[y]
+        row_runs: list[tuple[int, int]] = []
+        run_start: int | None = None
         for x in range(wm_x0, wm_x1):
             idx = x * 3
             r, g, b = row[idx], row[idx + 1], row[idx + 2]
-            lum = 0.299 * r + 0.587 * g + 0.114 * b
-            if lum > 185 and abs(r - g) < 20 and abs(g - b) < 20:
-                wm_pixels[(x, y)] = lum
+            lum = lum_values[y - reg_y0][x - reg_x0]
+            is_glyph = False
+            if lum >= 205.0 and (max(r, g, b) - min(r, g, b)) < 25:
+                bg = _directional_background(lum_integral, reg_x0, reg_y0, x, y, 19, 4)
+                is_glyph = (lum - bg) >= 4.0
+            if is_glyph and run_start is None:
+                run_start = x
+            elif not is_glyph and run_start is not None:
+                row_runs.append((run_start, x - 1))
+                run_start = None
+        if run_start is not None:
+            row_runs.append((run_start, wm_x1 - 1))
+        wm_mask_runs.append(row_runs)
+
+    wm_components = [
+        comp
+        for comp in _label_mask_components(wm_mask_runs, wm_y0)
+        if comp["area"] >= 12
+        and 2 <= comp["width_px"] <= 40
+        and 4 <= comp["height_px"] <= 42
+        and abs(comp["centroid_y"] - wm_anchor_y) <= 16
+    ]
+    if len(wm_components) > 9:
+        # "[ SIDE ] • oX" renders as 9 glyph components; a bright blurred
+        # background blob can add a spurious one. Keep the 9 whose
+        # centroids sit closest to the anchor line.
+        wm_components = sorted(
+            wm_components,
+            key=lambda c: (abs(c["centroid_y"] - wm_anchor_y), -c["area"]),
+        )[:9]
+    wm_pixels: dict[tuple[int, int], float] = {}
+    if len(wm_components) >= 5 and sum(c["area"] for c in wm_components) >= 500:
+        for comp in wm_components:
+            for run_y, run_x0, run_x1 in comp["runs"]:
+                for x in range(run_x0, run_x1 + 1):
+                    wm_pixels[(x, run_y)] = lum_values[run_y - reg_y0][x - reg_x0]
 
     plus2_dark = 0
     minus2_dark = 0
@@ -691,10 +921,83 @@ def _analyze_frame_pixels_with(
                 outlined_rows[ry] = o_row
                 outlined_fill_count += len(o_row)
 
-    # Segment outlined fill when present; fall back to raw fill if expected & unstroked
-    if outlined_fill_count >= 80:
+    # Subtitle glyphs have no black outline in the current spec
+    # (config/typography.json stroke_width_px=0, soft shadow only), so glyph
+    # isolation cannot rely on stroke dilation: on a bright blurred bottom
+    # band the raw bright-fill mask is the whole zone. Isolate glyphs by
+    # local contrast instead, on max(r, g) so the yellow active word
+    # (#FFD60A, max channel 255) contrasts like white fill even where its
+    # luminance is below a bright background. Components are kept only at
+    # glyph scale near the subtitle anchor.
+    sub_anchor_y = float(sub_cfg["anchor_y"])
+    feat_reg_x0 = max(0, sub_scan_x0 - 40)
+    feat_reg_x1 = min(width, sub_scan_x1 + 40)
+    feat_reg_y0 = max(0, sub_scan_y0 - 40)
+    feat_reg_y1 = min(height, sub_scan_y1 + 40)
+    feat_values: list[list[float]] = []
+    for y in range(feat_reg_y0, feat_reg_y1):
+        row = rows[y]
+        feat_row = bytes(map(max, row[0::3], row[1::3]))
+        feat_values.append([float(v) for v in feat_row[feat_reg_x0:feat_reg_x1]])
+    feat_integral = _integral_image(feat_values)
+    bg_cache: dict[tuple[int, int], float] = {}
+    contrast_mask_runs: list[list[tuple[int, int]]] = []
+    for y in range(sub_scan_y0, sub_scan_y1):
+        row = rows[y]
+        row_runs = []
+        run_start = None
+        for x in range(sub_scan_x0, sub_scan_x1):
+            idx = x * 3
+            r, g, b = row[idx], row[idx + 1], row[idx + 2]
+            feat = feat_values[y - feat_reg_y0][x - feat_reg_x0]
+            is_glyph = False
+            # Glyph core is near-saturated white/yellow (max channel ~255);
+            # bright blurred background stays below 248 even on pale sky, so
+            # the core threshold plus local contrast isolates glyphs where
+            # shadow-contaminated patch means alone would halo.
+            if feat >= 248.0 and (0.299 * r + 0.587 * g + 0.114 * b) >= 165.0:
+                cache_key = (x >> 2, y >> 2)
+                bg = bg_cache.get(cache_key)
+                if bg is None:
+                    bg = _directional_background(
+                        feat_integral, feat_reg_x0, feat_reg_y0, x, y, 26, 4
+                    )
+                    bg_cache[cache_key] = bg
+                is_glyph = (feat - bg) >= 5.0
+            if is_glyph and run_start is None:
+                run_start = x
+            elif not is_glyph and run_start is not None:
+                row_runs.append((run_start, x - 1))
+                run_start = None
+        if run_start is not None:
+            row_runs.append((run_start, sub_scan_x1 - 1))
+        contrast_mask_runs.append(row_runs)
+
+    contrast_components = [
+        comp
+        for comp in _label_mask_components(contrast_mask_runs, sub_scan_y0)
+        if comp["area"] >= 25
+        and 8 <= comp["height_px"] <= 72
+        and comp["width_px"] <= 960
+        and abs(comp["centroid_y"] - sub_anchor_y) <= 110
+    ]
+    contrast_rows: list[list[int]] = [[] for _ in range(sub_num_rows)]
+    contrast_fill_count = 0
+    for comp in contrast_components:
+        contrast_fill_count += comp["area"]
+        for run_y, run_x0, run_x1 in comp["runs"]:
+            contrast_rows[run_y - sub_scan_y0].extend(range(run_x0, run_x1 + 1))
+    for r_pts in contrast_rows:
+        r_pts.sort()
+
+    # Contrast glyphs are authoritative; outlined fill covers a future
+    # outline spec; raw fill is a bounded diagnostic fallback only, never
+    # the whole bright background.
+    if contrast_fill_count >= 80:
+        active_rows = contrast_rows
+    elif outlined_fill_count >= 80:
         active_rows = outlined_rows
-    elif expected_subtitle_present and raw_fill_count >= 120:
+    elif expected_subtitle_present and 120 <= raw_fill_count <= 120000:
         active_rows = fill_rows
     else:
         active_rows = [[] for _ in range(sub_num_rows)]
@@ -716,8 +1019,9 @@ def _analyze_frame_pixels_with(
             continue
         line_counts = [row_counts[y - sub_scan_y0] for y in range(ly0, ly1 + 1)]
         peak_fill_px = max(line_counts, default=0)
-        # Exclude <25% sparse punctuation tails (commas, slashes) from glyph-body height.
-        core_thresh = max(14, round(peak_fill_px * 0.25))
+        # Exclude sparse punctuation tails and a single popping emphasis
+        # word (<40% of peak row fill) from glyph-body height.
+        core_thresh = max(14, round(peak_fill_px * 0.40))
         core_ys = [ly0 + off for off, cnt in enumerate(line_counts) if cnt >= core_thresh]
         core_height_px = (max(core_ys) - min(core_ys) + 1) if core_ys else (ly1 - ly0 + 1)
         line_boxes.append(
@@ -734,7 +1038,8 @@ def _analyze_frame_pixels_with(
         )
 
     sub_detected_outlined = outlined_fill_count >= 80 and len(line_boxes) >= 1
-    sub_detected_any = sub_detected_outlined or (len(line_boxes) >= 1)
+    sub_detected_contrast = contrast_fill_count >= 80 and len(line_boxes) >= 1
+    sub_detected_any = sub_detected_contrast or sub_detected_outlined
 
     if line_boxes:
         bx0 = min(b["x"][0] for b in line_boxes)
@@ -754,59 +1059,47 @@ def _analyze_frame_pixels_with(
         for i in range(len(line_boxes) - 1)
     ]
 
-    # Measure pure black (#000000) exterior outline around fill boundary
+    # Exterior dark-outline measurement on the unshadowed side only: the
+    # directional shadow (offset +2,+2) merges with any black outline on
+    # right/bottom edges and inflates run lengths there (measured mode
+    # 7-10px on dark backgrounds for a 3px outline). Left-edge runs and
+    # left dark adjacency isolate the outline itself. Current spec has no
+    # outline (stroke_width_px=0, soft shadow only), so the check is that
+    # no thick dark outline hugs the unshadowed side; a future outline spec
+    # is measured by run length against stroke_width_px / 2.
     stroke_runs_rows = pure_masks if pure_stroke_count > 0 else stroke_masks
+    shadow_offset_x = float(sub_cfg.get("shadow", {}).get("offset_x_px", 0) or 0)
+    edge_dir = 1 if shadow_offset_x < 0 else -1
     stroke_thicknesses: list[int] = []
+    edge_total = 0
+    edge_dark = 0
     for ry, r_pts in enumerate(active_rows):
         if not r_pts:
             continue
         s_mask = stroke_runs_rows[ry]
-        if not s_mask:
-            continue
         pts_set = set(r_pts)
         for fx in r_pts:
-            if (fx - 1) not in pts_set:
-                k = 1
-                while k < 25 and ((s_mask >> (fx - k)) & 1) and (fx - k) >= 0:
-                    k += 1
-                if k > 1:
-                    stroke_thicknesses.append(k - 1)
-            if (fx + 1) not in pts_set:
-                k = 1
-                while k < 25 and ((s_mask >> (fx + k)) & 1):
-                    k += 1
-                if k > 1:
-                    stroke_thicknesses.append(k - 1)
+            if (fx + edge_dir) in pts_set:
+                continue
+            edge_total += 1
+            if s_mask and (
+                ((s_mask >> (fx + edge_dir)) & 1)
+                or ((s_mask >> (fx + 2 * edge_dir)) & 1)
+            ):
+                edge_dark += 1
+            if not s_mask:
+                continue
+            k = 1
+            while k < 25 and (fx + k * edge_dir) >= 0 and ((s_mask >> (fx + k * edge_dir)) & 1):
+                k += 1
+            if k > 1:
+                stroke_thicknesses.append(k - 1)
     stroke_thicknesses.sort()
     sub_stroke_mode = (
         max(set(stroke_thicknesses), key=stroke_thicknesses.count) if stroke_thicknesses else 0
     )
     sub_stroke_p25 = stroke_thicknesses[len(stroke_thicknesses) // 4] if stroke_thicknesses else 0
-
-    # On dark backgrounds (bg_mean_lum < 35), directional shadow (+3,+3) merges with #000000
-    # on right/interior edges; measure unshadowed outermost-left runs as an auxiliary check.
-    outer_left_mode = 0
-    if bg_mean_lum < 35.0 and pure_stroke_count > 0:
-        outer_left_runs: list[int] = []
-        for ry, r_pts in enumerate(active_rows):
-            if not r_pts:
-                continue
-            s_mask = stroke_runs_rows[ry]
-            if not s_mask:
-                continue
-            fx0 = r_pts[0]
-            start_k = (
-                2
-                if (fx0 >= 2 and not ((s_mask >> (fx0 - 1)) & 1) and ((s_mask >> (fx0 - 2)) & 1))
-                else 1
-            )
-            k = start_k
-            while k < 25 and (fx0 - k) >= 0 and ((s_mask >> (fx0 - k)) & 1):
-                k += 1
-            if k > start_k:
-                outer_left_runs.append(k - start_k)
-        if outer_left_runs:
-            outer_left_mode = max(set(outer_left_runs), key=outer_left_runs.count)
+    left_dark_adjacency_ratio = round(edge_dark / edge_total, 4) if edge_total else 0.0
 
     wm_target = wm_cfg.get("target_visual_center", {"x": width / 2.0, "y": wm_anchor_y + 2.5})
     checks: dict[str, bool] = {
@@ -840,11 +1133,34 @@ def _analyze_frame_pixels_with(
         pitch_ok = (
             True if len(line_boxes) <= 1 else all(abs(p - expected_pitch) <= 6.0 for p in pitches)
         )
+        # Height alone cannot separate an oversized font from settled
+        # emphasis (112%): both measure core ~40px. Rendered width against
+        # exact Bungee advance metrics can (plain ratio ~0.96, emphasis
+        # ~1.04, 64px font ~1.15). Single-line cards only; wrapped text
+        # has no single expected width.
+        text_width_ratio = None
+        text_width_ok = True
+        if expected_text and "\n" not in expected_text and len(line_boxes) == 1:
+            try:
+                typo_utils: Any = importlib.import_module("scripts.typography_utils")
+                measurer = typo_utils.build_ttf_text_width_measurer(
+                    typo_utils.resolve_font_file_path(
+                        sub_cfg["font_family"], sub_cfg.get("font_file")
+                    ),
+                    font_size,
+                )
+                expected_width = measurer(expected_text.strip().upper())
+            except Exception:
+                expected_width = 0.0
+            if 200.0 <= expected_width <= max_width_px:
+                text_width_ratio = round(block_w / expected_width, 4)
+                text_width_ok = text_width_ratio <= 1.12
         checks.update(
             {
-                "subtitle_present_as_expected": bool(line_boxes),
+                "subtitle_present_as_expected": sub_detected_any,
                 "subtitle_line_height_valid": per_line_heights_ok,
                 "subtitle_multiline_pitch_valid": pitch_ok,
+                "subtitle_text_width_valid": text_width_ok,
                 "subtitle_center_y_valid": bool(line_boxes) and abs(block_cy - anchor_y) <= 10.0,
                 "subtitle_horizontal_safe_bounds": (
                     bool(line_boxes)
@@ -857,24 +1173,30 @@ def _analyze_frame_pixels_with(
                     bool(line_boxes) and (1400 <= by0) and (by1 <= 1680)
                 ),
                 "subtitle_exterior_stroke_valid": (
-                    (expected_ext_stroke - 1.0) <= sub_stroke_mode <= (expected_ext_stroke + 1.0)
-                    or (
-                        (expected_ext_stroke - 1.0) <= sub_stroke_p25 <= (expected_ext_stroke + 1.0)
-                        and sub_stroke_mode >= 2
-                    )
-                    or (
-                        bg_mean_lum < 35.0
-                        and (expected_ext_stroke - 1.0)
-                        <= outer_left_mode
+                    left_dark_adjacency_ratio <= 0.35
+                    if expected_ext_stroke <= 0.5
+                    else (
+                        (expected_ext_stroke - 1.0)
+                        <= sub_stroke_mode
                         <= (expected_ext_stroke + 1.0)
+                        or (
+                            (expected_ext_stroke - 1.0)
+                            <= sub_stroke_p25
+                            <= (expected_ext_stroke + 1.0)
+                            and sub_stroke_mode >= 2
+                        )
                     )
                 ),
             }
         )
     else:
+        # A leak counts only when contrast glyphs form a line-like block at
+        # the subtitle anchor; isolated bright blur blobs elsewhere in the
+        # bottom band are background, not subtitles.
+        leak_line_like = bool(line_boxes) and abs(block_cy - anchor_y) <= 45.0
         checks.update(
             {
-                "subtitle_absent_as_expected": not sub_detected_outlined,
+                "subtitle_absent_as_expected": not (sub_detected_any and leak_line_like),
             }
         )
 
@@ -887,11 +1209,17 @@ def _analyze_frame_pixels_with(
                 "height_px": wm_h,
                 "center": [wm_cx, wm_cy],
                 "shadow_samples": shadow_samples,
+                "component_count": len(wm_components),
+                "mask_px": len(wm_pixels),
+                "detector": "directional_contrast_components",
             },
             "subtitle": {
                 "expected_present": expected_subtitle_present,
                 "detected_outlined": sub_detected_outlined,
+                "detected_contrast": sub_detected_contrast,
                 "detected_any": sub_detected_any,
+                "contrast_fill_px": contrast_fill_count,
+                "contrast_component_count": len(contrast_components),
                 "outlined_fill_px": outlined_fill_count,
                 "raw_fill_px": raw_fill_count,
                 "line_count": len(line_boxes),
@@ -903,11 +1231,15 @@ def _analyze_frame_pixels_with(
                 "center_x": block_cx,
                 "center_y": block_cy,
                 "configured_stroke_px": configured_stroke,
+                "expected_exterior_stroke_px": expected_ext_stroke,
                 "exterior_stroke_mode_px": sub_stroke_mode,
+                "left_dark_adjacency_ratio": left_dark_adjacency_ratio,
+                "text_width_ratio": text_width_ratio if expected_subtitle_present else None,
                 "exterior_stroke_note": (
-                    "CSS paintOrder stroke fill renders roughly half of configured_stroke_px "
-                    "(~3px exterior border for 6px CSS stroke); pixels prove exterior stroke "
-                    "presence while full CSS 6px width is verified via config/typography.json."
+                    "Current spec is no outline (stroke_width_px=0, soft shadow only); "
+                    "the check verifies no thick dark outline hugs the unshadowed side. "
+                    "A nonzero configured stroke is measured as exterior run length "
+                    "against stroke_width_px / 2 (ASS Outline is full exterior)."
                 ),
             },
             "background": {
@@ -925,6 +1257,7 @@ def analyze_frame_pixels(
     expected_subtitle_present: bool,
     typo_cfg: dict[str, Any] | None = None,
     layout_cfg: dict[str, Any] | None = None,
+    expected_text: str | None = None,
 ) -> dict[str, Any]:
     """
     Measures watermark, background blur, and subtitle geometry/stroke from a decoded RGB frame.
@@ -937,6 +1270,7 @@ def analyze_frame_pixels(
         expected_subtitle_present,
         typo_cfg=typo_cfg,
         layout_cfg=layout_cfg,
+        expected_text=expected_text,
     )
 
 
@@ -1106,6 +1440,7 @@ def _load_and_analyze_sample_frame(
     layout_cfg: dict[str, Any],
     use_raw_ppm: bool,
     png_path: Path | None = None,
+    expected_text: str | None = None,
     *,
     ppm_extractor: Callable[..., tuple[bool, int, int, list[bytes], str | None]] | None = None,
     png_extractor: Callable[..., tuple[bool, str | None]] | None = None,
@@ -1132,14 +1467,26 @@ def _load_and_analyze_sample_frame(
         except Exception as exc:
             return False, None, f"Failed decoding PNG at t={timestamp_sec:.3f}s: {exc}"
 
-    fr = analyze_fn(
-        rows,
-        w,
-        h,
-        expected_subtitle_present=expected_subtitle_present,
-        typo_cfg=typo_cfg,
-        layout_cfg=layout_cfg,
-    )
+    try:
+        fr = analyze_fn(
+            rows,
+            w,
+            h,
+            expected_subtitle_present=expected_subtitle_present,
+            typo_cfg=typo_cfg,
+            layout_cfg=layout_cfg,
+            expected_text=expected_text,
+        )
+    except TypeError:
+        # Injected analyzers with the legacy signature stay supported.
+        fr = analyze_fn(
+            rows,
+            w,
+            h,
+            expected_subtitle_present=expected_subtitle_present,
+            typo_cfg=typo_cfg,
+            layout_cfg=layout_cfg,
+        )
     return True, fr, None
 
 
@@ -1155,6 +1502,7 @@ def _verify_rendered_pixel_compliance_with(
     temp_dir: Path | None = None,
     max_workers: int = 3,
     expected_sha256: str | None = None,
+    hook_duration_sec: float | None = None,
     *,
     sha256_fn: Callable[[str], str] | None = None,
     typo_loader: Callable[[], dict[str, Any]] | None = None,
@@ -1220,6 +1568,7 @@ def _verify_rendered_pixel_compliance_with(
             candidate_id=candidate_id,
             fps=fps,
             video_duration_sec=duration_sec,
+            hook_duration_sec=hook_duration_sec,
         )
 
     use_raw_ppm = ext_png is default_png
@@ -1309,6 +1658,13 @@ def _verify_rendered_pixel_compliance_with(
             layout_cfg=layout,
             use_raw_ppm=use_raw_ppm,
             png_path=png_path,
+            expected_text=(
+                cards[sample["card_index"]]["text"]
+                if sample.get("expected_present")
+                and isinstance(sample.get("card_index"), int)
+                and 0 <= sample["card_index"] < len(cards)
+                else None
+            ),
             ppm_extractor=ppm_extractor,
             png_extractor=ext_png,
             png_parser=png_parser,
@@ -1377,6 +1733,7 @@ def _verify_rendered_pixel_compliance_with(
         "passed": status == STATUS_PASS,
         "subtitle_state": meta_state,
         "subtitle_card_count": len(cards),
+        "hook_duration_sec": meta.get("hook_duration_sec", 0.0),
         "checks": agg_checks,
         "measurements": measurements,
         "sampled_frames": frame_reports,
@@ -1398,6 +1755,7 @@ def verify_rendered_pixel_compliance(
     temp_dir: Path | None = None,
     max_workers: int = 3,
     expected_sha256: str | None = None,
+    hook_duration_sec: float | None = None,
 ) -> dict[str, Any]:
     """
     Metadata-aware frame extraction and visual validation for watermark, background blur,
@@ -1416,4 +1774,5 @@ def verify_rendered_pixel_compliance(
         temp_dir=temp_dir,
         max_workers=max_workers,
         expected_sha256=expected_sha256,
+        hook_duration_sec=hook_duration_sec,
     )

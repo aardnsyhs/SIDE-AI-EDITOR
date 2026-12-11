@@ -2451,7 +2451,7 @@ test("phase 4c.1: extracts nested intervals[].speech_segments in candidateSynthe
   assert.strictEqual(candidates[0].acoustic_events.length, 1);
   assert.strictEqual(candidates[0].subtitle_cards.length, 1);
   assert.strictEqual(candidates[0].subtitle_cards[0].start_sec, 12.0);
-  assert.strictEqual(candidates[0].subtitle_cards[0].end_sec, 15.8);
+  assert.strictEqual(candidates[0].subtitle_cards[0].end_sec, 15.2); // absorbed-pause cap: last word 14.4+0.8
   assert.strictEqual(candidates[0].has_custom_subtitles, false);
 });
 
@@ -3168,7 +3168,7 @@ test("phase 4c.2: resetting AI-derived cards restores original AI timing, text, 
   const restored = resetSubtitleCardToAi(edited, "sub-1", speechSegments);
   assert.strictEqual(restored[0].text, "polisi datang cepat");
   assert.strictEqual(restored[0].start_sec, 10.2);
-  assert.strictEqual(restored[0].end_sec, 13.5);
+  assert.strictEqual(restored[0].end_sec, 13.0); // absorbed-pause cap: 12.2+0.8
   assert.strictEqual(restored[0].words.length, 3);
 
   const withManual = insertSubtitleCardSorted(
@@ -3966,7 +3966,7 @@ test("phase 4c.3: MasterPlayer syncs active subtitle card at initial playback, s
     }),
   );
   assert.ok(withCardAtZero.includes('data-testid="live-subtitle-overlay"'));
-  assert.ok(withCardAtZero.includes("kalimat pembuka rp"));
+  assert.ok(withCardAtZero.includes("KALIMAT PEMBUKA RP")); // canonical uppercase parity
 
   // Explicit empty subtitle_cards renders zero overlay subtitle elements
   const withEmptyArray = renderToStaticMarkup(
@@ -5421,7 +5421,7 @@ test("Block 4E-4: direct analysisIpc and renderIpc handlers enforce compatibilit
   }
 });
 
-test("Block 4E-5: shared/subtitleUtils preserves 24 exports, shim identity, extractAcousticEvents, and Node/DOM independence", () => {
+test("Block 4E-5: shared/subtitleUtils preserves 33 exports, shim identity, extractAcousticEvents, and Node/DOM independence", () => {
   const repoRoot = path.resolve(__dirname, "..", "..");
   const sharedPath = path.join(repoRoot, "shared", "subtitleUtils.js");
   const shimPath = path.join(
@@ -5460,9 +5460,18 @@ test("Block 4E-5: shared/subtitleUtils preserves 24 exports, shim identity, extr
     "suggestManualCardBounds",
     "getSubtitleCardWarnings",
     "projectSubtitleCardsForHandoff",
+    "CARD_END_HOLD_SEC",
+    "MAX_WORD_DISPLAY_SEC",
+    "WORDLESS_MAX_SEC_PER_WORD",
+    "WORDLESS_MIN_DISPLAY_SEC",
+    "effectiveWordEndSec",
+    "cardDisplayEndSec",
+    "wordsAlignWithText",
+    "normalizeSubtitleCardsForDisplay",
+    "shiftSubtitleCards",
   ];
 
-  assert.strictEqual(Object.keys(sharedMod).length, 24);
+  assert.strictEqual(Object.keys(sharedMod).length, 33);
   assert.deepStrictEqual(
     Object.keys(sharedMod).sort(),
     [...expectedExports].sort(),
@@ -5485,7 +5494,7 @@ test("Block 4E-5: shared/subtitleUtils preserves 24 exports, shim identity, extr
   const sharedSrc = fs.readFileSync(sharedPath, "utf8");
   const sandbox = { module: { exports: {} }, exports: {} };
   vm.runInNewContext(sharedSrc, sandbox);
-  assert.strictEqual(Object.keys(sandbox.module.exports).length, 24);
+  assert.strictEqual(Object.keys(sandbox.module.exports).length, 33);
 
   // Direct extractAcousticEvents coverage (top-level, nested intervals, combined, empty/invalid inputs)
   assert.deepStrictEqual(sharedMod.extractAcousticEvents(null), []);

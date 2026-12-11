@@ -11,7 +11,7 @@ Runs on a Google Colab T4 GPU runtime without Drive mount:
    that slice's timestamped transcript only. qwen_raw.json is checkpointed
    after every slice (complete=false) so an interrupted analyze resumes
    per slice instead of re-running finished slices.
-4. Refines each slice into a bounded 15-90s candidate, deduplicates
+4. Refines each slice into a bounded 15-88.5s candidate (+1.5s hook = 90s total), deduplicates
    overlap duplicates, writes candidates.json, runs fail-closed
    validation, and writes .done. Per-stage timings ride in progress.json.
 """
@@ -46,13 +46,36 @@ N_FRAMES = 5
 FRAME_W, FRAME_H = 960, 540
 # Long inputs are sliced inside one session: Whisper and Qwen each load
 # once, Qwen scores each 180s slice, and candidates are refined to
-# bounded 15-90s windows. The 30s overlap keeps a moment that crosses a
+# bounded 15-88.5s windows (+1.5s hook = 90s total). The 30s overlap keeps a moment that crosses a
 # slice boundary visible in at least one slice; overlapping candidates
 # are deduplicated in build_candidates_from_slices.
 SLICE_SEC = 180.0
 SLICE_OVERLAP_SEC = 30.0
 CANDIDATE_MIN_SEC = 15.0
-CANDIDATE_MAX_SEC = 90.0
+# Hard window maximum (core + up to 5s context). 88.5 = 90.0 total
+# render bound (gate_7) minus the 1.5s prepended hook beat, so a maxed
+# candidate plus hook still passes gate_7.
+CANDIDATE_MAX_SEC = 88.5
+# Shorter-core preference (2026-12-11 live review: candidates hit the
+# 90s cap without the moment justifying it). A Qwen moment longer than
+# CORE_PREFERRED_MAX_SEC is shortened to its densest-speech subwindow
+# unless BOTH signals justify the long arc: a strong Qwen score and
+# dense measured speech across the whole moment. Even a justified core
+# caps at CANDIDATE_MAX_SEC - 5 so context margins fit the window cap.
+CORE_PREFERRED_MAX_SEC = 60.0
+CORE_HARD_MAX_SEC = CANDIDATE_MAX_SEC - 5.0
+CORE_LONG_JUSTIFY_MIN_SCORE = 8.0
+CORE_LONG_JUSTIFY_MIN_SPEECH_COVERAGE = 0.35
+FALLBACK_CORE_SEC = 45.0
+NO_SPEECH_CORE_SEC = 30.0
+# Strong-opening rule (Mazino 2026-12-11): the core starts at or just
+# before the strongest dialogue beat, not at flat lead-in banter. If
+# the validated attention beat lands more than
+# ATTENTION_MAX_FLAT_LEAD_SEC after the core start, the core is
+# re-anchored to ATTENTION_LEAD_IN_SEC before the beat (payoff end
+# kept), so the beat hits within the first seconds of the clip.
+ATTENTION_LEAD_IN_SEC = 2.0
+ATTENTION_MAX_FLAT_LEAD_SEC = 8.0
 # Qwen taxonomy. kategori_utama is the OBSERVED clip type and is never
 # erased into "netral" just because the score is low; layak_render is a
 # separate machine rule (max skor >= LAYAK_MIN_SCORE and kategori !=
@@ -102,7 +125,17 @@ QWEN_PARSED_KEYS = {
     "hud_events",
     "proper_noun_corrections",
 }
-QWEN_OPTIONAL_KEYS = {"momen_mulai_detik", "momen_selesai_detik", "limitations"}
+QWEN_OPTIONAL_KEYS = {
+    "momen_mulai_detik",
+    "momen_selesai_detik",
+    # Strongest dialogue line (verbatim) + its absolute start second,
+    # as judged by Qwen from the slice transcript. Optional so legacy
+    # checkpoints restore; machine-validated against transcript
+    # segment/word times before any window decision uses it.
+    "attention_line",
+    "attention_start_detik",
+    "limitations",
+}
 PINNED_PACKAGES = [
     "transformers==4.57.1",
     "accelerate==1.10.0",
@@ -370,16 +403,30 @@ def build_speech_segments(seq):
 HOOK_MAX_WORDS = 10
 
 
-def build_hook_prompt(transcript: str, visual_summary: str) -> str:
+def build_hook_prompt(transcript: str, visual_summary: str, attention_line: str = "") -> str:
+    # Grounding order matters (2026-12-11 live hook was graffiti
+    # philosophy over girlfriend banter): the core transcript is the
+    # primary source and comes first; the visual summary / first frame
+    # is location context only and must never supply the hook topic.
     return (
         "Buat SATU kalimat hook pembuka (1,5 detik pertama) untuk klip TikTok GTA V Roleplay ini.\n"
         "Aturan wajib:\n"
-        "- Satu pertanyaan provokatif atau pernyataan ketegangan yang merangkum drama inti klip.\n"
+        "- Hook WAJIB merangkum topik/konflik dari TRANSKRIP DIALOG INTI di bawah, bukan dari gambar.\n"
+        "- Satu pertanyaan provokatif atau pernyataan ketegangan tentang isi dialog itu.\n"
         "- Maksimal 10 kata, dalam Bahasa Indonesia sesuai dialog klip.\n"
-        "- Ambil HANYA dari transkrip & ringkasan visual di bawah; JANGAN menulis ulang transkrip atau mengarang fakta.\n"
+        "- Ringkasan visual dan frame hanya konteks lokasi: ABAIKAN tulisan, grafiti, papan nama, "
+        "benda, dan latar yang tidak dibicarakan dalam dialog. Jika visual bertentangan dengan "
+        "dialog, ikuti dialog.\n"
+        "- JANGAN menulis ulang transkrip atau mengarang fakta di luar dialog inti.\n"
         "- Balas HANYA teks hook-nya saja tanpa tanda kutip atau penjelasan lain.\n\n"
-        f"Ringkasan visual: {visual_summary}\n"
-        f"Transkrip: {transcript}\n"
+        f"Transkrip dialog inti klip (sumber utama hook): {transcript}\n"
+        + (
+            f"Baris dialog terkuat di awal klip (goda ketegangan baris ini, "
+            f"jangan menyalinnya mentah): {attention_line}\n"
+            if attention_line and attention_line.strip()
+            else ""
+        )
+        + f"Ringkasan visual (konteks lokasi saja): {visual_summary}\n"
     )
 
 
@@ -401,9 +448,17 @@ def draft_hook_text(
     visual_summary: str,
     generate_fn,
     frames=None,
+    attention_line: str = "",
 ) -> str:
-    """Draft a short 1.5s hook_text via Qwen without touching transcript, timings, or scores."""
-    prompt = build_hook_prompt(transcript, visual_summary)
+    """Draft a short 1.5s hook_text via Qwen without touching transcript, timings, or scores.
+
+    No core transcript means no grounded hook: return an honest empty
+    hook (editable in review) instead of letting the first frame or
+    visual summary invent the topic.
+    """
+    if not isinstance(transcript, str) or not transcript.strip():
+        return ""
+    prompt = build_hook_prompt(transcript, visual_summary, attention_line)
     content = []
     if frames:
         content.append({"type": "image", "image": frames[0]})
@@ -610,10 +665,15 @@ def normalize_qwen_parsed(qwen: dict) -> dict:
     for corr in out["proper_noun_corrections"]:
         if not isinstance(corr, dict) or corr.get("koreksi") not in PROPER_NOUNS:
             raise ValueError(f"proper_noun_corrections tidak valid: {corr!r}")
-    for key in ("momen_mulai_detik", "momen_selesai_detik"):
+    for key in ("momen_mulai_detik", "momen_selesai_detik", "attention_start_detik"):
         if key in out and not _is_finite_number(out[key]):
             limitations.append(f"{key} Qwen bukan angka berhingga, batas momen diabaikan.")
             del out[key]
+    if "attention_line" in out and not (
+        isinstance(out["attention_line"], str) and out["attention_line"].strip()
+    ):
+        limitations.append("attention_line Qwen kosong/bukan string, diabaikan.")
+        del out["attention_line"]
     max_score = max(skor.values())
     expected_layak = bool(max_score >= LAYAK_MIN_SCORE and out["kategori_utama"] != "netral")
     if out["layak_render"] != expected_layak:
@@ -644,10 +704,14 @@ def scenario_for_qwen(qwen: dict) -> str:
 
 
 def _clamp_core(start: float, end: float, duration_sec: float) -> tuple[float, float]:
-    """Force core bounds to [0, duration] and 15-90s (or the whole input)."""
+    """Force core bounds to [0, duration] and 15-83.5s (or the whole input).
+
+    83.5s = CANDIDATE_MAX_SEC (88.5s window) minus the 5s context margin,
+    so a maxed core never consumes the whole window.
+    """
     duration = float(duration_sec)
     target_min = min(CANDIDATE_MIN_SEC, duration)
-    target_max = min(CANDIDATE_MAX_SEC, duration)
+    target_max = min(CORE_HARD_MAX_SEC, duration)
     start = max(0.0, min(float(start), duration))
     end = max(0.0, min(float(end), duration))
     if end < start:
@@ -670,42 +734,77 @@ def _clamp_core(start: float, end: float, duration_sec: float) -> tuple[float, f
     return round(start, 3), round(end, 3)
 
 
-def refine_core_bounds(
-    slice_start_sec: float,
-    slice_end_sec: float,
+def _attention_tokens(text: str) -> list[str]:
+    return re.findall(r"[a-z0-9]+", text.lower())
+
+
+def validate_attention_beat(
     parsed: dict,
     speech_segments: list[dict],
-    duration_sec: float,
-) -> tuple[float, float, str]:
-    """Bounded core for one slice: Qwen moment if valid, else densest speech."""
-    moment_start = parsed.get("momen_mulai_detik")
-    moment_end = parsed.get("momen_selesai_detik")
-    if _is_finite_number(moment_start) and _is_finite_number(moment_end):
-        start = max(float(slice_start_sec), float(moment_start))
-        end = min(float(slice_end_sec), float(moment_end))
-        if end - start >= 5.0:
-            core_start, core_end = _clamp_core(start, end, duration_sec)
-            return core_start, core_end, "qwen_moment"
-    slice_len = max(0.0, float(slice_end_sec) - float(slice_start_sec))
-    window_len = min(CANDIDATE_MAX_SEC, max(CANDIDATE_MIN_SEC, min(60.0, slice_len)))
-    window_len = min(window_len, float(duration_sec))
-    in_slice = segments_in_range(speech_segments, slice_start_sec, slice_end_sec)
-    if not in_slice:
-        center = (float(slice_start_sec) + float(slice_end_sec)) / 2.0
-        core_start, core_end = _clamp_core(
-            center - window_len / 2.0, center + window_len / 2.0, duration_sec
-        )
-        return core_start, core_end, "slice_center_no_speech"
-    starts = {float(slice_start_sec)}
-    for seg in in_slice:
-        starts.add(max(float(slice_start_sec), min(float(seg["start_sec"]), float(slice_end_sec))))
-    best_start, best_score = float(slice_start_sec), -1.0
+    slice_start_sec: float,
+    slice_end_sec: float,
+) -> tuple[float, str] | None:
+    """Machine-validate Qwen's attention line against the transcript.
+
+    Qwen judges WHICH dialogue line is strongest; the machine only
+    verifies that the line actually exists in this slice's transcript
+    and where it starts. The raw Qwen timestamp is never trusted: the
+    beat time comes from the matched segment (first matching word
+    time when word timings exist). A line matching a different
+    segment than the raw timestamp claims is re-anchored to that
+    segment; a line matching nothing (>=50% of its tokens in one
+    segment) returns None and callers fall back to prior logic.
+    """
+    line = parsed.get("attention_line")
+    if not isinstance(line, str) or not line.strip():
+        return None
+    line_tokens = _attention_tokens(line)
+    if not line_tokens:
+        return None
+    best = None  # (overlap_ratio, segment)
+    for seg in segments_in_range(speech_segments, slice_start_sec, slice_end_sec):
+        seg_tokens = set(_attention_tokens(str(seg.get("text") or "")))
+        if not seg_tokens:
+            continue
+        ratio = sum(1 for t in line_tokens if t in seg_tokens) / len(line_tokens)
+        if best is None or ratio > best[0]:
+            best = (ratio, seg)
+    if best is None or best[0] < 0.5:
+        return None
+    seg = best[1]
+    beat_start = float(seg["start_sec"])
+    for word in seg.get("words") or []:
+        if (
+            _is_finite_number(word.get("start_sec"))
+            and _attention_tokens(str(word.get("word") or ""))[:1] == line_tokens[:1]
+        ):
+            beat_start = float(word["start_sec"])
+            break
+    if not (float(slice_start_sec) - 0.001 <= beat_start < float(slice_end_sec)):
+        return None
+    return round(beat_start, 3), line.strip()
+
+
+def _densest_window_start(
+    range_start: float,
+    range_end: float,
+    window_len: float,
+    speech_segments: list[dict],
+) -> float:
+    """Start of the window_len subwindow of [range_start, range_end]
+    holding the most measured speech (segment-start aligned)."""
+    in_range = segments_in_range(speech_segments, range_start, range_end)
+    latest_start = max(range_start, range_end - window_len)
+    starts = {float(range_start)}
+    for seg in in_range:
+        starts.add(max(range_start, min(float(seg["start_sec"]), latest_start)))
+    best_start, best_score = float(range_start), -1.0
     for start in sorted(starts):
-        start = min(start, max(float(slice_start_sec), float(slice_end_sec) - window_len))
+        start = min(start, latest_start)
         end = start + window_len
         speech_sec = 0.0
         words = 0
-        for seg in in_slice:
+        for seg in in_range:
             overlap = min(float(seg["end_sec"]), end) - max(float(seg["start_sec"]), start)
             if overlap > 0:
                 speech_sec += overlap
@@ -713,6 +812,120 @@ def refine_core_bounds(
         score = speech_sec + 0.01 * words
         if score > best_score:
             best_start, best_score = start, score
+    return best_start
+
+
+def refine_core_bounds(
+    slice_start_sec: float,
+    slice_end_sec: float,
+    parsed: dict,
+    speech_segments: list[dict],
+    duration_sec: float,
+) -> tuple[float, float, str]:
+    """Bounded core for one slice: Qwen moment if valid, else densest speech.
+
+    Shorter cores are preferred over the cap: a Qwen moment over
+    CORE_PREFERRED_MAX_SEC (60s) keeps its full length (up to the 83.5s
+    hard core max) only when the max Qwen score is at least
+    CORE_LONG_JUSTIFY_MIN_SCORE (8.0) AND measured speech coverage of
+    the moment is at least CORE_LONG_JUSTIFY_MIN_SPEECH_COVERAGE
+    (0.35); otherwise it is shortened to the densest 60s subwindow.
+    The speech-density fallback core is FALLBACK_CORE_SEC (45s) and
+    the no-speech fallback is NO_SPEECH_CORE_SEC (30s), not 60s.
+    """
+    moment_start = parsed.get("momen_mulai_detik")
+    moment_end = parsed.get("momen_selesai_detik")
+    if _is_finite_number(moment_start) and _is_finite_number(moment_end):
+        start = max(float(slice_start_sec), float(moment_start))
+        end = min(float(slice_end_sec), float(moment_end))
+        if end - start >= 5.0:
+            core_start, core_end = _clamp_core(start, end, duration_sec)
+            beat = validate_attention_beat(
+                parsed, speech_segments, slice_start_sec, slice_end_sec
+            )
+            if beat is not None and core_start <= beat[0] < core_end:
+                if beat[0] - core_start > ATTENTION_MAX_FLAT_LEAD_SEC:
+                    # Flat opening: re-anchor at the beat with a
+                    # minimal lead-in, keeping the payoff end. Extend
+                    # the end only to reach the 15s minimum.
+                    anchored_start = max(
+                        float(slice_start_sec), beat[0] - ATTENTION_LEAD_IN_SEC
+                    )
+                    anchored_end = max(
+                        core_end,
+                        end,  # original Qwen payoff end, pre-clamp
+                        min(
+                            float(slice_end_sec),
+                            float(duration_sec),
+                            anchored_start + CANDIDATE_MIN_SEC,
+                        ),
+                    )
+                    core_start, core_end = _clamp_core(
+                        anchored_start, anchored_end, duration_sec
+                    )
+            if core_end - core_start > CORE_PREFERRED_MAX_SEC:
+                skor = parsed.get("skor") or {}
+                max_score = max(
+                    (float(v) for v in skor.values() if _is_finite_number(v)),
+                    default=0.0,
+                )
+                coverage, _words = _speech_coverage(
+                    speech_segments, core_start, core_end
+                )
+                justified = (
+                    max_score >= CORE_LONG_JUSTIFY_MIN_SCORE
+                    and coverage >= CORE_LONG_JUSTIFY_MIN_SPEECH_COVERAGE
+                )
+                if not justified:
+                    if beat is not None and core_start <= beat[0] < core_end:
+                        # Anchor the shortened core on the beat so the
+                        # strong line still opens the clip.
+                        short_start = max(
+                            core_start,
+                            min(
+                                beat[0] - ATTENTION_LEAD_IN_SEC,
+                                core_end - CORE_PREFERRED_MAX_SEC,
+                            ),
+                        )
+                    else:
+                        short_start = _densest_window_start(
+                            core_start, core_end, CORE_PREFERRED_MAX_SEC, speech_segments
+                        )
+                    core_start, core_end = _clamp_core(
+                        short_start,
+                        short_start + CORE_PREFERRED_MAX_SEC,
+                        duration_sec,
+                    )
+                    return core_start, core_end, "qwen_moment_shortened"
+            return core_start, core_end, "qwen_moment"
+    slice_len = max(0.0, float(slice_end_sec) - float(slice_start_sec))
+    window_len = min(FALLBACK_CORE_SEC, max(CANDIDATE_MIN_SEC, slice_len))
+    window_len = min(window_len, float(duration_sec))
+    in_slice = segments_in_range(speech_segments, slice_start_sec, slice_end_sec)
+    if not in_slice:
+        no_speech_len = min(NO_SPEECH_CORE_SEC, window_len)
+        center = (float(slice_start_sec) + float(slice_end_sec)) / 2.0
+        core_start, core_end = _clamp_core(
+            center - no_speech_len / 2.0, center + no_speech_len / 2.0, duration_sec
+        )
+        return core_start, core_end, "slice_center_no_speech"
+    beat = validate_attention_beat(
+        parsed, speech_segments, slice_start_sec, slice_end_sec
+    )
+    if beat is not None:
+        # No usable Qwen moment, but a validated strong line exists:
+        # open on it instead of the merely densest speech window.
+        anchored_start = max(
+            float(slice_start_sec),
+            min(beat[0] - ATTENTION_LEAD_IN_SEC, float(slice_end_sec) - window_len),
+        )
+        core_start, core_end = _clamp_core(
+            anchored_start, anchored_start + window_len, duration_sec
+        )
+        return core_start, core_end, "attention_beat"
+    best_start = _densest_window_start(
+        float(slice_start_sec), float(slice_end_sec), window_len, speech_segments
+    )
     core_start, core_end = _clamp_core(best_start, best_start + window_len, duration_sec)
     return core_start, core_end, "speech_density"
 
@@ -807,6 +1020,18 @@ def build_candidates_from_slices(
             concordance = "DISCORDANT"
         max_score = max(parsed["skor"].values())
         ranking_score = round(max_score / 10.0, 4)
+        # Validated attention beat (transcript-matched, never the raw
+        # Qwen timestamp); absent entirely when it does not validate.
+        beat = validate_attention_beat(parsed, speech_segments, slice_start, slice_end)
+        attention_fields = (
+            {
+                "attention_line": beat[1],
+                "attention_start_sec": beat[0],
+                "attention_offset_sec": round(beat[0] - core_start, 3),
+            }
+            if beat is not None and core_start <= beat[0] < core_end
+            else {}
+        )
         category_score = parsed["skor"].get(parsed["kategori_utama"])
         hook_text = result.get("hook_text") or ""
         limitations = list(parsed.get("limitations") or []) + [
@@ -820,10 +1045,16 @@ def build_candidates_from_slices(
         ]
         if not parsed["layak_render"] and not hook_text:
             limitations.append("Hook tidak dibuat karena kandidat tidak layak_render.")
+        if parsed.get("attention_line") and not attention_fields:
+            limitations.append(
+                "attention_line Qwen tidak terverifikasi di transkrip core, "
+                "tidak dipakai untuk batas window/hook."
+            )
         built.append(
             {
                 "candidate_id": "",  # assigned after dedupe, in time order
                 "hook_text": hook_text,
+                **attention_fields,
                 "scenario": scenario_for_qwen(parsed),
                 "layak_render": bool(parsed["layak_render"]),
                 "ranking_score": ranking_score,
@@ -978,7 +1209,7 @@ def validate_outputs(output_dir: Path, untimed_word_count: int) -> None:
                     < c["suggested_trim_out_sec"] <= c["window_end_sec"],
                 ),
                 (
-                    f"{label} window 15-90 detik (Gate 7)",
+                    f"{label} window 15-88.5 detik (Gate 7)",
                     window_len <= CANDIDATE_MAX_SEC + 0.001
                     and window_len >= min(CANDIDATE_MIN_SEC, total_duration) - 0.001,
                 ),
@@ -1394,7 +1625,8 @@ Tugas:
 5. Beri skor 0.0 sampai 10.0 untuk tiap kategori: lucu (komedi), grup (interaksi 3+ karakter: nongkrong, bercanda bareng, rapat geng), romantis (bucin/pendekatan), konfrontasi (adu mulut, ancaman, ketegangan antar karakter), aksi (tembak-menembak/perkelahian), kejar_kejaran (pursuit kendaraan), polisi (encounter polisi: razia, tilang, penangkapan, negosiasi dengan polisi). 0 berarti tidak ada unsur itu sama sekali, 10 berarti sangat kuat.
 6. Tentukan kategori_utama dari kategori yang PALING TERAMATI di slice ini, WALAUPUN skornya rendah. Gunakan "netral" HANYA jika tidak ada kategori di atas yang teramati sama sekali. Skor rendah bukan alasan mengganti kategori teramati menjadi netral.
 7. layak_render true HANYA jika skor tertinggi minimal {LAYAK_MIN_SCORE} dan kategori_utama bukan netral. Ini keputusan terpisah dari kategori_utama.
-8. Tentukan momen terbaik slice ini: momen_mulai_detik dan momen_selesai_detik dalam detik absolut dari awal video, di dalam rentang slice {slice_start_sec:.1f}-{slice_end_sec:.1f}, durasi 15 sampai 90 detik.
+8. Tentukan momen terbaik slice ini: momen_mulai_detik dan momen_selesai_detik dalam detik absolut dari awal video, di dalam rentang slice {slice_start_sec:.1f}-{slice_end_sec:.1f}, durasi 15 sampai 83.5 detik. Pilih momen TERPENDEK yang utuh (awal konflik sampai punchline/penyelesaian): target 20-45 detik, di atas 60 detik HANYA jika arc dialognya memang tidak bisa dipotong lebih pendek. Jangan memanjangkan momen sampai batas maksimum.
+9. Dari TRANSKRIP dialog slice ini, pilih SATU baris dialog terkuat yang paling menarik perhatian viewer di detik-detik pertama (konflik, ancaman, punchline, pengungkapan, atau pertanyaan menggantung) — baris yang bisa membuka klip tanpa pemanasan datar. Salin baris itu VERBATIM dari transkrip ke attention_line dan tulis detik absolut mulai baris itu ke attention_start_detik. Jika tidak ada dialog, attention_line string kosong dan attention_start_detik 0.
 
 Balas HANYA dalam JSON valid dengan persis key berikut, tanpa teks lain di luar JSON:
 {{
@@ -1403,6 +1635,8 @@ Balas HANYA dalam JSON valid dengan persis key berikut, tanpa teks lain di luar 
   "layak_render": <true/false sesuai aturan skor di atas>,
   "momen_mulai_detik": <float detik absolut>,
   "momen_selesai_detik": <float detik absolut>,
+  "attention_line": "<baris dialog terkuat, verbatim dari transkrip>",
+  "attention_start_detik": <float detik absolut mulai baris itu>,
   "ringkasan_visual": "<1-2 kalimat: lokasi dan aksi karakter>",
   "hud_verbatim": ["<teks HUD/chat yang terlihat jelas>"],
   "hud_events": ["<HUD_KILL_FEED jika ada bukti>"],
@@ -1940,11 +2174,24 @@ def run_pipeline(args: argparse.Namespace) -> int:
                         key=lambda k: abs(frame_times[k] - core_start),
                     )
                     hook_start = time.monotonic()
+                    # No core transcript -> honest empty hook; never
+                    # fall back to the full slice transcript or frame.
+                    beat = validate_attention_beat(
+                        qwen_parsed,
+                        speech_segments,
+                        plan["slice_start_sec"],
+                        plan["slice_end_sec"],
+                    )
                     hook_text = draft_hook_text(
-                        core_transcript or transcript_text,
+                        core_transcript,
                         qwen_parsed["ringkasan_visual"],
                         _generate_qwen,
                         frames=[frames[nearest]],
+                        attention_line=(
+                            beat[1]
+                            if beat is not None and core_start <= beat[0] < core_end
+                            else ""
+                        ),
                     )
                     slice_timings["hook_generate_sec"] = round(
                         time.monotonic() - hook_start, 3

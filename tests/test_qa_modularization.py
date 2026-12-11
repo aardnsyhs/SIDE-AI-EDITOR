@@ -120,8 +120,11 @@ def test_qa_media_probe_boundaries_and_fail_closed(tmp_path: Path) -> None:
 
     assert qa_media_probe.evaluate_duration({"format": {"duration": "15.0"}})["passed"] is True
     assert qa_media_probe.evaluate_duration({"format": {"duration": "90.0"}})["passed"] is True
-    assert qa_media_probe.evaluate_duration({"format": {"duration": "14.999"}})["passed"] is False
-    assert qa_media_probe.evaluate_duration({"format": {"duration": "90.001"}})["passed"] is False
+    # Inclusive bounds with 0.05s container quantization tolerance.
+    assert qa_media_probe.evaluate_duration({"format": {"duration": "14.999"}})["passed"] is True
+    assert qa_media_probe.evaluate_duration({"format": {"duration": "90.001"}})["passed"] is True
+    assert qa_media_probe.evaluate_duration({"format": {"duration": "14.94"}})["passed"] is False
+    assert qa_media_probe.evaluate_duration({"format": {"duration": "90.06"}})["passed"] is False
     assert (
         qa_media_probe.evaluate_duration(
             {"format": {"duration": "2.0"}},

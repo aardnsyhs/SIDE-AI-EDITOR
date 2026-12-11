@@ -107,8 +107,13 @@ export default function CandidateQueue({
         ? Number.NEGATIVE_INFINITY
         : end - start;
     };
+    // Ranking score is the decision signal (Qwen max score / 10 for
+    // Colab candidates); calibrated confidence is null there and must
+    // not sort every card as equal-unknown.
     const confidenceOf = (c) =>
-      finiteOrNull(c.confidence) ?? Number.NEGATIVE_INFINITY;
+      finiteOrNull(c.ranking_score) ??
+      finiteOrNull(c.confidence) ??
+      Number.NEGATIVE_INFINITY;
     return safeCandidates
       .filter((c) => {
         if (scenarioFilter !== 'ALL' && c.scenario !== scenarioFilter) return false;
@@ -210,7 +215,7 @@ export default function CandidateQueue({
               <SelectContent>
                 <SelectItem value="TIME_ASC">Time (Ascending)</SelectItem>
                 <SelectItem value="TIME_DESC">Time (Descending)</SelectItem>
-                <SelectItem value="CONF_DESC">Confidence (High to Low)</SelectItem>
+                <SelectItem value="CONF_DESC">Ranking score (High to Low)</SelectItem>
                 <SelectItem value="DUR_DESC">Duration (Longest First)</SelectItem>
               </SelectContent>
             </Select>
@@ -248,6 +253,8 @@ export default function CandidateQueue({
                 ? null
                 : Math.max(0, trimEnd - trimStart);
             const confidence = finiteOrNull(cand.confidence);
+            const rankingScore = finiteOrNull(cand.ranking_score);
+            const attentionLine = textOrNull(cand.attention_line);
             const concordanceLabel = textOrNull(cand.concordance);
             const speechText = Array.isArray(cand.speech_segments)
               ? cand.speech_segments
@@ -293,11 +300,22 @@ export default function CandidateQueue({
 
                   <span
                     style={styles.confidenceScore}
-                    title={confidence === null ? 'No confidence score' : undefined}
+                    title={
+                      rankingScore !== null
+                        ? `Ranking score ${(Math.min(1, Math.max(0, rankingScore)) * 10).toFixed(1)}/10` +
+                          (confidence === null
+                            ? ' (no calibrated confidence)'
+                            : '')
+                        : confidence === null
+                          ? 'No ranking or confidence score'
+                          : 'Confidence'
+                    }
                   >
-                    {confidence === null
-                      ? 'N/A'
-                      : `${Math.round(Math.min(1, Math.max(0, confidence)) * 100)}%`}
+                    {rankingScore !== null
+                      ? `Skor ${(Math.min(1, Math.max(0, rankingScore)) * 10).toFixed(1)}/10`
+                      : confidence === null
+                        ? 'N/A'
+                        : `${Math.round(Math.min(1, Math.max(0, confidence)) * 100)}%`}
                   </span>
                 </div>
 
@@ -319,6 +337,15 @@ export default function CandidateQueue({
                 {speechText && (
                   <p style={styles.speechSnippet} title={speechText}>
                     &ldquo;{speechText}&rdquo;
+                  </p>
+                )}
+
+                {attentionLine && (
+                  <p
+                    style={styles.speechSnippet}
+                    title={`Strongest opening line: ${attentionLine}`}
+                  >
+                    Opening: &ldquo;{attentionLine}&rdquo;
                   </p>
                 )}
 

@@ -22,6 +22,28 @@ const PAUSE_BREAK_GAP_SEC = 0.4;
 const PAUSE_ABSORBED_WORD_SEC = 0.8;
 const VALID_SOURCES = new Set(['ai', 'manual']);
 
+// Card display-end contract (live defect: a card stayed on screen ~20s
+// across silence, then ~11s had no captions). A card's stored end_sec is
+// not trusted as its display end for AI cards: DTW timings absorb a
+// following pause into the last word's end (segment-final words have no
+// next word, so the pause-break grouping never sees it), wordless
+// segments spread cards proportionally over a silence tail, and legacy
+// persisted cards may carry an end far past their last word. Display
+// end is therefore capped at the last word's effective end plus a small
+// hold. "Effective" caps one word's display duration at
+// PAUSE_ABSORBED_WORD_SEC, the same threshold grouping already treats
+// as an absorbed pause. Silence after the cap shows no caption, which
+// is correct. Manual cards are exempt: their timing is the user's
+// explicit edit and is authoritative in preview and export alike.
+// Mirrored in worker/import_colab_transcript.py; keep both in sync.
+const CARD_END_HOLD_SEC = 0.25;
+const MAX_WORD_DISPLAY_SEC = PAUSE_ABSORBED_WORD_SEC;
+// Wordless AI cards have no trustworthy speech timing, so their display
+// duration is capped per token (builder) with a floor at consumption
+// time so short hand-checked cards are not cut early.
+const WORDLESS_MAX_SEC_PER_WORD = 1.0;
+const WORDLESS_MIN_DISPLAY_SEC = 2.5;
+
 function roundSec(value) {
   return Math.round(value * 1000) / 1000;
 }
@@ -106,6 +128,198 @@ function cloneSubtitleCards(cards) {
     if (Array.isArray(card.emphasis_words)) {
       copy.emphasis_words = card.emphasis_words.slice();
     }
+    return copy;
+  });
+}
+
+function wordCore(token) {
+  return String(token || '').replace(/[^0-9A-Za-zÀ-ÿ-]/g, '').toLowerCase();
+}
+
+// True when timed words line up 1:1 with the card text tokens (the only
+// case where word timings may drive karaoke highlighting or splitting).
+// Edited text that no longer matches its words must render plain in
+// both preview and ASS, never on estimated or stale timings.
+function wordsAlignWithText(card) {
+  if (!card || !Array.isArray(card.words) || card.words.length === 0) return false;
+  const tokens = String(card.text || '').trim().split(/\s+/).filter(Boolean);
+  if (tokens.length !== card.words.length) return false;
+  return card.words.every(
+    (w, i) =>
+      w &&
+      typeof w.word === 'string' &&
+      wordCore(w.word) === wordCore(tokens[i]) &&
+      Number.isFinite(Number(w.start_sec)) &&
+      Number.isFinite(Number(w.end_sec))
+  );
+}
+
+function effectiveWordEndSec(word) {
+  const start = Number(word.start_sec);
+  const end = Number(word.end_sec);
+  return Math.min(end, start + MAX_WORD_DISPLAY_SEC);
+}
+
+// Display end for one card under the contract above. nextStartSec, when
+// given, bounds the hold so a card never overlaps the following card.
+function cardDisplayEndSec(card, nextStartSec = null) {
+  const start = Number(card.start_sec);
+  const end = Number(card.end_sec);
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return end;
+  if (card.source === 'manual') return end;
+
+  let cap = end;
+  const words = Array.isArray(card.words)
+    ? card.words.filter(
+        (w) => w && Number.isFinite(Number(w.start_sec)) && Number.isFinite(Number(w.end_sec))
+      )
+    : [];
+  if (words.length > 0) {
+    const last = words.reduce((a, b) => (Number(b.start_sec) >= Number(a.start_sec) ? b : a));
+    cap = effectiveWordEndSec(last) + CARD_END_HOLD_SEC;
+  } else {
+    const tokenCount = String(card.text || '').trim().split(/\s+/).filter(Boolean).length;
+    if (tokenCount > 0) {
+      cap = start + Math.max(WORDLESS_MIN_DISPLAY_SEC, tokenCount * WORDLESS_MAX_SEC_PER_WORD);
+    }
+  }
+  if (Number.isFinite(nextStartSec) && nextStartSec > start) {
+    cap = Math.min(cap, nextStartSec);
+  }
+  return roundSec(Math.max(start + MIN_CARD_DURATION_SEC, Math.min(end, cap)));
+}
+
+// Canonical display card sequence: the single source of truth consumed
+// by the live preview (MasterPlayer, VOD-absolute seconds) and by
+// projectSubtitleCardsForHandoff (pure clip + time-shift of this
+// sequence, no regrouping). The ASS builder must consume the handoff
+// sequence verbatim; it must not regroup, re-estimate word timings, or
+// suppress cards. Hook contract: card times are clip-relative in the
+// handoff (0 = first clip frame); when the hook becomes a prepended
+// segment, render shifts every card and word time by +hookDurationSec
+// (see shiftSubtitleCards) and no hook-window suppression applies.
+//
+// Normalization, AI cards only (manual cards pass through untouched
+// apart from text casing, which export already applied):
+// - text is uppercased, matching the exported ASS text literally;
+// - a card whose aligned words span a speech pause is split at the
+//   pause, so legacy persisted cards cannot span silence either;
+// - each part's end is capped by cardDisplayEndSec and its words are
+//   clamped inside it, with word text rewritten to the card token so
+//   preview and ASS alignment checks agree;
+// - words that do not align with the (edited) text are dropped, so
+//   both renderers show the plain card instead of divergent karaoke.
+function normalizeSubtitleCardsForDisplay(cards) {
+  if (!Array.isArray(cards) || cards.length === 0) return [];
+  const sorted = cloneSubtitleCards(cards)
+    .filter((c) => c && typeof c.text === 'string' && c.text.trim().length > 0)
+    .sort((a, b) => Number(a.start_sec) - Number(b.start_sec));
+  const usedIds = new Set(sorted.map((c) => c.id));
+
+  const parts = [];
+  for (const card of sorted) {
+    const text = card.text.trim().toUpperCase();
+    if (card.source === 'manual' || !wordsAlignWithText(card)) {
+      const copy = { ...card, text };
+      if (card.source !== 'manual') delete copy.words;
+      parts.push(copy);
+      continue;
+    }
+    const tokens = text.split(/\s+/).filter(Boolean);
+    const words = card.words.map((w, i) => ({ ...cloneWord(w), word: tokens[i] }));
+    // Split at the same pause breaks the builder uses.
+    const groups = [];
+    let group = [];
+    for (let i = 0; i < words.length; i++) {
+      group.push(words[i]);
+      const next = words[i + 1];
+      if (!next) break;
+      const gapSec = next.start_sec - words[i].end_sec;
+      const wordDurSec = words[i].end_sec - words[i].start_sec;
+      const pauseBreak =
+        gapSec > PAUSE_BREAK_GAP_SEC + WORD_EPSILON ||
+        (wordDurSec > PAUSE_ABSORBED_WORD_SEC + WORD_EPSILON && gapSec >= -0.05);
+      if (pauseBreak) {
+        groups.push(group);
+        group = [];
+      }
+    }
+    if (group.length > 0) groups.push(group);
+
+    groups.forEach((g, groupIdx) => {
+      let id = card.id;
+      if (groupIdx > 0) {
+        let suffix = groupIdx + 1;
+        id = `${card.id}-p${suffix}`;
+        while (usedIds.has(id)) {
+          suffix += 1;
+          id = `${card.id}-p${suffix}`;
+        }
+        usedIds.add(id);
+      }
+      const part = {
+        id,
+        start_sec: groupIdx === 0 ? card.start_sec : roundSec(g[0].start_sec),
+        end_sec: card.end_sec,
+        text: g.map((w) => w.word).join(' '),
+        words: g,
+        source: card.source || 'ai',
+      };
+      if (Array.isArray(card.emphasis_words)) {
+        part.emphasis_words = card.emphasis_words.slice();
+      }
+      parts.push(part);
+    });
+  }
+
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i];
+    const nextStart = i + 1 < parts.length ? Number(parts[i + 1].start_sec) : null;
+    part.end_sec = cardDisplayEndSec(part, nextStart);
+    if (Array.isArray(part.words)) {
+      part.words = part.words.map((w) => ({
+        ...w,
+        start_sec: roundSec(Math.min(w.start_sec, part.end_sec)),
+        end_sec: roundSec(Math.max(Math.min(w.start_sec, part.end_sec), Math.min(w.end_sec, part.end_sec))),
+      }));
+    }
+  }
+  return parts;
+}
+
+// Pure time-shift of a card sequence (hook prepend: offsetSec is the
+// hook segment duration). Shifts card and word seconds and, when
+// present, 60fps frame fields by the same offset. No card is dropped
+// or suppressed; the hook occupies [0, offsetSec) in the output.
+function shiftSubtitleCards(cards, offsetSec, fps = 60) {
+  const offset = Number(offsetSec);
+  if (!Array.isArray(cards) || !Number.isFinite(offset)) return [];
+  if (offset === 0) {
+    return cards.map((card) => ({
+      ...card,
+      ...(Array.isArray(card.words) ? { words: card.words.map((w) => ({ ...w })) } : {}),
+      ...(Array.isArray(card.emphasis_words)
+        ? { emphasis_words: card.emphasis_words.slice() }
+        : {}),
+    }));
+  }
+  const frameOffset = Math.round(offset * fps);
+  return cards.map((card) => {
+    const copy = { ...card };
+    if (Number.isFinite(Number(card.start_sec))) copy.start_sec = roundSec(Number(card.start_sec) + offset);
+    if (Number.isFinite(Number(card.end_sec))) copy.end_sec = roundSec(Number(card.end_sec) + offset);
+    if (Number.isInteger(card.startFrame)) copy.startFrame = card.startFrame + frameOffset;
+    if (Number.isInteger(card.endFrame)) copy.endFrame = card.endFrame + frameOffset;
+    if (Array.isArray(card.words)) {
+      copy.words = card.words.map((w) => ({
+        ...w,
+        start_sec: roundSec(Number(w.start_sec) + offset),
+        end_sec: roundSec(Number(w.end_sec) + offset),
+        ...(Number.isInteger(w.startFrame) ? { startFrame: w.startFrame + frameOffset } : {}),
+        ...(Number.isInteger(w.endFrame) ? { endFrame: w.endFrame + frameOffset } : {}),
+      }));
+    }
+    if (Array.isArray(card.emphasis_words)) copy.emphasis_words = card.emphasis_words.slice();
     return copy;
   });
 }
@@ -199,7 +413,10 @@ function buildSubtitleCardsFromSpeech(speechSegments) {
       const wordGroups = groupTimedWordsIntoCards(validWords);
       for (const group of wordGroups) {
         const rawStart = group[0].start_sec;
-        const rawEnd = group[group.length - 1].end_sec;
+        // Cap the last word's effective end: a segment-final word has
+        // no following word, so pause-break grouping cannot see the
+        // silence DTW absorbed into its end (the ~20s stuck card).
+        const rawEnd = effectiveWordEndSec(group[group.length - 1]);
         const cStart = roundSec(Math.max(0, prevEndSec, rawStart));
         const cEnd = roundSec(Math.max(cStart + MIN_CARD_DURATION_SEC, rawEnd));
 
@@ -236,7 +453,12 @@ function buildSubtitleCardsFromSpeech(speechSegments) {
         const proportion = totalTokens > 0 ? group.length / totalTokens : 1 / tokenGroups.length;
         const cStart = roundSec(cursor);
         const rawEnd = idx === tokenGroups.length - 1 ? segStart + segDur : cursor + segDur * proportion;
-        const cEnd = roundSec(Math.max(cStart + MIN_CARD_DURATION_SEC, rawEnd));
+        // Wordless timing is proportional guesswork; never let it
+        // spread a card across a long silence tail in the segment.
+        // The proportional cursor still advances by rawEnd so later
+        // cards keep their proportional starts.
+        const cappedEnd = Math.min(rawEnd, cStart + group.length * WORDLESS_MAX_SEC_PER_WORD);
+        const cEnd = roundSec(Math.max(cStart + MIN_CARD_DURATION_SEC, cappedEnd));
 
         cards.push({
           id: `sub-${nextCardNum++}`,
@@ -245,7 +467,7 @@ function buildSubtitleCardsFromSpeech(speechSegments) {
           text: group.join(' '),
           source: 'ai',
         });
-        cursor = cEnd;
+        cursor = rawEnd;
         prevEndSec = cEnd;
       });
     }
@@ -503,7 +725,11 @@ function projectSubtitleCardsForHandoff(cards, trimStartSec, trimEndSec, fps = 6
   const projected = [];
   let minStartFrame = 0;
 
-  for (const card of cards) {
+  // Export consumes the same canonical display sequence as the
+  // preview; projection is only trim-clipping plus a time shift.
+  // start_sec/end_sec (clip-relative) are authoritative; startFrame/
+  // endFrame are derived 60fps quantizations of the same times.
+  for (const card of normalizeSubtitleCardsForDisplay(cards)) {
     if (!card || typeof card !== 'object') continue;
     const text = typeof card.text === 'string' ? card.text.trim().toUpperCase() : '';
     if (!text) continue;
@@ -541,7 +767,8 @@ function projectSubtitleCardsForHandoff(cards, trimStartSec, trimEndSec, fps = 6
 
     if (Array.isArray(card.words)) {
       const projectedWords = [];
-      for (const w of card.words) {
+      for (let wordIdx = 0; wordIdx < card.words.length; wordIdx++) {
+        const w = card.words[wordIdx];
         if (!w || typeof w.word !== 'string' || !w.word.trim()) continue;
         const rawWStart = Number(w.start_sec);
         const rawWEnd = Number(w.end_sec);
@@ -558,6 +785,11 @@ function projectSubtitleCardsForHandoff(cards, trimStartSec, trimEndSec, fps = 6
         const wfEnd = Math.min(endFrame, Math.max(wfStart, Math.round((wEnd - trimStart) * fps)));
         projectedWords.push({
           word: w.word.trim().toUpperCase(),
+          // Position in the card text, so a trim-clipped subset of
+          // words still aligns to its tokens on the ASS side instead
+          // of falling back to estimated even-split karaoke timing.
+          token_index: wordIdx,
+          ...(w.emphasis ? { emphasis: true } : {}),
           start_sec: roundSec(wStart - trimStart),
           end_sec: roundSec(wEnd - trimStart),
           vod_start_sec: roundSec(wStart),
@@ -607,7 +839,12 @@ function findActiveSubtitleSync(cards, playSec) {
   for (let i = 0; i < cards.length; i++) {
     const card = cards[i];
     if (!card) continue;
-    if (playSec >= card.start_sec - WORD_EPSILON && playSec < card.end_sec) {
+    // Display end, not stored end: a legacy AI card whose end_sec runs
+    // far past its last word must not stay up across the silence.
+    const nextStart =
+      i + 1 < cards.length && cards[i + 1] ? Number(cards[i + 1].start_sec) : null;
+    const displayEnd = cardDisplayEndSec(card, nextStart);
+    if (playSec >= card.start_sec - WORD_EPSILON && playSec < displayEnd) {
       // Avoid matching next card early when adjacent cards touch without a gap.
       if (playSec < card.start_sec && i > 0 && cards[i - 1] && playSec < cards[i - 1].end_sec) {
         continue;
@@ -623,16 +860,15 @@ function findActiveSubtitleSync(cards, playSec) {
 
   const activeCard = cards[activeCardIndex];
   let activeWordIndex = -1;
-  if (Array.isArray(activeCard.words)) {
+  // Karaoke rule shared with the ASS builder: the active word is the
+  // last word that has started; it holds its highlight through the
+  // inter-word gap until the next word starts. Before the first word
+  // (or when words no longer align with the edited text) there is no
+  // active word and the card renders plain in both renderers.
+  if (wordsAlignWithText(activeCard)) {
     for (let j = 0; j < activeCard.words.length; j++) {
-      const w = activeCard.words[j];
-      if (!w) continue;
-      if (playSec >= w.start_sec - WORD_EPSILON && playSec < w.end_sec) {
-        if (playSec < w.start_sec && j > 0 && activeCard.words[j - 1] && playSec < activeCard.words[j - 1].end_sec) {
-          continue;
-        }
+      if (playSec >= activeCard.words[j].start_sec - WORD_EPSILON) {
         activeWordIndex = j;
-        break;
       }
     }
   }
@@ -785,4 +1021,13 @@ module.exports = {
   suggestManualCardBounds,
   getSubtitleCardWarnings,
   projectSubtitleCardsForHandoff,
+  CARD_END_HOLD_SEC,
+  MAX_WORD_DISPLAY_SEC,
+  WORDLESS_MAX_SEC_PER_WORD,
+  WORDLESS_MIN_DISPLAY_SEC,
+  effectiveWordEndSec,
+  cardDisplayEndSec,
+  wordsAlignWithText,
+  normalizeSubtitleCardsForDisplay,
+  shiftSubtitleCards,
 };

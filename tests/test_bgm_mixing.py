@@ -216,3 +216,18 @@ def test_render_candidate_ffmpeg_with_bgm_passes_qa_on_watermark_geometry(tmp_pa
     assert seven["gate_5_watermark"]["passed"] is True
     assert seven["gate_5_watermark"]["evidence"]["recognition"]["status"] == "INDETERMINATE"
     assert all(g["passed"] is True for g in seven.values())
+
+
+def test_bgm_not_selected_state_is_surfaced_honestly_in_ui():
+    """bgm_applied=false root cause: BGM is per-render optional with no
+    configured default track (config/audio.json bgm_mixing has mixing
+    parameters only, selectedBgm starts null and is not persisted).
+    The render-output card must say so instead of silently omitting
+    the BGM tag, and the select button must warn before rendering."""
+    workspace = (
+        BASE_DIR / "src" / "app" / "views" / "HighlightReviewWorkspace.jsx"
+    ).read_text(encoding="utf-8")
+    assert "No BGM (none selected)" in workspace
+    assert "none selected, render will have no BGM" in workspace
+    audio_cfg = json.loads((BASE_DIR / "config" / "audio.json").read_text())
+    assert "default_track_path" not in audio_cfg["bgm_mixing"]

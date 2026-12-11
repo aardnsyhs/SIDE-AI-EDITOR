@@ -13,7 +13,10 @@ import {
   Ruler,
 } from 'lucide-react';
 import CropGuide916 from './CropGuide916';
-import { findActiveSubtitleSync } from '../../utils/subtitleUtils';
+import {
+  findActiveSubtitleSync,
+  normalizeSubtitleCardsForDisplay,
+} from '../../utils/subtitleUtils';
 import { colors } from '../../theme';
 import { Slider } from '../ui/slider';
 import {
@@ -80,16 +83,16 @@ export default function MasterPlayer({
       ? trimEndSec
       : safeTrimStartSec + 30;
 
+  // Preview consumes the canonical display sequence (shared/
+  // subtitleUtils.js): the same capped, pause-split, uppercase cards
+  // the handoff projection sends to the ASS renderer, in VOD-absolute
+  // seconds. No preview-only grouping or timing, so what is previewed
+  // is what exports (export only clips to trim and shifts time).
   const sortedSubtitleCards = useMemo(() => {
     if (!Array.isArray(subtitleCards) || subtitleCards.length === 0) return [];
-    return subtitleCards
-      .filter((card) => card && typeof card === 'object')
-      .slice()
-      .sort(
-        (a, b) =>
-          (Number.isFinite(a.start_sec) ? a.start_sec : Number.POSITIVE_INFINITY) -
-          (Number.isFinite(b.start_sec) ? b.start_sec : Number.POSITIVE_INFINITY),
-      );
+    return normalizeSubtitleCardsForDisplay(
+      subtitleCards.filter((card) => card && typeof card === 'object'),
+    );
   }, [subtitleCards]);
 
   const { activeSubtitleCard, activeWordIndex } = useMemo(() => {

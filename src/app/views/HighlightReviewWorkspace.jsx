@@ -1651,7 +1651,7 @@ export default function HighlightReviewWorkspace() {
                   title={
                     selectedBgm
                       ? `Select BGM (${selectedBgm.filename})`
-                      : "Select BGM"
+                      : "Select BGM (none selected, render will have no BGM)"
                   }
                 >
                   <Music size={16} aria-hidden="true" />
@@ -1660,7 +1660,7 @@ export default function HighlightReviewWorkspace() {
               <TooltipContent>
                 {selectedBgm
                   ? `Select BGM (${selectedBgm.filename})`
-                  : "Select BGM"}
+                  : "Select BGM (none selected, render will have no BGM)"}
               </TooltipContent>
             </Tooltip>
 
@@ -2131,8 +2131,12 @@ export default function HighlightReviewWorkspace() {
                         {item.engine || "ffmpeg"} / {item.encoder}
                       </span>
                     )}
-                    {item.bgm_applied && (
+                    {item.bgm_applied ? (
                       <span style={styles.metaTag}>BGM Ducked Mix</span>
+                    ) : (
+                      <span style={styles.metaTag}>
+                        No BGM (none selected)
+                      </span>
                     )}
                     {!qaPassed && failedList.length > 0 && (
                       <span style={styles.failedGatesText}>

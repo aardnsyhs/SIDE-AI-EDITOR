@@ -23,6 +23,10 @@ const {
   buildSubtitleCardsFromSpeech,
   findActiveSubtitleSync,
   validateSubtitleCards,
+  normalizeSubtitleCardsForDisplay,
+  projectSubtitleCardsForHandoff,
+  shiftSubtitleCards,
+  cardDisplayEndSec,
 } = require('../../shared/subtitleUtils');
 
 // Fast RP dialogue with a 0.75s pause after "dulu" (10.70 -> 11.45).
@@ -138,4 +142,240 @@ test('word exactly at absorbed-pause threshold does not break (float guard)', ()
     cards.map((c) => c.text),
     ['polisi datang cepat']
   );
+});
+
+// --- Card end cap across silence + preview/export parity (2026-12-11) ---
+// Live defect: "ITU BERAPA YA? TERIMA KASIH," stayed ~20s across
+// silence, then ~11s had no captions; export subtitles also differed
+// from preview subtitles.
+
+test('segment-final word absorbing 20s silence does not stick the card', () => {
+  const cards = buildSubtitleCardsFromSpeech([
+    segment([
+      ['itu', 10.0, 10.2],
+      ['berapa', 10.2, 10.55],
+      ['ya', 10.55, 10.75],
+      ['terima', 10.75, 11.05],
+      // DTW absorbed the following silence into the final word.
+      ['kasih', 11.05, 31.05],
+    ]),
+    segment([
+      ['lanjut', 42.0, 42.3],
+      ['lagi', 42.3, 42.55],
+      ['bro', 42.55, 42.8],
+    ]),
+  ]);
+  // Capped at last word start + max word display (0.8s), not 31.05.
+  assert.equal(cards[0].end_sec, 11.85);
+  assert.equal(cards[0].words[4].end_sec, 11.85);
+  assert.equal(validateSubtitleCards(cards), true);
+  // Silence shows no caption; the next card still starts on its word.
+  assert.equal(findActiveSubtitleSync(cards, 11.84).activeCardId, 'sub-1');
+  assert.equal(findActiveSubtitleSync(cards, 15.0).activeCardId, null);
+  assert.equal(findActiveSubtitleSync(cards, 41.0).activeCardId, null);
+  assert.equal(findActiveSubtitleSync(cards, 42.0).activeCardId, 'sub-2');
+});
+
+test('wordless segment with silence tail caps card display duration', () => {
+  const cards = buildSubtitleCardsFromSpeech([
+    { start_sec: 10.0, end_sec: 35.0, text: 'itu berapa ya terima kasih' },
+  ]);
+  assert.equal(cards.length, 1);
+  // 5 tokens at 1.0s/token, not the proportional 25s segment span.
+  assert.equal(cards[0].end_sec, 15.0);
+  assert.equal(findActiveSubtitleSync(cards, 20.0).activeCardId, null);
+});
+
+test('legacy card ending far past its last word caps at last word + hold', () => {
+  const legacy = [
+    {
+      id: 'sub-1',
+      start_sec: 10.0,
+      end_sec: 31.0,
+      text: 'itu berapa ya terima kasih',
+      source: 'ai',
+      words: [
+        { word: 'itu', start_sec: 10.0, end_sec: 10.2 },
+        { word: 'berapa', start_sec: 10.2, end_sec: 10.55 },
+        { word: 'ya', start_sec: 10.55, end_sec: 10.75 },
+        { word: 'terima', start_sec: 10.75, end_sec: 11.05 },
+        { word: 'kasih', start_sec: 11.05, end_sec: 11.4 },
+      ],
+    },
+  ];
+  assert.equal(cardDisplayEndSec(legacy[0]), 11.65);
+  const display = normalizeSubtitleCardsForDisplay(legacy);
+  assert.equal(display[0].end_sec, 11.65);
+  assert.equal(display[0].text, 'ITU BERAPA YA TERIMA KASIH');
+  assert.equal(findActiveSubtitleSync(legacy, 11.64).activeCardId, 'sub-1');
+  assert.equal(findActiveSubtitleSync(legacy, 12.0).activeCardId, null);
+  assert.equal(findActiveSubtitleSync(display, 20.0).activeCardId, null);
+});
+
+test('legacy card spanning an internal pause splits in display sequence', () => {
+  const legacy = [
+    {
+      id: 'sub-1',
+      start_sec: 10.0,
+      end_sec: 31.0,
+      text: 'bang tunggu dulu itu mobil',
+      source: 'ai',
+      words: [
+        { word: 'bang', start_sec: 10.0, end_sec: 10.22 },
+        { word: 'tunggu', start_sec: 10.22, end_sec: 10.48 },
+        { word: 'dulu', start_sec: 10.48, end_sec: 10.7 },
+        { word: 'itu', start_sec: 30.0, end_sec: 30.2 },
+        { word: 'mobil', start_sec: 30.2, end_sec: 30.5 },
+      ],
+    },
+  ];
+  const display = normalizeSubtitleCardsForDisplay(legacy);
+  assert.deepEqual(
+    display.map((c) => [c.id, c.start_sec, c.end_sec, c.text]),
+    [
+      ['sub-1', 10.0, 10.95, 'BANG TUNGGU DULU'],
+      ['sub-1-p2', 30.0, 30.75, 'ITU MOBIL'],
+    ]
+  );
+  assert.equal(findActiveSubtitleSync(display, 20.0).activeCardId, null);
+});
+
+test('preview sequence and handoff sequence are identical modulo shift', () => {
+  const stored = [
+    {
+      id: 'sub-1',
+      start_sec: 110.0,
+      end_sec: 131.0,
+      text: 'itu berapa ya terima kasih',
+      source: 'ai',
+      emphasis_words: ['KASIH'],
+      words: [
+        { word: 'itu', start_sec: 110.0, end_sec: 110.2 },
+        { word: 'berapa', start_sec: 110.2, end_sec: 110.55 },
+        { word: 'ya', start_sec: 110.55, end_sec: 110.75 },
+        { word: 'terima', start_sec: 110.75, end_sec: 111.05 },
+        { word: 'kasih', start_sec: 111.05, end_sec: 111.4, emphasis: true },
+      ],
+    },
+    {
+      id: 'sub-2',
+      start_sec: 115.0,
+      end_sec: 116.0,
+      text: 'lanjut lagi bro',
+      source: 'ai',
+      words: [
+        { word: 'lanjut', start_sec: 115.0, end_sec: 115.3 },
+        { word: 'lagi', start_sec: 115.3, end_sec: 115.55 },
+        { word: 'bro', start_sec: 115.55, end_sec: 115.8 },
+      ],
+    },
+    {
+      id: 'sub-manual-1',
+      start_sec: 118.0,
+      end_sec: 122.0,
+      text: 'sirine keras',
+      source: 'manual',
+    },
+  ];
+  const preview = normalizeSubtitleCardsForDisplay(stored);
+  const handoff = projectSubtitleCardsForHandoff(stored, 110.0, 125.0, 60);
+  assert.equal(handoff.length, preview.length);
+  for (let i = 0; i < preview.length; i++) {
+    assert.equal(handoff[i].id, preview[i].id);
+    assert.equal(handoff[i].text, preview[i].text);
+    assert.equal(handoff[i].start_sec, Math.round((preview[i].start_sec - 110) * 1000) / 1000);
+    assert.equal(handoff[i].end_sec, Math.round((preview[i].end_sec - 110) * 1000) / 1000);
+    assert.equal(handoff[i].startFrame, Math.round(handoff[i].start_sec * 60));
+    assert.equal(handoff[i].endFrame, Math.round(handoff[i].end_sec * 60));
+    const previewWords = preview[i].words || [];
+    const handoffWords = handoff[i].words || [];
+    assert.equal(handoffWords.length, previewWords.length);
+    handoffWords.forEach((w, j) => {
+      assert.equal(w.word, previewWords[j].word);
+      assert.equal(w.token_index, j);
+      assert.equal(w.start_sec, Math.round((previewWords[j].start_sec - 110) * 1000) / 1000);
+      assert.equal(w.end_sec, Math.round((previewWords[j].end_sec - 110) * 1000) / 1000);
+    });
+  }
+  // Word emphasis metadata survives the handoff (it was dropped before).
+  assert.equal(handoff[0].words[4].emphasis, true);
+  // Manual timing is authoritative in both sequences.
+  assert.equal(preview[2].end_sec, 122.0);
+  assert.equal(handoff[2].end_sec, 12.0);
+});
+
+test('edited text drops stale words in both sequences (plain card)', () => {
+  const stored = [
+    {
+      id: 'sub-1',
+      start_sec: 10.0,
+      end_sec: 11.4,
+      text: 'teks hasil edit final',
+      source: 'ai',
+      words: [
+        { word: 'itu', start_sec: 10.0, end_sec: 10.2 },
+        { word: 'berapa', start_sec: 10.2, end_sec: 10.55 },
+        { word: 'ya', start_sec: 10.55, end_sec: 10.75 },
+      ],
+    },
+  ];
+  const preview = normalizeSubtitleCardsForDisplay(stored);
+  assert.equal(preview[0].words, undefined);
+  assert.equal(findActiveSubtitleSync(preview, 10.3).activeWordIndex, -1);
+  const handoff = projectSubtitleCardsForHandoff(stored, 10.0, 15.0, 60);
+  assert.equal(handoff[0].words, undefined);
+  assert.equal(handoff[0].text, 'TEKS HASIL EDIT FINAL');
+});
+
+test('active word holds through inter-word gap, matching ASS karaoke', () => {
+  const cards = normalizeSubtitleCardsForDisplay([
+    {
+      id: 'sub-1',
+      start_sec: 10.0,
+      end_sec: 11.2,
+      text: 'gas pol terus',
+      source: 'ai',
+      words: [
+        { word: 'gas', start_sec: 10.0, end_sec: 10.25 },
+        { word: 'pol', start_sec: 10.6, end_sec: 10.85 },
+        { word: 'terus', start_sec: 10.9, end_sec: 11.2 },
+      ],
+    },
+  ]);
+  assert.equal(findActiveSubtitleSync(cards, 10.1).activeWordIndex, 0);
+  // In the 10.25-10.60 gap the ASS event still colors "gas".
+  assert.equal(findActiveSubtitleSync(cards, 10.4).activeWordIndex, 0);
+  assert.equal(findActiveSubtitleSync(cards, 10.7).activeWordIndex, 1);
+});
+
+test('hook prepend is a pure shift, no card suppressed', () => {
+  const handoff = projectSubtitleCardsForHandoff(
+    [
+      {
+        id: 'sub-1',
+        start_sec: 100.0,
+        end_sec: 101.0,
+        text: 'awal banget ini',
+        source: 'ai',
+        words: [
+          { word: 'awal', start_sec: 100.0, end_sec: 100.3 },
+          { word: 'banget', start_sec: 100.3, end_sec: 100.65 },
+          { word: 'ini', start_sec: 100.65, end_sec: 100.9 },
+        ],
+      },
+    ],
+    100.0,
+    115.0,
+    60
+  );
+  // Card starts at clip 0, inside the old 0-1.5s hook window: it must
+  // survive and land at hookDuration, not be suppressed.
+  assert.equal(handoff[0].start_sec, 0);
+  const shifted = shiftSubtitleCards(handoff, 1.5, 60);
+  assert.equal(shifted.length, 1);
+  assert.equal(shifted[0].start_sec, 1.5);
+  assert.equal(shifted[0].end_sec, handoff[0].end_sec + 1.5);
+  assert.equal(shifted[0].startFrame, 90);
+  assert.equal(shifted[0].words[0].start_sec, 1.5);
+  assert.equal(shifted[0].words[0].startFrame, 90);
 });

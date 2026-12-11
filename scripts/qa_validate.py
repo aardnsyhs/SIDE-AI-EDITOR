@@ -3,7 +3,7 @@ Automated 7-Gate QA Validation Suite for SIDE AI Video Editor.
 
 Reconciles runtime validation against authoritative config SSOTs:
 - config/layout.json (1080x1920, 60 fps, 3-band blur/crop geometry)
-- config/typography.json (Montserrat watermark, Bungee subtitles, CSS 6px stroke -> ~3px exterior)
+- config/typography.json (Montserrat watermark, Bungee subtitles, no outline, soft shadow)
 - config/audio.json (48000 Hz stereo AAC @ 192 kbps +/- 5%, -16.0 +/- 1.0 LUFS, <= -2.5 dBTP)
 - Production Gate 7 duration (15.0 to 90.0 s, with explicit test-only short-fixture override)
 
@@ -41,6 +41,7 @@ STATUS_INDETERMINATE = _qa_media_probe.STATUS_INDETERMINATE
 PRODUCTION_MIN_DURATION_SEC = _qa_media_probe.PRODUCTION_MIN_DURATION_SEC
 PRODUCTION_MAX_DURATION_SEC = _qa_media_probe.PRODUCTION_MAX_DURATION_SEC
 DURATION_PRECISION_EPSILON_SEC = _qa_media_probe.DURATION_PRECISION_EPSILON_SEC
+DURATION_TOLERANCE_SEC = _qa_media_probe.DURATION_TOLERANCE_SEC
 BITRATE_TOLERANCE_RATIO = _qa_media_probe.BITRATE_TOLERANCE_RATIO
 MAX_QA_WORKER_THREADS = _qa_pixel_analysis.MAX_QA_WORKER_THREADS
 
@@ -50,6 +51,7 @@ _to_finite_int = _qa_media_probe._to_finite_int
 _parse_rational_fps = _qa_media_probe._parse_rational_fps
 compute_file_sha256 = _qa_media_probe.compute_file_sha256
 evaluate_duration = _qa_media_probe.evaluate_duration
+evaluate_audio_bitrate_packets = _qa_media_probe.evaluate_audio_bitrate_packets
 parse_ebur128_summary = _qa_media_probe.parse_ebur128_summary
 
 parse_png = _qa_pixel_analysis.parse_png
@@ -166,6 +168,7 @@ def analyze_frame_pixels(
     expected_subtitle_present: bool,
     typo_cfg: dict[str, Any] | None = None,
     layout_cfg: dict[str, Any] | None = None,
+    expected_text: str | None = None,
 ) -> dict[str, Any]:
     return _qa_pixel_analysis._analyze_frame_pixels_with(
         rows,
@@ -174,6 +177,7 @@ def analyze_frame_pixels(
         expected_subtitle_present,
         typo_cfg=typo_cfg,
         layout_cfg=layout_cfg,
+        expected_text=expected_text,
         typo_loader=load_typography_config,
         layout_loader=load_layout_config,
     )
@@ -219,6 +223,7 @@ def verify_rendered_pixel_compliance(
     temp_dir: Path | None = None,
     max_workers: int = 3,
     expected_sha256: str | None = None,
+    hook_duration_sec: float | None = None,
 ) -> dict[str, Any]:
     return _qa_pixel_analysis._verify_rendered_pixel_compliance_with(
         video_path,
@@ -232,6 +237,7 @@ def verify_rendered_pixel_compliance(
         temp_dir=temp_dir,
         max_workers=max_workers,
         expected_sha256=expected_sha256,
+        hook_duration_sec=hook_duration_sec,
         sha256_fn=compute_file_sha256,
         typo_loader=load_typography_config,
         layout_loader=load_layout_config,
@@ -270,6 +276,77 @@ def probe_video_packets(video_path: str | Path) -> list[dict[str, Any]]:
     if not isinstance(packets, list):
         raise RuntimeError("ffprobe packet output is missing a packets list")
     return packets
+
+
+def probe_audio_packets(video_path: str | Path) -> list[dict[str, Any]]:
+    cmd = [
+        "ffprobe", "-v", "error", "-select_streams", "a:0", "-show_packets",
+        "-show_entries", "packet=size", "-of", "json", str(video_path),
+    ]
+    result = _runtime_safety.run_subprocess(
+        cmd,
+        timeout_sec=_runtime_safety.FFPROBE_TIMEOUT_SEC,
+        text=True,
+        runner=subprocess.run,
+        logger=logger,
+        context="qa_probe_audio_packets",
+    )
+    if result.returncode != 0:
+        error = _runtime_safety.decode_stderr_excerpt(result.stderr, 400)
+        raise RuntimeError(error or f"ffprobe exited with code {result.returncode}")
+    try:
+        payload = json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"Malformed ffprobe packet output: {exc}") from exc
+    packets = payload.get("packets") if isinstance(payload, dict) else None
+    if not isinstance(packets, list):
+        raise RuntimeError("ffprobe packet output is missing a packets list")
+    return packets
+
+
+def _rescue_audio_bitrate_check(
+    video_path: str,
+    probe: dict[str, Any],
+    container_res: dict[str, Any],
+) -> dict[str, Any]:
+    """
+    Re-judges a below-bound AAC average from packet allocation evidence.
+
+    Silent hook/pauses lower the ABR average of a correctly encoded 192k
+    stream; only p95 frame bitrate can rescue it, and only when packet
+    evidence is actually readable. Missing evidence stays FAIL.
+    """
+    checks = container_res.get("checks", {})
+    if checks.get("audio_stream_bitrate_valid"):
+        return container_res
+    audio_meas = container_res.get("measurements", {}).get("audio", {})
+    average_bps = audio_meas.get("bit_rate_bps")
+    target_range = audio_meas.get("target_kbps_range") or [182.4, 201.6]
+    max_bps = float(target_range[1]) * 1000.0
+    target_bps = max_bps / (1.0 + BITRATE_TOLERANCE_RATIO)
+    if average_bps is None or average_bps > max_bps:
+        return container_res
+    packets = probe.get("audio_packets") if isinstance(probe, dict) else None
+    if packets is None:
+        if not Path(video_path).is_file():
+            return container_res
+        try:
+            packets = probe_audio_packets(video_path)
+        except (OSError, RuntimeError, subprocess.TimeoutExpired):
+            return container_res
+    verdict = evaluate_audio_bitrate_packets(
+        packets,
+        average_bps,
+        target_bps,
+        sample_rate_hz=int(audio_meas.get("sample_rate_hz") or 48000),
+    )
+    audio_meas["packet_bitrate_evidence"] = verdict
+    if verdict.get("valid"):
+        checks["audio_stream_bitrate_valid"] = True
+        container_res["audio_stream_bitrate_valid"] = True
+        container_res["passed"] = all(checks.values())
+        container_res["status"] = STATUS_PASS if container_res["passed"] else STATUS_FAIL
+    return container_res
 
 
 def evaluate_frame_timing(
@@ -352,6 +429,7 @@ def validate_video(
     candidate_id: str = None,
     allow_short_fixture: bool = False,
     temp_dir: Path = None,
+    hook_duration_sec: float = None,
 ) -> dict:
     """
     Runs complete 7-gate QA validation on a rendered video and returns a structured JSON report.
@@ -370,7 +448,9 @@ def validate_video(
         subtitle_res = {"status": STATUS_ERROR, "passed": False, "state": "UNAVAILABLE", "error": err_msg}
         frame_timing_res = {"status": STATUS_ERROR, "passed": False, "error": err_msg, "checks": {}}
     else:
-        container_res = evaluate_container_and_streams(probe)
+        container_res = _rescue_audio_bitrate_check(
+            video_path, probe, evaluate_container_and_streams(probe)
+        )
         duration_res = evaluate_duration(probe, allow_short_fixture=allow_short_fixture)
 
         v_meas = container_res.get("measurements", {}).get("video", {})
@@ -397,6 +477,7 @@ def validate_video(
             candidate_id=candidate_id,
             fps=float(fps),
             video_duration_sec=dur_val,
+            hook_duration_sec=hook_duration_sec,
         )
 
         # Overlap audio ebur128 (1 worker) with pixel extraction/analysis (<= 3 workers) -> total <= 4 app workers.
@@ -412,7 +493,7 @@ def validate_video(
                 expected_sha256=file_sha256,
             )
             audio_res = audio_future.result()
-        sub_only_keys = ("frame_readable", "subtitle_metadata_valid", "subtitle_present_as_expected", "subtitle_absent_as_expected", "subtitle_line_height_valid", "subtitle_multiline_pitch_valid", "subtitle_center_y_valid", "subtitle_horizontal_safe_bounds", "subtitle_vertical_safe_zone", "subtitle_exterior_stroke_valid")
+        sub_only_keys = ("frame_readable", "subtitle_metadata_valid", "subtitle_present_as_expected", "subtitle_absent_as_expected", "subtitle_line_height_valid", "subtitle_multiline_pitch_valid", "subtitle_center_y_valid", "subtitle_horizontal_safe_bounds", "subtitle_vertical_safe_zone", "subtitle_exterior_stroke_valid", "subtitle_text_width_valid")
         sub_checks = {k: pixel_res["checks"][k] for k in sub_only_keys if k in pixel_res.get("checks", {})}
         if pixel_res.get("status") in (STATUS_ERROR, STATUS_INDETERMINATE):
             sub_status = pixel_res["status"]
@@ -429,8 +510,28 @@ def validate_video(
             "state": subtitle_meta.get("state"),
             "source": subtitle_meta.get("source"),
             "card_count": subtitle_meta.get("card_count", 0),
+            "hook_duration_sec": subtitle_meta.get("hook_duration_sec", 0.0),
             "checks": sub_checks,
+            "failed_checks": sorted(k for k, v in sub_checks.items() if not v),
             "sampled_timestamps": [f["timestamp_sec"] for f in pixel_res.get("sampled_frames", [])],
+            "sampled_frames": [
+                {
+                    "timestamp_sec": f.get("timestamp_sec"),
+                    "expected_present": f.get("expected_present"),
+                    "reason": f.get("reason"),
+                    "card_index": f.get("card_index"),
+                    "interval": f.get("interval"),
+                    "passed": f.get("passed"),
+                    "error": f.get("error"),
+                    "checks": {
+                        k: v
+                        for k, v in f.get("checks", {}).items()
+                        if k.startswith("subtitle_")
+                    },
+                    "subtitle_measurements": f.get("measurements", {}).get("subtitle"),
+                }
+                for f in pixel_res.get("sampled_frames", [])
+            ],
         }
         if pixel_res.get("error") or subtitle_meta.get("error"):
             subtitle_res["error"] = pixel_res.get("error") or subtitle_meta.get("error")
@@ -462,6 +563,19 @@ def validate_video(
         "passed": gate5_status == STATUS_PASS,
         "recognition": watermark_recognition,
         "geometry_checks": wm_geom_checks,
+        "failed_checks": sorted(k for k, v in wm_geom_checks.items() if not v),
+        "sampled_frames": [
+            {
+                "timestamp_sec": f.get("timestamp_sec"),
+                "passed": f.get("passed"),
+                "error": f.get("error"),
+                "checks": {
+                    k: v for k, v in f.get("checks", {}).items() if k.startswith("watermark_")
+                },
+                "watermark_measurements": f.get("measurements", {}).get("watermark"),
+            }
+            for f in pixel_res.get("sampled_frames", [])
+        ],
     }
 
     seven_gates = {
@@ -470,8 +584,8 @@ def validate_video(
         "gate_3_frame_rate": {"status": g3_status, "passed": g3_status == STATUS_PASS, "evidence": frame_timing_res},
         "gate_4_audio_compliance": {"status": audio_res["status"], "passed": audio_res["passed"]},
         "gate_5_watermark": {"status": gate5_status, "passed": gate5_status == STATUS_PASS, "evidence": watermark_res},
-        "gate_6_subtitles": {"status": subtitle_res["status"], "passed": subtitle_res["passed"]},
-        "gate_7_duration": {"status": duration_res["status"], "passed": duration_res["passed"], "mode": duration_res["mode"]},
+        "gate_6_subtitles": {"status": subtitle_res["status"], "passed": subtitle_res["passed"], "evidence": subtitle_res},
+        "gate_7_duration": {"status": duration_res["status"], "passed": duration_res["passed"], "mode": duration_res["mode"], "evidence": duration_res},
     }
 
     all_gate_statuses = [
@@ -527,6 +641,12 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     parser.add_argument("--metadata", "--subtitle-metadata", dest="metadata", default=None, help="JSON file with subtitle_cards")
     parser.add_argument("--subtitle-cards", default=None, help="Inline JSON array string of subtitle cards")
     parser.add_argument(
+        "--hook-duration-sec",
+        type=float,
+        default=None,
+        help="Prepended hook segment duration; subtitle cards stay clip-relative",
+    )
+    parser.add_argument(
         "--allow-short-fixture",
         action="store_true",
         default=False,
@@ -561,6 +681,7 @@ def main():
         handoff_path=args.handoff,
         candidate_id=args.candidate_id,
         allow_short_fixture=bool(args.allow_short_fixture),
+        hook_duration_sec=args.hook_duration_sec,
     )
     print(json.dumps(report, indent=2))
 

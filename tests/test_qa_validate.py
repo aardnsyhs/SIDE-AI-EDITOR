@@ -3,7 +3,7 @@ Automated tests for Stage 3 reconciled 7-gate QA validator (scripts/qa_validate.
 
 Covers:
 - Metadata-aware subtitle validation (populated before/after t=2s, explicit empty, missing, invalid, off-interval)
-- Typography alignment (single-line & multiline blocks, line pitch, 6px CSS / ~3px exterior stroke, directional watermark shadow check)
+- Typography alignment (single-line & multiline blocks, line pitch, no-outline soft-shadow subtitles, bright-background contrast detection, directional watermark shadow check)
 - Audio stream metadata & decoded EBU R128 loudness / True Peak (48 kHz stereo AAC 182.4..201.6 kbps, [-17, -15] LUFS, <= -2.5 dBTP)
 - Gate 7 production duration bounds (15.0..90.0s) and explicit-only test short-fixture override
 - Honest gate integrity (PASS / FAIL / ERROR / INDETERMINATE)
@@ -189,7 +189,7 @@ def _paint_rect(rows: list[bytearray], x0: int, y0: int, x1: int, y1: int, rgb: 
 
 def _make_synthetic_frame(
     subtitle_lines: list[tuple[int, int, int, int]] | None = None,
-    stroke_px: int = 3,
+    stroke_px: int = 0,
     wm_shadow: bool = False,
 ) -> tuple[int, int, list[bytearray]]:
     w, h = 1080, 1920
@@ -205,16 +205,23 @@ def _make_synthetic_frame(
             row[x * 3 + 2] = min(225, v + 5)
         rows.append(row)
 
-    # Watermark matching calibrated dimensions ~258x34 around target (539.5, 430.5)
-    _paint_rect(rows, 410, 413, 668, 447, (240, 240, 240))
+    # Watermark glyph bars matching calibrated dimensions ~258x34 around
+    # target (539.5, 430.5): 9 components like the real ASS render.
+    for bx0, bx1 in [(410, 419), (440, 459), (468, 473), (484, 507), (516, 535),
+                     (555, 564), (587, 596), (618, 639), (645, 668)]:
+        _paint_rect(rows, bx0, 413, bx1, 447, (240, 240, 240))
     if wm_shadow:
         _paint_rect(rows, 412, 447, 670, 452, (10, 10, 10))
 
-    # Paint synthetic outlined subtitle blocks (black border then bright fill)
+    # Paint synthetic subtitle glyph bars (letter-like strokes, not a solid
+    # block: real Bungee glyphs are thin strokes with counters/gaps).
     for (x0, y0, x1, y1) in (subtitle_lines or []):
         if stroke_px > 0:
             _paint_rect(rows, x0 - stroke_px, y0 - stroke_px, x1 + stroke_px, y1 + stroke_px, (0, 0, 0))
-        _paint_rect(rows, x0, y0, x1, y1, (255, 255, 255))
+        bx = x0
+        while bx < x1:
+            _paint_rect(rows, bx, y0, min(bx + 18, x1), y1, (255, 255, 255))
+            bx += 28
 
     return w, h, rows
 
@@ -277,17 +284,18 @@ def test_missing_and_invalid_subtitle_metadata():
 
 
 def test_pixel_single_line_multiline_and_negative_subtitle_cases():
-    # Valid single-line centered at Y=1562 with 3px exterior stroke (6px CSS)
-    w, h, single_rows = _make_synthetic_frame(subtitle_lines=[(245, 1543, 835, 1581)], stroke_px=3)
+    # Valid single-line centered at Y=1562, no outline (soft shadow spec)
+    w, h, single_rows = _make_synthetic_frame(subtitle_lines=[(245, 1543, 835, 1581)], stroke_px=0)
     res_single = qa.analyze_frame_pixels(single_rows, w, h, expected_subtitle_present=True)
     assert res_single["passed"] is True
     assert res_single["measurements"]["subtitle"]["line_count"] == 1
-    assert res_single["measurements"]["subtitle"]["exterior_stroke_mode_px"] == 3
+    assert res_single["measurements"]["subtitle"]["configured_stroke_px"] == 0
+    assert res_single["checks"]["subtitle_exterior_stroke_valid"] is True
 
     # Valid 2-line multiline centered around Y=1562 with ~65px line pitch
     w, h, multi_rows = _make_synthetic_frame(
         subtitle_lines=[(120, 1510, 960, 1548), (420, 1575, 660, 1613)],
-        stroke_px=3,
+        stroke_px=0,
     )
     res_multi = qa.analyze_frame_pixels(multi_rows, w, h, expected_subtitle_present=True)
     assert res_multi["passed"] is True
@@ -305,11 +313,11 @@ def test_pixel_single_line_multiline_and_negative_subtitle_cases():
     assert res_unexpected_glyphs["passed"] is False
     assert res_unexpected_glyphs["checks"]["subtitle_absent_as_expected"] is False
 
-    # Negative: subtitle without black outline -> FAIL exterior stroke
-    w, h, unstroked_rows = _make_synthetic_frame(subtitle_lines=[(245, 1543, 835, 1581)], stroke_px=0)
-    res_unstroked = qa.analyze_frame_pixels(unstroked_rows, w, h, expected_subtitle_present=True)
-    assert res_unstroked["passed"] is False
-    assert res_unstroked["checks"]["subtitle_exterior_stroke_valid"] is False
+    # Negative: thick black outline violates the no-outline spec -> FAIL stroke
+    w, h, outlined_rows = _make_synthetic_frame(subtitle_lines=[(245, 1543, 835, 1581)], stroke_px=6)
+    res_outlined = qa.analyze_frame_pixels(outlined_rows, w, h, expected_subtitle_present=True)
+    assert res_outlined["passed"] is False
+    assert res_outlined["checks"]["subtitle_exterior_stroke_valid"] is False
 
     # Negative: watermark drop shadow -> FAIL
     w, h, shadow_wm_rows = _make_synthetic_frame(subtitle_lines=[], wm_shadow=True)
@@ -420,10 +428,19 @@ def test_duration_production_boundaries_and_override_default_off():
     cli_args = qa._build_cli_parser().parse_args(["clip.mp4"])
     assert cli_args.allow_short_fixture is False
 
-    assert qa.evaluate_duration(_make_probe(duration=14.99))["passed"] is False
+    # Bounds are inclusive on total rendered duration (clip + hook) with
+    # 0.05s container quantization tolerance (one video + one AAC frame).
+    assert qa.evaluate_duration(_make_probe(duration=14.94))["passed"] is False
+    assert qa.evaluate_duration(_make_probe(duration=14.96))["passed"] is True
     assert qa.evaluate_duration(_make_probe(duration=15.00))["passed"] is True
     assert qa.evaluate_duration(_make_probe(duration=90.00))["passed"] is True
-    assert qa.evaluate_duration(_make_probe(duration=90.01))["passed"] is False
+    assert qa.evaluate_duration(_make_probe(duration=90.04))["passed"] is True
+    assert qa.evaluate_duration(_make_probe(duration=90.06))["passed"] is False
+    # A 90.0s candidate with a prepended 1.5s hook renders 91.5s total: FAIL.
+    hook_total = qa.evaluate_duration(_make_probe(duration=91.5))
+    assert hook_total["passed"] is False
+    assert hook_total["semantics"] == "total_rendered_container_duration_including_hook"
+    assert hook_total["tolerance_sec"] == 0.05
 
 
 def test_short_fixture_override_rules_and_max_90s_enforcement():
@@ -442,8 +459,8 @@ def test_short_fixture_override_rules_and_max_90s_enforcement():
     assert fix_pass["short_fixture_override_used"] is True
     assert fix_pass["production_compliant"] is False
 
-    # Long clips > 90s MUST fail even when override is enabled
-    long_fail = qa.evaluate_duration(_make_probe(duration=90.01), allow_short_fixture=True)
+    # Long clips beyond 90s + tolerance MUST fail even when override is enabled
+    long_fail = qa.evaluate_duration(_make_probe(duration=90.06), allow_short_fixture=True)
     assert long_fail["status"] == qa.STATUS_FAIL
     assert long_fail["passed"] is False
 
@@ -453,7 +470,7 @@ def test_short_fixture_override_rules_and_max_90s_enforcement():
 # =====================================================================
 
 def test_validate_video_gate_integrity_missing_meta_and_mode_reporting(tmp_path):
-    w, h, single_rows = _make_synthetic_frame(subtitle_lines=[(245, 1543, 835, 1581)], stroke_px=3)
+    w, h, single_rows = _make_synthetic_frame(subtitle_lines=[(245, 1543, 835, 1581)], stroke_px=0)
     _, _, empty_rows = _make_synthetic_frame(subtitle_lines=[])
     png_sub = tmp_path / "good_sub.png"
     png_empty = tmp_path / "empty_sub.png"
@@ -529,7 +546,7 @@ def test_validate_video_gate_integrity_missing_meta_and_mode_reporting(tmp_path)
 # =====================================================================
 
 def test_parse_ppm_bytes_valid_and_adversarial(tmp_path):
-    w, h, rows = _make_synthetic_frame(subtitle_lines=[(245, 1543, 835, 1581)], stroke_px=3)
+    w, h, rows = _make_synthetic_frame(subtitle_lines=[(245, 1543, 835, 1581)], stroke_px=0)
     header = f"P6\n# ffmpeg test\n{w} {h}\n255\n".encode("ascii")
     raw_payload = b"".join(rows)
     pw, ph, parsed_rows = qa.parse_ppm_bytes(header + raw_payload)
@@ -589,7 +606,7 @@ def test_validate_video_worker_budget_and_corrupt_mp4_fail_closed(tmp_path):
     observed_max_workers = []
     probe_20s = _make_probe(duration=20.0)
     ok_ebur = {"parsed": True, "integrated_lufs": -16.0, "lra_lu": 3.0, "true_peak_dbtp": -3.0}
-    w, h, single_rows = _make_synthetic_frame(subtitle_lines=[(245, 1543, 835, 1581)], stroke_px=3)
+    w, h, single_rows = _make_synthetic_frame(subtitle_lines=[(245, 1543, 835, 1581)], stroke_px=0)
     _, _, empty_rows = _make_synthetic_frame(subtitle_lines=[])
     png_sub = tmp_path / "good.png"
     png_empty = tmp_path / "empty.png"
@@ -657,11 +674,13 @@ def _render_ass_frame_through_libass(
                     parts[2] = f"{round(subtitle_font_size_px * scale, 2):g}"
                 line = ",".join(parts)
             elif subtitle_pos_y is not None and line.startswith("Dialogue: 1,"):
-                line = line.replace("{\\pos(540,1562)}", f"{{\\pos(540,{subtitle_pos_y})}}")
+                line = line.replace("{\\pos(540,1562)", f"{{\\pos(540,{subtitle_pos_y})")
             updated.append(line)
         ass_path.write_text("".join(updated), encoding="utf-8")
 
-    vf = f"geq=r='140+mod(Y,30)':g='140+mod(Y,30)':b='148+mod(Y,30)',{ro.build_ass_filter_arg(str(ass_path))}"
+    # format=yuv420p before ASS matches production: ASS blends in limited-range
+    # YUV and QA frame extraction converts back to full-range RGB.
+    vf = f"geq=r='140+mod(Y,30)':g='140+mod(Y,30)':b='148+mod(Y,30)',format=yuv420p,{ro.build_ass_filter_arg(str(ass_path))}"
     cmd = [
         "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
         "-f", "lavfi", "-i", "color=c=#8C8C94:s=1080x1920:d=1",
@@ -670,7 +689,7 @@ def _render_ass_frame_through_libass(
     res = subprocess.run(cmd, capture_output=True)
     assert res.returncode == 0, res.stderr.decode(errors="replace")
     w, h, rows = qa.parse_ppm_bytes(res.stdout)
-    return qa.analyze_frame_pixels(rows, w, h, expected_subtitle_present=True)
+    return qa.analyze_frame_pixels(rows, w, h, expected_subtitle_present=True, expected_text=text)
 
 
 @pytest.mark.parametrize("subtitle_text", [
@@ -694,7 +713,8 @@ def test_gate6_real_ass_oversized_undersized_wrong_font_and_geometry_fail(tmp_pa
     # Oversized Bungee (64px and 72px) must still fail Gate 6
     res_64 = _render_ass_frame_through_libass(tmp_path, "HALO DUNIA", subtitle_font_size_px=64.0)
     assert res_64["passed"] is False
-    assert res_64["checks"]["subtitle_line_height_valid"] is False
+    # Height overlaps settled emphasis; width-vs-advance-metrics catches 64px.
+    assert res_64["checks"]["subtitle_text_width_valid"] is False
 
     res_72 = _render_ass_frame_through_libass(tmp_path, "JANGAN GITU, BRO", subtitle_font_size_px=72.0)
     assert res_72["passed"] is False
@@ -717,7 +737,7 @@ def test_gate6_real_ass_oversized_undersized_wrong_font_and_geometry_fail(tmp_pa
     assert res_bad_pos["checks"]["subtitle_vertical_safe_zone"] is False
 
     # Dense oversized uniform block (48px core) fails core cap-body bound
-    w, h, tall_rows = _make_synthetic_frame(subtitle_lines=[(245, 1538, 835, 1586)], stroke_px=3)
+    w, h, tall_rows = _make_synthetic_frame(subtitle_lines=[(245, 1538, 835, 1586)], stroke_px=0)
     res_tall_block = qa.analyze_frame_pixels(tall_rows, w, h, expected_subtitle_present=True)
     assert res_tall_block["passed"] is False
     assert res_tall_block["checks"]["subtitle_line_height_valid"] is False
@@ -726,7 +746,7 @@ def test_gate6_real_ass_oversized_undersized_wrong_font_and_geometry_fail(tmp_pa
 def test_gate5_watermark_geometry_pass_fail_and_unreadable_error(tmp_path):
     probe_20s = _make_probe(duration=20.0)
     ok_ebur = {"parsed": True, "integrated_lufs": -16.0, "lra_lu": 3.0, "true_peak_dbtp": -3.0}
-    w, h, good_rows = _make_synthetic_frame(subtitle_lines=[(245, 1543, 835, 1581)], stroke_px=3)
+    w, h, good_rows = _make_synthetic_frame(subtitle_lines=[(245, 1543, 835, 1581)], stroke_px=0)
     _, _, empty_rows = _make_synthetic_frame(subtitle_lines=[])
     png_good = tmp_path / "wm_good.png"
     png_empty = tmp_path / "wm_empty.png"
@@ -750,7 +770,7 @@ def test_gate5_watermark_geometry_pass_fail_and_unreadable_error(tmp_path):
     assert rep_pass["summary"]["watermark_recognition_compliance"] is False
 
     # Geometry fail (watermark drop shadow violates watermark_no_shadow) => Gate 5 FAIL
-    _, _, bad_wm_rows = _make_synthetic_frame(subtitle_lines=[(245, 1543, 835, 1581)], stroke_px=3, wm_shadow=True)
+    _, _, bad_wm_rows = _make_synthetic_frame(subtitle_lines=[(245, 1543, 835, 1581)], stroke_px=0, wm_shadow=True)
     png_bad_wm = tmp_path / "wm_bad.png"
     _write_rgb_png(png_bad_wm, w, h, bad_wm_rows)
 
@@ -796,3 +816,154 @@ def test_gate6_dark_background_ass_stroke_detection(tmp_path):
     analysis = qa.analyze_frame_pixels(rows, w, h, expected_subtitle_present=True)
     assert analysis["checks"]["subtitle_present_as_expected"] is True
     assert analysis["checks"]["subtitle_exterior_stroke_valid"] is True
+
+
+# =====================================================================
+# 6. BRIGHT-BACKGROUND CONTRAST DETECTION, HOOK OFFSET, EVIDENCE, BITRATE
+# =====================================================================
+
+def _render_bright_ass_frame(tmp_path: Path, timestamp_sec: float, strip_watermark: bool = False):
+    ass_path = tmp_path / "bright_fixture.ass"
+    cards = [{
+        "startFrame": 120, "endFrame": 300, "text": "HALO DUNIA BRO",
+        "words_clip": [
+            {"word": "HALO", "start_sec": 2.0, "end_sec": 2.6},
+            {"word": "DUNIA", "start_sec": 2.6, "end_sec": 3.4},
+            {"word": "BRO", "start_sec": 3.4, "end_sec": 4.0},
+        ],
+    }]
+    ro.create_ass_subtitle_file(cards, None, 6.0, str(ass_path), hook_text="HOOK TEXT HERE")
+    if strip_watermark:
+        lines = ass_path.read_text(encoding="utf-8").splitlines(True)
+        ass_path.write_text(
+            "".join(line for line in lines if ",Watermark," not in line), encoding="utf-8"
+        )
+    # Bright blurred-band background (pale sky) through limited-range YUV,
+    # matching production ASS blending and QA PPM extraction.
+    vf = (
+        "geq=r=220:g=225:b=235,format=yuv420p,"
+        f"setpts=PTS+{timestamp_sec}/TB,{ro.build_ass_filter_arg(str(ass_path))}"
+    )
+    cmd = [
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+        "-f", "lavfi", "-i", "color=c=#D8DEEA:s=1080x1920:d=1",
+        "-vf", vf, "-vframes", "1", "-f", "image2pipe", "-vcodec", "ppm", "pipe:1",
+    ]
+    res = subprocess.run(cmd, capture_output=True)
+    assert res.returncode == 0, res.stderr.decode(errors="replace")
+    return qa.parse_ppm_bytes(res.stdout)
+
+
+def test_gate5_gate6_bright_background_real_ass_passes(tmp_path):
+    # Subtitle active at clip 2.5s + 1.5s hook = 4.0s rendered time.
+    w, h, rows = _render_bright_ass_frame(tmp_path, 4.0)
+    res = qa.analyze_frame_pixels(
+        rows, w, h, expected_subtitle_present=True, expected_text="HALO DUNIA BRO"
+    )
+    wm = res["measurements"]["watermark"]
+    assert 245 <= wm["width_px"] <= 270
+    assert 30 <= wm["height_px"] <= 42
+    assert wm["component_count"] >= 5
+    assert res["checks"]["watermark_width_valid"] is True
+    assert res["checks"]["watermark_center_x_valid"] is True
+    assert res["checks"]["subtitle_present_as_expected"] is True
+    assert res["checks"]["subtitle_line_height_valid"] is True
+    assert res["checks"]["subtitle_exterior_stroke_valid"] is True
+    assert all(v for k, v in res["checks"].items() if not k.startswith("background_"))
+
+    # Hook segment frame: watermark present, subtitles absent.
+    w, h, hook_rows = _render_bright_ass_frame(tmp_path, 0.75)
+    hook_res = qa.analyze_frame_pixels(hook_rows, w, h, expected_subtitle_present=False)
+    assert hook_res["checks"]["watermark_width_valid"] is True
+    assert hook_res["checks"]["subtitle_absent_as_expected"] is True
+
+
+def test_gate5_missing_watermark_on_bright_background_fails(tmp_path):
+    w, h, rows = _render_bright_ass_frame(tmp_path, 4.0, strip_watermark=True)
+    res = qa.analyze_frame_pixels(rows, w, h, expected_subtitle_present=True)
+    assert res["passed"] is False
+    assert res["checks"]["watermark_width_valid"] is False
+    assert res["measurements"]["watermark"]["component_count"] < 5
+
+
+def test_hook_offset_shifts_subtitle_sampling_and_invalid_hook_fails(tmp_path):
+    meta_path = tmp_path / "qa_meta.json"
+    meta_path.write_text(json.dumps({
+        "hook_duration_sec": 1.5,
+        "clip_duration_sec": 20.0,
+        "render_duration_sec": 21.5,
+        "subtitle_cards": [{"start_sec": 2.0, "end_sec": 5.0, "text": "HALO"}],
+    }), encoding="utf-8")
+    meta = qa.resolve_subtitle_metadata(metadata_path=str(meta_path), video_duration_sec=21.5)
+    assert meta["status"] == qa.STATUS_PASS
+    assert meta["hook_duration_sec"] == 1.5
+    assert meta["cards"][0]["start_sec"] == 3.5
+    assert meta["cards"][0]["end_sec"] == 6.5
+    samples = qa.select_subtitle_sample_timestamps(meta["cards"], 21.5)
+    active = [s for s in samples if s["expected_present"]]
+    assert active and 3.5 <= active[0]["timestamp_sec"] <= 6.5
+
+    bad = qa.resolve_subtitle_metadata(
+        subtitle_cards=[{"start_sec": 1.0, "end_sec": 2.0, "text": "HI"}],
+        video_duration_sec=20.0,
+        hook_duration_sec=-1.0,
+    )
+    assert bad["state"] == "INVALID"
+    assert bad["status"] == qa.STATUS_FAIL
+
+
+def test_gate6_gate7_evidence_recorded(tmp_path):
+    w, h, single_rows = _make_synthetic_frame(subtitle_lines=[(245, 1543, 835, 1581)])
+    _, _, empty_rows = _make_synthetic_frame(subtitle_lines=[])
+    png_sub = tmp_path / "good_sub.png"
+    png_empty = tmp_path / "empty_sub.png"
+    _write_rgb_png(png_sub, w, h, single_rows)
+    _write_rgb_png(png_empty, w, h, empty_rows)
+
+    def _fake_extract(_video, ts, out_path):
+        out_path.write_bytes((png_sub if 2.5 <= ts <= 20.5 else png_empty).read_bytes())
+        return True, None
+
+    ok_ebur = {"parsed": True, "integrated_lufs": -16.0, "lra_lu": 3.0, "true_peak_dbtp": -3.0}
+    with patch("scripts.qa_validate.probe_media", return_value=_make_probe(duration=21.5)), \
+         patch("scripts.qa_validate.measure_audio_ebur128", return_value=ok_ebur), \
+         patch("scripts.qa_validate.extract_frame_png", side_effect=_fake_extract):
+        rep = qa.validate_video(
+            "video.mp4",
+            subtitle_cards=[{"start_sec": 1.0, "end_sec": 19.0, "text": "HI"}],
+            hook_duration_sec=1.5,
+            temp_dir=tmp_path / "evidence",
+        )
+    gate6 = rep["seven_gates"]["gate_6_subtitles"]
+    assert gate6["passed"] is True
+    assert gate6["evidence"]["hook_duration_sec"] == 1.5
+    assert gate6["evidence"]["failed_checks"] == []
+    assert gate6["evidence"]["sampled_frames"]
+    assert gate6["evidence"]["sampled_frames"][0]["subtitle_measurements"] is not None
+    gate7 = rep["seven_gates"]["gate_7_duration"]
+    assert gate7["evidence"]["duration_sec"] == 21.5
+    assert gate7["evidence"]["semantics"] == "total_rendered_container_duration_including_hook"
+    gate5 = rep["seven_gates"]["gate_5_watermark"]
+    assert gate5["evidence"]["sampled_frames"][0]["watermark_measurements"]["width_px"] >= 245
+
+
+def test_audio_bitrate_packet_allocation_rescue_and_reject():
+    # 192k ABR allocation: p95 frame ~539 bytes; silence lowers the average.
+    packets_192 = [{"size": 539}] * 100 + [{"size": 20}] * 20
+    verdict = qa.evaluate_audio_bitrate_packets(packets_192, 141000.0, 192000.0)
+    assert verdict["valid"] is True
+    assert verdict["p95_frame_bps"] >= 182400.0
+
+    # A true 96k encode cannot be rescued by a low average.
+    packets_96 = [{"size": 279}] * 100
+    assert qa.evaluate_audio_bitrate_packets(packets_96, 96000.0, 192000.0)["valid"] is False
+    # Over-max average always fails; missing evidence fails closed.
+    assert qa.evaluate_audio_bitrate_packets(packets_192, 220000.0, 192000.0)["valid"] is False
+    assert qa.evaluate_audio_bitrate_packets([], 141000.0, 192000.0)["valid"] is False
+
+
+def test_configuration_compliance_no_outline_spec():
+    config_res = qa.verify_configuration_compliance()
+    assert config_res["passed"] is True
+    assert config_res["checks"]["subtitle_stroke_width_0_no_outline"] is True
+    assert config_res["checks"]["subtitle_shadow_soft_directional"] is True

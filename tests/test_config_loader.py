@@ -448,7 +448,7 @@ def test_ssot_configs_remain_unmutated_with_frozen_invariants() -> None:
     assert layout["canvas"]["width"] == 1080
     assert layout["canvas"]["height"] == 1920
     assert typography["watermark"]["text"] == "[ SIDE ] • oX"
-    assert typography["subtitles"]["stroke_width_px"] == 6.0
+    assert typography["subtitles"]["stroke_width_px"] == 0  # Mazino 2026-12-11: no black outline
     assert audio["mastering"]["sample_rate_hz"] == 48000
     assert audio["mastering"]["integrated_lufs"] == -16.0
     assert audio["mastering"]["true_peak_limit_dbfs"] == -2.5

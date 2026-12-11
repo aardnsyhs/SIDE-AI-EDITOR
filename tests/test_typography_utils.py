@@ -122,7 +122,7 @@ def test_resolve_typography_settings_normalizes_and_rejects_invalid() -> None:
     resolved = typography_utils.resolve_typography_settings()
     assert resolved["subtitles"]["font_family"] == "Bungee Regular"
     assert resolved["subtitles"]["font_size_px"] == 54.0
-    assert resolved["subtitles"]["stroke_width_px"] == 6.0
+    assert resolved["subtitles"]["stroke_width_px"] == 0.0
     assert resolved["subtitles"]["anchor_y"] == 1562.0
     assert resolved["watermark"]["text"] == "[ SIDE ] • oX"
 
@@ -254,9 +254,10 @@ def test_chunk_speech_and_resolve_subtitle_cards() -> None:
     cards = typography_utils.chunk_speech_to_subtitle_cards(
         segments, trim_start=10.0, trim_end=15.0, fps=60
     )
-    assert [c["text"] for c in cards] == ["SATU DUA TIGA EMPAT", "LIMA ENAM"]
+    # Canonical grouping (parity): 6 words fit one card, no fixed-4 regroup.
+    assert [c["text"] for c in cards] == ["SATU DUA TIGA EMPAT LIMA ENAM"]
     assert cards[0]["startFrame"] == 0
-    assert cards[1]["endFrame"] == 240
+    assert cards[0]["endFrame"] == 240
 
     assert typography_utils.resolve_subtitle_cards({"subtitle_cards": []}, 0.0, 5.0) == []
     resolved = typography_utils.resolve_subtitle_cards(
@@ -309,7 +310,7 @@ def test_ass_generation_byte_for_byte_parity_across_entry_points(tmp_path: Path)
     assert "PlayResX: 1080" in text
     assert "PlayResY: 1920" in text
     assert "{\\pos(540,428)}[ SIDE ] • oX" in text
-    assert "{\\pos(540,1562)}HALO SEMUA GAS KEUN" in text
+    assert "{\\pos(540,1562)\\blur2}HALO SEMUA GAS KEUN" in text
 
 
 def test_compatibility_wrappers_signatures_and_monkeypatching(

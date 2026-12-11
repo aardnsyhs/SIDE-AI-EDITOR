@@ -1,4 +1,4 @@
-"""End-to-end unit tests for the 1.5s TECH-01-HOOK-ANCHOR hook_text feature."""
+"""End-to-end unit tests for the 1.5s prepended hook segment (hook_text)."""
 
 from __future__ import annotations
 
@@ -104,7 +104,7 @@ def test_importer_carries_hook_text_present_and_missing() -> None:
     assert state["candidates"]["colab-slice_002-001"]["hook_text"] == ""
 
 
-def test_ass_hook_style_and_caption_suppression() -> None:
+def test_ass_hook_segment_shifts_captions_no_suppression() -> None:
     cards = [
         {"startFrame": 15, "endFrame": 80, "text": "EARLY CARD"},
         {"startFrame": 90, "endFrame": 180, "text": "LATE CARD"},
@@ -128,19 +128,28 @@ def test_ass_hook_style_and_caption_suppression() -> None:
         hook_size = float(hook_fields[2])
         assert hook_size > sub_size
         assert hook_fields[3] == "&H00FFFFFF"  # white primary
-        assert hook_fields[5] == "&H00000000"  # black outline
+        assert hook_fields[5] == "&HFF000000"  # outline color transparent
+        assert hook_fields[16] == "0"          # no outline width
+        assert hook_fields[17] == "2"          # soft shadow depth
         assert hook_fields[7] == "-1"          # bold
         assert hook_fields[18] == "5"          # centered mid-frame alignment
 
         hook_dialogues = [ln for ln in content.splitlines() if ",Hook,," in ln]
         assert 1 <= len(hook_dialogues) <= 3
         assert all(",0:00:00.00,0:00:01.50,Hook," in ln for ln in hook_dialogues)
+        # No persistent headline after the hook segment.
+        assert "Headline" not in content
 
-        # Normal subtitle card starting < 1.5s is suppressed; >= 1.5s is kept
-        assert "EARLY CARD" not in content
+        # The hook is prepended, not overlaid: no card is suppressed, and
+        # clip-relative cards shift +1.5s (early 0.25s -> 1.75s, late
+        # 1.5s -> 3.0s). Watermark covers hook + clip (11.5s).
+        assert "Dialogue: 1,0:00:01.75,0:00:02.83,Subtitle" in content
+        assert "EARLY CARD" in content
+        assert "Dialogue: 1,0:00:03.00,0:00:04.50,Subtitle" in content
         assert "LATE CARD" in content
+        assert "Dialogue: 0,0:00:00.00,0:00:11.50,Watermark" in content
 
-        # Without hook_text, early card is NOT suppressed
+        # Without hook_text, cards stay clip-relative and unshifted
         ass_no_hook = os.path.join(tmp, "no_hook.ass")
         create_ass_subtitle_file(cards, "[ SIDE ] • oX", 10.0, ass_no_hook, hook_text="")
         no_hook_content = Path(ass_no_hook).read_text(encoding="utf-8")

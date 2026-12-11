@@ -128,6 +128,9 @@ function synthesizeCandidates(
         status: userReview.status || c.status || 'PENDING',
         notes: userReview.notes || c.notes || '',
         hook_text: typeof userReview.hook_text === 'string' ? userReview.hook_text : (c.hook_text || ''),
+        attention_line: c.attention_line || userReview.attention_line || null,
+        attention_start_sec: c.attention_start_sec ?? userReview.attention_start_sec ?? null,
+        attention_offset_sec: c.attention_offset_sec ?? userReview.attention_offset_sec ?? null,
 
         // Evidence and explainability
         trigger_reason: c.trigger_reason || '',
@@ -187,6 +190,9 @@ function synthesizeCandidates(
         status: userReview.status || 'PENDING',
         notes: userReview.notes || '',
         hook_text: typeof userReview.hook_text === 'string' ? userReview.hook_text : '',
+        attention_line: m.attention_line || userReview.attention_line || null,
+        attention_start_sec: m.attention_start_sec ?? userReview.attention_start_sec ?? null,
+        attention_offset_sec: m.attention_offset_sec ?? userReview.attention_offset_sec ?? null,
         speech_summary: m.speech_summary || '',
         speech_segments: relatedSpeech,
         acoustic_events: relatedAcoustics,

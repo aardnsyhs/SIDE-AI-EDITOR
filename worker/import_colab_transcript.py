@@ -101,6 +101,17 @@ MAX_WORDS_PER_CARD = 6
 # of appearing as a gap; both shapes break the phrase.
 PAUSE_BREAK_GAP_SEC = 0.4
 PAUSE_ABSORBED_WORD_SEC = 0.8
+# Card display-end contract, mirroring shared/subtitleUtils.js: an AI
+# card's display end is capped at its last word's effective end (one
+# word displays at most MAX_WORD_DISPLAY_SEC, the absorbed-pause
+# threshold) plus CARD_END_HOLD_SEC, so no card spans a long silence
+# (live defect: a card stayed ~20s across silence). Wordless cards are
+# capped per token. Manual cards are exempt; user timing is
+# authoritative. Keep these values in sync with the JS constants.
+CARD_END_HOLD_SEC = 0.25
+MAX_WORD_DISPLAY_SEC = PAUSE_ABSORBED_WORD_SEC
+WORDLESS_MAX_SEC_PER_WORD = 1.0
+WORDLESS_MIN_DISPLAY_SEC = 2.5
 
 _JOB_DIR_NAME_RE = re.compile(r"^job_(.+)_([0-9a-f]{8})$")
 
@@ -328,6 +339,207 @@ def _interpolate_words(tokens: list[str], start: float, end: float) -> list[dict
     return words
 
 
+def _effective_word_end_sec(word: dict[str, Any]) -> float:
+    """One word's display end, capped at the absorbed-pause threshold."""
+    return min(float(word["end_sec"]), float(word["start_sec"]) + MAX_WORD_DISPLAY_SEC)
+
+
+def _word_core(token: str) -> str:
+    return re.sub(r"[^0-9A-Za-zÀ-ÿ-]", "", token).lower()
+
+
+def words_align_with_text(card: dict[str, Any]) -> bool:
+    """True when timed words line up 1:1 with the card text tokens."""
+    words = card.get("words")
+    if not isinstance(words, list) or not words:
+        return False
+    tokens = str(card.get("text", "")).strip().split()
+    if len(tokens) != len(words):
+        return False
+    return all(
+        isinstance(w, dict)
+        and isinstance(w.get("word"), str)
+        and _word_core(w["word"]) == _word_core(tokens[i])
+        and _is_number(w.get("start_sec"))
+        and _is_number(w.get("end_sec"))
+        for i, w in enumerate(words)
+    )
+
+
+def card_display_end_sec(
+    card: dict[str, Any], next_start_sec: float | None = None
+) -> float:
+    """Display end under the card-end contract (mirrors the JS helper).
+
+    AI cards cap at the last word's effective end plus the hold (or a
+    per-token cap when wordless), bounded by the next card's start.
+    Manual cards return their stored end unchanged.
+    """
+    start = float(card["start_sec"])
+    end = float(card["end_sec"])
+    if end <= start or card.get("source") == "manual":
+        return end
+    words = [
+        w
+        for w in (card.get("words") or [])
+        if isinstance(w, dict)
+        and _is_number(w.get("start_sec"))
+        and _is_number(w.get("end_sec"))
+    ]
+    if words:
+        last = max(words, key=lambda w: float(w["start_sec"]))
+        cap = _effective_word_end_sec(last) + CARD_END_HOLD_SEC
+    else:
+        token_count = len(str(card.get("text", "")).strip().split())
+        cap = (
+            start
+            + max(WORDLESS_MIN_DISPLAY_SEC, token_count * WORDLESS_MAX_SEC_PER_WORD)
+            if token_count
+            else end
+        )
+    if next_start_sec is not None and next_start_sec > start:
+        cap = min(cap, next_start_sec)
+    return _round_sec(max(start + MIN_CARD_DURATION_SEC, min(end, cap)))
+
+
+def normalize_subtitle_cards_for_display(
+    cards: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Canonical display card sequence, mirroring the JS helper.
+
+    This is the single source of truth for preview and export: the
+    preview consumes it in VOD-absolute seconds, the handoff only
+    clips it to the trim and shifts it to clip-relative seconds, and
+    the ASS builder must consume that handoff sequence verbatim (no
+    regrouping, no estimated karaoke, no hook-window suppression;
+    a prepended hook shifts every time by +hook duration instead).
+    AI cards are uppercased, split at speech pauses, end-capped, and
+    stripped of words that no longer align with edited text. Manual
+    cards pass through apart from casing.
+    """
+    if not cards:
+        return []
+    ordered = sorted(
+        (c for c in cards if str(c.get("text", "")).strip()),
+        key=lambda c: float(c["start_sec"]),
+    )
+    used_ids = {c.get("id") for c in ordered}
+    parts: list[dict[str, Any]] = []
+    for card in ordered:
+        text = str(card["text"]).strip().upper()
+        if card.get("source") == "manual" or not words_align_with_text(card):
+            copy = dict(card)
+            copy["text"] = text
+            if card.get("source") != "manual":
+                copy.pop("words", None)
+            parts.append(copy)
+            continue
+        tokens = text.split()
+        words = [
+            {**w, "word": tokens[i]} for i, w in enumerate(card["words"])
+        ]
+        groups: list[list[dict[str, Any]]] = []
+        group: list[dict[str, Any]] = []
+        for i, word in enumerate(words):
+            group.append(word)
+            if i + 1 >= len(words):
+                break
+            nxt = words[i + 1]
+            gap_sec = float(nxt["start_sec"]) - float(word["end_sec"])
+            word_dur_sec = float(word["end_sec"]) - float(word["start_sec"])
+            pause_break = gap_sec > PAUSE_BREAK_GAP_SEC + WORD_EPSILON or (
+                word_dur_sec > PAUSE_ABSORBED_WORD_SEC + WORD_EPSILON
+                and gap_sec >= -0.05
+            )
+            if pause_break:
+                groups.append(group)
+                group = []
+        if group:
+            groups.append(group)
+        for group_idx, g in enumerate(groups):
+            card_id = card.get("id")
+            if group_idx > 0:
+                suffix = group_idx + 1
+                card_id = f"{card.get('id')}-p{suffix}"
+                while card_id in used_ids:
+                    suffix += 1
+                    card_id = f"{card.get('id')}-p{suffix}"
+                used_ids.add(card_id)
+            part: dict[str, Any] = {
+                "id": card_id,
+                "start_sec": (
+                    card["start_sec"]
+                    if group_idx == 0
+                    else _round_sec(float(g[0]["start_sec"]))
+                ),
+                "end_sec": card["end_sec"],
+                "text": " ".join(w["word"] for w in g),
+                "words": g,
+                "source": card.get("source") or "ai",
+            }
+            if isinstance(card.get("emphasis_words"), list):
+                part["emphasis_words"] = list(card["emphasis_words"])
+            parts.append(part)
+    for i, part in enumerate(parts):
+        next_start = (
+            float(parts[i + 1]["start_sec"]) if i + 1 < len(parts) else None
+        )
+        part["end_sec"] = card_display_end_sec(part, next_start)
+        if isinstance(part.get("words"), list):
+            clamped_words = []
+            for w in part["words"]:
+                w_start = min(float(w["start_sec"]), part["end_sec"])
+                clamped_words.append(
+                    {
+                        **w,
+                        "start_sec": _round_sec(w_start),
+                        "end_sec": _round_sec(
+                            max(w_start, min(float(w["end_sec"]), part["end_sec"]))
+                        ),
+                    }
+                )
+            part["words"] = clamped_words
+    return parts
+
+
+def shift_subtitle_cards(
+    cards: list[dict[str, Any]], offset_sec: float, fps: int = 60
+) -> list[dict[str, Any]]:
+    """Pure time-shift of a card sequence (hook prepend offset).
+
+    Shifts card and word seconds and, when present, frame fields by
+    the same offset. No card is dropped or suppressed.
+    """
+    if not cards or not _is_number(offset_sec):
+        return []
+    frame_offset = round(offset_sec * fps)
+    shifted: list[dict[str, Any]] = []
+    for card in cards:
+        copy = dict(card)
+        for field in ("start_sec", "end_sec"):
+            if _is_number(card.get(field)):
+                copy[field] = _round_sec(float(card[field]) + offset_sec)
+        for field in ("startFrame", "endFrame"):
+            if isinstance(card.get(field), int):
+                copy[field] = card[field] + frame_offset
+        if isinstance(card.get("words"), list):
+            words = []
+            for w in card["words"]:
+                word_copy = dict(w)
+                for field in ("start_sec", "end_sec"):
+                    if _is_number(w.get(field)):
+                        word_copy[field] = _round_sec(float(w[field]) + offset_sec)
+                for field in ("startFrame", "endFrame"):
+                    if isinstance(w.get(field), int):
+                        word_copy[field] = w[field] + frame_offset
+                words.append(word_copy)
+            copy["words"] = words
+        if isinstance(card.get("emphasis_words"), list):
+            copy["emphasis_words"] = list(card["emphasis_words"])
+        shifted.append(copy)
+    return shifted
+
+
 def build_subtitle_cards(segments: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Build review-state subtitle cards from validated speech segments.
 
@@ -356,7 +568,10 @@ def build_subtitle_cards(segments: list[dict[str, Any]]) -> list[dict[str, Any]]
             groups = _group_timed_words_into_cards(words)
             for group in groups:
                 raw_start = group[0]["start_sec"]
-                raw_end = group[-1]["end_sec"]
+                # Cap the last word's effective end: a segment-final
+                # word has no following word, so pause-break grouping
+                # cannot see the silence absorbed into its end.
+                raw_end = _effective_word_end_sec(group[-1])
                 c_start = _round_sec(max(0.0, prev_end_sec, raw_start))
                 c_end = _round_sec(max(c_start + MIN_CARD_DURATION_SEC, raw_end))
                 word_floor = c_start
@@ -405,7 +620,15 @@ def build_subtitle_cards(segments: list[dict[str, Any]]) -> list[dict[str, Any]]
                     if idx == len(token_groups) - 1
                     else cursor + seg_dur * proportion
                 )
-                c_end = _round_sec(max(c_start + MIN_CARD_DURATION_SEC, raw_end))
+                # Wordless timing is proportional guesswork; never let
+                # it spread a card across a long silence tail. The
+                # proportional cursor still advances by raw_end so
+                # later cards keep their proportional starts, and
+                # interpolated words stay inside the capped card.
+                capped_end = min(
+                    raw_end, c_start + len(group) * WORDLESS_MAX_SEC_PER_WORD
+                )
+                c_end = _round_sec(max(c_start + MIN_CARD_DURATION_SEC, capped_end))
                 cards.append(
                     {
                         "id": f"sub-{next_card_num}",
@@ -417,7 +640,7 @@ def build_subtitle_cards(segments: list[dict[str, Any]]) -> list[dict[str, Any]]
                     }
                 )
                 next_card_num += 1
-                cursor = c_end
+                cursor = raw_end
                 prev_end_sec = c_end
     return cards
 
@@ -583,6 +806,9 @@ def build_review_state(
             entry["provenance"] = provenance
             if not entry.get("hook_text"):
                 entry["hook_text"] = hook_text
+            for _f in ("attention_line", "attention_start_sec", "attention_offset_sec"):
+                if cand.get(_f) is not None:
+                    entry[_f] = cand[_f]
             updated += 1
         else:
             win_start = float(cand["window_start_sec"])
@@ -597,6 +823,7 @@ def build_review_state(
                 "crop_offset_x": float(crop) if crop is not None else 0.5,
                 "notes": str(cand.get("notes") or ""),
                 "hook_text": hook_text,
+                **{f: cand[f] for f in ("attention_line", "attention_start_sec", "attention_offset_sec") if cand.get(f) is not None},
                 "subtitle_cards": cards,
                 "transcript_source": TRANSCRIPT_SOURCE,
                 "provenance": provenance,

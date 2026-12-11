@@ -340,6 +340,30 @@ def resolve_subtitle_cards(
         candidate, trim_start, trim_end, fps=fps, chunker=chunk_speech_to_subtitle_cards
     )
 
+def _voice_lead_in_chain(clip_duration_sec: float, lead_in_sec: float) -> str:
+    """Filter fragment delaying clip audio behind a silent hook segment.
+
+    Trims voice to the clip first (the source input may run past trim_end),
+    delays it by the hook duration, then pads/trims to hook + clip so the
+    mastered timeline matches the padded video. SFX pops are mixed on the
+    render timeline separately, so the hook segment carries silence plus
+    any SFX, never dialogue.
+    """
+    if not lead_in_sec or lead_in_sec <= 0:
+        return ""
+    delay_ms = int(round(float(lead_in_sec) * 1000))
+    total = float(clip_duration_sec) + float(lead_in_sec)
+    # asetpts=N/SR/TB rebases by sample count: adelay emits NOPTS-based
+    # timestamps when the input was seeked (trim_start > 0), and a following
+    # atrim on those timestamps silently drops the inserted silence,
+    # putting dialogue back under the hook (proven on a synthetic render).
+    return (
+        f",atrim=0:{float(clip_duration_sec):.3f},asetpts=N/SR/TB,"
+        f"adelay={delay_ms}|{delay_ms},asetpts=N/SR/TB,"
+        f"apad,atrim=0:{total:.3f},asetpts=N/SR/TB"
+    )
+
+
 def build_audio_master_command(
     source_path: str,
     trim_start: float,
@@ -349,17 +373,22 @@ def build_audio_master_command(
     measured_loudnorm: dict = None,
     headroom_db: float = AAC_TRUE_PEAK_HEADROOM_DB,
     sfx_times_sec: list = None,
+    lead_in_sec: float = 0.0,
 ) -> list:
     """Builds the FFmpeg command for mastering candidate audio from config/audio.json.
 
     With Mode 1 SFX pop times, switches to a filter_complex graph that mixes
     synthesized pops under the voice before loudnorm/limiter, in the same
-    single encode pass (no extra mastering pass)."""
+    single encode pass (no extra mastering pass). ``duration`` is the clip
+    duration; with lead_in_sec > 0 (prepended hook segment) voice is delayed
+    behind silence and sfx_times_sec are render-timeline times, so the
+    mastered file is lead_in_sec + duration long."""
     settings = resolve_audio_settings() if audio_settings is None else audio_settings
+    total_duration = float(duration) + max(0.0, float(lead_in_sec or 0.0))
     sfx_chain = build_sfx_pop_chain(
-        sfx_times_sec or [], duration, sample_rate=int(settings["sample_rate_hz"])
+        sfx_times_sec or [], total_duration, sample_rate=int(settings["sample_rate_hz"])
     )
-    if sfx_chain:
+    if sfx_chain or (lead_in_sec and lead_in_sec > 0):
         pre_chain = _build_pre_loudnorm_filter(settings)
         official_tp = float(settings["true_peak_limit_dbfs"])
         internal_tp = round(official_tp - max(0.0, float(headroom_db)), 2)
@@ -377,12 +406,19 @@ def build_audio_master_command(
                 f"offset={measured_loudnorm['target_offset']}:linear=true"
             )
         limiter = f"alimiter=limit={linear_ceiling}:attack=2:release=50:level=disabled"
+        lead_chain = _voice_lead_in_chain(duration, lead_in_sec)
+        if sfx_chain:
+            mix_chain = (
+                f"[clean_voice][sfx_pops]amix=inputs=2:duration=first:normalize=0[mixed];"
+                f"[mixed]{ln_filter},{limiter}[master_out]"
+            )
+        else:
+            mix_chain = f"[clean_voice]{ln_filter},{limiter}[master_out]"
         filter_complex = (
             f"[0:a]aresample={int(settings['sample_rate_hz'])},"
-            f"aformat=sample_fmts=fltp:channel_layouts=stereo,{pre_chain}[clean_voice];"
+            f"aformat=sample_fmts=fltp:channel_layouts=stereo,{pre_chain}{lead_chain}[clean_voice];"
             f"{sfx_chain}"
-            f"[clean_voice][sfx_pops]amix=inputs=2:duration=first:normalize=0[mixed];"
-            f"[mixed]{ln_filter},{limiter}[master_out]"
+            f"{mix_chain}"
         )
         return [
             "ffmpeg", "-y",
@@ -420,22 +456,30 @@ def _measure_source_loudnorm_stats(
     audio_settings: dict,
     internal_tp: float,
     sfx_times_sec: list = None,
+    lead_in_sec: float = 0.0,
 ) -> dict | None:
     pre_chain = _build_pre_loudnorm_filter(audio_settings)
     ln = (
         f"loudnorm=I={audio_settings['integrated_lufs']}:"
         f"TP={internal_tp}:LRA={audio_settings['lra_max']}:print_format=json"
     )
+    total_duration = float(duration) + max(0.0, float(lead_in_sec or 0.0))
     sfx_chain = build_sfx_pop_chain(
-        sfx_times_sec or [], duration, sample_rate=int(audio_settings["sample_rate_hz"])
+        sfx_times_sec or [], total_duration, sample_rate=int(audio_settings["sample_rate_hz"])
     )
-    if sfx_chain:
-        # Measure the same mix the final encode produces (voice + pops).
+    if sfx_chain or (lead_in_sec and lead_in_sec > 0):
+        # Measure the same mix the final encode produces (delayed voice + pops).
+        lead_chain = _voice_lead_in_chain(duration, lead_in_sec)
+        mix_tail = (
+            f"[clean_voice][sfx_pops]amix=inputs=2:duration=first:normalize=0,{ln}"
+            if sfx_chain
+            else f"[clean_voice]{ln}"
+        )
         pass1_graph = (
             f"[0:a]aresample={int(audio_settings['sample_rate_hz'])},"
-            f"aformat=sample_fmts=fltp:channel_layouts=stereo,{pre_chain}[clean_voice];"
+            f"aformat=sample_fmts=fltp:channel_layouts=stereo,{pre_chain}{lead_chain}[clean_voice];"
             f"{sfx_chain}"
-            f"[clean_voice][sfx_pops]amix=inputs=2:duration=first:normalize=0,{ln}"
+            f"{mix_tail}"
         )
         cmd = [
             "ffmpeg", "-ss", str(trim_start), "-t", str(duration),
@@ -488,14 +532,23 @@ def build_audio_master_bgm_command(
     measured_loudnorm: dict = None,
     headroom_db: float = AAC_TRUE_PEAK_HEADROOM_DB,
     sfx_times_sec: list = None,
+    lead_in_sec: float = 0.0,
 ) -> list:
-    """Builds FFmpeg two-input command mixing gameplay audio + sidechain-ducked BGM."""
+    """Builds FFmpeg two-input command mixing gameplay audio + sidechain-ducked BGM.
+
+    ``duration`` is the clip duration. With lead_in_sec > 0 (prepended hook
+    segment) the voice stem (mix and sidechain detector alike, both split
+    from voice_pre_filter) is delayed behind the hook, BGM and SFX run on
+    the render timeline, and the mastered file is lead_in_sec + duration
+    long. BGM therefore fades in under the hook beat; dialogue never does.
+    """
     settings = resolve_audio_settings() if audio_settings is None else audio_settings
     cfg_bgm = (get_audio_config().get("bgm_mixing") or {}) if bgm_cfg is None else bgm_cfg
-    pre_chain = _build_pre_loudnorm_filter(settings)
+    total_duration = float(duration) + max(0.0, float(lead_in_sec or 0.0))
+    pre_chain = _build_pre_loudnorm_filter(settings) + _voice_lead_in_chain(duration, lead_in_sec)
     filter_complex = build_bgm_sidechain_mix_filter(
         voice_pre_filter=pre_chain,
-        duration_sec=duration,
+        duration_sec=total_duration,
         audio_settings=settings,
         bgm_cfg=cfg_bgm,
         bgm_gain_db=bgm_gain_db,
@@ -505,7 +558,7 @@ def build_audio_master_bgm_command(
         bgm_input_idx=1,
         sfx_times_sec=sfx_times_sec,
     )
-    bgm_inputs = build_bgm_input_args(bgm_path, duration, bgm_duration_sec=bgm_duration_sec)
+    bgm_inputs = build_bgm_input_args(bgm_path, total_duration, bgm_duration_sec=bgm_duration_sec)
     return [
         "ffmpeg", "-y",
         "-ss", str(trim_start),
@@ -531,12 +584,15 @@ def _measure_bgm_mix_loudnorm_stats(
     bgm_cfg: dict,
     internal_tp: float,
     sfx_times_sec: list = None,
+    lead_in_sec: float = 0.0,
 ) -> dict | None:
-    pre_chain = _build_pre_loudnorm_filter(audio_settings)
+    pre_chain = _build_pre_loudnorm_filter(audio_settings) + _voice_lead_in_chain(
+        duration, lead_in_sec
+    )
     attack_ms = float(bgm_cfg.get("ducking_attack_ms", 50))
     release_ms = float(bgm_cfg.get("ducking_release_ms", 450))
     sr = int(audio_settings.get("sample_rate_hz", 48000))
-    dur = max(0.5, float(duration))
+    dur = max(0.5, float(duration) + max(0.0, float(lead_in_sec or 0.0)))
     fin = min(0.5, dur * 0.2)
     fout = min(0.8, dur * 0.25)
     fout_start = max(0.0, dur - fout)
@@ -560,7 +616,7 @@ def _measure_bgm_mix_loudnorm_stats(
             f"[clean_voice][ducked_bgm]amix=inputs=2:duration=first:normalize=0,"
             f"loudnorm=I={audio_settings['integrated_lufs']}:TP={internal_tp}:LRA={audio_settings['lra_max']}:print_format=json"
         )
-    bgm_inputs = build_bgm_input_args(bgm_path, duration, bgm_duration_sec=bgm_duration_sec)
+    bgm_inputs = build_bgm_input_args(bgm_path, dur, bgm_duration_sec=bgm_duration_sec)
     cmd = [
         "ffmpeg", "-ss", str(trim_start), "-t", str(duration), "-i", source_path,
         *bgm_inputs,
@@ -602,13 +658,18 @@ def master_candidate_audio(
     out_audio_path: str,
     bgm_path: str = None,
     sfx_times_sec: list = None,
+    lead_in_sec: float = 0.0,
 ) -> bool:
     """
     Applies two-pass audio mastering conforming to config/audio.json with internal
     AAC headroom and post-encode decoded true-peak verification (<= -2.5 dBTP).
     When bgm_path is supplied, validates the BGM asset and mixes it with
     speech-triggered sidechain ducking and clean fade-in/fade-out.
+    ``duration`` is the clip duration; lead_in_sec prepends a silent hook
+    segment (voice delayed, sfx_times_sec on the render timeline), so the
+    mastered file is lead_in_sec + duration long.
     """
+    total_duration = float(duration) + max(0.0, float(lead_in_sec or 0.0))
     settings = resolve_audio_settings()
     official_tp = float(settings["true_peak_limit_dbfs"])
 
@@ -636,6 +697,7 @@ def master_candidate_audio(
                 bgm_cfg,
                 internal_tp,
                 sfx_times_sec=sfx_times_sec,
+                lead_in_sec=lead_in_sec,
             )
             cmd = build_audio_master_bgm_command(
                 source_path,
@@ -650,8 +712,9 @@ def master_candidate_audio(
                 measured_loudnorm=measured,
                 headroom_db=headroom_db,
                 sfx_times_sec=sfx_times_sec,
+                lead_in_sec=lead_in_sec,
             )
-            audio_timeout = compute_media_timeout_sec(duration, multiplier=6.0, minimum=120.0)
+            audio_timeout = compute_media_timeout_sec(total_duration, multiplier=6.0, minimum=120.0)
             try:
                 res = run_subprocess(
                     cmd,
@@ -679,7 +742,7 @@ def master_candidate_audio(
 
     for headroom_db in (AAC_TRUE_PEAK_HEADROOM_DB, AAC_RETRY_HEADROOM_DB):
         internal_tp = round(official_tp - headroom_db, 2)
-        measured = _measure_source_loudnorm_stats(source_path, trim_start, duration, settings, internal_tp, sfx_times_sec=sfx_times_sec)
+        measured = _measure_source_loudnorm_stats(source_path, trim_start, duration, settings, internal_tp, sfx_times_sec=sfx_times_sec, lead_in_sec=lead_in_sec)
         cmd = build_audio_master_command(
             source_path,
             trim_start,
@@ -689,8 +752,9 @@ def master_candidate_audio(
             measured_loudnorm=measured,
             headroom_db=headroom_db,
             sfx_times_sec=sfx_times_sec,
+            lead_in_sec=lead_in_sec,
         )
-        audio_timeout = compute_media_timeout_sec(duration, multiplier=6.0, minimum=120.0)
+        audio_timeout = compute_media_timeout_sec(total_duration, multiplier=6.0, minimum=120.0)
         try:
             res = run_subprocess(
                 cmd,
@@ -729,19 +793,30 @@ def build_ass_filter_arg(ass_path: str) -> str:
 
 # Mode 1 (improved dialogue) video bumbu defaults; config/layout.json
 # mode1_bumbu overrides. Every value changes the generated filtergraph.
+# Camera follows the fake-cut rule from retention-editing references
+# (Captionrich zoom guide, EchoWave, Sycamore, Ken Burns/43frames):
+# scale changes only instantly at real edit points as a static reframe
+# held for the whole beat, or as one slow ease-in-out push. Never an
+# animated zoom during continuous dialogue, never every sentence, never
+# same-direction chains. GTA RP footage already has motion, so defaults
+# sit at the sparse/restrained end of the researched ranges.
 MODE1_VIDEO_BUMBU_DEFAULTS = {
-    "push_in_total": 0.05,
-    "punch_zoom": 0.045,
-    "hook_punch_zoom": 0.06,
-    "punch_decay_sec": 0.22,
-    "hook_punch_decay_sec": 0.18,
-    "max_beat_punches": 6,
-    "grade_contrast": 1.04,
+    "reframe_scale": 1.12,
+    "reframe_stride": 3,
+    "slow_push_total": 0.06,
+    "slow_push_duration_sec": 6.0,
+    "slow_push_min_tail_sec": 15.0,
+    "grade_contrast": 1.07,
     "grade_saturation": 1.08,
     "grade_brightness": 0.01,
-    "vignette_angle_rad": 0.40,
+    "vignette_angle_rad": 0.393,
+    "unsharp_amount": 0.4,
     "push_in_scale_flags": "bicubic",
 }
+
+# Hard editorial caps, enforced regardless of config edits.
+MODE1_REFRAME_SCALE_CAP = 1.18
+MODE1_SLOW_PUSH_TOTAL_CAP = 0.08
 
 
 def resolve_mode1_video_bumbu(layout: dict = None) -> dict:
@@ -759,47 +834,112 @@ def resolve_mode1_video_bumbu(layout: dict = None) -> dict:
             if flags not in ("bicubic", "bilinear", "fast_bilinear", "lanczos", "spline"):
                 raise ValueError(f"layout.mode1_bumbu.push_in_scale_flags unsupported: {flags!r}")
             out[key] = flags
-        elif key == "max_beat_punches":
-            out[key] = max(0, min(12, int(merged[key])))
+        elif key == "reframe_stride":
+            out[key] = int(merged[key])
         else:
             out[key] = float(merged[key])
-    if not 0.0 <= out["push_in_total"] <= 0.25:
-        raise ValueError("layout.mode1_bumbu.push_in_total must be in [0, 0.25]")
-    if out["punch_decay_sec"] <= 0 or out["hook_punch_decay_sec"] <= 0:
-        raise ValueError("layout.mode1_bumbu punch decay values must be positive")
+    if not 1.0 <= out["reframe_scale"] <= MODE1_REFRAME_SCALE_CAP:
+        raise ValueError(
+            f"layout.mode1_bumbu.reframe_scale must be in [1.0, {MODE1_REFRAME_SCALE_CAP}]"
+        )
+    if not 2 <= out["reframe_stride"] <= 4:
+        raise ValueError("layout.mode1_bumbu.reframe_stride must be in [2, 4]")
+    if not 0.0 <= out["slow_push_total"] <= MODE1_SLOW_PUSH_TOTAL_CAP:
+        raise ValueError(
+            f"layout.mode1_bumbu.slow_push_total must be in [0, {MODE1_SLOW_PUSH_TOTAL_CAP}]"
+        )
+    if not 5.0 <= out["slow_push_duration_sec"] <= 8.0:
+        raise ValueError("layout.mode1_bumbu.slow_push_duration_sec must be in [5, 8]")
+    if out["slow_push_min_tail_sec"] < 10.0:
+        raise ValueError("layout.mode1_bumbu.slow_push_min_tail_sec must be >= 10")
+    if not 0.0 <= out["unsharp_amount"] <= 1.0:
+        raise ValueError("layout.mode1_bumbu.unsharp_amount must be in [0, 1]")
     return out
+
+
+def _smoothstep_expr(progress_expr: str) -> str:
+    """FFmpeg smoothstep s*s*(3-2s) for a progress expression already in [0,1].
+
+    Commas inside progress_expr must already be escaped for the filtergraph.
+    """
+    return f"({progress_expr})*({progress_expr})*(3-2*({progress_expr}))"
+
+
+def select_camera_events(
+    duration_sec: float,
+    reframe_times_sec: list = None,
+    bumbu: dict = None,
+) -> dict:
+    """
+    Deterministic camera plan in clip-relative seconds.
+
+    Eligible edit points are dialogue restarts after a pause and supplied
+    scene-change times. Static reframes land on every ``reframe_stride``-th
+    eligible point (default every 3rd, starting with the first), alternate
+    wide -> tight -> wide, and hold for the whole beat. On clips over 40s
+    the eligible point nearest the midpoint is also selected when no
+    selected reframe falls within 8s of it (midpoint re-hook). One slow
+    push (default +6% over 6s, smoothstep ease-in-out, held to the end)
+    is placed only when the tail after the last reframe (or the whole
+    clip, with no reframes) is at least slow_push_min_tail_sec long, so
+    it never stacks on a tight reframe or unwinds mid-dialogue.
+    """
+    cfg = resolve_mode1_video_bumbu() if bumbu is None else bumbu
+    dur = max(0.1, float(duration_sec or 0.1))
+    eligible = sorted(
+        {round(float(b), 3) for b in (reframe_times_sec or []) if 0.0 < float(b) < dur}
+    )
+    selected = eligible[:: cfg["reframe_stride"]] if cfg["reframe_scale"] > 1.0 else []
+    if dur > 40.0 and eligible and cfg["reframe_scale"] > 1.0:
+        midpoint = dur / 2.0
+        if not selected or min(abs(t - midpoint) for t in selected) > 8.0:
+            nearest = min(eligible, key=lambda t: abs(t - midpoint))
+            if nearest not in selected:
+                selected = sorted([*selected, nearest])
+    push_start = None
+    if cfg["slow_push_total"] > 0:
+        tail_start = selected[-1] if selected else 0.0
+        # Push only from the wide state: after an odd number of reframes
+        # the frame is tight, and pushing further would stack magnitudes.
+        wide = len(selected) % 2 == 0
+        if wide and dur - tail_start >= cfg["slow_push_min_tail_sec"]:
+            push_dur = cfg["slow_push_duration_sec"]
+            push_start = round(max(tail_start + 4.0, dur - push_dur - 6.0), 3)
+            if push_start + push_dur > dur:
+                push_start = None
+    return {"reframe_times_sec": selected, "slow_push_start_sec": push_start}
 
 
 def build_mode1_zoom_expression(
     duration_sec: float,
-    beat_times_sec: list = None,
-    hook_window_sec: float = 0.0,
+    reframe_times_sec: list = None,
     bumbu: dict = None,
 ) -> str:
     """
-    FFmpeg expression for center-band zoom factor z(t): a slow push-in across
-    the whole clip, a quick punch at the hook-to-dialogue transition, and
-    decaying punch-ins on dialogue beats. Commas are escaped for filtergraph
-    embedding. Beat count is capped so expression cost stays bounded.
+    FFmpeg expression for center-band zoom factor z(t), t clip-relative.
+
+    Static reframes are instant steps at selected edit points (default
+    1.000 <-> 1.120, held whole beat, alternating back to wide); the slow
+    push adds at most slow_push_total (default +6%, 1.000 -> 1.060) with
+    smoothstep easing over slow_push_duration_sec (default 6s). No other
+    scale motion exists, so continuous dialogue never zooms. Commas are
+    escaped for filtergraph embedding.
     """
     cfg = resolve_mode1_video_bumbu() if bumbu is None else bumbu
     dur = max(0.1, float(duration_sec or 0.1))
-    terms = [f"1+{cfg['push_in_total']:g}*min(t/{dur:g}\\,1)"]
-    if hook_window_sec and hook_window_sec > 0 and cfg["hook_punch_zoom"] > 0:
-        terms.append(
-            f"{cfg['hook_punch_zoom']:g}*exp(-max(t-{hook_window_sec:g}\\,0)"
-            f"/{cfg['hook_punch_decay_sec']:g})*gt(t\\,{hook_window_sec:g})"
+    events = select_camera_events(dur, reframe_times_sec, bumbu=cfg)
+    step = cfg["reframe_scale"] - 1.0
+    terms = ["1"]
+    for idx, at in enumerate(events["reframe_times_sec"]):
+        sign = "+" if idx % 2 == 0 else "-"
+        terms.append(f"{sign}{step:g}*gte(t\\,{at:g})")
+    push_start = events["slow_push_start_sec"]
+    if push_start is not None:
+        progress = (
+            f"min(max((t-{push_start:g})/{cfg['slow_push_duration_sec']:g}\\,0)\\,1)"
         )
-    beats = sorted({round(float(b), 3) for b in (beat_times_sec or []) if 0.0 < float(b) < dur})
-    # Keep the earliest beats when capping: dialogue restarts cluster early in
-    # short clips and later punches read as noise once the push-in has landed.
-    for beat in beats[: cfg["max_beat_punches"]]:
-        if cfg["punch_zoom"] > 0:
-            terms.append(
-                f"{cfg['punch_zoom']:g}*exp(-max(t-{beat:g}\\,0)"
-                f"/{cfg['punch_decay_sec']:g})*gt(t\\,{beat:g})"
-            )
-    return "+".join(terms)
+        terms.append(f"+{cfg['slow_push_total']:g}*{_smoothstep_expr(progress)}")
+    return "".join(terms)
 
 
 def build_base_filter_graph(
@@ -807,8 +947,8 @@ def build_base_filter_graph(
     ass_path: str = None,
     out_label: str = "base_video",
     duration_sec: float = None,
-    beat_times_sec: list = None,
-    hook_window_sec: float = 0.0,
+    reframe_times_sec: list = None,
+    hook_duration_sec: float = 0.0,
     layout: dict = None,
 ) -> str:
     """
@@ -816,10 +956,19 @@ def build_base_filter_graph(
     Optionally chains libass subtitle and watermark compositing in the same filter graph.
 
     Mode 1 bumbu rides in this same single pass (no extra encode): the center
-    band gets a slow push-in plus beat/hook punch-ins via a time-varying
-    scale expression feeding a fixed crop, then a light grade and vignette.
-    Grade/vignette sit on the center band before overlay so subtitles and
-    watermark (ASS, after overlay) stay ungraded and QA geometry is unchanged.
+    band gets the static reframes / slow push from
+    build_mode1_zoom_expression via a time-varying scale expression feeding a
+    fixed crop, then a light grade, mild unsharp, and vignette. Grade sits on the
+    center band before overlay so subtitles and watermark (ASS, after
+    overlay) stay ungraded and QA geometry is unchanged.
+
+    With hook_duration_sec > 0 the composed clip frame at t=0 is held as a
+    prepended hook segment (tpad clone) before the main clip starts, so the
+    output timeline is hook + clip. The zoom expression is evaluated on
+    clip-relative frame timestamps before the pad, and ASS events (already
+    shifted by the hook duration) land on the padded timeline. Framing is
+    matched across the hook transition on purpose: the held frame is the
+    clip's first frame at wide scale 1.000.
     """
     layout_cfg = get_layout_config() if layout is None else layout
     canvas = layout_cfg.get("canvas", {})
@@ -839,13 +988,12 @@ def build_base_filter_graph(
     bumbu = resolve_mode1_video_bumbu(layout_cfg)
     zoom_expr = build_mode1_zoom_expression(
         duration_sec or 30.0,
-        beat_times_sec=beat_times_sec,
-        hook_window_sec=hook_window_sec,
+        reframe_times_sec=reframe_times_sec,
         bumbu=bumbu,
     )
     # scale eval=frame re-evaluates dimensions per frame from t; crop then
     # takes the fixed center window, x honoring the candidate crop offset and
-    # y centered so punch-ins zoom toward frame center.
+    # y centered so camera moves zoom toward frame center.
     center_chain = (
         f"scale=w='ceil(iw*{center_h}/ih*({zoom_expr})/2)*2'"
         f":h='ceil({center_h}*({zoom_expr})/2)*2'"
@@ -853,10 +1001,25 @@ def build_base_filter_graph(
         f"crop={center_w}:{center_h}:x='(in_w-{center_w})*{clamp_offset:.4f}':y='(in_h-{center_h})/2',"
         f"eq=contrast={bumbu['grade_contrast']:g}:saturation={bumbu['grade_saturation']:g}"
         f":brightness={bumbu['grade_brightness']:g},"
-        f"vignette=angle={bumbu['vignette_angle_rad']:g}"
+        + (
+            f"unsharp=5:5:{bumbu['unsharp_amount']:g},"
+            if bumbu["unsharp_amount"] > 0
+            else ""
+        )
+        + f"vignette=angle={bumbu['vignette_angle_rad']:g}"
     )
 
-    overlay_tail = f",{build_ass_filter_arg(ass_path)}" if ass_path else ""
+    hook_pad = ""
+    if hook_duration_sec and hook_duration_sec > 0:
+        # fps=60 first so the cloned-frame pad is frame-exact at the output
+        # rate regardless of source rate; setpts rebases the padded timeline
+        # to 0 so ASS hook/subtitle events align.
+        hook_pad = (
+            f",fps={canvas.get('fps', 60)},"
+            f"tpad=start_mode=clone:start_duration={float(hook_duration_sec):g},"
+            "setpts=PTS-STARTPTS"
+        )
+    overlay_tail = f"{hook_pad},{build_ass_filter_arg(ass_path)}" if ass_path else hook_pad
 
     return (
         f"[0:v]split=2[raw_main][raw_bg];"
@@ -955,14 +1118,16 @@ def render_qsv_base_video(
     out_video_path: str,
     encoder: str = "h264_qsv",
     fallback_allowed: bool = True,
-    beat_times_sec: list = None,
-    hook_window_sec: float = 0.0,
+    reframe_times_sec: list = None,
+    hook_duration_sec: float = 0.0,
 ) -> tuple[bool, str]:
     """
     Renders the 1080x1920 60fps 3-band layout using hardware acceleration:
     - Top blur band: 460px (gblur sigma 12, brightness -0.02)
     - Center sharp gameplay: 1000px height at Y: 460 with custom X crop offset
     - Bottom blur band: 460px (gblur sigma 12, brightness -0.02)
+    ``duration`` is the clip duration; hook_duration_sec prepends a held
+    first-frame hook segment, so the base video is hook + clip long.
     Returns (success, actual_encoder_used).
     """
     filter_graph = build_base_filter_graph(
@@ -970,8 +1135,8 @@ def render_qsv_base_video(
         ass_path=None,
         out_label="base_video",
         duration_sec=duration,
-        beat_times_sec=beat_times_sec,
-        hook_window_sec=hook_window_sec,
+        reframe_times_sec=reframe_times_sec,
+        hook_duration_sec=hook_duration_sec,
     )
 
     def build_cmd(active_encoder: str) -> list:
@@ -993,7 +1158,9 @@ def render_qsv_base_video(
         out_video_path,
         encoder=encoder,
         fallback_allowed=fallback_allowed,
-        timeout_sec=compute_media_timeout_sec(duration, multiplier=10.0, minimum=240.0),
+        timeout_sec=compute_media_timeout_sec(
+            duration + max(0.0, hook_duration_sec or 0.0), multiplier=10.0, minimum=240.0
+        ),
     )
 
 def build_remotion_props(
@@ -1094,6 +1261,9 @@ def create_ass_subtitle_file(
     """
     Generates an Advanced SubStation Alpha (.ass) subtitle file derived directly
     from config/layout.json, config/typography.json, and binary TTF ascent/descent metrics.
+    ``duration_sec`` and card timings are clip-relative; with hook_text the
+    hook occupies [0, hook_duration_sec) as a prepended segment and subtitle
+    events shift by that amount.
     """
     layout = get_layout_config()
     typo = resolve_typography_settings()
@@ -1176,21 +1346,23 @@ def render_fused_qsv_ass(
     final_out_path: str,
     encoder: str = "h264_qsv",
     fallback_allowed: bool = True,
-    beat_times_sec: list = None,
-    hook_window_sec: float = 0.0,
+    reframe_times_sec: list = None,
+    hook_duration_sec: float = 0.0,
 ) -> tuple[bool, str]:
     """
     Single-pass FFmpeg fused pipeline: 3-band layout + libass subtitles + hardware QSV
     encoding (with explicit libx264 fallback) + AAC stream copy and faststart muxing.
     Writes via an atomic temp MP4 in the destination directory and promotes only on success.
+    ``duration`` is the clip duration; hook_duration_sec prepends the held
+    hook segment (audio_path must already be mastered hook + clip long).
     """
     filter_graph = build_base_filter_graph(
         x_offset_pct,
         ass_path=ass_path,
         out_label="out_v",
         duration_sec=duration,
-        beat_times_sec=beat_times_sec,
-        hook_window_sec=hook_window_sec,
+        reframe_times_sec=reframe_times_sec,
+        hook_duration_sec=hook_duration_sec,
     )
     final_path = Path(final_out_path)
     tmp_out_path = str(final_path.with_name(f".{final_path.stem}.{uuid.uuid4().hex[:8]}.tmp.mp4"))
@@ -1212,7 +1384,9 @@ def render_fused_qsv_ass(
             tmp_out_path,
         ]
 
-    render_timeout = compute_media_timeout_sec(duration, multiplier=12.0, minimum=300.0)
+    render_timeout = compute_media_timeout_sec(
+        duration + max(0.0, hook_duration_sec or 0.0), multiplier=12.0, minimum=300.0
+    )
     try:
         ok, actual_encoder = _run_ffmpeg_video_with_fallback(
             build_cmd,
@@ -1287,11 +1461,15 @@ def resolve_qa_subtitle_payload(
     output_path: str,
     trim_start: float,
     trim_end: float,
+    hook_duration_sec: float = 0.0,
 ) -> dict | None:
     """
     Builds the authoritative QA subtitle metadata payload for the rendered clip.
     Preserves the distinction between explicit-empty (`subtitle_cards: []`) and
     missing subtitle metadata (`None`, never fabricated into `[]`).
+    Subtitle cards stay clip-relative; hook_duration_sec is the prepended
+    hook segment, so a card at clip time t appears at t + hook_duration_sec
+    in the rendered file and the file runs clip + hook long.
     """
     cid = str(candidate.get("candidate_id", "cand_unknown"))
     if "subtitle_cards" in candidate:
@@ -1315,6 +1493,10 @@ def resolve_qa_subtitle_payload(
         "output_path": str(output_path),
         "trim_start_sec": trim_start,
         "trim_end_sec": trim_end,
+        "hook_duration_sec": max(0.0, float(hook_duration_sec or 0.0)),
+        "clip_duration_sec": max(0.0, float(trim_end) - float(trim_start)),
+        "render_duration_sec": max(0.0, float(trim_end) - float(trim_start))
+        + max(0.0, float(hook_duration_sec or 0.0)),
         "subtitle_source": source,
         "subtitle_cards": rendered_subtitle_cards,
     }
@@ -1499,34 +1681,57 @@ def render_candidate(
         t0 = time.perf_counter()
         subtitle_cards = resolve_subtitle_cards(candidate, trim_start, trim_end)
         hook_text = candidate.get("hook_text") or None
-        hook_window_sec = (
-            min(duration, _typography_utils.TECH_01_HOOK_WINDOW_SEC)
+        # Hook is a prepended segment before the clip, not an overlay on its
+        # first seconds: rendered duration is hook + clip, dialogue starts
+        # after the hook, and clip-relative card/emphasis/reframe times are
+        # shifted only where a render-timeline consumer needs them (ASS, SFX).
+        hook_duration_sec = (
+            _typography_utils.TECH_01_HOOK_WINDOW_SEC
             if hook_text and str(hook_text).strip()
             else 0.0
         )
+        render_duration_sec = duration + hook_duration_sec
         bumbu_cfg = resolve_typography_settings().get("mode1_bumbu") or {}
         bumbu_plan = _typography_utils.plan_mode1_bumbu(
             subtitle_cards,
             max_emphasis_words=int(bumbu_cfg.get("max_emphasis_words_per_clip", 2)),
-            hook_window_sec=hook_window_sec,
         )
-        explicit_beats = candidate.get("beat_times_sec")
-        beat_times = list(bumbu_plan["beat_times_sec"])
-        if isinstance(explicit_beats, list):
-            beat_times = sorted(
-                {*beat_times, *(float(b) for b in explicit_beats if isinstance(b, (int, float)))}
+        # Candidate-supplied beat_times_sec are treated as supplied edit
+        # points (scene changes) in clip-relative seconds; plan reframe
+        # times are dialogue restarts after a pause. Emphasis words during
+        # continuous speech never reframe the camera.
+        explicit_edit_points = candidate.get("beat_times_sec")
+        reframe_times = list(bumbu_plan["reframe_times_sec"])
+        if isinstance(explicit_edit_points, list):
+            reframe_times = sorted(
+                {
+                    *reframe_times,
+                    *(float(b) for b in explicit_edit_points if isinstance(b, (int, float))),
+                }
             )
-        sfx_times = list(bumbu_plan["emphasis_times_sec"])
-        if hook_window_sec > 0 and duration > hook_window_sec:
-            sfx_times = sorted({hook_window_sec, *sfx_times})
+        # SFX pops run on the render timeline: keyword pops shift by the
+        # hook, plus one sting on the hook-to-clip transition. With BGM
+        # attached the BGM entry is the hook accent instead, never both.
+        camera_events = select_camera_events(duration, reframe_times)
+        sfx_times = sorted(
+            {round(t + hook_duration_sec, 3) for t in bumbu_plan["emphasis_times_sec"]}
+            | (
+                {hook_duration_sec}
+                if hook_duration_sec > 0 and not resolved_bgm
+                else set()
+            )
+        )
         t_bumbu_plan = time.perf_counter() - t0
         print(json.dumps({
             "event": "mode1_bumbu_plan",
             "candidate_id": cid,
             "emphasis_times_sec": bumbu_plan["emphasis_times_sec"],
-            "beat_times_sec": beat_times,
+            "reframe_times_sec": reframe_times,
+            "camera_events": camera_events,
             "sfx_times_sec": sfx_times,
-            "hook_window_sec": hook_window_sec,
+            "hook_duration_sec": hook_duration_sec,
+            "clip_duration_sec": duration,
+            "render_duration_sec": render_duration_sec,
             "plan_sec": round(t_bumbu_plan, 4),
         }), flush=True)
 
@@ -1540,6 +1745,7 @@ def render_candidate(
             master_audio_path,
             bgm_path=resolved_bgm,
             sfx_times_sec=sfx_times,
+            lead_in_sec=hook_duration_sec,
         )
         t_audio = time.perf_counter() - t0
         if not ok_audio:
@@ -1570,8 +1776,8 @@ def render_candidate(
                 master_audio_path,
                 str(final_output_path),
                 encoder=encoder,
-                beat_times_sec=beat_times,
-                hook_window_sec=hook_window_sec,
+                reframe_times_sec=reframe_times,
+                hook_duration_sec=hook_duration_sec,
             )
             t_fused = time.perf_counter() - t0
             if not ok_fused:
@@ -1583,7 +1789,8 @@ def render_candidate(
             t0 = time.perf_counter()
             ok_base, actual_encoder = render_qsv_base_video(
                 source_path, trim_start, duration, crop_offset_x, str(public_base_video_path),
-                encoder=encoder, beat_times_sec=beat_times, hook_window_sec=hook_window_sec,
+                encoder=encoder, reframe_times_sec=reframe_times,
+                hook_duration_sec=hook_duration_sec,
             )
             t_base = time.perf_counter() - t0
             if not ok_base:
@@ -1593,19 +1800,35 @@ def render_candidate(
             emit("TYPOGRAPHY_COMPOSITING", 65)
             props_path = str(temp_dir / f"{cid}_props.json")
             t0 = time.perf_counter()
-            try:
-                composited = render_typography_remotion(
-                    base_video_filename, duration, subtitle_cards, visual_render_path, props_path, watermark_text=watermark_text
+            if hook_duration_sec > 0:
+                # The Remotion composition has no prepended hook segment or
+                # hook text, and its subtitle timeline is clip-relative, so
+                # a hook render through Remotion would show a silent held
+                # beat with mistimed captions. Route hook renders to the
+                # staged ASS path, which carries the shifted timeline.
+                logger.info(
+                    "Candidate %s has a hook segment; using staged ASS typography "
+                    "instead of Remotion (no hook support in composition)",
+                    cid,
                 )
-            except Exception as exc:
-                logger.warning("Remotion compositing raised for candidate %s; falling back to FFmpeg ASS: %s", cid, exc)
                 composited = False
+            else:
+                try:
+                    composited = render_typography_remotion(
+                        base_video_filename, duration, subtitle_cards, visual_render_path, props_path, watermark_text=watermark_text
+                    )
+                except Exception as exc:
+                    logger.warning("Remotion compositing raised for candidate %s; falling back to FFmpeg ASS: %s", cid, exc)
+                    composited = False
             if composited:
                 t_typo = time.perf_counter() - t0
 
             # Fallback to QSV-accelerated FFmpeg ASS rendering if Remotion fails
             if not composited:
-                render_mode = "staged_remotion_fallback_ass"
+                render_mode = (
+                    "staged_hook_ass" if hook_duration_sec > 0
+                    else "staged_remotion_fallback_ass"
+                )
                 t_ass0 = time.perf_counter()
                 create_ass_subtitle_file(
                     subtitle_cards, watermark_text, duration, ass_path,
@@ -1628,7 +1851,7 @@ def render_candidate(
                 visual_render_path,
                 master_audio_path,
                 str(final_output_path),
-                duration_sec=duration,
+                duration_sec=render_duration_sec,
             )
             t_mux = time.perf_counter() - t0
             if not ok_mux:
@@ -1652,6 +1875,7 @@ def render_candidate(
                 output_path=str(final_output_path),
                 trim_start=trim_start,
                 trim_end=trim_end,
+                hook_duration_sec=hook_duration_sec,
             )
             if qa_payload is not None:
                 qa_meta_file = write_qa_metadata_file(
@@ -1681,15 +1905,19 @@ def render_candidate(
             "candidate_id": cid,
             "status": "SUCCESS",
             "output_path": str(final_output_path),
-            "duration_sec": duration,
+            # Rendered file duration: prepended hook segment + clip.
+            "duration_sec": render_duration_sec,
+            "clip_duration_sec": duration,
+            "hook_duration_sec": hook_duration_sec,
             "encoder": actual_encoder,
             "engine": "remotion" if composited else "ffmpeg_ass",
             "subtitle_count": len(subtitle_cards),
             "mode1_bumbu": {
                 "emphasis_times_sec": bumbu_plan["emphasis_times_sec"],
-                "beat_times_sec": beat_times,
+                "reframe_times_sec": reframe_times,
+                "camera_events": camera_events,
                 "sfx_times_sec": sfx_times,
-                "hook_window_sec": hook_window_sec,
+                "hook_duration_sec": hook_duration_sec,
                 "ass_bumbu_applied": render_mode != "staged_remotion" or not composited,
             },
             "bgm_applied": bool(resolved_bgm),
