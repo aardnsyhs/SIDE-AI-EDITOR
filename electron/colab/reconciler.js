@@ -22,6 +22,7 @@
 const fsDefault = require("fs");
 const pathDefault = require("path");
 const { sanitizeSessionName } = require("./cliClient");
+const { sanitizeColabErrorMessage } = require("./mcpClient");
 const { readSessionRecord } = require("./sessionRecord");
 
 const JOB_ID_PATTERN = /^job_[A-Za-z0-9_-]+$/;
@@ -292,8 +293,12 @@ function reconcileColabJob(jobId, deps = {}) {
     result.status = "FAILED";
     result.health = HEALTH.UNKNOWN;
     result.needsRecovery = false;
-    result.errorMessage =
-      typeof checkpoint.error_message === "string" ? checkpoint.error_message : null;
+    // Legacy checkpoints can carry a raw traceback in error_message;
+    // only the plain sentence is ever surfaced.
+    result.errorMessage = sanitizeColabErrorMessage(checkpoint.error_message, {
+      backend,
+      source: checkpoint.source,
+    });
     result.reattachOffer = false;
     result.reattachNeedsProbe = false;
     result.reattachSessionName = null;
@@ -309,8 +314,10 @@ function reconcileColabJob(jobId, deps = {}) {
     result.status = checkpointStatus;
     result.health = HEALTH.UNKNOWN;
     result.needsRecovery = false;
-    result.errorMessage =
-      typeof checkpoint.error_message === "string" ? checkpoint.error_message : null;
+    result.errorMessage = sanitizeColabErrorMessage(checkpoint.error_message, {
+      backend,
+      source: checkpoint.source,
+    });
     result.reattachOffer = false;
     result.reattachNeedsProbe = false;
     result.reattachSessionName = null;

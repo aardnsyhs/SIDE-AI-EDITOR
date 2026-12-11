@@ -3,7 +3,12 @@
 const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
-const { ColabMcpError } = require("./mcpClient");
+const {
+  ColabMcpError,
+  classifyColabError,
+  plainColabErrorMessage,
+  isTransientColabError,
+} = require("./mcpClient");
 
 const DEFAULT_IDLE_DELETE_MS = 10 * 60 * 1000;
 // 24 MiB raw bytes (~32 MB base64 JSON), safely under Jupyter/Colab 50 MB chunk limit
@@ -44,6 +49,14 @@ function createColabRuntimeManager(opts = {}) {
   const uploadChunkBytes = Number.isFinite(opts.uploadChunkBytes)
     ? opts.uploadChunkBytes
     : DEFAULT_UPLOAD_CHUNK_BYTES;
+  const sleepFn =
+    typeof opts.sleepFn === "function"
+      ? opts.sleepFn
+      : (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const retryBackoffMs =
+    Number.isFinite(opts.retryBackoffMs) && opts.retryBackoffMs >= 0
+      ? opts.retryBackoffMs
+      : 1000;
 
   const trackedRuntimes = new Set();
   const idleTimers = new Map();
@@ -152,6 +165,43 @@ function createColabRuntimeManager(opts = {}) {
     return conn;
   }
 
+  // HTTP status to error code for Contents transfers. The response
+  // body is diagnostic detail for logs only; message stays plain.
+  function contentsHttpError(kind, cleanName, status, errText) {
+    const code =
+      status === 429
+        ? "RESOURCE_EXHAUSTED"
+        : status === 408
+          ? "HTTP_408"
+          : status === 403
+            ? "HTTP_403"
+            : status >= 500 && status <= 599
+              ? `HTTP_${status}`
+              : kind === "upload"
+                ? "COLAB_UPLOAD_FAILED"
+                : "COLAB_DOWNLOAD_FAILED";
+    const known = ["RESOURCE_EXHAUSTED", "HTTP_408", "HTTP_403"].includes(code) ||
+      /^HTTP_5\d\d$/.test(code);
+    return new ColabMcpError(
+      known ? code : kind === "upload" ? "COLAB_UPLOAD_FAILED" : "COLAB_DOWNLOAD_FAILED",
+      plainColabErrorMessage(
+        known ? code : kind === "upload" ? "COLAB_UPLOAD_FAILED" : "COLAB_DOWNLOAD_FAILED",
+      ),
+      {
+        detail: `Failed ${kind === "upload" ? "uploading" : "downloading"} ${cleanName} ${kind === "upload" ? "to" : "from"} Colab runtime (${status}): ${errText || ""}`,
+      },
+    );
+  }
+
+  function contentsFetchError(kind, cleanName, err) {
+    const classified = classifyColabError(err);
+    if (classified.code !== "COLAB_MCP_ERROR") return classified;
+    const code = kind === "upload" ? "COLAB_UPLOAD_FAILED" : "COLAB_DOWNLOAD_FAILED";
+    return new ColabMcpError(code, plainColabErrorMessage(code), {
+      detail: `${cleanName}: ${classified.detail || classified.message}`,
+    });
+  }
+
   async function putChunkWithRefresh(
     activeConn,
     cleanName,
@@ -160,26 +210,39 @@ function createColabRuntimeManager(opts = {}) {
   ) {
     let conn = activeConn;
     const body = JSON.stringify(payloadObj);
-    for (let attempt = 0; attempt < 2; attempt += 1) {
+    let refreshed = false;
+    // A DNS failure means the request never reached the runtime, so
+    // resending the same chunk cannot duplicate an append; that is
+    // the only transport failure retried here. Ambiguous failures
+    // (reset, 5xx) keep single-attempt semantics for chunked uploads.
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
       const url = `${conn.url}/api/contents/content/${encodeURIComponent(cleanName)}`;
-      const res = await fetchFn(url, {
-        method: "PUT",
-        headers: {
-          "Content-Type": "application/json",
-          "X-Colab-Runtime-Proxy-Token": conn.token,
-        },
-        body,
-      });
-      if ((res.status === 401 || res.status === 403) && attempt === 0 && refreshFn) {
+      let res;
+      try {
+        res = await fetchFn(url, {
+          method: "PUT",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Colab-Runtime-Proxy-Token": conn.token,
+          },
+          body,
+        });
+      } catch (err) {
+        const classified = contentsFetchError("upload", cleanName, err);
+        if (attempt < 3 && classified.code === "DNS_RESOLUTION_FAILED") {
+          await sleepFn(retryBackoffMs * 2 ** (attempt - 1));
+          continue;
+        }
+        throw classified;
+      }
+      if ((res.status === 401 || res.status === 403) && !refreshed && refreshFn) {
+        refreshed = true;
         conn = await refreshFn();
         continue;
       }
       if (!res.ok) {
         const errText = await res.text().catch(() => "");
-        throw new ColabMcpError(
-          res.status === 429 ? "RESOURCE_EXHAUSTED" : "COLAB_UPLOAD_FAILED",
-          `Failed uploading ${cleanName} to Colab runtime (${res.status}): ${errText}`,
-        );
+        throw contentsHttpError("upload", cleanName, res.status, errText);
       }
       return conn;
     }
@@ -262,24 +325,41 @@ function createColabRuntimeManager(opts = {}) {
     }
     const cleanPath = String(remoteRelativePath).replace(/^\/+/, "");
     let activeConn = connectionInfo;
-    for (let attempt = 0; attempt < 2; attempt += 1) {
+    let refreshed = false;
+    // GET overwrite of the same local path is idempotent: transient
+    // failures (DNS included) retry up to 3 total attempts, plus one
+    // connection refresh on 401/403 as before.
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
       const url = `${activeConn.url}/files/content/${cleanPath}`;
-      const res = await fetchFn(url, {
-        method: "GET",
-        headers: {
-          "X-Colab-Runtime-Proxy-Token": activeConn.token,
-        },
-      });
-      if ((res.status === 401 || res.status === 403) && attempt === 0 && refreshFn) {
+      let res;
+      try {
+        res = await fetchFn(url, {
+          method: "GET",
+          headers: {
+            "X-Colab-Runtime-Proxy-Token": activeConn.token,
+          },
+        });
+      } catch (err) {
+        const classified = contentsFetchError("download", cleanPath, err);
+        if (attempt < 3 && isTransientColabError(classified)) {
+          await sleepFn(retryBackoffMs * 2 ** (attempt - 1));
+          continue;
+        }
+        throw classified;
+      }
+      if ((res.status === 401 || res.status === 403) && !refreshed && refreshFn) {
+        refreshed = true;
         activeConn = await refreshFn();
         continue;
       }
       if (!res.ok) {
         const errText = await res.text().catch(() => "");
-        throw new ColabMcpError(
-          "COLAB_DOWNLOAD_FAILED",
-          `Failed downloading ${cleanPath} from Colab runtime (${res.status}): ${errText}`,
-        );
+        const classified = contentsHttpError("download", cleanPath, res.status, errText);
+        if (attempt < 3 && isTransientColabError(classified)) {
+          await sleepFn(retryBackoffMs * 2 ** (attempt - 1));
+          continue;
+        }
+        throw classified;
       }
       const arr = Buffer.from(await res.arrayBuffer());
       fsApi.mkdirSync(path.dirname(localDestPath), { recursive: true });

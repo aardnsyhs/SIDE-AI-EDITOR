@@ -5,6 +5,7 @@ const pathDefault = require("path");
 const cryptoDefault = require("crypto");
 const { spawn: spawnDefault } = require("child_process");
 const { reconcileColabJob } = require("../colab/reconciler");
+const { sanitizeColabErrorMessage } = require("../colab/mcpClient");
 
 function readJsonFile(fs, filePath) {
   try {
@@ -75,10 +76,15 @@ function listAnalysisJobs({
         checkpointValid && typeof checkpoint.status === "string"
           ? checkpoint.status
           : "UNKNOWN";
-      let errorMessage =
-        checkpoint && typeof checkpoint.error_message === "string"
-          ? checkpoint.error_message
-          : null;
+      // Legacy checkpoints can carry a raw traceback; surface only
+      // the plain sentence even when the reconciler is not wired.
+      let errorMessage = checkpoint
+        ? sanitizeColabErrorMessage(checkpoint.error_message, {
+            backend:
+              typeof checkpoint.backend === "string" ? checkpoint.backend : null,
+            source: typeof checkpoint.source === "string" ? checkpoint.source : null,
+          })
+        : null;
       let needsRecovery = !checkpointValid;
       // Stale RUNNING after app restart: a checkpoint that says RUNNING
       // with no live runner job must not keep showing RUNNING forever.

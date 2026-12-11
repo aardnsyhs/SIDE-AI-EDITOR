@@ -4,7 +4,13 @@ const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
 const { spawn: spawnDefault, execFileSync } = require("child_process");
-const { ColabMcpError, classifyColabError, redactSensitiveText } = require("./mcpClient");
+const {
+  ColabMcpError,
+  classifyColabError,
+  plainColabErrorMessage,
+  isTransientColabError,
+  redactSensitiveText,
+} = require("./mcpClient");
 const { updateSessionRecord, readSessionRecord } = require("./sessionRecord");
 const { buildAlreadyRunningError } = require("./analysisOwner");
 const { provisionDriveToken, DRIVE_TOKEN_REMOTE_PATH } = require("./driveProvision");
@@ -78,98 +84,25 @@ function resolveNotebookCommit(repoRoot, explicitCommit) {
 }
 
 function buildErrorHint(code) {
-  switch (code) {
-    case "ALREADY_RUNNING":
-      return {
-        retryable: false,
-        fallbackHint:
-          "A Colab analysis is already running for this VOD. Wait for it to finish or cancel it first.",
-      };
-    case "FAILED_PRECONDITION":
-      return {
-        retryable: true,
-        fallbackHint:
-          "No Colab T4 GPU capacity or quota exhausted. Try again later or run worker/SIDE-AI-EDITOR-Colab-v2.ipynb manually in browser.",
-      };
-    case "RESOURCE_EXHAUSTED":
-      return {
-        retryable: true,
-        fallbackHint: "Colab API rate limit hit. Wait a moment and retry.",
-      };
-    case "RUNTIME_CRASH":
-      return {
-        retryable: true,
-        fallbackHint:
-          "Colab runtime crashed (OOM or disconnected). Retry with a fresh T4 runtime.",
-      };
-    case "PIPELINE_TIMEOUT":
-      return {
-        retryable: true,
-        fallbackHint:
-          "Colab pipeline timed out waiting for .done marker. Retry or check runtime logs.",
-      };
-    case "DISK_FULL":
-      return {
-        retryable: false,
-        fallbackHint:
-          "The Colab runtime (or local disk) ran out of space. Free space or use a smaller slice, then retry.",
-      };
-    case "CONNECTION_RESET":
-      return {
-        retryable: true,
-        fallbackHint:
-          "Connection to Colab was reset. Retry; the runtime may still be alive.",
-      };
-    case "PERMISSION_DENIED":
-      return {
-        retryable: false,
-        fallbackHint:
-          "Permission denied by Colab or the filesystem. Check the Google account and file permissions, then retry.",
-      };
-    case "HTTP_403":
-      return {
-        retryable: false,
-        fallbackHint:
-          "Colab denied the request (HTTP 403). Check the Google account permissions and sign in again.",
-      };
-    case "HTTP_408":
-      return {
-        retryable: true,
-        fallbackHint: "Colab request timed out (HTTP 408). Wait a moment and retry.",
-      };
-    case "HTTP_500":
-    case "HTTP_502":
-    case "HTTP_503":
-    case "HTTP_5XX":
-      return {
-        retryable: true,
-        fallbackHint:
-          `Colab server error (${code.replace("HTTP_", "HTTP ")}). Wait a moment and retry.`,
-      };
-    case "LAUNCH_UNKNOWN":
-      return {
-        retryable: true,
-        fallbackHint:
-          "The Colab launch timed out and the session state could not be verified. Check the runtime before retrying so the pipeline is not started twice.",
-      };
-    case "VOD_TOO_LONG":
-      return {
-        retryable: false,
-        fallbackHint:
-          "Colab MCP supports short or pre-sliced VODs (<= 10 min / 180s slices). Split long VODs first or use Local Fallback.",
-      };
-    case "TOKEN_EXPIRED":
-      return {
-        retryable: false,
-        fallbackHint:
-          "Google OAuth session expired. Re-authenticate in Settings -> Google Colab MCP.",
-      };
-    default:
-      return {
-        retryable: true,
-        fallbackHint: "Check logs or fall back to local Plane 1 analysis.",
-      };
-  }
+  // fallbackHint is the same plain sentence as the job error message:
+  // reportJobOutcome suppresses it in the renderer event so the UI
+  // shows one sentence, not the message plus a duplicated hint. The
+  // retryable flag is what the UI actually branches on.
+  const nonRetryableCodes = new Set([
+    "ALREADY_RUNNING",
+    "DISK_FULL",
+    "PERMISSION_DENIED",
+    "HTTP_403",
+    "VOD_TOO_LONG",
+    "TOKEN_EXPIRED",
+    "CLI_NOT_INSTALLED",
+    "WSL_MISSING",
+    "DISALLOWED_TOOL",
+  ]);
+  return {
+    retryable: !nonRetryableCodes.has(code),
+    fallbackHint: plainColabErrorMessage(code),
+  };
 }
 
 /**
@@ -332,16 +265,35 @@ const PROBE_PIPELINE_STATE_CODE = [
   "print(json.dumps({'exists': exists, 'progress': prog, 'runtime_id': rid}))",
 ].join("\n");
 
-async function probeMcpPipelineState(mcp, { session }) {
+async function probeMcpPipelineState(mcp, { session, sleepFn = null } = {}) {
+  // The probe snippet is a pure read, so a DNS or connection-reset
+  // failure retries (bounded) instead of reading as inconclusive. A
+  // deadline does not retry here: the caller already has defined
+  // inconclusive handling and a second long wait helps nobody.
+  const sleep =
+    typeof sleepFn === "function"
+      ? sleepFn
+      : (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   let raw;
-  try {
-    raw = await mcp.executeCode({ session, code: PROBE_PIPELINE_STATE_CODE });
-  } catch (err) {
-    const classified = err instanceof ColabMcpError ? err : classifyColabError(err);
-    if (classified.code === "RUNTIME_CRASH") {
-      return { alive: false, hasOutputs: false, progressExists: false, done: false, progress: {}, runtimeId: null };
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    try {
+      raw = await mcp.executeCode({ session, code: PROBE_PIPELINE_STATE_CODE });
+      break;
+    } catch (err) {
+      const classified = classifyColabError(err);
+      if (
+        attempt < 3 &&
+        (classified.code === "DNS_RESOLUTION_FAILED" ||
+          classified.code === "CONNECTION_RESET")
+      ) {
+        await sleep(250 * attempt);
+        continue;
+      }
+      if (classified.code === "RUNTIME_CRASH") {
+        return { alive: false, hasOutputs: false, progressExists: false, done: false, progress: {}, runtimeId: null };
+      }
+      return { alive: null, hasOutputs: false, progressExists: false, done: false, progress: {}, runtimeId: null };
     }
-    return { alive: null, hasOutputs: false, progressExists: false, done: false, progress: {}, runtimeId: null };
   }
   let parsed;
   try {
@@ -557,19 +509,21 @@ function createColabAnalysisRunner(opts) {
   // effects on the pipeline.
   async function executeReadWithRetry(mcpClient, { session, code }) {
     const executionId = crypto.randomUUID();
-    try {
-      return await callWithRateLimitRetry(() =>
-        mcpClient.executeCode({ session, code, executionId }),
-      );
-    } catch (err) {
-      const classified = err instanceof ColabMcpError ? err : classifyColabError(err);
-      if (classified.code === "DEADLINE_EXCEEDED") {
-        return await callWithRateLimitRetry(() =>
-          mcpClient.executeCode({ session, code, executionId }),
-        );
+    // Bounded retry for a pure read: rate limit, deadline, DNS, and
+    // other transient transport failures all retry up to 3 total
+    // attempts, so one DNS flap during polling cannot fail the job.
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      try {
+        return await mcpClient.executeCode({ session, code, executionId });
+      } catch (err) {
+        const classified = classifyColabError(err);
+        if (attempt >= 3 || !isTransientColabError(classified)) {
+          throw classified;
+        }
+        await sleepFn(opts.rateLimitBackoffMs || 1000 * attempt);
       }
-      throw classified;
     }
+    throw new ColabMcpError("COLAB_MCP_ERROR", plainColabErrorMessage("COLAB_MCP_ERROR"));
   }
 
   // The pipeline launch is side-effecting (it spawns the background
@@ -595,7 +549,7 @@ function createColabAnalysisRunner(opts) {
       }
       let state;
       try {
-        state = await probeMcpPipelineState(mcpClient, { session });
+        state = await probeMcpPipelineState(mcpClient, { session, sleepFn });
       } catch {
         state = { alive: null };
       }
@@ -614,7 +568,10 @@ function createColabAnalysisRunner(opts) {
       }
       throw new ColabMcpError(
         "LAUNCH_UNKNOWN",
-        `Colab launch ${classified.code === "DEADLINE_EXCEEDED" ? "timed out" : `failed (${classified.code})`} and the session state could not be verified (${classified.message}). The pipeline was not relaunched: check the runtime before retrying so it is not started twice.`,
+        plainColabErrorMessage("LAUNCH_UNKNOWN"),
+        {
+          detail: `Colab launch ${classified.code} and the session state could not be verified; pipeline was not relaunched. ${classified.detail || classified.message}`,
+        },
       );
     }
   }
@@ -938,6 +895,7 @@ function createColabAnalysisRunner(opts) {
           if (classified.code === "RUNTIME_CRASH" && pollResumes < MAX_POLL_RESUMES) {
             const state = await probeMcpPipelineState(mcp, {
               session: sessionName,
+              sleepFn,
             }).catch(() => ({ alive: null }));
             if (state.alive === true && state.hasOutputs) {
               pollResumes += 1;
@@ -1085,6 +1043,7 @@ function createColabAnalysisRunner(opts) {
           }
           const state = await probeMcpPipelineState(mcp, {
             session: sessionName,
+            sleepFn,
           }).catch(() => ({ alive: null }));
           if (state.alive === true && state.hasOutputs) {
             downloadResumed = true;
@@ -1172,8 +1131,12 @@ function createColabAnalysisRunner(opts) {
     if (error) {
       const code = error && error.code ? error.code : "COLAB_MCP_ERROR";
       const hint = buildErrorHint(code);
-      const safeMessage = redactSensitiveText(
-        error && error.message ? error.message : String(error),
+      // One plain sentence for checkpoint and renderer; the full
+      // redacted diagnostic (raw stderr/traceback) goes to log.error
+      // only, never to checkpoint.json or the UI.
+      const safeMessage = plainColabErrorMessage(code);
+      const detail = redactSensitiveText(
+        (error && (error.detail || error.message)) || String(error),
       );
       writeColabCheckpoint(fsApi, jobDir, {
         job_id: jobId,
@@ -1186,7 +1149,7 @@ function createColabAnalysisRunner(opts) {
         created_at: createdAt,
       });
       if (log && typeof log.error === "function") {
-        log.error("colab_job_failed", { jobId, vodId, code, message: safeMessage });
+        log.error("colab_job_failed", { jobId, vodId, code, message: safeMessage, detail });
       }
       emitProgress(jobId, vodId, {
         stage: "FAILED",
@@ -1195,7 +1158,9 @@ function createColabAnalysisRunner(opts) {
         error: safeMessage,
         errorCode: code,
         retryable: hint.retryable,
-        fallbackHint: hint.fallbackHint,
+        // The plain message already names cause and next action; an
+        // empty hint keeps the UI from appending a second sentence.
+        fallbackHint: "",
       });
       return;
     }

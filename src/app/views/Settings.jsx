@@ -314,7 +314,9 @@ export default function Settings() {
                       ? 'WSL2 unavailable'
                       : cliStatus.installed
                         ? `Version ${cliStatus.version || 'installed'}`
-                        : 'not installed'
+                        : cliStatus.installed === null
+                          ? cliStatus.error || 'status unknown, refresh to retry'
+                          : 'not installed'
                 }
                 highlight={cliStatus?.installed ? 'ok' : cliStatus ? 'error' : null}
               />

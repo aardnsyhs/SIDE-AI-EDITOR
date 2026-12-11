@@ -4,7 +4,14 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const { spawn: spawnDefault } = require("child_process");
-const { ColabMcpError, classifyColabError, redactSensitiveText } = require("./mcpClient");
+const {
+  ColabMcpError,
+  classifyColabError,
+  plainColabErrorMessage,
+  isDnsResolutionError,
+  isTransientColabError,
+  redactSensitiveText,
+} = require("./mcpClient");
 
 const WSL_PATH_PREAMBLE =
   'export PATH="$HOME/.local/bin:$HOME/.venv/colab-cli/bin:/usr/local/bin:$PATH"';
@@ -75,25 +82,35 @@ function shellQuote(arg) {
 function classifyCliError(text, exitCode) {
   const raw = String(text || "").trim();
   const lower = raw.toLowerCase();
+  // Message is the plain sentence; raw stderr/traceback is detail for
+  // logs only, never the user-facing message.
+  const plain = (code, detail) =>
+    new ColabMcpError(code, plainColabErrorMessage(code, { backend: "cli-wsl" }), {
+      detail: detail === undefined ? raw : detail,
+    });
 
   if (
     lower.includes("wsl.exe") &&
     (lower.includes("enoent") || lower.includes("not recognized") || lower.includes("not installed"))
   ) {
-    return new ColabMcpError(
-      "WSL_MISSING",
-      "WSL2 is not available on this Windows machine. Install WSL2 (wsl --install) to use the Colab CLI backend.",
-    );
+    return plain("WSL_MISSING");
   }
   if (
     exitCode === 127 ||
     lower.includes("command not found: colab") ||
     lower.includes("colab: not found")
   ) {
-    return new ColabMcpError(
-      "CLI_NOT_INSTALLED",
-      "google-colab-cli is not installed in WSL2. Run: uv tool install --force --with keyrings.alt google-colab-cli",
-    );
+    return plain("CLI_NOT_INSTALLED");
+  }
+  // DNS before login/session wording: a name-resolution traceback can
+  // embed proxy and account URLs, and its TimeoutSauce wording must
+  // not mask the root cause (live job mxiz7gmc).
+  if (isDnsResolutionError(raw)) {
+    const err = classifyColabError(raw);
+    err.message = plainColabErrorMessage("DNS_RESOLUTION_FAILED", {
+      backend: "cli-wsl",
+    });
+    return err;
   }
   if (
     lower.includes("accounts.google.com") ||
@@ -105,13 +122,11 @@ function classifyCliError(text, exitCode) {
   ) {
     const urlMatch = raw.match(/https:\/\/accounts\.google\.com\/[^\s"']+/i);
     // The sign-in URL stays on err.loginUrl for the UI action only. The
-    // message itself never embeds it: messages reach logs and
+    // message and detail never embed it: messages reach logs and
     // checkpoint.json, and OAuth URLs carry sensitive query parameters.
-    const err = new ColabMcpError(
+    const err = plain(
       "CLI_NOT_LOGGED_IN",
-      urlMatch
-        ? "Colab CLI requires Google sign-in. Use the sign-in link in the app or run 'colab new' once in WSL."
-        : "Colab CLI is not logged in. Run 'colab new -s test --gpu T4' once in WSL to sign in.",
+      "Colab CLI requires Google sign-in in WSL.",
     );
     if (urlMatch) err.loginUrl = urlMatch[0];
     return err;
@@ -130,33 +145,15 @@ function classifyCliError(text, exitCode) {
       lower.includes("no active session") ||
       lower.includes("appears to be lost"))
   ) {
-    return new ColabMcpError(
-      "RUNTIME_CRASH",
-      raw || "Colab CLI session disconnected or expired.",
-    );
+    return plain("RUNTIME_CRASH");
   }
 
-  return classifyColabError(raw || `colab exited with code ${exitCode}`);
-}
-
-/**
- * Transient transport/server failures worth a bounded retry on idempotent
- * operations (upload/download overwrite the same destination, status
- * reads, package install). Permanent failures never retry: auth/login,
- * session lost, disk full, permission, quota, missing WSL/CLI, and other
- * 4xx. HTTP 408/429 and 5xx retry. opts.retryTimeout=false excludes
- * DEADLINE_EXCEEDED (install: a 600s timeout retry would double a long
- * wait for little gain).
- */
-function isTransientColabError(err, { retryTimeout = true } = {}) {
-  const code = err && err.code ? String(err.code) : "";
-  if (code === "DEADLINE_EXCEEDED") return retryTimeout;
-  return (
-    code === "CONNECTION_RESET" ||
-    code === "RESOURCE_EXHAUSTED" ||
-    code === "HTTP_408" ||
-    code.startsWith("HTTP_5")
-  );
+  const classified = classifyColabError(raw || `colab exited with code ${exitCode}`);
+  // Backend wording for the codes whose fix differs on the CLI path.
+  classified.message = plainColabErrorMessage(classified.code, {
+    backend: "cli-wsl",
+  });
+  return classified;
 }
 
 /**
@@ -317,7 +314,11 @@ function createColabCliClient(opts = {}) {
           maxAttempts,
           code: err && err.code ? err.code : null,
           backoffMs,
-          error: redactSensitiveText(err && err.message ? err.message : String(err)),
+          // Log-only diagnostic: full redacted detail, not the plain
+          // user sentence.
+          error: redactSensitiveText(
+            err && (err.detail || err.message) ? err.detail || err.message : String(err),
+          ),
         });
         await sleepFn(backoffMs);
         if (typeof retryOpts.isCanceled === "function" && retryOpts.isCanceled()) {
@@ -338,7 +339,7 @@ function createColabCliClient(opts = {}) {
   // the kill, verify via the existing `colab sessions` listing and log
   // the result. Never throws: cleanup failure must never mask the
   // timeout/cancel error that triggered it.
-  async function killSessionProcesses(sessionName) {
+  async function killSessionProcesses(sessionName, { verify = true } = {}) {
     if (!sessionName) return { attempted: false };
     let killResult;
     try {
@@ -358,10 +359,13 @@ function createColabCliClient(opts = {}) {
       });
       return { attempted: true, killed: false, error: redactSensitiveText(err.message) };
     }
+    // verify:false skips the sessions listing (upload-abort path: the
+    // session is about to be stopped anyway, and the caller must not
+    // wait on a verification round trip).
     let sessionsOutput = null;
     try {
-      const listed = await sessions({ maxAttempts: 1 });
-      sessionsOutput = (listed.stdout || "").trim();
+      const listed = verify ? await sessions({ maxAttempts: 1 }) : null;
+      sessionsOutput = listed ? (listed.stdout || "").trim() : null;
     } catch (err) {
       logAt("warn", "colab_wsl_orphan_verify_failed", {
         sessionName,
@@ -522,16 +526,25 @@ function createColabCliClient(opts = {}) {
       );
       return { available: res.code === 0, output: (res.stdout || res.stderr).trim() };
     } catch (err) {
-      return { available: false, error: redactSensitiveText(err.message) };
+      const classified = classifyCliError(err && err.message ? err.message : String(err), -1);
+      return {
+        available: false,
+        error: classified.message,
+        code: err && err.code ? err.code : classified.code,
+        detail: redactSensitiveText((err && (err.detail || err.message)) || ""),
+      };
     }
   }
 
   async function checkCliVersion({ timeoutMs = 15_000, ...retryOpts } = {}) {
     try {
+      // Pure status read, and a false "not installed" verdict blocks
+      // the whole job, so transient failures (DNS included) get the
+      // same 3 total attempts as install.
       const res = await withTransientRetry(
         "colab version",
         () => runColab(["version"], { timeoutMs }),
-        { maxAttempts: 2, ...retryOpts },
+        { maxAttempts: 3, ...retryOpts },
       );
       const text = `${res.stdout}\n${res.stderr}`.trim();
       const match = text.match(/Version:\s*([^\s\r\n]+)/i);
@@ -541,23 +554,31 @@ function createColabCliClient(opts = {}) {
         raw: text,
       };
     } catch (err) {
-      // A timeout is not "not installed": the CLI may just be slow. Report
-      // it distinctly so callers do not tell the user to reinstall it.
-      if (err && err.code === "DEADLINE_EXCEEDED") {
+      const code = err && err.code ? err.code : null;
+      const detail = redactSensitiveText((err && (err.detail || err.message)) || "");
+      // Only a proven missing binary is "not installed". A timeout, a
+      // DNS failure, or any other error says nothing about whether the
+      // CLI exists, so installed stays null and callers must not tell
+      // the user to reinstall it.
+      if (code === "CLI_NOT_INSTALLED") {
         return {
-          installed: null,
+          installed: false,
           version: null,
-          error: redactSensitiveText(err.message),
-          code: err.code,
-          commandName: err.commandName || "colab version",
-          timedOut: true,
+          error: plainColabErrorMessage(code, { backend: "cli-wsl" }),
+          code,
+          detail,
         };
       }
       return {
-        installed: false,
+        installed: null,
         version: null,
-        error: redactSensitiveText(err.message),
-        code: err.code,
+        error: plainColabErrorMessage(code || "COLAB_CLI_ERROR", {
+          backend: "cli-wsl",
+        }),
+        code,
+        detail,
+        commandName: (err && err.commandName) || "colab version",
+        timedOut: code === "DEADLINE_EXCEEDED",
       };
     }
   }
@@ -596,6 +617,28 @@ function createColabCliClient(opts = {}) {
     );
   }
 
+  // Known-permanent codes that must not burn part attempts. Unknown
+  // codes retry: the part overwrite is idempotent and the Contents
+  // API has a history of unclassified transient failures.
+  const PERMANENT_PART_CODES = new Set([
+    "HTTP_403",
+    "TOKEN_EXPIRED",
+    "CLI_NOT_LOGGED_IN",
+    "CLI_NOT_INSTALLED",
+    "WSL_MISSING",
+    "RUNTIME_CRASH",
+    "DISK_FULL",
+    "PERMISSION_DENIED",
+    "FAILED_PRECONDITION",
+    "VOD_TOO_LONG",
+    "ALREADY_RUNNING",
+    "DISALLOWED_TOOL",
+  ]);
+  function partRetryable(err) {
+    if (isTransientColabError(err)) return true;
+    return !(err && PERMANENT_PART_CODES.has(err.code));
+  }
+
   /**
    * Upload a file that may exceed the Contents API single-request limit.
    * Files at most chunkBytes take the existing single `upload` path
@@ -612,8 +655,11 @@ function createColabCliClient(opts = {}) {
    * file is deleted as soon as its part lands; a reassembly-failure
    * re-upload re-materializes parts from the source offsets.
    *
-   * Failure semantics are unchanged per part: up to 3 attempts per part
-   * (1s between attempts), plain upload capped at 1 attempt so attempts
+   * Failure semantics per part: up to 3 attempts on transient or
+   * unknown failures (DNS included, 1s between attempts; a part
+   * overwrite is idempotent, so an unclassified Contents error is
+   * worth retrying, while a known permanent error fails the part at
+   * once), plain upload capped at 1 attempt so attempts
    * never multiply, and exactly one full re-upload on a reassembly size
    * mismatch. When a part exhausts its attempts (or cancel is observed),
    * workers claim no new parts and start no new retries; attempts already
@@ -639,6 +685,13 @@ function createColabCliClient(opts = {}) {
       retryBackoffMs = null,
     } = {},
   ) {
+    // An abort already signalled before the first byte (user cancel or
+    // the runner's install-failure abort) spawns no child at all.
+    if (typeof isCanceled === "function" && isCanceled()) {
+      const err = new Error("Chunked upload canceled before it started.");
+      err.code = "CANCELED";
+      throw err;
+    }
     const size = fs.statSync(localWinPath).size;
     const plan = planUploadChunks(size, chunkBytes);
     if (plan.length <= 1) {
@@ -710,7 +763,7 @@ function createColabCliClient(opts = {}) {
                 partLocal = materializePart(fd, part);
                 let lastPartError = null;
                 for (let attempt = 0; attempt < 3; attempt += 1) {
-                  if (attempt > 0 && aborted()) break;
+                  if (attempt > 0 && (aborted() || !partRetryable(lastPartError))) break;
                   try {
                     totalAttempts += 1;
                     await upload(sessionName, partLocal, partRemotePaths[i], {
@@ -722,7 +775,11 @@ function createColabCliClient(opts = {}) {
                     break;
                   } catch (partErr) {
                     lastPartError = partErr;
-                    if (attempt < 2 && !aborted()) {
+                    // Known-permanent part failures (403, session
+                    // lost, disk full) must not burn 3 attempts per
+                    // part. DNS counts as transient, so a WSL DNS flap
+                    // retries the part instead of failing the job.
+                    if (attempt < 2 && !aborted() && partRetryable(partErr)) {
                       const partSleep =
                         typeof sleepFn === "function" ? sleepFn : defaultSleepFn;
                       await partSleep(
@@ -820,10 +877,13 @@ function createColabCliClient(opts = {}) {
         // Only a reassembly failure earns a full re-upload: the exec
         // step is the only part of the pass that can fail after every
         // part uploaded fine. A part failure already used its 3 attempts.
+        // The mismatch text lives in detail now that message is the
+        // plain sentence; check both so the one re-upload still fires.
         reassemblyFailed = Boolean(
           uploadErr &&
-            typeof uploadErr.message === "string" &&
-            /reassembled size mismatch/i.test(uploadErr.message),
+            /reassembled size mismatch/i.test(
+              `${uploadErr.detail || ""}\n${uploadErr.message || ""}`,
+            ),
         );
         if (!reassemblyFailed) throw uploadErr;
       }
@@ -895,8 +955,11 @@ function createColabCliClient(opts = {}) {
     packages = PINNED_COLAB_PACKAGES,
     { timeoutMs = 600_000, onChild = null, ...retryOpts } = {},
   ) {
-    // Package install is idempotent, so one extra attempt on a transient
-    // transport/server failure. A 600s timeout does not retry: doubling
+    // Package install is idempotent, so transient transport/server
+    // failures retry up to 3 total attempts (1s/2s backoff). DNS
+    // failures are fast and never reached the runtime, so the extra
+    // attempt is cheap insurance against a WSL DNS flap (live job
+    // mxiz7gmc). A true 600s timeout still does not retry: doubling
     // that wait helps nobody and the named timeout is diagnosable.
     return await withTransientRetry(
       describeColabCommand(["install", "-s", sessionName, ...packages]).commandName,
@@ -905,7 +968,7 @@ function createColabCliClient(opts = {}) {
           timeoutMs,
           onChild,
         }),
-      { maxAttempts: 2, retryTimeout: false, ...retryOpts },
+      { maxAttempts: 3, retryTimeout: false, ...retryOpts },
     );
   }
 

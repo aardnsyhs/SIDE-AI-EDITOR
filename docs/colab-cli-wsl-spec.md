@@ -397,7 +397,14 @@ reconciler/session record and Phase 3 Drive API are out of scope).
   exhausts its attempts, or a cancel, stops new part claims and new
   retries; in-flight attempts settle and reassembly never runs on a
   partial upload. Upload overlaps the pinned-deps install (independent
-  channels; error precedence cancel, then upload, then install).
+  channels; error precedence cancel, then whichever side failed first).
+  An install failure aborts the overlapped upload promptly (abort flag
+  stops new chunk claims, retries, and reassembly; tracked upload
+  children are killed and in-WSL session processes pkilled without a
+  verification wait) instead of waiting for a large upload to finish
+  on a session that is about to be stopped. Partial remote parts are
+  harmless: resume provisions a fresh session and re-uploads, and the
+  checkpoint manifest is untouched by part uploads.
   Preflight reads (WSL status, CLI version, collision listing) run
   concurrently with sequential error precedence; the collision check
   runs before the attempt try block so a collision never stops the
@@ -661,14 +668,42 @@ contract:
   `colab_cli_restore_effective_stage`. The session record carries
   `requested_resume_stage` and `effective_resume_stage`.
 - Transient retry: plain upload and download retry HTTP 5xx,
-  408, 429, connection reset, and timeout up to 3 total attempts
-  (1s/2s backoff). Permanent errors never retry. Callers with
-  their own loop (chunk parts, final download, poll, checkpoint
-  download) cap the plain call at 1 attempt so totals stay
-  bounded. Status reads (`wsl --status`, `version`, `sessions`,
-  `usage`) retry once; install retries once except on timeout;
-  reassemble and ensure-dir execs opt in. `new`, launch exec,
-  probe exec, `stop`, and `logout` never auto-retry.
+  408, 429, connection reset, DNS failure, and timeout up to 3
+  total attempts (1s/2s backoff). Permanent errors never retry.
+  Callers with their own loop (chunk parts, final download, poll,
+  checkpoint download) cap the plain call at 1 attempt so totals
+  stay bounded; chunk parts retry transient or unknown failures, while known permanent errors fail the part at once.
+  Status reads (`wsl --status`, `sessions`, `usage`) retry once;
+  `version` and install retry up to 3 total attempts, install
+  except on a true 600s timeout. Reassemble, ensure-dir, and
+  probe execs opt in (probe except on timeout). `new`, launch
+  exec, arbitrary exec, `stop`, and `logout` never auto-retry.
+  MCP read tools (`list_*`, `get_runtime`), poll/probe reads, and
+  Contents downloads retry transient failures up to 3 total
+  attempts; Contents chunk uploads retry DNS only, because a DNS
+  failure proves the request never reached the runtime and a
+  resend cannot duplicate a chunk append.
+- DNS classification (live job `mxiz7gmc`): name-resolution
+  failures (`NameResolutionError`, `gaierror`, `getaddrinfo`,
+  `EAI_AGAIN`, `ENOTFOUND`, "Name or service not known",
+  "Temporary failure in name resolution", "Failed to resolve
+  host", and Node fetch cause chains) classify as
+  `DNS_RESOLUTION_FAILED` before the generic timeout/HTTP rules,
+  because the traceback also contains `TimeoutSauce` and
+  `ConnectTimeoutError` wording. Dependency/module resolution
+  errors do not match. DNS is transient even where timeouts do
+  not retry, so install retries it. A version-check DNS failure
+  reports installed as unknown (null), never as not installed.
+- Plain job errors: checkpoint `error_message` and the renderer
+  error/message are one plain sentence naming the cause and the
+  next action (for example "DNS gagal di WSL, periksa koneksi
+  atau jalankan ulang."). The full redacted stderr/traceback
+  stays in `err.detail` and reaches `log.error` only. The
+  renderer fallback hint is empty except for the CLI sign-in
+  link, so the UI never appends a duplicated second sentence.
+  Legacy checkpoint messages that carry a raw traceback are
+  sanitized to the plain sentence at read time (reconciler and
+  job listing); short already-plain messages are preserved.
 - Timeout errors name the command (subcommand, session, remote
   path or operation label) and carry `commandName`, `operation`,
   `sessionName`, `timeoutMs`. No stdin, env values, or local
@@ -678,10 +713,11 @@ contract:
   final downloads 120s, plain upload and Drive token upload
   300s, chunk parts 300s each, install 600s, launch exec 600s,
   new session 660s.
-- Redaction: every Colab error message strips URL query strings
-  and fragments, Bearer values, and token or secret key-value
-  forms (`electron/colab/redact.js`, applied in the error
-  constructors and at direct logging sites). The sign-in URL
-  lives only on `err.loginUrl` for the UI action.
+- Redaction: every Colab error message and detail strips URL
+  query strings and fragments, Bearer values, and token or
+  secret key-value forms (`electron/colab/redact.js`, applied in
+  the error constructors and at direct logging sites). The
+  sign-in URL lives only on `err.loginUrl` for the UI action and
+  never enters message or detail.
 - MCP backend: no restore uploads and launch creates
   `/content/output` first, so no ensure-dir step applies.

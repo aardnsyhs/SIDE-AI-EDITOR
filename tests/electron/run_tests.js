@@ -7165,7 +7165,10 @@ test("Colab CLI (WSL2) audit fixes: M1 stale poll fail-fast, M2 signal sentinel,
       return proc;
     },
   });
-  await assert.rejects(() => sigClient.runColab(["version"]), /exited with code -1/);
+  await assert.rejects(
+    () => sigClient.runColab(["version"]),
+    (err) => err.detail.includes("exited with code -1"),
+  );
 
   // M9: writeBackendSetting preserves existing keys
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-colab-minors-"));
@@ -7448,7 +7451,7 @@ test("Colab CLI (WSL2) chunked upload: plan, part naming, reassembly code, singl
       failing.client.uploadChunked("side-job-1", bigPath, "/content/big.mp4", {
         chunkBytes: 24,
       }),
-    /Bad Request|exited with code 1/,
+    (err) => /Bad Request|exited with code 1/.test(err.detail || err.message),
   );
   assert.deepStrictEqual(listUploadTmpDirs(), baselineTmpDirs);
 
@@ -7459,7 +7462,7 @@ test("Colab CLI (WSL2) chunked upload: plan, part naming, reassembly code, singl
       badReassemble.client.uploadChunked("side-job-1", bigPath, "/content/big.mp4", {
         chunkBytes: 24,
       }),
-    /mismatch|exited with code 1/,
+    (err) => /mismatch|exited with code 1/.test(err.detail || err.message),
   );
   assert.deepStrictEqual(listUploadTmpDirs(), baselineTmpDirs);
 
@@ -7866,7 +7869,8 @@ test("Colab CLI state probe: replaced runtime (live mxhipx1d scenario) fails RUN
   });
   assert.ok(result.errEvent, "expected an error event for the replaced runtime");
   assert.strictEqual(result.errEvent.data.errorCode, "RUNTIME_CRASH");
-  assert.ok(result.errEvent.data.error.includes("restarted or replaced"));
+  assert.strictEqual(result.errEvent.data.error, "Runtime Colab terputus, jalankan ulang analisisnya.");
+  assert.ok(logLines.some((l) => l.msg === "colab_cli_job_failed" && l.data.detail.includes("restarted or replaced")), "detail stays in log");
   assert.strictEqual(result.errEvent.data.retryable, true);
   assert.strictEqual(result.checkpoint.status, "FAILED");
   assert.strictEqual(result.execCalls, 2, "launch + one state probe");
@@ -7899,7 +7903,8 @@ test("Colab CLI state probe: dead session with the exact live wording fails RUNT
   });
   assert.ok(result.errEvent, "expected an error event for the dead session");
   assert.strictEqual(result.errEvent.data.errorCode, "RUNTIME_CRASH");
-  assert.ok(result.errEvent.data.error.includes("reclaimed"));
+  assert.strictEqual(result.errEvent.data.error, "Runtime Colab terputus, jalankan ulang analisisnya.");
+  assert.ok(logLines.some((l) => l.msg === "colab_cli_job_failed" && l.data.detail.includes("reclaimed")), "detail stays in log");
   assert.strictEqual(result.errEvent.data.retryable, true);
   assert.strictEqual(result.execCalls, 2, "launch + one state probe");
   const probeLines = probeLinesFor(logLines);
@@ -7952,7 +7957,8 @@ test("Colab CLI state probe: inconclusive probe (timeout or unparseable output) 
   });
   assert.ok(timedOut.errEvent, "expected an error event for the timed-out probe");
   assert.strictEqual(timedOut.errEvent.data.errorCode, "COLAB_CLI_ERROR");
-  assert.ok(timedOut.errEvent.data.error.includes("File or directory not found"));
+  assert.strictEqual(timedOut.errEvent.data.error, "Analisis Colab gagal, periksa log lalu jalankan ulang.");
+  assert.ok(timeoutLines.some((l) => l.msg === "colab_cli_job_failed" && l.data.detail.includes("File or directory not found")), "detail stays in log");
   const timeoutProbeLines = probeLinesFor(timeoutLines);
   assert.strictEqual(timeoutProbeLines.length, 1, "exactly one probe log line");
   assert.strictEqual(timeoutProbeLines[0].data.conclusion, "inconclusive");
@@ -7969,7 +7975,8 @@ test("Colab CLI state probe: inconclusive probe (timeout or unparseable output) 
   });
   assert.ok(unparseable.errEvent, "expected an error event for the unparseable probe");
   assert.strictEqual(unparseable.errEvent.data.errorCode, "COLAB_CLI_ERROR");
-  assert.ok(unparseable.errEvent.data.error.includes("File or directory not found"));
+  assert.strictEqual(unparseable.errEvent.data.error, "Analisis Colab gagal, periksa log lalu jalankan ulang.");
+  assert.ok(unparseableLines.some((l) => l.msg === "colab_cli_job_failed" && l.data.detail.includes("File or directory not found")), "detail stays in log");
   const unparseableProbeLines = probeLinesFor(unparseableLines);
   assert.strictEqual(unparseableProbeLines.length, 1, "exactly one probe log line");
   assert.strictEqual(unparseableProbeLines[0].data.conclusion, "inconclusive");
@@ -7992,7 +7999,8 @@ test("Colab CLI state probe: boot_id mismatch fails RUNTIME_CRASH", async () => 
   });
   assert.ok(result.errEvent, "expected an error event for the mismatched boot_id");
   assert.strictEqual(result.errEvent.data.errorCode, "RUNTIME_CRASH");
-  assert.ok(result.errEvent.data.error.includes("restarted or replaced"));
+  assert.strictEqual(result.errEvent.data.error, "Runtime Colab terputus, jalankan ulang analisisnya.");
+  assert.ok(logLines.some((l) => l.msg === "colab_cli_job_failed" && l.data.detail.includes("restarted or replaced")), "detail stays in log");
   assert.strictEqual(result.checkpoint.status, "FAILED");
   const probeLines = probeLinesFor(logLines);
   assert.strictEqual(probeLines.length, 1, "exactly one probe log line");
@@ -8042,7 +8050,8 @@ test("Colab CLI state probe: never-downloaded progress skips the probe and warns
   });
   assert.ok(result.errEvent, "expected an error event for the never-downloaded run");
   assert.strictEqual(result.errEvent.data.errorCode, "COLAB_CLI_ERROR");
-  assert.ok(result.errEvent.data.error.includes("File or directory not found"));
+  assert.strictEqual(result.errEvent.data.error, "Analisis Colab gagal, periksa log lalu jalankan ulang.");
+  assert.ok(logLines.some((l) => l.msg === "colab_cli_job_failed" && l.data.detail.includes("File or directory not found")), "detail stays in log");
   assert.strictEqual(result.execCalls, 1, "launch only, no state probe");
   assert.strictEqual(result.dlPollCount, 3);
   assert.strictEqual(probeLinesFor(logLines).length, 0, "no probe ran, so no probe log line");
@@ -8695,7 +8704,8 @@ test("Phase 1 collision check: a sessions listing containing the name fails clos
   try {
     assert.ok(result.errEvent, "expected an error event for the collision");
     assert.strictEqual(result.errEvent.data.errorCode, "COLAB_CLI_ERROR");
-    assert.ok(result.errEvent.data.error.includes("already exists"));
+    assert.strictEqual(result.errEvent.data.error, "Analisis Colab gagal, periksa log lalu jalankan ulang.");
+  assert.ok(logLines.some((l) => l.msg === "colab_cli_job_failed" && l.data.detail.includes("already exists")), "detail stays in log");
     assert.strictEqual(result.checkpoint.status, "FAILED");
     assert.strictEqual(result.newSessionNames.length, 0, "newSession never called");
     assert.strictEqual(result.launchCodes.length, 0, "nothing launched");
@@ -8728,7 +8738,7 @@ test("Phase 1 WSL distinction: inconclusive probe plus dead WSL fails WSL_MISSIN
   });
   assert.ok(result.errEvent, "expected an error event for dead WSL");
   assert.strictEqual(result.errEvent.data.errorCode, "WSL_MISSING");
-  assert.ok(result.errEvent.data.error.includes("Install WSL2"));
+  assert.ok(result.errEvent.data.error.includes("wsl --install"));
   assert.strictEqual(result.checkpoint.status, "FAILED");
   const probeLines = probeLinesFor(logLines);
   assert.strictEqual(probeLines.length, 2, "inconclusive line plus WSL-dead line");
@@ -8837,7 +8847,7 @@ test("Phase 1 per-part upload retry: a part failing twice then succeeding comple
       failing.client.uploadChunked("side-job-1", bigPath, "/content/big.mp4", {
         chunkBytes: 24,
       }),
-    /Bad Request|exited with code 1/,
+    (err) => /Bad Request|exited with code 1/.test(err.detail || err.message),
   );
   assert.strictEqual(failing.counts.upload, 3, "no 4th attempt for a dead part");
   assert.deepStrictEqual(listUploadTmpDirs(), baselineTmpDirs);
@@ -9203,13 +9213,13 @@ test("Colab CLI poll hardening: corrupt progress.json fails after 3 strikes, emp
   const corrupt = await runPollScenario("corrupt");
   const corruptErr = corrupt.events.find((e) => e.event === "error");
   assert.ok(corruptErr, "expected an error event for corrupt progress.json");
-  assert.ok(corruptErr.data.error.includes("not valid JSON"));
+  assert.strictEqual(corruptErr.data.error, "Analisis Colab gagal, periksa log lalu jalankan ulang.");
   assert.strictEqual(corrupt.dlPollCount, 3);
 
   const empty = await runPollScenario("empty");
   const emptyErr = empty.events.find((e) => e.event === "error");
   assert.ok(emptyErr, "expected an error event for empty downloads");
-  assert.ok(emptyErr.data.error.includes("was not written"));
+  assert.strictEqual(emptyErr.data.error, "Analisis Colab gagal, periksa log lalu jalankan ulang.");
   assert.strictEqual(empty.dlPollCount, 3);
 
   const mono = await runPollScenario("monotonic");
@@ -9548,8 +9558,7 @@ test("Colab M3 heartbeat staleness (CLI): stale heartbeat with successful downlo
   const staleErr = stale.events.find((e) => e.event === "error");
   assert.ok(staleErr, "expected an error event for the stale heartbeat");
   assert.strictEqual(staleErr.data.errorCode, "PIPELINE_TIMEOUT");
-  assert.ok(staleErr.data.error.includes("no heartbeat for 1 minute"));
-  assert.ok(staleErr.data.error.includes("no progress change"));
+assert.strictEqual(staleErr.data.error, "Pipeline Colab berhenti merespons, jalankan ulang analisisnya.");
   assert.strictEqual(stale.pollCount, 5, "1 arming poll + 1 checkpoint download + 3 polls to exceed 60s idle");
 
   // Fresh: heartbeat advances every poll, job completes.
@@ -9568,8 +9577,7 @@ test("Colab M3 heartbeat staleness (CLI): stale heartbeat with successful downlo
   const missingErr = missing.events.find((e) => e.event === "error");
   assert.ok(missingErr, "expected an error event for the missing-heartbeat run");
   assert.strictEqual(missingErr.data.errorCode, "PIPELINE_TIMEOUT");
-  assert.ok(missingErr.data.error.includes("did not finish within 3 polls"));
-  assert.ok(!missingErr.data.error.includes("no heartbeat"));
+assert.strictEqual(missingErr.data.error, "Pipeline Colab berhenti merespons, jalankan ulang analisisnya.");
 });
 
 test("Colab M3 heartbeat staleness (MCP): stale heartbeat fails PIPELINE_TIMEOUT, a job without heartbeat_at still completes", async () => {
@@ -9649,7 +9657,7 @@ test("Colab M3 heartbeat staleness (MCP): stale heartbeat fails PIPELINE_TIMEOUT
   const staleErr = stale.events.find((e) => e.event === "error");
   assert.ok(staleErr, "expected an error event for the stale MCP heartbeat");
   assert.strictEqual(staleErr.data.errorCode, "PIPELINE_TIMEOUT");
-  assert.ok(staleErr.data.error.includes("no heartbeat for 1 minute"));
+  assert.strictEqual(staleErr.data.error, "Pipeline Colab berhenti merespons, jalankan ulang analisisnya.");
 
   const missing = await runMcpHeartbeat("missing");
   assert.ok(missing.events.some((e) => e.event === "complete"), "a job without heartbeat_at must still complete");
@@ -11044,7 +11052,8 @@ test("Phase 2 free-space preflight: DISK_FULL reports the path and the free-spac
     const errEvent = events.find((e) => e.event === "error");
     assert.ok(errEvent, "expected an error event for the full disk");
     assert.strictEqual(errEvent.data.errorCode, "DISK_FULL");
-    assert.ok(errEvent.data.error.includes(tmpDir), "DISK_FULL names the path");
+    assert.ok(errEvent.data.error.includes("Ruang penyimpanan penuh"), "DISK_FULL plain sentence");
+    assert.ok(!errEvent.data.error.includes(tmpDir), "path stays in log detail only");
     assert.strictEqual(calls.upload, 0, "the upload never starts on a full disk");
     assert.strictEqual(calls.newSession, 1, "provisioning happens before the upload preflight");
   } finally {
@@ -12510,14 +12519,22 @@ test("Colab error redaction: contents URL query, Bearer, and key-value secrets s
     "HTTP 500 Internal Server Error for url: https://runtime.example/api/contents/content/output/whisper.json?authuser=0&colab-runtime-proxy-token=DUMMY_PROXY_TOKEN";
   for (const err of [classifyCliError(contents, 1), classifyColabError(contents)]) {
     assert.strictEqual(err.code, "HTTP_500");
-    assert.ok(err.message.includes("https://runtime.example/api/contents/content/output/whisper.json"));
+    // Plain one-sentence message; redacted URL lives in detail (logs).
+    assert.strictEqual(
+      err.message,
+      "Server Colab bermasalah (HTTP 500), tunggu sebentar lalu jalankan ulang.",
+    );
+    assert.ok(err.detail.includes("https://runtime.example/api/contents/content/output/whisper.json"));
     assert.ok(!err.message.includes("DUMMY_PROXY_TOKEN"));
-    assert.ok(!err.message.includes("colab-runtime-proxy-token"));
-    assert.ok(!err.message.includes("authuser"));
+    assert.ok(!err.detail.includes("DUMMY_PROXY_TOKEN"));
+    assert.ok(!err.detail.includes("colab-runtime-proxy-token"));
+    assert.ok(!err.detail.includes("authuser"));
   }
   const bearer = classifyColabError("401 with Authorization: Bearer DUMMY_BEARER and access_token=DUMMY_KV");
   assert.ok(!bearer.message.includes("DUMMY_BEARER"));
   assert.ok(!bearer.message.includes("DUMMY_KV"));
+  assert.ok(!bearer.detail.includes("DUMMY_BEARER"));
+  assert.ok(!bearer.detail.includes("DUMMY_KV"));
   const direct = new ColabMcpError("HTTP_503", "503 at https://h.example/p?token=DUMMY_DIRECT");
   assert.ok(!direct.message.includes("DUMMY_DIRECT"));
   assert.strictEqual(
@@ -12536,7 +12553,7 @@ test("Colab error redaction: contents URL query, Bearer, and key-value secrets s
   assert.strictEqual(classifyColabError("HTTP 501 Not Implemented").code, "HTTP_5XX");
 });
 
-test("Colab job failure surface: a plain Error carrying a token URL is redacted in checkpoint, log, and event", async () => {
+test("Colab job failure surface: plain sentence in checkpoint and event, redacted detail in log only", async () => {
   const { createColabCliRunner } = require("../../electron/colab/cliRunner");
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-colab-redact-"));
   const vodPath = path.join(tmpDir, "slice.mp4");
@@ -12578,7 +12595,19 @@ test("Colab job failure surface: a plain Error carrying a token URL is redacted 
     assert.strictEqual(checkpoint.status, "FAILED");
     const surfaced = JSON.stringify({ logLines, events, checkpoint });
     assert.ok(!surfaced.includes("DUMMY_PROXY_TOKEN"), "token must not reach any surface");
-    assert.ok(checkpoint.error_message.includes("https://runtime.example/api/contents/x"));
+    assert.strictEqual(
+      checkpoint.error_message,
+      "Analisis Colab gagal, periksa log lalu jalankan ulang.",
+    );
+    const errEvent = events.find((e) => e.event === "error");
+    assert.strictEqual(errEvent.data.error, checkpoint.error_message);
+    assert.strictEqual(errEvent.data.message, checkpoint.error_message);
+    assert.strictEqual(errEvent.data.fallbackHint, "", "no duplicated hint sentence");
+    const failLog = logLines.find((l) => l.msg === "colab_cli_job_failed");
+    assert.ok(
+      failLog.data.detail.includes("https://runtime.example/api/contents/x"),
+      "redacted URL stays in log detail",
+    );
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -12719,6 +12748,202 @@ test("Colab CLI transient retry and timeout naming: upload/download/sessions ret
   }
 });
 
+
+
+test("Colab DNS failure (mxiz7gmc): classification beats timeout wording, install retries, upload aborts, plain surface", async () => {
+  const {
+    createColabCliClient,
+    classifyCliError,
+    isTransientColabError,
+  } = require("../../electron/colab/cliClient");
+  const { classifyColabError, sanitizeColabErrorMessage } = require("../../electron/colab/mcpClient");
+  const { createColabCliRunner } = require("../../electron/colab/cliRunner");
+  const { EventEmitter } = require("events");
+  const traceback = [
+    "Traceback (most recent call last):",
+    "urllib3.exceptions.NameResolutionError: Failed to resolve host 'runtime.example' ([Errno -2] Name or service not known)",
+    "socket.gaierror: [Errno -2] Name or service not known",
+    "urllib3.exceptions.ConnectTimeoutError: Connection timed out (TimeoutSauce)",
+    "GET https://runtime.example/api/contents/x?colab-runtime-proxy-token=DUMMY_PROXY_TOKEN",
+  ].join("\n");
+  const plainWsl = "DNS gagal di WSL, periksa koneksi atau jalankan ulang.";
+  const classified = classifyCliError(traceback, 1);
+  assert.strictEqual(classified.code, "DNS_RESOLUTION_FAILED");
+  assert.strictEqual(classified.message, plainWsl);
+  assert.ok(classified.detail.includes("NameResolutionError"));
+  assert.ok(!classified.detail.includes("DUMMY_PROXY_TOKEN"));
+  assert.strictEqual(classifyColabError(traceback).code, "DNS_RESOLUTION_FAILED");
+  assert.notStrictEqual(
+    classifyColabError("failed to resolve dependency tree").code,
+    "DNS_RESOLUTION_FAILED",
+  );
+  assert.strictEqual(isTransientColabError(classified, { retryTimeout: false }), true);
+  assert.strictEqual(
+    sanitizeColabErrorMessage(traceback, { backend: "cli-wsl", source: "colab" }),
+    plainWsl,
+    "legacy traceback checkpoint sanitizes to the plain sentence",
+  );
+
+  function buildClient(handler) {
+    const calls = [];
+    const client = createColabCliClient({
+      sleepFn: async () => {},
+      retryBackoffMs: 1,
+      killTimeoutMs: 30,
+      spawn: (_exe, args) => {
+        const cmd = args[3] || args.join(" ");
+        calls.push(cmd);
+        const proc = new EventEmitter();
+        proc.stdin = { write: () => {}, end: () => {} };
+        proc.stdout = new EventEmitter();
+        proc.stderr = new EventEmitter();
+        proc.kill = () => {};
+        const action = handler(cmd) || {};
+        if (!action.hang) {
+          setImmediate(() => {
+            if (action.stderr) proc.stderr.emit("data", action.stderr);
+            if (action.stdout) proc.stdout.emit("data", action.stdout);
+            proc.emit("close", action.code === undefined ? 0 : action.code);
+          });
+        }
+        return proc;
+      },
+    });
+    return { client, count: (n) => calls.filter((c) => c.includes(n)).length };
+  }
+
+  // Install retries DNS to success, exhausts bounded, never retries a
+  // true timeout or a permanent error.
+  let installSeen = 0;
+  const flaky = buildClient((cmd) => {
+    if (!cmd.includes("colab 'install'")) return { code: 0 };
+    installSeen += 1;
+    return installSeen <= 2 ? { code: 1, stderr: traceback } : { code: 0 };
+  });
+  await flaky.client.install("side-job-dns");
+  assert.strictEqual(installSeen, 3);
+  const dead = buildClient((cmd) =>
+    cmd.includes("colab 'install'") ? { code: 1, stderr: traceback } : { code: 0 },
+  );
+  await assert.rejects(
+    () => dead.client.install("side-job-dns"),
+    (err) => err.code === "DNS_RESOLUTION_FAILED" && err.message === plainWsl,
+  );
+  assert.strictEqual(dead.count("colab 'install'"), 3);
+  const hung = buildClient((cmd) =>
+    cmd.includes("colab 'install'") ? { hang: true } : { code: 0 },
+  );
+  await assert.rejects(
+    () => hung.client.install("side-job-dns", undefined, { timeoutMs: 30 }),
+    (err) => err.code === "DEADLINE_EXCEEDED",
+  );
+  assert.strictEqual(hung.count("colab 'install'"), 1);
+  // Version-check DNS is unknown, not "not installed".
+  const ver = buildClient(() => ({ code: 1, stderr: traceback }));
+  const verResult = await ver.client.checkCliVersion();
+  assert.strictEqual(verResult.installed, null);
+  assert.strictEqual(verResult.code, "DNS_RESOLUTION_FAILED");
+  assert.strictEqual(ver.count("colab 'version'"), 3);
+  // Non-idempotent newSession never blind-retries.
+  const nonIdem = buildClient(() => ({ code: 1, stderr: traceback }));
+  await assert.rejects(
+    () => nonIdem.client.newSession("side-job-dns"),
+    (err) => err.code === "DNS_RESOLUTION_FAILED",
+  );
+  assert.strictEqual(nonIdem.count("colab 'new'"), 1);
+
+  // Install failure aborts the overlapped upload promptly; the
+  // install error wins and the surface is one plain sentence.
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-colab-dns-abort-"));
+  try {
+    const vodPath = path.join(tmpDir, "slice.mp4");
+    fs.writeFileSync(vodPath, Buffer.from("mp4"));
+    const events = [];
+    const logLines = [];
+    let uploadChildKilled = false;
+    let killVerify = null;
+    const runner = createColabCliRunner({
+      cli: {
+        checkWslAvailable: async () => ({ available: true }),
+        checkCliVersion: async () => ({ installed: true, version: "0.8.1" }),
+        sessions: async () => ({ stdout: "side-other\n" }),
+        newSession: async () => {},
+        uploadChunked: async (_s, _local, _remote, optsArg) => {
+          await new Promise((resolve, reject) => {
+            const canceled = () => {
+              const err = new Error("Chunked upload canceled.");
+              err.code = "CANCELED";
+              reject(err);
+            };
+            optsArg.onChild({
+              kill: () => {
+                uploadChildKilled = true;
+                canceled();
+              },
+              once: () => {},
+            });
+            const poll = setInterval(() => {
+              if (optsArg.isCanceled()) {
+                clearInterval(poll);
+                canceled();
+              }
+            }, 5);
+            setTimeout(() => {
+              clearInterval(poll);
+              resolve();
+            }, 10_000).unref();
+          });
+        },
+        install: async () => {
+          await new Promise((r) => setTimeout(r, 20));
+          throw classifyCliError(traceback, 1);
+        },
+        killSessionProcesses: async (_sessionName, optsArg) => {
+          killVerify = optsArg && optsArg.verify;
+          return { attempted: true, killed: true };
+        },
+        download: async () => {},
+        stop: async () => {},
+      },
+      paths: { ANALYSIS_CACHE_DIR: tmpDir, REPO_ROOT: path.resolve(__dirname, "../..") },
+      sendToRenderer: (_ch, msg) => events.push(msg),
+      log: {
+        info: (msg, data) => logLines.push({ msg, data }),
+        warn: (msg, data) => logLines.push({ msg, data }),
+        error: (msg, data) => logLines.push({ msg, data }),
+      },
+      sleepFn: async () => {},
+      pollIntervalMs: 1,
+    });
+    const started = Date.now();
+    const { jobId } = await runner.startColabJob({
+      vodId: "vod_dns_abort",
+      vodPath,
+      durationSec: 120,
+    });
+    let errEvent = null;
+    for (let i = 0; i < 200 && !errEvent; i++) {
+      errEvent = events.find((e) => e.event === "error") || null;
+      if (!errEvent) await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.ok(errEvent, "job failed");
+    assert.ok(Date.now() - started < 2000, "did not wait for the full upload");
+    assert.strictEqual(uploadChildKilled, true);
+    assert.strictEqual(killVerify, false);
+    assert.strictEqual(errEvent.data.errorCode, "DNS_RESOLUTION_FAILED");
+    assert.strictEqual(errEvent.data.error, plainWsl);
+    assert.strictEqual(errEvent.data.fallbackHint, "");
+    const checkpoint = JSON.parse(
+      fs.readFileSync(path.join(tmpDir, jobId, "checkpoint.json"), "utf8"),
+    );
+    assert.strictEqual(checkpoint.error_message, plainWsl);
+    const failLog = logLines.find((l) => l.msg === "colab_cli_job_failed");
+    assert.ok(failLog.data.detail.includes("NameResolutionError"));
+    assert.ok(!JSON.stringify({ checkpoint, events, logLines }).includes("DUMMY_PROXY_TOKEN"));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
 
 test("integration: crop guides default off, word sync and null candidate fields are honest", () => {
   const CropGuide916 = loadJsxComponentForTest(

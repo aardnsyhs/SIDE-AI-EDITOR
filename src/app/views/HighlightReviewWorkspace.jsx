@@ -434,7 +434,7 @@ export default function HighlightReviewWorkspace() {
             code: "COLAB_MCP_ERROR",
             message: targetJob.errorMessage,
             retryable: true,
-            fallbackHint: "Check logs or fall back to local Plane 1 analysis.",
+            fallbackHint: "",
           });
         } else {
           setColabErrorInfo(null);

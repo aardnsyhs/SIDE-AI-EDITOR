@@ -4,11 +4,14 @@ const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
 const { spawn: spawnDefault } = require("child_process");
-const { ColabMcpError, redactSensitiveText } = require("./mcpClient");
+const {
+  ColabMcpError,
+  plainColabErrorMessage,
+  redactSensitiveText,
+} = require("./mcpClient");
 const {
   resolveSliceDurationSec,
   resolveNotebookCommit,
-  buildErrorHint,
   writeColabCheckpoint,
   runPythonWorker,
   createHeartbeatTracker,
@@ -26,50 +29,31 @@ const { provisionDriveToken, DRIVE_TOKEN_REMOTE_PATH } = require("./driveProvisi
 const { downloadDriveFile } = require("./driveApi");
 
 function buildCliErrorHint(code, err) {
-  if (code === "ALREADY_RUNNING") {
-    return {
-      retryable: false,
-      fallbackHint:
-        "A Colab analysis is already running for this VOD. Wait for it to finish or cancel it first.",
-    };
-  }
-  if (code === "TOKEN_EXPIRED") {
-    return {
-      retryable: false,
-      fallbackHint:
-        "Google sign-in for google-colab-cli expired. Run 'colab new -s test --gpu T4' once in WSL to sign in again, then retry.",
-    };
-  }
-  if (code === "PIPELINE_TIMEOUT") {
+  // fallbackHint mirrors the plain job message (CLI wording) except
+  // for the sign-in link, which only exists on err.loginUrl and must
+  // reach the UI as an action. reportJobOutcome suppresses the
+  // mirrored hint in the renderer event to avoid a duplicated second
+  // sentence; retryable is the field the UI branches on.
+  if (code === "CLI_NOT_LOGGED_IN" && err && err.loginUrl) {
     return {
       retryable: true,
-      fallbackHint:
-        "Colab pipeline timed out waiting for the job to finish. Retry or check runtime logs.",
+      fallbackHint: `Masuk di ${err.loginUrl} lalu jalankan ulang.`,
     };
   }
-  if (code === "WSL_MISSING") {
-    return {
-      retryable: false,
-      fallbackHint: "Install WSL2 (wsl --install) and Ubuntu, then retry.",
-    };
-  }
-  if (code === "CLI_NOT_INSTALLED") {
-    return {
-      retryable: false,
-      fallbackHint:
-        "Install google-colab-cli in WSL2: uv tool install --force --with keyrings.alt google-colab-cli",
-    };
-  }
-  if (code === "CLI_NOT_LOGGED_IN") {
-    return {
-      retryable: true,
-      fallbackHint:
-        err && err.loginUrl
-          ? `Sign in at ${err.loginUrl} or run 'colab new -s test --gpu T4' once in WSL, then retry.`
-          : "Run 'colab new -s test --gpu T4' once in WSL to sign in as hoky230726@gmail.com, then retry.",
-    };
-  }
-  return buildErrorHint(code);
+  const nonRetryableCodes = new Set([
+    "ALREADY_RUNNING",
+    "TOKEN_EXPIRED",
+    "WSL_MISSING",
+    "CLI_NOT_INSTALLED",
+    "DISK_FULL",
+    "PERMISSION_DENIED",
+    "HTTP_403",
+    "VOD_TOO_LONG",
+  ]);
+  return {
+    retryable: !nonRetryableCodes.has(code),
+    fallbackHint: plainColabErrorMessage(code, { backend: "cli-wsl" }),
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -596,9 +580,15 @@ async function probeCliRuntimeState(cli, sessionName, opts = {}) {
       timeoutMs: 30_000,
       execTimeoutSec: 10,
       onChild: opts.onChild || null,
-      // Diagnostic read, single attempt: an inconclusive probe already
-      // has defined handling, and the timeout now names this operation.
+      // Diagnostic read: transient failures (DNS included) retry, a
+      // timeout stays single-attempt because an inconclusive probe
+      // already has defined handling.
       operation: "colab exec probe-runtime-state",
+      retryTransient: true,
+      retryTimeout: false,
+      isCanceled: opts.isCanceled || null,
+      sleepFn: opts.sleepFn || null,
+      retryBackoffMs: opts.retryBackoffMs,
     });
   } catch (err) {
     return { ok: false, error: err };
@@ -624,7 +614,7 @@ async function classifyPollDownloadFailure(cli, sessionName, pollErr, opts = {})
         outcome: "fail",
         conclusion: "runtime_crash",
         reason: "probe_exec_session_dead",
-        probeError: redactSensitiveText(probeErr.message),
+        probeError: redactSensitiveText(probeErr.detail || probeErr.message),
       });
       return {
         outcome: "fail",
@@ -641,7 +631,9 @@ async function classifyPollDownloadFailure(cli, sessionName, pollErr, opts = {})
       reason: "probe_exec_failed",
       probeCode: probeErr && probeErr.code ? probeErr.code : null,
       probeError: redactSensitiveText(
-        probeErr && probeErr.message ? probeErr.message : String(probeErr),
+        probeErr && (probeErr.detail || probeErr.message)
+          ? probeErr.detail || probeErr.message
+          : String(probeErr),
       ),
     });
     const wslCheck = await checkWslDead(cli);
@@ -845,8 +837,12 @@ function createColabCliRunner(opts) {
     if (error) {
       const code = error && error.code ? error.code : "COLAB_CLI_ERROR";
       const hint = buildCliErrorHint(code, error);
-      const safeMessage = redactSensitiveText(
-        error && error.message ? error.message : String(error),
+      // One plain sentence for checkpoint and renderer; the full
+      // redacted diagnostic (raw stderr/traceback) goes to log.error
+      // only, never to checkpoint.json or the UI.
+      const safeMessage = plainColabErrorMessage(code, { backend: "cli-wsl" });
+      const detail = redactSensitiveText(
+        (error && (error.detail || error.message)) || String(error),
       );
       writeColabCheckpoint(fsApi, jobDir, {
         job_id: jobId,
@@ -860,7 +856,14 @@ function createColabCliRunner(opts) {
         created_at: createdAt,
       });
       if (log && typeof log.error === "function") {
-        log.error("colab_cli_job_failed", { jobId, vodId, code, message: safeMessage, commandName: error.commandName || null });
+        log.error("colab_cli_job_failed", {
+          jobId,
+          vodId,
+          code,
+          message: safeMessage,
+          detail,
+          commandName: error.commandName || null,
+        });
       }
       emitProgress(jobId, vodId, {
         stage: "FAILED",
@@ -869,7 +872,13 @@ function createColabCliRunner(opts) {
         error: safeMessage,
         errorCode: code,
         retryable: hint.retryable,
-        fallbackHint: hint.fallbackHint,
+        // Only the sign-in link hint survives: the plain message
+        // already names cause and next action, and appending the
+        // mirrored hint would duplicate it as a second sentence.
+        fallbackHint:
+          code === "CLI_NOT_LOGGED_IN" && error && error.loginUrl
+            ? hint.fallbackHint
+            : "",
       });
       return;
     }
@@ -1092,7 +1101,8 @@ function createColabCliRunner(opts) {
             jobId,
             vodId,
             fileName,
-            error: redactSensitiveText(err.message),
+            code: err && err.code ? err.code : null,
+            error: redactSensitiveText(err.detail || err.message),
           });
         }
         return { ok: false, reason: `download failed: ${redactSensitiveText(err.message)}` };
@@ -1138,7 +1148,8 @@ function createColabCliRunner(opts) {
             jobId,
             vodId,
             sessionName,
-            error: redactSensitiveText(err.message),
+            code: err && err.code ? err.code : null,
+            error: redactSensitiveText(err.detail || err.message),
           });
         }
         return;
@@ -1158,7 +1169,10 @@ function createColabCliRunner(opts) {
       if (collided) {
         throw new ColabMcpError(
           "COLAB_CLI_ERROR",
-          `Colab session name ${sessionName} already exists; refusing to provision over a possibly live session`,
+          plainColabErrorMessage("COLAB_CLI_ERROR", { backend: "cli-wsl" }),
+          {
+            detail: `Colab session name ${sessionName} already exists; refusing to provision over a possibly live session`,
+          },
         );
       }
     }
@@ -1194,18 +1208,36 @@ function createColabCliRunner(opts) {
     if (wslResult.status === "rejected") throw wslResult.reason;
     const wslStatus = wslResult.value;
     if (!wslStatus.available) {
+      if (wslStatus.code && wslStatus.code !== "WSL_MISSING") {
+        throw new ColabMcpError(
+          wslStatus.code,
+          plainColabErrorMessage(wslStatus.code, { backend: "cli-wsl" }),
+          { detail: redactSensitiveText(wslStatus.detail || wslStatus.error || "") },
+        );
+      }
       throw classifyCliError(`wsl.exe not installed: ${wslStatus.error || ""}`, -1);
     }
     if (verResult.status === "rejected") throw verResult.reason;
     const ver = verResult.value;
-    if (ver.timedOut) {
-      throw classifyCliError(
-        `google-colab-cli version check timed out (${redactSensitiveText(ver.error || "colab version")}); the CLI may be slow, not missing. Retry the analysis.`,
-        1,
-      );
-    }
     if (!ver.installed) {
-      throw classifyCliError("command not found: colab", 127);
+      // installed:false is a proven missing binary; installed:null
+      // (timeout, DNS, other failure) proves nothing about the CLI,
+      // so it must never be reported as not installed.
+      if (ver.installed === false) {
+        throw classifyCliError("command not found: colab", 127);
+      }
+      const code = ver.code || (ver.timedOut ? "DEADLINE_EXCEEDED" : "COLAB_CLI_ERROR");
+      throw new ColabMcpError(
+        code,
+        plainColabErrorMessage(code, { backend: "cli-wsl" }),
+        {
+          detail: redactSensitiveText(
+            ver.detail || ver.error || "colab version check failed",
+          ),
+          commandName: ver.commandName || "colab version",
+          operation: "colab version",
+        },
+      );
     }
     if (collisionResult.status === "rejected") throw collisionResult.reason;
     if (cancelState.canceled) return { canceled: true };
@@ -1282,24 +1314,48 @@ function createColabCliRunner(opts) {
         // the provisioned T4 idle through the upload and then idling the
         // uplink through the install. Chunk parts upload with bounded
         // concurrency (opts.uploadConcurrency, default 3, cap 4; set 1 to
-        // revert to fully sequential). Failure semantics: both settle
-        // (cancel kills every tracked child), cancel wins, then the
-        // upload error, then the install error, matching the sequential
-        // precedence. A failed side wastes at most the overlapped work on
-        // a session that is about to be stopped anyway.
+        // revert to fully sequential).
+        //
+        // Failure semantics: user cancel wins over everything. If the
+        // upload fails first, its error wins and install settles as
+        // before. If install fails first (live job mxiz7gmc: WSL DNS
+        // killed install while a 317 MB upload kept going to
+        // completion), the upload is aborted promptly instead of
+        // waiting for it: an abort flag stops new chunk claims,
+        // retries, and reassembly inside uploadChunked, the tracked
+        // upload wsl.exe children specifically are killed, and the
+        // in-WSL session processes are pkilled best-effort without
+        // awaiting verification. The install error then wins over the
+        // resulting upload CANCELED error. Partial remote parts are
+        // harmless: the attempt finally stops this session, a resume
+        // provisions a fresh session and re-uploads from scratch, and
+        // the checkpoint manifest is never touched by part uploads.
         const uploadConcurrency = normalizeUploadConcurrency(
           opts.uploadConcurrency === undefined
             ? RUNNER_UPLOAD_CONCURRENCY
             : opts.uploadConcurrency,
         );
+        let uploadAborted = false;
+        const uploadChildren = new Set();
+        const trackUploadChild = (proc) => {
+          trackChild(proc);
+          if (proc) {
+            uploadChildren.add(proc);
+            if (typeof proc.once === "function") {
+              proc.once("close", () => uploadChildren.delete(proc));
+            }
+          }
+        };
+        let firstOverlapFailure = null;
         const uploadPromise = timedStage(
           "upload",
           () =>
             cli.uploadChunked(sessionName, vodPath, `/content/${remoteVideoName}`, {
               concurrency: uploadConcurrency,
-              onChild: trackChild,
-              isCanceled: () => cancelState.canceled,
+              onChild: trackUploadChild,
+              isCanceled: () => cancelState.canceled || uploadAborted,
               onProgress: ({ uploadedBytes, totalBytes }) => {
+                if (cancelState.canceled || uploadAborted) return;
                 const mb = (n) => (n / 1024 / 1024).toFixed(1);
                 emitProgress(jobId, vodId, {
                   stage: "COLAB_UPLOADING",
@@ -1320,11 +1376,48 @@ function createColabCliRunner(opts) {
             }),
           { overlapped: true },
         );
+        uploadPromise.catch(() => {
+          if (!firstOverlapFailure) firstOverlapFailure = "upload";
+        });
+        installPromise.catch((installErr) => {
+          if (firstOverlapFailure) return;
+          firstOverlapFailure = "install";
+          if (cancelState.canceled) return;
+          uploadAborted = true;
+          if (log && typeof log.warn === "function") {
+            log.warn("colab_cli_upload_aborted_install_failed", {
+              jobId,
+              vodId,
+              sessionName,
+              code: installErr && installErr.code ? installErr.code : null,
+              uploadChildren: uploadChildren.size,
+            });
+          }
+          for (const child of [...uploadChildren]) {
+            try {
+              child.kill();
+            } catch {
+              // ignore kill error: the abort flag still bounds claims
+            }
+          }
+          // Killing wsl.exe does not kill the colab upload inside WSL.
+          // pkill it there, best-effort and unawaited: the session is
+          // stopped by the attempt finally either way, and a slow or
+          // failing kill must never delay the install error.
+          if (cli && typeof cli.killSessionProcesses === "function") {
+            try {
+              const res = cli.killSessionProcesses(sessionName, { verify: false });
+              if (res && typeof res.catch === "function") res.catch(() => {});
+            } catch {
+              // ignore cleanup error
+            }
+          }
+        });
         // If the upload lands first, surface the install wait in the UI;
         // percent never goes backwards (upload progress caps at 29).
         uploadPromise.then(
           () => {
-            if (!cancelState.canceled) {
+            if (!cancelState.canceled && !uploadAborted) {
               emitProgress(jobId, vodId, {
                 stage: "COLAB_INSTALLING",
                 status: "RUNNING",
@@ -1340,6 +1433,9 @@ function createColabCliRunner(opts) {
           installPromise,
         ]);
         if (cancelState.canceled) return { canceled: true };
+        if (firstOverlapFailure === "install" && installResult.status === "rejected") {
+          throw installResult.reason;
+        }
         if (uploadResult.status === "rejected") throw uploadResult.reason;
         if (installResult.status === "rejected") throw installResult.reason;
 
@@ -1493,8 +1589,8 @@ function createColabCliRunner(opts) {
                   sessionName,
                   code: ensureErr && ensureErr.code ? ensureErr.code : null,
                   error: redactSensitiveText(
-                    ensureErr && ensureErr.message
-                      ? ensureErr.message
+                    ensureErr && (ensureErr.detail || ensureErr.message)
+                      ? ensureErr.detail || ensureErr.message
                       : String(ensureErr),
                   ),
                 });
@@ -1529,8 +1625,8 @@ function createColabCliRunner(opts) {
                       ? uploadErr.commandName
                       : null,
                   error: redactSensitiveText(
-                    uploadErr && uploadErr.message
-                      ? uploadErr.message
+                    uploadErr && (uploadErr.detail || uploadErr.message)
+                      ? uploadErr.detail || uploadErr.message
                       : String(uploadErr),
                   ),
                 });
@@ -2009,9 +2105,23 @@ function createColabCliRunner(opts) {
           if (attempt < 2) await sleepFn(1000);
         }
         if (!verified) {
+          // Preserve the classified cause (DNS, HTTP, session lost)
+          // so the plain job message names it; the file name and the
+          // full diagnostic stay in detail for logs.
+          const code =
+            lastDownloadError && lastDownloadError.code
+              ? lastDownloadError.code
+              : "COLAB_CLI_ERROR";
           throw new ColabMcpError(
-            "COLAB_CLI_ERROR",
-            `Colab output ${fileName} could not be downloaded and verified after 3 attempts: ${lastDownloadError ? lastDownloadError.message : "unknown error"}`,
+            code,
+            plainColabErrorMessage(code, { backend: "cli-wsl" }),
+            {
+              detail: `Colab output ${fileName} could not be downloaded and verified after 3 attempts: ${
+                lastDownloadError
+                  ? lastDownloadError.detail || lastDownloadError.message
+                  : "unknown error"
+              }`,
+            },
           );
         }
       }

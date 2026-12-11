@@ -254,6 +254,7 @@ function registerColabIpc(ctx) {
         installed: false,
         version: null,
         error: wsl.error || "WSL2 unavailable",
+        code: wsl.code || "WSL_MISSING",
       };
     }
     const ver = await cli.checkCliVersion();
@@ -269,11 +270,13 @@ function registerColabIpc(ctx) {
     // Note: google-colab-cli 0.8.1 `colab usage` omits the signed-in email; verify hoky230726@gmail.com manually in WSL.
     return {
       wslAvailable: true,
+      // installed:null means unknown (timeout/DNS), not missing.
       installed: ver.installed,
       version: ver.version,
       raw: ver.raw || "",
       usageText,
       error: ver.error || null,
+      code: ver.code || null,
     };
   });
 
