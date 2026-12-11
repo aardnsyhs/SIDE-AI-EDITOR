@@ -906,6 +906,12 @@ function createColabCliRunner(opts) {
     async function downloadAndRecordCheckpoint(fileName, stage, runtimeId, driveInfo) {
       const localPath = path.join(sliceOutputDir, fileName);
       try {
+        // The real colab CLI does not create the destination directory:
+        // on a fresh job colab_jobs/<jobId>/output does not exist yet
+        // during polling, so without this every checkpoint download
+        // fails with ENOENT until the final repair pass (live bug,
+        // job mxiokgvy 2026-12-11).
+        fsApi.mkdirSync(sliceOutputDir, { recursive: true });
         await cli.download(sessionName, `/content/output/${fileName}`, localPath, {
           timeoutMs: 120_000,
           onChild: trackChild,

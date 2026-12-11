@@ -8351,6 +8351,161 @@ test("Phase 1 manifest: poll-driven stage downloads record verified entries with
   }
 });
 
+test("Phase 1 checkpoint download: creates colab_jobs/<jobId>/output on a fresh job (live ENOENT regression, mxiokgvy)", async () => {
+  const { createColabCliRunner } = require("../../electron/colab/cliRunner");
+  const { EventEmitter } = require("events");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-colab-ckptdir-"));
+  const vodPath = path.join(tmpDir, "slice.mp4");
+  fs.writeFileSync(vodPath, Buffer.from("mp4"));
+  const events = [];
+  const logLines = [];
+  let progressPolls = 0;
+  const artifactDownloads = {};
+  // Valid artifact shapes, mirroring writeValidColabArtifact, but written
+  // WITHOUT creating the destination directory: the real colab CLI does
+  // not mkdir the download target, and the older mocks hid the bug by
+  // mkdir-ing in the mock itself. On a fresh job colab_jobs/<jobId>/output
+  // does not exist during polling, so the runner must create it or every
+  // checkpoint download throws ENOENT exactly as live.
+  const writeArtifactLikeRealCli = (dest, fileName) => {
+    const jobId = jobIdFromCheckpointDir(tmpDir);
+    let content;
+    if (fileName === "whisper.json") {
+      content = {
+        model: "openai/whisper-large-v3-turbo",
+        language: "indonesian",
+        text: "halo dunia",
+        segments: [
+          {
+            start_sec: 0,
+            end_sec: 1,
+            text: "halo dunia",
+            words: [{ word: "halo", start_sec: 0, end_sec: 1 }],
+          },
+        ],
+      };
+    } else if (fileName === "qwen_raw.json") {
+      content = {
+        model: "Qwen/Qwen2.5-VL-7B-Instruct",
+        quantization: "4-bit",
+        raw: "{}",
+        parsed: {
+          kategori_utama: "seru",
+          skor: { lucu: 1, seru: 8, romantis: 0 },
+          layak_render: true,
+          ringkasan_visual: "aksi",
+          hud_verbatim: [],
+          hud_events: [],
+          proper_noun_corrections: [],
+        },
+      };
+    } else if (fileName === "candidates.json") {
+      content = {
+        job_id: jobId,
+        vod_id: jobId,
+        generator_version: "colab-plane1-v2",
+        candidates: [{ candidate_id: `colab-${jobId}-001` }],
+        summary: { total: 1, layak_render: true },
+      };
+    } else if (fileName === ".done") {
+      content = { job_id: jobId, candidates: 1, layak_render: true };
+    } else if (fileName === "progress.json") {
+      content = { stage: "done", percent: 100, message: "Done" };
+    } else {
+      content = {};
+    }
+    fs.writeFileSync(dest, JSON.stringify(content));
+  };
+  const runner = createColabCliRunner({
+    cli: {
+      checkWslAvailable: async () => ({ available: true }),
+      checkCliVersion: async () => ({ installed: true, version: "0.8.1" }),
+      sessions: async () => ({ stdout: "side-other\n" }),
+      newSession: async () => {},
+      upload: async () => {},
+      uploadChunked: async () => {},
+      install: async () => {},
+      execCode: async () => {},
+      download: async (_s, remote, dest) => {
+        if (remote.endsWith("pipeline.log")) {
+          fs.writeFileSync(dest, "log");
+          return;
+        }
+        if (remote.endsWith("progress.json") && !dest.includes("colab_jobs")) {
+          progressPolls += 1;
+          const stage = progressPolls >= 3 ? "done" : "analyzing";
+          const percent = progressPolls >= 3 ? 100 : 55;
+          fs.writeFileSync(dest, JSON.stringify({ stage, percent, message: "Working" }));
+          return;
+        }
+        const fileName = path.basename(remote);
+        artifactDownloads[fileName] = (artifactDownloads[fileName] || 0) + 1;
+        writeArtifactLikeRealCli(dest, fileName);
+      },
+      stop: async () => {},
+    },
+    paths: {
+      ANALYSIS_CACHE_DIR: tmpDir,
+      REPO_ROOT: path.resolve(__dirname, "../.."),
+      VENV_INTEL_PYTHON: process.execPath,
+    },
+    sendToRenderer: (_ch, msg) => events.push(msg),
+    log: {
+      info: (msg, data) => logLines.push({ level: "info", msg, data }),
+      warn: (msg, data) => logLines.push({ level: "warn", msg, data }),
+      error: (msg, data) => logLines.push({ level: "error", msg, data }),
+    },
+    sleepFn: async () => {},
+    pollIntervalMs: 1,
+    maxPolls: 50,
+    maxConsecutiveDownloadFailures: 3,
+    maxResumes: 0,
+    spawn: (_exe, _args) => {
+      const proc = new EventEmitter();
+      proc.stdout = new EventEmitter();
+      proc.stderr = new EventEmitter();
+      setImmediate(() => proc.emit("close", 0));
+      return proc;
+    },
+  });
+  const { jobId } = await runner.startColabJob({
+    vodId: "vod_ckptdir",
+    vodPath,
+    durationSec: 120,
+  });
+  for (let i = 0; i < 60; i++) {
+    if (events.some((e) => e.event === "complete" || e.event === "error")) break;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  try {
+    assert.ok(events.some((e) => e.event === "complete"), "job must complete");
+    const failed = logLines.filter((l) => l.msg === "colab_cli_checkpoint_download_failed");
+    assert.strictEqual(
+      failed.length,
+      0,
+      `no checkpoint download may fail on a fresh job, got ${JSON.stringify(failed)}`,
+    );
+    // Each artifact downloaded exactly once: the poll-time checkpoint
+    // landed, so the final repair pass had nothing to re-download.
+    // Without the fix the whisper checkpoint fails every poll and the
+    // final pass downloads it again.
+    assert.strictEqual(artifactDownloads["whisper.json"], 1, "whisper checkpoint landed during polling");
+    assert.strictEqual(artifactDownloads["qwen_raw.json"], 1);
+    assert.strictEqual(artifactDownloads["candidates.json"], 1);
+    assert.strictEqual(artifactDownloads[".done"], 1);
+    const localWhisper = path.join(tmpDir, jobId, "colab_jobs", jobId, "output", "whisper.json");
+    assert.ok(fs.existsSync(localWhisper), "checkpoint file exists in the created output dir");
+    const manifest = JSON.parse(
+      fs.readFileSync(path.join(tmpDir, jobId, "colab_checkpoints.json"), "utf8"),
+    );
+    const whisper = manifest.find((e) => path.basename(e.artifact) === "whisper.json");
+    assert.ok(whisper && whisper.verified === true, "whisper.json recorded verified");
+    assert.strictEqual(whisper.local_path, localWhisper);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 test("Phase 1 resume: RUNTIME_CRASH after a whisper checkpoint resumes as side-<jobId>-r1 with --resume-from-stage analyze and restores whisper.json", async () => {
   const { sanitizeSessionName } = require("../../electron/colab/cliClient");
   const logLines = [];

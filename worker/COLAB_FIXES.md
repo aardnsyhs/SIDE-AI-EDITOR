@@ -448,3 +448,42 @@ privilege, only files the app creates).
   live run. Drive backup is off by default until Mazino enables it
   in Settings and re-consents; Phase 1 local durability works
   without any Drive setup.
+
+## Live fix 2026-12-11: checkpoint download ENOENT on fresh jobs
+
+- Found live on job `job_vod_1796806951424_013psy_mxiokgvy`
+  (snapshot `6b6a717`): every poll-time checkpoint download failed
+  with local ENOENT on
+  `colab_jobs/<jobId>/output/whisper.json`. Root cause:
+  `downloadAndRecordCheckpoint` in `electron/colab/cliRunner.js`
+  downloaded into `sliceOutputDir` without creating it. Only the
+  final-download pass and the progress.json copy branch called
+  `mkdirSync(sliceOutputDir)`. The real colab CLI does not create
+  the destination directory, so on a fresh job all per-stage
+  checkpoint downloads failed until the final repair pass,
+  defeating Phase 1 incremental durability: a mid-Qwen reclaim
+  would leave no local `whisper.json` and resume would restart
+  from transcribe.
+- Fix: `downloadAndRecordCheckpoint` creates `sliceOutputDir`
+  (`mkdirSync(..., { recursive: true })`) before the download,
+  inside the existing try so a mkdir failure is a logged
+  checkpoint failure, never a job failure. One place, covering
+  every caller.
+- Same-class audit: both runners and the colab modules were
+  checked for downloads or writes whose parent directory is
+  assumed to exist. No other instance: the MCP runner mkdirs
+  `sliceOutputDir` before its final downloads and has no
+  per-stage checkpoint downloads; `sessionRecord.js`,
+  `driveProvision.js`, `driveApi.js` (Drive restore), the IPC
+  settings write, and the chunked-upload part split all create
+  their directories; progress and pipeline.log downloads target
+  `jobDir`, which exists.
+- Why tests missed it: the Phase 1 manifest test mock created
+  the destination directory itself (`mkdirSync(path.dirname(dest))`)
+  before writing, which the real CLI never does. New regression
+  test uses a real temp filesystem, a mock that writes without
+  mkdir (real CLI behavior), and asserts zero checkpoint
+  download failures plus exactly one download per artifact
+  (checkpoint landed during polling, final pass had nothing to
+  repair). Verified failing without the fix with the exact live
+  ENOENT pattern, passing with it.
