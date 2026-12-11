@@ -478,6 +478,8 @@ export interface ElectronAPI {
   cleanupColabRuntime(): Promise<{ ok: boolean }>;
   getColabBackend(): Promise<{ backend: 'mcp' | 'cli-wsl' }>;
   setColabBackend(backend: 'mcp' | 'cli-wsl'): Promise<{ backend: 'mcp' | 'cli-wsl' }>;
+  getColabVlmModel(): Promise<{ vlmModel: 'qwen3-vl-8b-bnb-4bit' | 'qwen2.5-vl-7b' }>;
+  setColabVlmModel(vlmModel: 'qwen3-vl-8b-bnb-4bit' | 'qwen2.5-vl-7b'): Promise<{ vlmModel: 'qwen3-vl-8b-bnb-4bit' | 'qwen2.5-vl-7b' }>;
   getColabCliStatus(): Promise<Record<string, unknown>>;
   logoutColabCli(): Promise<{ ok: boolean; blocked?: boolean; jobId?: string; vodId?: string; backend?: string; message?: string }>;
 }

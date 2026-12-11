@@ -78,6 +78,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   cleanupColabRuntime: () => ipcRenderer.invoke('colab:cleanup-runtime'),
   getColabBackend: () => ipcRenderer.invoke('colab:get-backend'),
   setColabBackend: (backend) => ipcRenderer.invoke('colab:set-backend', { backend }),
+  getColabVlmModel: () => ipcRenderer.invoke('colab:get-vlm-model'),
+  setColabVlmModel: (vlmModel) => ipcRenderer.invoke('colab:set-vlm-model', { vlmModel }),
   getColabCliStatus: () => ipcRenderer.invoke('colab:get-cli-status'),
   logoutColabCli: () => ipcRenderer.invoke('colab:cli-logout'),
 });

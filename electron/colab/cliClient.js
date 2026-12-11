@@ -41,7 +41,7 @@ const PINNED_COLAB_PACKAGES = Object.freeze([
   "transformers==4.57.1",
   "accelerate==1.10.0",
   "bitsandbytes==0.48.0",
-  "qwen-vl-utils==0.0.11",
+  "qwen-vl-utils==0.0.14",
   "opencv-python-headless==4.10.0.84",
 ]);
 

@@ -98,7 +98,8 @@ def test_frame_outputs_geometry_and_hud_content() -> None:
 def test_extract_frame_ffmpeg_mp4(mp4_video: Path) -> None:
     img = extract_frame_ffmpeg(mp4_video, 2.5)
     assert img is not None
-    assert img.size == (320, 240)
+    # Scaled to the Qwen input size inside ffmpeg, before PNG encode.
+    assert img.size == (FRAME_W, FRAME_H)
     assert img.mode == "RGB"
 
 
@@ -107,7 +108,7 @@ def test_extract_frame_ffmpeg_av1_webm(av1_video: Path) -> None:
     # the ffmpeg CLI must still return a real frame.
     img = extract_frame_ffmpeg(av1_video, 2.5)
     assert img is not None
-    assert img.size == (320, 240)
+    assert img.size == (FRAME_W, FRAME_H)
     assert img.mode == "RGB"
 
 
@@ -174,3 +175,6 @@ def test_notebook_cell4_has_ffmpeg_fallback() -> None:
     assert "target_times" in cell4_src
     assert "missing" in cell4_src
     assert "Hanya dapat" in cell4_src
+    assert "timeout_sec=20" in cell4_src
+    assert 'f"scale={FRAME_W}:{FRAME_H}"' in cell4_src
+    assert "_OPENCV_UNDECODABLE_VIDEO_PATHS" in cell4_src

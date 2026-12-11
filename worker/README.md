@@ -10,8 +10,12 @@ imported as files.
 
 - `SIDE-AI-EDITOR-Colab-v2.ipynb`: Colab notebook (v2, corrected).
   Cell 1 holds the only per-run config (VOD path, job id, Drive mount).
-  It runs Whisper large-v3-turbo for transcription and Qwen2.5-VL-7B-Instruct
-  4-bit for visual analysis, and writes one `candidates.json` per slice
+  It runs Whisper large-v3-turbo for transcription and, by default,
+  Qwen3-VL-8B-Instruct from the pre-quantized static bnb-4bit checkpoint
+  (`unsloth/Qwen3-VL-8B-Instruct-bnb-4bit`) for visual analysis.
+  Qwen2.5-VL-7B-Instruct remains selectable as fallback (`VLM_MODEL` in
+  notebook Cell 1, `--vlm-model qwen2.5-vl-7b` for the pipeline, or the
+  Vision Model setting in the app). It writes one `candidates.json` per slice
   plus a `.done` marker. Requires a GPU runtime; it is not feasible on
   the target CPU.
 - `merge_colab_candidates.py`: merges per-slice `candidates.json` files

@@ -255,8 +255,7 @@ class _FakeProcessor:
 
     def apply_chat_template(self, msgs, tokenize=False, add_generation_prompt=True):
         return "prompt"
-
-    def __call__(self, text=None, images=None, videos=None, padding=True, return_tensors=None):
+    def __call__(self, text=None, images=None, videos=None, padding=True, return_tensors=None, do_resize=True):
         return _FakeInputs()
 
     def decode(self, ids, skip_special_tokens=True):
@@ -341,6 +340,7 @@ def colab_fakes(monkeypatch):
     transformers.AutoProcessor = _FakeAutoProcessor
     transformers.BitsAndBytesConfig = _FakeBitsAndBytesConfig
     transformers.Qwen2_5_VLForConditionalGeneration = _FakeQwenModel
+    transformers.Qwen3VLForConditionalGeneration = _FakeQwenModel
     transformers.pipeline = _fake_pipeline
     monkeypatch.setitem(sys.modules, "transformers", transformers)
     # No snapshot_download in this fake: model download measurement is
@@ -376,7 +376,7 @@ def colab_fakes(monkeypatch):
     monkeypatch.setitem(sys.modules, "cv2", cv2)
 
     qwen_vl_utils = types.ModuleType("qwen_vl_utils")
-    qwen_vl_utils.process_vision_info = lambda msgs: ([], [])
+    qwen_vl_utils.process_vision_info = lambda msgs, image_patch_size=None: ([], [])
     monkeypatch.setitem(sys.modules, "qwen_vl_utils", qwen_vl_utils)
 
     monkeypatch.setattr(

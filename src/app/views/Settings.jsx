@@ -12,6 +12,8 @@ import {
   logoutColab,
   getColabBackend,
   setColabBackend,
+  getColabVlmModel,
+  setColabVlmModel,
   getColabCliStatus,
   logoutColabCli,
 } from '../utils/electronClient';
@@ -23,6 +25,7 @@ export default function Settings() {
   const [info, setInfo] = useState(null);
   const [error, setError] = useState(null);
   const [colabBackend, setColabBackendState] = useState('mcp');
+  const [colabVlmModel, setColabVlmModelState] = useState('qwen3-vl-8b-bnb-4bit');
   const [cliStatus, setCliStatus] = useState(null);
   const [colabStatus, setColabStatus] = useState(null);
   const [driveStatus, setDriveStatus] = useState(null);
@@ -56,6 +59,11 @@ export default function Settings() {
     getColabBackend()
       .then((res) => {
         if (active && res?.backend) setColabBackendState(res.backend);
+      })
+      .catch(() => {});
+    getColabVlmModel()
+      .then((res) => {
+        if (active && res?.vlmModel) setColabVlmModelState(res.vlmModel);
       })
       .catch(() => {});
     getColabCliStatus()
@@ -202,6 +210,24 @@ export default function Settings() {
     }
   };
 
+  const handleVlmModelChange = async (nextModel) => {
+    setColabBusy(true);
+    setColabMsg(null);
+    try {
+      const res = await setColabVlmModel(nextModel);
+      setColabVlmModelState(res.vlmModel);
+      setColabMsg(
+        res.vlmModel === 'qwen2.5-vl-7b'
+          ? 'Colab VLM set to Qwen2.5-VL-7B fallback for new jobs.'
+          : 'Colab VLM set to Qwen3-VL-8B bnb-4bit for new jobs.',
+      );
+    } catch (err) {
+      setColabMsg(err.message);
+    } finally {
+      setColabBusy(false);
+    }
+  };
+
   const handleRefreshCliStatus = async () => {
     setColabBusy(true);
     setColabMsg(null);
@@ -300,6 +326,22 @@ export default function Settings() {
             >
               <option value="mcp">MCP (Cloud API)</option>
               <option value="cli-wsl">CLI via WSL2 (google-colab-cli)</option>
+            </select>
+          </div>
+
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
+            <label style={styles.rowLabel} htmlFor="colab-vlm-model-select">
+              Vision Model
+            </label>
+            <select
+              id="colab-vlm-model-select"
+              value={colabVlmModel}
+              disabled={colabBusy}
+              onChange={(e) => handleVlmModelChange(e.target.value)}
+              style={styles.input}
+            >
+              <option value="qwen3-vl-8b-bnb-4bit">Qwen3-VL-8B bnb-4bit (default)</option>
+              <option value="qwen2.5-vl-7b">Qwen2.5-VL-7B (fallback)</option>
             </select>
           </div>
 

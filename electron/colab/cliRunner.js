@@ -27,6 +27,7 @@ const { updateSessionRecord, readSessionRecord } = require("./sessionRecord");
 const { buildAlreadyRunningError } = require("./analysisOwner");
 const { provisionDriveToken, DRIVE_TOKEN_REMOTE_PATH } = require("./driveProvision");
 const { downloadDriveFile } = require("./driveApi");
+const { resolveVlmModel } = require("./vlmModel");
 
 function buildCliErrorHint(code, err) {
   // fallbackHint mirrors the plain job message (CLI wording) except
@@ -1090,6 +1091,19 @@ function createColabCliRunner(opts) {
 
   const driveFetchFn = opts.driveFetch || opts.fetchFn || globalThis.fetch;
 
+  // VLM selection for this runner: an explicit per-job value wins,
+  // then the persisted Settings value via opts.getVlmModel, then the
+  // Qwen3 default. Invalid values throw before provisioning.
+  function resolveJobVlmModel(explicit) {
+    const configured =
+      explicit !== undefined && explicit !== null && explicit !== ""
+        ? explicit
+        : typeof opts.getVlmModel === "function"
+          ? opts.getVlmModel()
+          : undefined;
+    return resolveVlmModel(configured);
+  }
+
   // Live heartbeat trackers, one per polling attempt. Power-resume
   // (main.js) resets all of them so a sleep gap does not false-positive
   // PIPELINE_TIMEOUT (spec Section 3.9).
@@ -1276,6 +1290,7 @@ function createColabCliRunner(opts) {
     cancelState,
     resumeStage = "transcribe",
     resumeAttempt = 0,
+    vlmModel,
     // Phase 2 re-attach: { sessionName, runtimeId } from a
     // probe-confirmed session record. Skips provisioning, upload,
     // install, restore, and launch and resumes polling the same session.
@@ -1286,6 +1301,7 @@ function createColabCliRunner(opts) {
     const mergeScriptPath = path.join(repoRoot, "worker", "merge_colab_candidates.py");
     const importScriptPath = path.join(repoRoot, "worker", "import_colab_transcript.py");
     const notebookCommit = resolveNotebookCommit(repoRoot, opts.notebookCommit);
+    const vlm = resolveJobVlmModel(vlmModel);
     // Resume attempts get a fresh session name (side-<jobId>-r<N>); the
     // first attempt keeps side-<jobId>. A resume never reuses the dead
     // session, and the suffix stays under the 63-char cap by construction.
@@ -2097,18 +2113,13 @@ function createColabCliRunner(opts) {
           `  '--video-path', ${JSON.stringify(`/content/${remoteVideoName}`)},`,
           "  '--output-dir', '/content/output',",
           `  '--job-id', ${JSON.stringify(jobId)},`,
+          `  '--notebook-commit', ${JSON.stringify(notebookCommit)},`,
+          `  '--vlm-model', ${JSON.stringify(vlm.key)},`,
           ...(effectiveResumeStage !== "transcribe"
-            ? [
-                `  '--notebook-commit', ${JSON.stringify(notebookCommit)},`,
-                `  '--resume-from-stage', ${JSON.stringify(effectiveResumeStage)},`,
-                ...driveLaunchArgs,
-                "]",
-              ]
-            : [
-                `  '--notebook-commit', ${JSON.stringify(notebookCommit)},`,
-                ...driveLaunchArgs,
-                "]",
-              ]),
+            ? [`  '--resume-from-stage', ${JSON.stringify(effectiveResumeStage)},`]
+            : []),
+          ...driveLaunchArgs,
+          "]",
           "logf = open('/content/output/pipeline.log', 'w')",
           "p = subprocess.Popen(args, stdout=logf, stderr=subprocess.STDOUT, start_new_session=True)",
           "print(f'LAUNCHED pid={p.pid}')",
@@ -2118,7 +2129,7 @@ function createColabCliRunner(opts) {
           stage: "COLAB_TRANSCRIBING",
           status: "RUNNING",
           percent: 35,
-          message: "CLI (WSL): starting Whisper + Qwen2.5-VL pipeline in background...",
+          message: `CLI (WSL): starting Whisper + ${vlm.label} pipeline in background...`,
         });
         const launchRes = await timedStage("launch", () =>
           cli.execCode(sessionName, launchCode, {
@@ -2897,10 +2908,11 @@ function createColabCliRunner(opts) {
     }
   }
 
-  async function startColabJob({ vodId, vodPath, durationSec }) {
+  async function startColabJob({ vodId, vodPath, durationSec, vlmModel }) {
     if (!vodId || !vodPath) {
       throw new Error("vodId and vodPath are required for Colab CLI analysis.");
     }
+    const vlm = resolveJobVlmModel(vlmModel);
     if (!fsApi.existsSync(vodPath)) {
       throw new Error(`VOD file not found: ${vodPath}`);
     }
@@ -2912,13 +2924,13 @@ function createColabCliRunner(opts) {
     }
     startingVods.add(vodId);
     try {
-      return await startColabJobGuarded({ vodId, vodPath, durationSec });
+      return await startColabJobGuarded({ vodId, vodPath, durationSec, vlmModel: vlm.key });
     } finally {
       startingVods.delete(vodId);
     }
   }
 
-  async function startColabJobGuarded({ vodId, vodPath, durationSec }) {
+  async function startColabJobGuarded({ vodId, vodPath, durationSec, vlmModel }) {
     // Phase 2 per-VOD analysisOwner lock: a live local or other-backend
     // analysis for the same VOD rejects with ALREADY_RUNNING.
     if (typeof opts.checkAnalysisOwner === "function") {
@@ -2991,6 +3003,7 @@ function createColabCliRunner(opts) {
             cancelState,
             resumeStage,
             resumeAttempt: resumesUsed,
+            vlmModel,
           });
           break;
         } catch (err) {

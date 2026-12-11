@@ -209,7 +209,7 @@ jobIds contain `_`, replace with `-`).
 3. Install deps: `colab install -s side-<jobId> -r <requirements>` if a
    requirements file exists for the worker, else `colab install -s
    side-<jobId> transformers==4.57.1 accelerate==1.10.0 bitsandbytes==0.48.0
-   qwen-vl-utils==0.0.11 opencv-python-headless==4.10.0.84`. (`install` uses
+   qwen-vl-utils==0.0.14 opencv-python-headless==4.10.0.84`. (`install` uses
    uv, falls back to pip; accepts `-r FILE` or package names — verified in
    the 0.8.1 docs.) Reuse the exact pins from the notebook cell 2.
 4. Execute `worker/colab_pipeline.py` on the runtime. OPEN QUESTIONS the

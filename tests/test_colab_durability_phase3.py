@@ -386,8 +386,8 @@ def minimal_model_fakes(monkeypatch):
     for name in (
         "AutoModelForSpeechSeq2Seq",
         "AutoProcessor",
-        "BitsAndBytesConfig",
-        "Qwen2_5_VLForConditionalGeneration",
+        "BitsAndBytesConfig",        "Qwen2_5_VLForConditionalGeneration",
+        "Qwen3VLForConditionalGeneration",
     ):
         setattr(transformers, name, object)
     transformers.pipeline = lambda *args, **kwargs: None
@@ -397,7 +397,7 @@ def minimal_model_fakes(monkeypatch):
     cv2.VideoCapture = lambda path: SimpleNamespace(release=lambda: None)
     monkeypatch.setitem(sys.modules, "cv2", cv2)
     qwen_vl_utils = types.ModuleType("qwen_vl_utils")
-    qwen_vl_utils.process_vision_info = lambda msgs: ([], [])
+    qwen_vl_utils.process_vision_info = lambda msgs, image_patch_size=None: ([], [])
     monkeypatch.setitem(sys.modules, "qwen_vl_utils", qwen_vl_utils)
     return None
 

@@ -17,6 +17,7 @@ const {
 } = require("../colab/reconciler");
 const { readSessionRecord } = require("../colab/sessionRecord");
 const { createAnalysisOwnerChecker } = require("../colab/analysisOwner");
+const { isValidVlmModel, normalizeVlmModel } = require("../colab/vlmModel");
 
 const VALID_COLAB_BACKENDS = new Set(["mcp", "cli-wsl"]);
 
@@ -29,42 +30,55 @@ function registerColabIpc(ctx) {
   const path = ctx.path || pathDefault;
   const settingsPath = path.join(paths.DATA_DIR, "colab-settings.json");
 
-  function readBackendSetting() {
+  function readSettings() {
     try {
-      if (!fs.existsSync(settingsPath)) return "mcp";
+      if (!fs.existsSync(settingsPath)) return {};
       const parsed = JSON.parse(fs.readFileSync(settingsPath, "utf8"));
-      return VALID_COLAB_BACKENDS.has(parsed?.colab_backend)
-        ? parsed.colab_backend
-        : "mcp";
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+        ? parsed
+        : {};
     } catch {
-      return "mcp";
+      return {};
     }
+  }
+
+  function writeSettings(patch) {
+    const existing = readSettings();
+    fs.mkdirSync(path.dirname(settingsPath), { recursive: true });
+    const tmp = `${settingsPath}.tmp`;
+    fs.writeFileSync(
+      tmp,
+      JSON.stringify({ ...existing, ...patch }, null, 2),
+      "utf8",
+    );
+    fs.renameSync(tmp, settingsPath);
+  }
+
+  function readBackendSetting() {
+    const parsed = readSettings();
+    return VALID_COLAB_BACKENDS.has(parsed.colab_backend)
+      ? parsed.colab_backend
+      : "mcp";
   }
 
   function writeBackendSetting(backend) {
     if (!VALID_COLAB_BACKENDS.has(backend)) {
       throw new Error(`Invalid colab_backend: ${backend}`);
     }
-    let existing = {};
-    try {
-      if (fs.existsSync(settingsPath)) {
-        const parsed = JSON.parse(fs.readFileSync(settingsPath, "utf8"));
-        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-          existing = parsed;
-        }
-      }
-    } catch {
-      existing = {};
-    }
-    fs.mkdirSync(path.dirname(settingsPath), { recursive: true });
-    const tmp = `${settingsPath}.tmp`;
-    fs.writeFileSync(
-      tmp,
-      JSON.stringify({ ...existing, colab_backend: backend }, null, 2),
-      "utf8",
-    );
-    fs.renameSync(tmp, settingsPath);
+    writeSettings({ colab_backend: backend });
     return backend;
+  }
+
+  function readVlmModelSetting() {
+    return normalizeVlmModel(readSettings().vlm_model);
+  }
+
+  function writeVlmModelSetting(vlmModel) {
+    if (!isValidVlmModel(vlmModel)) {
+      throw new Error(`Invalid vlm_model: ${vlmModel}`);
+    }
+    writeSettings({ vlm_model: vlmModel });
+    return vlmModel;
   }
 
   // Duration prober for the shared VOD_TOO_LONG guard: ffprobe via the main
@@ -122,6 +136,7 @@ function registerColabIpc(ctx) {
       log,
       probeDurationSec,
       checkAnalysisOwner,
+      getVlmModel: readVlmModelSetting,
     });
 
   const cli = ctx.colabCli || createColabCliClient({ log });
@@ -135,6 +150,7 @@ function registerColabIpc(ctx) {
       log,
       probeDurationSec,
       checkAnalysisOwner,
+      getVlmModel: readVlmModelSetting,
       // Phase 3: the CLI runner provisions a fresh Drive access token
       // per attempt from the OAuth manager, and reads Drive backup
       // settings from the same encrypted store.
@@ -244,6 +260,15 @@ function registerColabIpc(ctx) {
   ipcMain.handle("colab:set-backend", async (_e, payload) => {
     const backend = payload && payload.backend;
     return { backend: writeBackendSetting(backend) };
+  });
+
+  ipcMain.handle("colab:get-vlm-model", async () => {
+    return { vlmModel: readVlmModelSetting() };
+  });
+
+  ipcMain.handle("colab:set-vlm-model", async (_e, payload) => {
+    const vlmModel = payload && payload.vlmModel;
+    return { vlmModel: writeVlmModelSetting(vlmModel) };
   });
 
   ipcMain.handle("colab:get-cli-status", async () => {

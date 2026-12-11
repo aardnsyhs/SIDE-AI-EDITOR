@@ -454,6 +454,10 @@ async function testRunnerOverlapEarlyStopAndTimings(tmpDir) {
       qwenSnapshotBytes: null,
       qwenDownloadStatus: null,
       qwenLoadIncludesDownload: null,
+      qwenDeviceMapAllCuda: null,
+      qwenDeviceMapDevices: null,
+      qwenModelDtype: null,
+      qwenAttnImplementation: null,
     },
   );
   const stopTiming = timings.find((l) => l.data.stage === "stop");
@@ -1043,12 +1047,33 @@ function testTimingSanitizeAndMergeUnits() {
       snapshot_bytes: 10,
       download_status: "bogus",
       load_includes_download: "no",
+      device_map_all_cuda: true,
+      device_map_devices: ["cuda:0"],
+      model_dtype: "torch.float16",
+      attn_implementation: "sdpa",
     },
   });
   assert.strictEqual(sanitized.whisperDownloadStatus, "ok");
   assert.strictEqual(sanitized.whisperLoadIncludesDownload, false);
   assert.strictEqual(sanitized.qwenDownloadStatus, null);
   assert.strictEqual(sanitized.qwenLoadIncludesDownload, null);
+  assert.strictEqual(sanitized.qwenDeviceMapAllCuda, true);
+  assert.deepStrictEqual(sanitized.qwenDeviceMapDevices, ["cuda:0"]);
+  assert.strictEqual(sanitized.qwenModelDtype, "torch.float16");
+  assert.strictEqual(sanitized.qwenAttnImplementation, "sdpa");
+  // Placement junk from the remote worker becomes honest nulls.
+  const junkPlacement = sanitizeModelTimingsForLog({
+    qwen: {
+      device_map_all_cuda: "yes",
+      device_map_devices: ["cuda:0", "evil; rm -rf"],
+      model_dtype: "float16; DROP",
+      attn_implementation: 42,
+    },
+  });
+  assert.strictEqual(junkPlacement.qwenDeviceMapAllCuda, null);
+  assert.strictEqual(junkPlacement.qwenDeviceMapDevices, null);
+  assert.strictEqual(junkPlacement.qwenModelDtype, null);
+  assert.strictEqual(junkPlacement.qwenAttnImplementation, null);
   // Later nulls never erase earned records; non-null (incl. false) wins.
   const merged = mergeModelTimingFields(sanitized, {
     whisperDownloadMs: null,
@@ -1068,6 +1093,7 @@ function testTimingSanitizeAndMergeUnits() {
   assert.deepStrictEqual(
     sanitizeSliceTimingForLog({
       frame_extract_sec: 1.5,
+      frame_wait_sec: 0.25,
       qwen_generate_sec: 90,
       prompt_tokens: 4590,
       generated_tokens: 210,
@@ -1078,6 +1104,7 @@ function testTimingSanitizeAndMergeUnits() {
     }),
     {
       frameExtractSec: 1.5,
+      frameWaitSec: 0.25,
       qwenGenerateSec: 90,
       hookGenerateSec: null,
       promptTokens: 4590,

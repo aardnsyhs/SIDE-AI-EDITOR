@@ -4761,8 +4761,8 @@ test("Block 4E-4: main.js exports compatibility, 26-channel 1:1 IPC mapping, and
     ].map((m) => m[1]);
     assert.strictEqual(
       invokeMatches.length,
-      48,
-      `Expected 48 preload channels, got ${invokeMatches.length}`,
+      50,
+      `Expected 50 preload channels, got ${invokeMatches.length}`,
     );
     assert.deepStrictEqual(duplicateChannels, []);
     for (const ch of invokeMatches) {
@@ -5542,7 +5542,7 @@ test("Block 4E-5: shared/subtitleUtils preserves 33 exports, shim identity, extr
 
 // ---- Block 4E-6: Type-Safe Electron IPC Client & Runtime Contract Validation ----
 
-test("Block 4E-6: electron-api.d.ts, preload.js, and electronClient cover all 52 properties with zero raw UI calls", () => {
+test("Block 4E-6: electron-api.d.ts, preload.js, and electronClient cover all 54 properties with zero raw UI calls", () => {
   const repoRoot = path.resolve(__dirname, "..", "..");
   const preloadSrc = fs.readFileSync(
     path.join(repoRoot, "electron", "preload.js"),
@@ -5603,6 +5603,8 @@ test("Block 4E-6: electron-api.d.ts, preload.js, and electronClient cover all 52
     "cleanupColabRuntime",
     "getColabBackend",
     "setColabBackend",
+    "getColabVlmModel",
+    "setColabVlmModel",
     "getColabCliStatus",
     "logoutColabCli",
     "reconcileColabJob",
@@ -5610,7 +5612,7 @@ test("Block 4E-6: electron-api.d.ts, preload.js, and electronClient cover all 52
     "stopOrphanedRuntime",
     "getStartupReconciliation",
   ];
-  assert.strictEqual(expectedPreloadProps.length, 52);
+  assert.strictEqual(expectedPreloadProps.length, 54);
 
   // Extract exposed keys from contextBridge.exposeInMainWorld('electronAPI', { ... })
   const bridgeBlockMatch = preloadSrc.match(
@@ -7193,6 +7195,23 @@ test("Colab CLI (WSL2) audit fixes: M1 stale poll fail-fast, M2 signal sentinel,
   const savedSettings = JSON.parse(fs.readFileSync(settingsPath, "utf8"));
   assert.strictEqual(savedSettings.custom_note, "keep_me");
   assert.strictEqual(savedSettings.colab_backend, "cli-wsl");
+  // VLM model setting: default Qwen3, fallback persists without
+  // clobbering sibling keys, invalid values fail closed.
+  assert.deepStrictEqual(await handlers.get("colab:get-vlm-model")(), {
+    vlmModel: "qwen3-vl-8b-bnb-4bit",
+  });
+  assert.deepStrictEqual(
+    await handlers.get("colab:set-vlm-model")(null, { vlmModel: "qwen2.5-vl-7b" }),
+    { vlmModel: "qwen2.5-vl-7b" },
+  );
+  const savedVlmSettings = JSON.parse(fs.readFileSync(settingsPath, "utf8"));
+  assert.strictEqual(savedVlmSettings.custom_note, "keep_me");
+  assert.strictEqual(savedVlmSettings.colab_backend, "cli-wsl");
+  assert.strictEqual(savedVlmSettings.vlm_model, "qwen2.5-vl-7b");
+  await assert.rejects(
+    () => handlers.get("colab:set-vlm-model")(null, { vlmModel: "someone/else" }),
+    /Invalid vlm_model/,
+  );
 
   // M1 + M4 + M6: fail fast after 3 download errors, capture pipeline.log on failure, retry stop if first stop fails
   const vodPath = path.join(tmpDir, "slice.mp4");
@@ -12313,6 +12332,7 @@ test("Phase 3 CLI drive enabled: provisions a fresh token per attempt, passes --
     assert.ok(launchCode.includes("'--drive-folder-id'"), "pipeline gets --drive-folder-id");
     assert.ok(launchCode.includes("folder-1"), "pipeline gets the configured folder id");
     assert.ok(launchCode.includes("os.chmod('/content/.drive_access_token', 0o600)"), "token file is chmod 600 on the runtime");
+    assert.ok(launchCode.includes("'--vlm-model', \"qwen3-vl-8b-bnb-4bit\""), "pipeline gets the default Qwen3 VLM");
     assert.ok(
       !JSON.stringify(logLines).includes(token),
       "the token value must never appear in any log line",
@@ -12426,6 +12446,7 @@ test("Phase 3 MCP drive enabled: uploads drive_backup.py and the token, passes -
     assert.ok(uploadedNames.includes(".drive_access_token"), "token file uploaded to the runtime");
     assert.ok(launchCode && launchCode.includes("'--drive-backup'"), "pipeline gets --drive-backup");
     assert.ok(launchCode.includes("folder-1"), "pipeline gets the configured folder id");
+    assert.ok(launchCode.includes("'--vlm-model', \"qwen3-vl-8b-bnb-4bit\""), "pipeline gets the default Qwen3 VLM");
     const logged = logLines.find((l) => l.msg === "colab_mcp_drive_backup");
     assert.ok(logged, "observed Drive backup file ids are logged");
     assert.deepStrictEqual(logged.data.files, { "whisper.json": "drive-w" });

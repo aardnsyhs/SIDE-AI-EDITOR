@@ -50,8 +50,10 @@ def _sample_candidate(hook_text: str | None = "UDAH SAMA-SAMA SUKA TAPI NGGAK AD
 
 def test_qwen_prompt_drafts_hook_text_mocked() -> None:
     captured_prompts: list[str] = []
+    captured_messages: list = []
 
     def fake_generate(messages, max_new_tokens=64):
+        captured_messages.append(messages)
         captured_prompts.append(messages[1]["content"][-1]["text"])
         return '"UDAH SAMA-SAMA SUKA TAPI NGGAK ADA KEPASTIAN?"\n'
 
@@ -62,6 +64,12 @@ def test_qwen_prompt_drafts_hook_text_mocked() -> None:
     )
     assert captured_prompts
     assert "1,5 detik" in captured_prompts[0]
+    # Text only: no frame rides along with the hook generate.
+    assert all(
+        part.get("type") != "image"
+        for msg in captured_messages[0]
+        for part in msg["content"]
+    )
     assert hook == "UDAH SAMA-SAMA SUKA TAPI NGGAK ADA KEPASTIAN?"
     assert len(hook.split()) <= HOOK_MAX_WORDS
 
@@ -72,6 +80,8 @@ def test_qwen_prompt_drafts_hook_text_mocked() -> None:
     nb = json.loads(Path("worker/SIDE-AI-EDITOR-Colab-v2.ipynb").read_text(encoding="utf-8"))
     cell6_src = "".join(nb["cells"][6]["source"])
     assert '"hook_text": hook_text' in cell6_src
+    assert "frames[nearest]" not in cell6_src
+    assert '{"type": "image", "image": frame}' not in cell6_src
 
 
 def test_merge_preserves_hook_text_verbatim() -> None:

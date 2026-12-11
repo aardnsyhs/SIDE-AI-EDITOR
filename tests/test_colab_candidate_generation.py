@@ -338,8 +338,8 @@ def test_short_input_candidate_stays_bounded() -> None:
 def qwen_raw_payload(complete: bool, slices: list[dict]) -> dict:
     first = slices[0]
     return {
-        "model": "Qwen/Qwen2.5-VL-7B-Instruct",
-        "quantization": "4-bit",
+        "model": "unsloth/Qwen3-VL-8B-Instruct-bnb-4bit",
+        "quantization": "bnb-4bit-prequantized",
         "raw": first["raw"],
         "parsed": first["parsed"],
         "hook_text": first["hook_text"],
@@ -451,6 +451,14 @@ class _FakeProcessor:
             if isinstance(part, dict)
         )
         self._calls["prompts"].append(text)
+        self._calls.setdefault("image_counts", []).append(
+            sum(
+                1
+                for msg in msgs
+                for part in msg["content"]
+                if isinstance(part, dict) and part.get("type") == "image"
+            )
+        )
         if "hook pembuka" in text:
             self._pending = "Siapa yang berani menantang mereka?"
         else:
@@ -459,8 +467,8 @@ class _FakeProcessor:
             category, score, moment = SLICE_RESPONSES[start]
             self._pending = json.dumps(make_parsed(category, score, moment))
         return "prompt"
-
-    def __call__(self, text=None, images=None, videos=None, padding=True, return_tensors=None):
+    def __call__(self, text=None, images=None, videos=None, padding=True, return_tensors=None, do_resize=True):
+        self._calls.setdefault("processor_do_resize", []).append(do_resize)
         return _FakeInputs()
 
     def decode(self, ids, skip_special_tokens=True):
@@ -512,16 +520,24 @@ def colab_fakes_411(monkeypatch, tmp_path):
         def __init__(self, *args, **kwargs):
             pass
 
-    class _FakeQwenModel:
+    class _FakeQwen3Model:
         @classmethod
         def from_pretrained(cls, *args, **kwargs):
             calls["qwen_load"] += 1
+            calls["qwen_load_args"] = args
+            calls["qwen_load_kwargs"] = kwargs
+            calls["qwen_loader_class"] = cls.__name__
 
             def _generate(**kw):
                 calls["generate_kwargs"].append(kw)
                 return _FakeGenIds()
 
-            return SimpleNamespace(generate=_generate)
+            return SimpleNamespace(
+                generate=_generate,
+                hf_device_map={"model.layers.0": 0, "lm_head": "cuda:0"},
+                dtype="torch.float16",
+                config=SimpleNamespace(_attn_implementation="sdpa"),
+            )
 
     def _fake_pipeline(task, model=None, tokenizer=None, feature_extractor=None, dtype=None):
         chunks = []
@@ -535,7 +551,8 @@ def colab_fakes_411(monkeypatch, tmp_path):
     transformers.AutoModelForSpeechSeq2Seq = _FakeWhisperModel
     transformers.AutoProcessor = _FakeAutoProcessor
     transformers.BitsAndBytesConfig = _FakeBitsAndBytesConfig
-    transformers.Qwen2_5_VLForConditionalGeneration = _FakeQwenModel
+    transformers.Qwen2_5_VLForConditionalGeneration = _FakeQwen3Model
+    transformers.Qwen3VLForConditionalGeneration = _FakeQwen3Model
     transformers.pipeline = _fake_pipeline
     monkeypatch.setitem(sys.modules, "transformers", transformers)
 
@@ -597,7 +614,11 @@ def colab_fakes_411(monkeypatch, tmp_path):
     monkeypatch.setitem(sys.modules, "cv2", cv2)
 
     qwen_vl_utils = types.ModuleType("qwen_vl_utils")
-    qwen_vl_utils.process_vision_info = lambda msgs: ([], [])
+    def _fake_process_vision_info(msgs, image_patch_size=None):
+        calls.setdefault("image_patch_sizes", []).append(image_patch_size)
+        return [], []
+
+    qwen_vl_utils.process_vision_info = _fake_process_vision_info
     monkeypatch.setitem(sys.modules, "qwen_vl_utils", qwen_vl_utils)
 
     monkeypatch.setattr(
@@ -631,14 +652,15 @@ def test_run_pipeline_411s_slices_once_loaded_models(tmp_path, colab_fakes_411) 
     out = tmp_path / "output"
     assert calls["whisper_load"] == 1
     assert calls["qwen_load"] == 1
-    assert [repo_id for repo_id, _patterns in calls["model_downloads"]] == [
-        "openai/whisper-large-v3-turbo",
-        "Qwen/Qwen2.5-VL-7B-Instruct",
+    assert [repo_id for repo_id, _patterns in calls["model_downloads"]] == [        "openai/whisper-large-v3-turbo",
+        "unsloth/Qwen3-VL-8B-Instruct-bnb-4bit",
     ]
     assert calls["frames"] == 15  # 5 frames x 3 slices, extracted once each
 
     qwen_raw = json.loads((out / "qwen_raw.json").read_text(encoding="utf-8"))
     assert qwen_raw["complete"] is True
+    assert qwen_raw["model"] == "unsloth/Qwen3-VL-8B-Instruct-bnb-4bit"
+    assert qwen_raw["quantization"] == "bnb-4bit-prequantized"
     assert qwen_raw["schema_version"] == 2
     assert [s["slice_index"] for s in qwen_raw["slices"]] == [0, 1, 2]
     assert qwen_raw["parsed"]["kategori_utama"] == "lucu"  # first-slice mirror
@@ -661,6 +683,37 @@ def test_run_pipeline_411s_slices_once_loaded_models(tmp_path, colab_fakes_411) 
     assert qwen_raw["model_timings"]["qwen"]["snapshot_bytes"] == 4098
     assert qwen_raw["model_timings"]["qwen"]["load_sec"] >= 0
     assert qwen_raw["model_timings"]["qwen"]["load_includes_download"] is False
+    # Qwen load is pinned (fp16, cuda, sdpa, low CPU mem) and the
+    # placement evidence from the loaded model rides model_timings.
+    load_kwargs = calls["qwen_load_kwargs"]
+    assert load_kwargs["dtype"] == "float16"
+    assert load_kwargs["device_map"] == "cuda"
+    assert load_kwargs["attn_implementation"] == "sdpa"
+    assert load_kwargs["low_cpu_mem_usage"] is True
+    # Pre-quantized checkpoint: no second runtime quantization, and
+    # Qwen3 preprocessing uses patch 16 with do_resize=False.
+    assert "quantization_config" not in load_kwargs
+    assert calls["qwen_load_args"] == ("unsloth/Qwen3-VL-8B-Instruct-bnb-4bit",)
+    assert calls["image_patch_sizes"] and set(calls["image_patch_sizes"]) == {16}
+    assert calls["processor_do_resize"] and set(calls["processor_do_resize"]) == {False}
+    qwen_timing = qwen_raw["model_timings"]["qwen"]
+    assert qwen_timing["device_map_all_cuda"] is True
+    assert qwen_timing["device_map_devices"] == ["cuda:0"]
+    assert qwen_timing["model_dtype"] == "torch.float16"
+    assert qwen_timing["attn_implementation"] == "sdpa"
+    assert qwen_timing["gpu_allocated_mb"] == 123.5
+    assert qwen_timing["gpu_reserved_mb"] == 234.6
+    assert qwen_timing["gpu_max_allocated_mb"] == 123.5
+    assert qwen_timing["gpu_max_reserved_mb"] == 234.6
+    assert "frame_wait_sec" in qwen_raw["timings_sec"]
+    # Hook generates carry no image; slice generates carry 10.
+    for prompt, image_count in zip(
+        calls["prompts"], calls["image_counts"], strict=True
+    ):
+        if "hook pembuka" in prompt:
+            assert image_count == 0
+        elif "Analisis slice" in prompt:
+            assert image_count == 10
     # Generation cap: slice JSON calls use the shared constant, hook
     # calls keep their small cap, and no call pays repetition_penalty.
     assert QWEN_MAX_NEW_TOKENS == 640
@@ -673,6 +726,8 @@ def test_run_pipeline_411s_slices_once_loaded_models(tmp_path, colab_fakes_411) 
     # fake generate rounds to zero seconds, positive otherwise.
     for entry in qwen_raw["slices"]:
         slice_timings = entry["timings_sec"]
+        assert slice_timings["frame_extract_sec"] >= 0
+        assert slice_timings["frame_wait_sec"] >= 0
         assert slice_timings["prompt_tokens"] == 10
         assert slice_timings["generated_tokens"] == 25
         assert slice_timings["qwen_retry_count"] == 0
@@ -769,7 +824,7 @@ def test_analyze_resume_reuses_partial_slices(tmp_path, colab_fakes_411) -> None
     assert calls["whisper_load"] == 0
     assert calls["qwen_load"] == 1
     assert [repo_id for repo_id, _patterns in calls["model_downloads"]] == [
-        "Qwen/Qwen2.5-VL-7B-Instruct"
+        "unsloth/Qwen3-VL-8B-Instruct-bnb-4bit"
     ]
     assert calls["frames"] == 10  # only slices 1 and 2 extracted
     slice_prompts = [p for p in calls["prompts"] if "Analisis slice" in p]
@@ -777,6 +832,38 @@ def test_analyze_resume_reuses_partial_slices(tmp_path, colab_fakes_411) -> None
     qwen_raw = json.loads((out / "qwen_raw.json").read_text(encoding="utf-8"))
     assert qwen_raw["complete"] is True
     assert len(qwen_raw["slices"]) == 3
+
+def test_analyze_resume_discards_partial_slices_from_other_vlm(tmp_path, colab_fakes_411) -> None:
+    calls = colab_fakes_411
+    out = tmp_path / "output"
+    out.mkdir(parents=True)
+    (out / "whisper.json").write_text(
+        json.dumps(
+            {
+                "model": "openai/whisper-large-v3-turbo",
+                "language": "indonesian",
+                "text": "dialog pada",
+                "segments": make_segments(),
+            }
+        ),
+        encoding="utf-8",
+    )
+    partial = qwen_raw_payload(
+        False,
+        [slice_result(0, 0, 180, make_parsed("lucu", 8.0, (20.0, 70.0)), hook="hook satu")],
+    )
+    # Partial slices produced by the Qwen2.5 fallback must not be
+    # reused under the default Qwen3 provenance.
+    partial["model"] = "Qwen/Qwen2.5-VL-7B-Instruct"
+    partial["quantization"] = "4-bit"
+    (out / "qwen_raw.json").write_text(json.dumps(partial), encoding="utf-8")
+    assert run_pipeline(_make_args(tmp_path, resume_from_stage="analyze")) == 0
+    assert calls["frames"] == 15  # all three slices re-analyzed
+    slice_prompts = [p for p in calls["prompts"] if "Analisis slice" in p]
+    assert len(slice_prompts) == 3
+    qwen_raw = json.loads((out / "qwen_raw.json").read_text(encoding="utf-8"))
+    assert qwen_raw["model"] == "unsloth/Qwen3-VL-8B-Instruct-bnb-4bit"
+    assert qwen_raw["complete"] is True
 
 
 def test_slice_done_progress_reports_slices_completed(
@@ -1024,10 +1111,20 @@ def test_notebook_mirrors_taxonomy_slicing_and_honesty() -> None:
         '"generated_tokens"',
         '"qwen_retry_count"',
         '"generation_tokens_per_sec"',
+        '"frame_wait_sec"',
+        '"device_map": "cuda"',
+        '"attn_implementation": "sdpa"',
+        '"dtype": torch.float16',
+        '"low_cpu_mem_usage": True',
+        "_qwen_placement_evidence",
+        "_OPENCV_UNDECODABLE_VIDEO_PATHS",
+        "_build_qwen_json_retry_messages",
     ):
         assert token in source, token
     assert "max_new_tokens=1200" not in source
     assert "repetition_penalty=" not in source
+    assert 'device_map="auto"' not in source
+    assert "frames[nearest]" not in source
     assert '"suggested_crop_offset_x": 0.50' not in source
     assert '"audio_coverage_pct": 1.0' not in source
 
@@ -1087,7 +1184,6 @@ def test_draft_hook_without_core_transcript_is_honest_empty() -> None:
         "   ",
         "grafiti filsafat di dinding gang",
         lambda msgs, max_new_tokens=64: calls.append(msgs) or "hook grafiti",
-        frames=[object()],
     )
     assert hook == ""
     assert calls == []

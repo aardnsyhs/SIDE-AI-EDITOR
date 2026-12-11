@@ -6,7 +6,7 @@ Runs on a Google Colab T4 GPU runtime without Drive mount:
 2. Extracts 16 kHz mono WAV and runs Whisper large-v3-turbo once over the
    whole input (30s chunking + normalization), while CPU frame extraction
    for the first slice overlaps on a prefetch thread.
-3. Unloads Whisper, loads Qwen2.5-VL-7B-Instruct 4-bit once, and scores
+3. Unloads Whisper, loads the selected Qwen VLM 4-bit once, and scores
    each 180s slice (30s overlap) from 5 frames + top 40% HUD crops plus
    that slice's timestamped transcript only. qwen_raw.json is checkpointed
    after every slice (complete=false) so an interrupted analyze resumes
@@ -146,9 +146,104 @@ PINNED_PACKAGES = [
     "transformers==4.57.1",
     "accelerate==1.10.0",
     "bitsandbytes==0.48.0",
-    "qwen-vl-utils==0.0.11",
+    # 0.0.14 is required for process_vision_info(image_patch_size=16),
+    # which Qwen3-VL needs for its 32px vision grid.
+    "qwen-vl-utils==0.0.14",
     "opencv-python-headless==4.10.0.84",
 ]
+
+# Selectable VLM checkpoints. The default is the pre-quantized static
+# bnb-4bit Qwen3 build, so a fresh runtime downloads the 4-bit weights
+# directly instead of the full bf16 checkpoint plus on-the-fly
+# quantization. Qwen2.5 stays as the measured fallback and keeps its
+# runtime BitsAndBytesConfig path. Selection is an allowlist: an
+# unknown value fails closed instead of loading an arbitrary repo.
+DEFAULT_VLM_MODEL = "qwen3-vl-8b-bnb-4bit"
+VLM_MODELS = {
+    "qwen3-vl-8b-bnb-4bit": {
+        "model_id": "unsloth/Qwen3-VL-8B-Instruct-bnb-4bit",
+        "label": "Qwen3-VL-8B-Instruct bnb-4bit",
+        "loader_class": "Qwen3VLForConditionalGeneration",
+        "image_patch_size": 16,
+        "prequantized": True,
+        "quantization": "bnb-4bit-prequantized",
+    },
+    "qwen2.5-vl-7b": {
+        "model_id": "Qwen/Qwen2.5-VL-7B-Instruct",
+        "label": "Qwen2.5-VL-7B-Instruct",
+        "loader_class": "Qwen2_5_VLForConditionalGeneration",
+        "image_patch_size": 14,
+        "prequantized": False,
+        "quantization": "4-bit",
+    },
+}
+
+
+def resolve_vlm_model(selection=None) -> dict:
+    """Resolve a VLM selection key or exact repo id to its config.
+
+    Empty selection means the default. Anything outside the allowlist
+    raises ValueError so a typo cannot silently load another model.
+    """
+    raw = str(selection or "").strip()
+    if not raw:
+        raw = DEFAULT_VLM_MODEL
+    if raw in VLM_MODELS:
+        return {"key": raw, **VLM_MODELS[raw]}
+    for key, config in VLM_MODELS.items():
+        if raw == config["model_id"]:
+            return {"key": key, **config}
+    raise ValueError(
+        "--vlm-model must be one of "
+        + ", ".join(sorted(VLM_MODELS))
+        + f", got {selection!r}."
+    )
+
+
+def vlm_load_kwargs(vlm_config: dict, torch_module, bits_and_bytes_config_cls) -> dict:
+    """from_pretrained kwargs for one VLM config.
+
+    Both models pin fp16, CUDA, SDPA, and low CPU memory. Only the
+    runtime-quantized fallback receives a BitsAndBytesConfig; the
+    pre-quantized checkpoint carries its quantization_config in
+    config.json and must not be quantized a second time.
+    """
+    kwargs = {
+        "dtype": torch_module.float16,
+        "device_map": "cuda",
+        "attn_implementation": "sdpa",
+        "low_cpu_mem_usage": True,
+    }
+    if not vlm_config["prequantized"]:
+        kwargs["quantization_config"] = bits_and_bytes_config_cls(
+            load_in_4bit=True,
+            bnb_4bit_compute_dtype=torch_module.float16,
+            bnb_4bit_use_double_quant=True,
+        )
+    return kwargs
+
+
+def build_vlm_inputs(processor, process_vision_info_fn, messages, vlm_config: dict):
+    """Build processor inputs with the selected model's vision grid.
+
+    qwen-vl-utils resizes images to patch_size * merge_size multiples
+    (Qwen3: 16*2=32, Qwen2.5: 14*2=28). do_resize=False stops the
+    processor resizing a second time to a different grid.
+    """
+    text_input = processor.apply_chat_template(
+        messages, tokenize=False, add_generation_prompt=True
+    )
+    image_inputs, video_inputs = process_vision_info_fn(
+        messages, image_patch_size=vlm_config["image_patch_size"]
+    )
+    return processor(
+        text=[text_input],
+        images=image_inputs,
+        videos=video_inputs,
+        padding=True,
+        return_tensors="pt",
+        do_resize=False,
+    ).to("cuda")
 
 
 HEARTBEAT_INTERVAL_SEC = 30.0
@@ -412,15 +507,15 @@ HOOK_MAX_WORDS = 10
 def build_hook_prompt(transcript: str, visual_summary: str, attention_line: str = "") -> str:
     # Grounding order matters (2026-12-11 live hook was graffiti
     # philosophy over girlfriend banter): the core transcript is the
-    # primary source and comes first; the visual summary / first frame
-    # is location context only and must never supply the hook topic.
+    # primary source and comes first; the visual summary is location
+    # context only and must never supply the hook topic.
     return (
         "Buat SATU kalimat hook pembuka (1,5 detik pertama) untuk klip TikTok GTA V Roleplay ini.\n"
         "Aturan wajib:\n"
         "- Hook WAJIB merangkum topik/konflik dari TRANSKRIP DIALOG INTI di bawah, bukan dari gambar.\n"
         "- Satu pertanyaan provokatif atau pernyataan ketegangan tentang isi dialog itu.\n"
         "- Maksimal 10 kata, dalam Bahasa Indonesia sesuai dialog klip.\n"
-        "- Ringkasan visual dan frame hanya konteks lokasi: ABAIKAN tulisan, grafiti, papan nama, "
+        "- Ringkasan visual hanya konteks lokasi: ABAIKAN tulisan, grafiti, papan nama, "
         "benda, dan latar yang tidak dibicarakan dalam dialog. Jika visual bertentangan dengan "
         "dialog, ikuti dialog.\n"
         "- JANGAN menulis ulang transkrip atau mengarang fakta di luar dialog inti.\n"
@@ -453,28 +548,28 @@ def draft_hook_text(
     transcript: str,
     visual_summary: str,
     generate_fn,
-    frames=None,
     attention_line: str = "",
 ) -> str:
     """Draft a short 1.5s hook_text via Qwen without touching transcript, timings, or scores.
 
+    Text only on purpose: the core transcript is the primary source,
+    the validated attention line carries the opening beat, and the
+    visual summary already carries location context. Attaching the
+    nearest frame paid roughly 646 image tokens for context the
+    prompt told the model to ignore (writing, graffiti, background).
     No core transcript means no grounded hook: return an honest empty
-    hook (editable in review) instead of letting the first frame or
-    visual summary invent the topic.
+    hook (editable in review) instead of letting the visual summary
+    invent the topic.
     """
     if not isinstance(transcript, str) or not transcript.strip():
         return ""
     prompt = build_hook_prompt(transcript, visual_summary, attention_line)
-    content = []
-    if frames:
-        content.append({"type": "image", "image": frames[0]})
-    content.append({"type": "text", "text": prompt})
     messages = [
         {
             "role": "system",
             "content": [{"type": "text", "text": "Kamu adalah editor hook TikTok @side.ox. Jawab singkat dan tajam."}],
         },
-        {"role": "user", "content": content},
+        {"role": "user", "content": [{"type": "text", "text": prompt}]},
     ]
     try:
         raw = generate_fn(messages, max_new_tokens=64)
@@ -523,6 +618,185 @@ def repair_and_parse_qwen_json(raw_output: str, retry_fn=None) -> tuple[dict, st
             except (ValueError, json.JSONDecodeError) as retry_err:
                 print(f"[qwen_json_repair] retry failed ({retry_err}); retried_raw={retried_raw[:500]!r}")
                 raise
+
+
+# Schema keys named in the text-only JSON repair retry, in prompt order.
+# limitations is pipeline-appended, never model output, so it stays out.
+QWEN_RETRY_SCHEMA_KEYS = (
+    "kategori_utama",
+    "skor",
+    "layak_render",
+    "momen_mulai_detik",
+    "momen_selesai_detik",
+    "attention_line",
+    "attention_start_detik",
+    "ringkasan_visual",
+    "hud_verbatim",
+    "hud_events",
+    "proper_noun_corrections",
+)
+# A main call that generated within this many tokens of the cap likely
+# stopped at the cap, so its raw text may be missing tail values that
+# only the images can re-derive.
+QWEN_RETRY_NEAR_CAP_TOKENS = 32
+
+
+def qwen_retry_needs_images(
+    bad_raw: str,
+    generated_tokens: int | None = None,
+    max_new_tokens: int = QWEN_MAX_NEW_TOKENS,
+) -> bool:
+    """True only when the bad raw looks truncated, not merely malformed.
+
+    No closing brace at all, or a generated count near the cap, means
+    values may never have been emitted and a text-only syntax fix
+    cannot recover them. Anything else keeps its values in the raw
+    text, so re-sending all 10 images to fix commas is pure waste.
+    """
+    if not isinstance(bad_raw, str) or "}" not in bad_raw:
+        return True
+    return (
+        isinstance(generated_tokens, int)
+        and not isinstance(generated_tokens, bool)
+        and generated_tokens >= max_new_tokens - QWEN_RETRY_NEAR_CAP_TOKENS
+    )
+
+
+def build_qwen_json_retry_messages(
+    bad_raw: str,
+    original_messages: list,
+    generated_tokens: int | None = None,
+    max_new_tokens: int = QWEN_MAX_NEW_TOKENS,
+) -> tuple[list, bool]:
+    """Build the single JSON repair retry; returns (messages, used_images).
+
+    Default is text only: the bad raw, the schema keys, and a
+    preserve-values fix-syntax instruction. The full-image form (the
+    original messages plus the bad raw) is used only when
+    qwen_retry_needs_images says the raw looks truncated. Exactly one
+    of the two is ever sent: repair_and_parse_qwen_json calls its
+    retry_fn once, and a failed text-only retry does not fall through
+    to a second image retry.
+    """
+    if qwen_retry_needs_images(bad_raw, generated_tokens, max_new_tokens):
+        return (
+            list(original_messages)
+            + [
+                {"role": "assistant", "content": [{"type": "text", "text": bad_raw}]},
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": "Outputmu bukan JSON valid. Balas HANYA objek JSON valid tanpa teks lain.",
+                        }
+                    ],
+                },
+            ],
+            True,
+        )
+    schema_keys = ", ".join(QWEN_RETRY_SCHEMA_KEYS)
+    skor_keys = ", ".join(QWEN_SCORE_KEYS)
+    prompt = (
+        "Output berikut bukan JSON valid. Perbaiki HANYA sintaks JSON-nya "
+        "(koma, kurung kurawal, tanda kutip, escape) dan balas HANYA satu "
+        "objek JSON valid tanpa teks lain.\n"
+        "Pertahankan semua nilai yang sudah ada persis seperti aslinya: "
+        "jangan mengubah skor, kategori, timestamp, atau teks, dan jangan "
+        "menambah fakta visual atau dialog baru.\n"
+        f"Key objek harus persis: {schema_keys}. "
+        f"Key di dalam skor harus persis: {skor_keys}.\n"
+        "Jika key wajib tidak ada di output, tambahkan dengan nilai paling "
+        "konservatif yang konsisten dengan isi output (skor 0, "
+        "layak_render false, list kosong, string kosong).\n\n"
+        f"Output yang harus diperbaiki:\n{bad_raw}"
+    )
+    system = [
+        msg
+        for msg in original_messages
+        if isinstance(msg, dict) and msg.get("role") == "system"
+    ][:1]
+    return (
+        system + [{"role": "user", "content": [{"type": "text", "text": prompt}]}],
+        False,
+    )
+
+
+def qwen_placement_evidence(model) -> dict:
+    """Best-effort placement evidence for a loaded Qwen model.
+
+    an auto device_map could silently CPU-offload layers and the old
+    load recorded nothing, so a slow run could not tell placement
+    apart from decode cost. Every field is an honest null when the
+    model object does not expose it; nothing is inferred from the
+    requested load arguments.
+    """
+    devices = None
+    all_cuda = None
+    device_map = getattr(model, "hf_device_map", None)
+    if isinstance(device_map, dict) and device_map:
+        normalized = []
+        for value in device_map.values():
+            if isinstance(value, bool):
+                normalized.append(str(value).lower())
+            elif isinstance(value, int):
+                # Accelerate writes a bare int for a CUDA device index.
+                normalized.append(f"cuda:{value}")
+            else:
+                normalized.append(str(value))
+        devices = sorted(set(normalized))
+        all_cuda = all(
+            device == "cuda" or device.startswith("cuda:") for device in normalized
+        )
+    dtype = getattr(model, "dtype", None)
+    config = getattr(model, "config", None)
+    if dtype is None and config is not None:
+        dtype = getattr(config, "dtype", None)
+        if dtype is None:
+            dtype = getattr(config, "torch_dtype", None)
+    attn = None
+    if config is not None:
+        attn = getattr(config, "_attn_implementation", None)
+        if attn is None:
+            attn = getattr(config, "attn_implementation", None)
+    if attn is None:
+        attn = getattr(model, "_attn_implementation", None)
+    return {
+        "device_map_all_cuda": all_cuda,
+        "device_map_devices": devices,
+        "model_dtype": str(dtype) if dtype is not None else None,
+        "attn_implementation": str(attn) if attn is not None else None,
+    }
+
+
+def gpu_memory_evidence(torch_module) -> dict:
+    """Best-effort CUDA memory evidence in decimal MB, honest nulls.
+
+    max_* fields use PyTorch peak counters when available and fall
+    back to current allocated/reserved, so the next live run records
+    the Qwen3 5-frame + 5-HUD-crop footprint instead of leaving VRAM
+    fit as an estimate.
+    """
+    cuda = getattr(torch_module, "cuda", None)
+
+    def read_mb(*names):
+        for name in names:
+            fn = getattr(cuda, name, None)
+            if callable(fn):
+                try:
+                    return round(float(fn()) / 1_000_000.0, 1)
+                except Exception:
+                    return None
+        return None
+
+    return {
+        "gpu_allocated_mb": read_mb("memory_allocated"),
+        "gpu_reserved_mb": read_mb("memory_reserved"),
+        "gpu_max_allocated_mb": read_mb(
+            "max_memory_allocated", "memory_allocated"
+        ),
+        "gpu_max_reserved_mb": read_mb("max_memory_reserved", "memory_reserved"),
+    }
 
 
 def apply_proper_nouns(text: str) -> str:
@@ -1450,19 +1724,34 @@ def frame_outputs(img: Image.Image) -> tuple[Image.Image, Image.Image]:
     return full, hud
 
 
-def extract_frame_ffmpeg(video_path: Path, t: float, timeout_sec: int = 60) -> Image.Image | None:
-    """Extract one frame with the ffmpeg CLI.
+def extract_frame_ffmpeg(video_path: Path, t: float, timeout_sec: int = 20) -> Image.Image | None:
+    """Extract one frame with the ffmpeg CLI, scaled to the Qwen input size.
 
     Fallback when OpenCV cannot decode the video (e.g. AV1 VODs: the native
     av1 decoder bundled with opencv-python-headless fails on seek with
     "Missing Sequence Header"). The system ffmpeg decodes AV1 via dav1d.
-    Returns None on any failure; the caller keeps the fail-closed assert.
+    The scale filter runs before PNG encode so a native-res (for example
+    1440p) frame is never written and re-read just for frame_outputs to
+    resize it to FRAME_W x FRAME_H anyway. Returns None on any failure;
+    the caller keeps the fail-closed assert.
     """
     from PIL import Image
 
     with tempfile.TemporaryDirectory(prefix="side-frame-") as tmp:
         out = Path(tmp) / "frame.png"
-        cmd = ["ffmpeg", "-y", "-ss", f"{t:.3f}", "-i", str(video_path), "-frames:v", "1", str(out)]
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-ss",
+            f"{t:.3f}",
+            "-i",
+            str(video_path),
+            "-vf",
+            f"scale={FRAME_W}:{FRAME_H}",
+            "-frames:v",
+            "1",
+            str(out),
+        ]
         try:
             proc = subprocess.run(
                 cmd,
@@ -1862,6 +2151,21 @@ Catatan: yang di dalam <...> di atas adalah placeholder, BUKAN nilai yang harus 
 """
 
 
+# Decoder memoization: video paths where OpenCV yielded zero frames
+# for a whole slice and ffmpeg filled every target. Later slices of
+# the same file skip OpenCV entirely instead of paying the same
+# failed seeks per slice (the AV1 case). A partial OpenCV yield is
+# never memoized: those misses can be transient seek failures, and
+# OpenCV stays the first decoder there. Keyed by absolute path so a
+# different file in the same process still gets its own OpenCV try.
+_OPENCV_UNDECODABLE_VIDEO_PATHS: set[str] = set()
+_OPENCV_UNDECODABLE_LOCK = threading.Lock()
+
+
+def _video_path_key(video_path) -> str:
+    return os.path.abspath(str(video_path))
+
+
 def extract_slice_frames(video_path, slice_start_sec, slice_end_sec, n_frames, cv2_module, image_module):
     """Extract n_frames evenly spaced inside one slice (absolute times).
 
@@ -1873,25 +2177,37 @@ def extract_slice_frames(video_path, slice_start_sec, slice_end_sec, n_frames, c
     target_times = [
         float(slice_start_sec) + (i + 0.5) * slice_len / n_frames for i in range(n_frames)
     ]
-    cap = cv2_module.VideoCapture(str(video_path))
-    try:
-        fps = cap.get(cv2_module.CAP_PROP_FPS) or 30.0
-        frames, hud_crops, frame_times = [], [], []
-        for t in target_times:
-            cap.set(cv2_module.CAP_PROP_POS_FRAMES, int(t * fps))
-            ret, frame = cap.read()
-            if not ret:
-                continue
-            rgb = cv2_module.cvtColor(frame, cv2_module.COLOR_BGR2RGB)
-            full, hud = frame_outputs(image_module.fromarray(rgb))
-            frames.append(full)
-            hud_crops.append(hud)
-            frame_times.append(round(float(t), 2))
-    finally:
-        cap.release()
+    path_key = _video_path_key(video_path)
+    with _OPENCV_UNDECODABLE_LOCK:
+        skip_opencv = path_key in _OPENCV_UNDECODABLE_VIDEO_PATHS
+    frames, hud_crops, frame_times = [], [], []
+    if not skip_opencv:
+        cap = cv2_module.VideoCapture(str(video_path))
+        try:
+            fps = cap.get(cv2_module.CAP_PROP_FPS) or 30.0
+            for t in target_times:
+                cap.set(cv2_module.CAP_PROP_POS_FRAMES, int(t * fps))
+                ret, frame = cap.read()
+                if not ret:
+                    continue
+                rgb = cv2_module.cvtColor(frame, cv2_module.COLOR_BGR2RGB)
+                full, hud = frame_outputs(image_module.fromarray(rgb))
+                frames.append(full)
+                hud_crops.append(hud)
+                frame_times.append(round(float(t), 2))
+        finally:
+            cap.release()
+    opencv_frame_count = len(frames)
     frames, hud_crops, frame_times = fill_missing_frames(
         Path(video_path), frames, hud_crops, frame_times, target_times
     )
+    if opencv_frame_count == 0 and len(frames) == n_frames and not skip_opencv:
+        with _OPENCV_UNDECODABLE_LOCK:
+            _OPENCV_UNDECODABLE_VIDEO_PATHS.add(path_key)
+        print(
+            "[frames] OpenCV dapat 0 frame dan ffmpeg mengisi semua; "
+            "slice berikutnya file ini langsung memakai ffmpeg."
+        )
     assert len(frames) == n_frames, f"Hanya dapat {len(frames)}/{n_frames} frame."
     return frames, hud_crops, frame_times
 
@@ -1923,6 +2239,9 @@ def run_pipeline(args: argparse.Namespace) -> int:
         else SLICE_OVERLAP_SEC
     )
     assert 1 <= n_frames <= 10, f"--n-frames harus 1-10, dapat {n_frames}"
+    vlm_config = resolve_vlm_model(
+        getattr(args, "vlm_model", None) or os.environ.get("SIDE_VLM_MODEL")
+    )
 
     model_timings: dict[str, dict | None] = {"whisper": None, "qwen": None}
 
@@ -2007,6 +2326,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
             AutoProcessor,
             BitsAndBytesConfig,
             Qwen2_5_VLForConditionalGeneration,
+            Qwen3VLForConditionalGeneration,
             pipeline,
         )
 
@@ -2052,7 +2372,30 @@ def run_pipeline(args: argparse.Namespace) -> int:
                 # below are reused, that is crash recovery, not a rerun.
                 restored_qwen = None
                 qwen_complete = False
+            elif not qwen_complete and restored_qwen.get("model") != vlm_config["model_id"]:
+                # Partial slices from another VLM must never mix into
+                # this run under the selected model's provenance.
+                # Discard them and re-analyze every slice. A complete
+                # validate checkpoint is different: it is reused as
+                # stored and keeps its original model provenance.
+                print(
+                    "[resume] partial qwen_raw.json model "
+                    f"{restored_qwen.get('model')!r} != selected "
+                    f"{vlm_config['model_id']!r}; discarding partial slices."
+                )
+                restored_qwen = None
+                qwen_complete = False
+                if resume_stage == "validate":
+                    resume_stage = "analyze"
     analyze_needed = not (resume_stage == "validate" and qwen_complete)
+    if not analyze_needed and restored_qwen is not None:
+        effective_vlm_model_id = restored_qwen.get("model") or vlm_config["model_id"]
+        effective_vlm_quantization = (
+            restored_qwen.get("quantization") or vlm_config["quantization"]
+        )
+    else:
+        effective_vlm_model_id = vlm_config["model_id"]
+        effective_vlm_quantization = vlm_config["quantization"]
 
     duration_sec = 0.0
     if restored_qwen is not None and _is_finite_number(restored_qwen.get("duration_sec")):
@@ -2245,8 +2588,8 @@ def run_pipeline(args: argparse.Namespace) -> int:
             ordered = [slice_results[i] for i in sorted(slice_results)]
             first = ordered[0]
             payload = {
-                "model": "Qwen/Qwen2.5-VL-7B-Instruct",
-                "quantization": "4-bit",
+                "model": vlm_config["model_id"],
+                "quantization": vlm_config["quantization"],
                 # Top-level raw/parsed/hook/frame_times mirror the first
                 # slice for older checkpoint verifiers; slices[] is the
                 # schema v2 source of truth.
@@ -2300,37 +2643,48 @@ def run_pipeline(args: argparse.Namespace) -> int:
             wp(
                 "analyzing",
                 55,
-                f"Running Qwen2.5-VL-7B-Instruct over {len(slices)} slice(s)...",
-            )
-            bnb_config = BitsAndBytesConfig(
-                load_in_4bit=True,
-                bnb_4bit_compute_dtype=torch.float16,
-                bnb_4bit_use_double_quant=True,
+                f"Running {vlm_config['label']} over {len(slices)} slice(s)...",
             )
             record_peak_memory(
                 progress_path,
                 "analyzing",
                 55,
-                "Running Qwen2.5-VL-7B-Instruct...",
+                f"Running {vlm_config['label']}...",
                 timings_sec=timings.snapshot(),
                 model_timings=model_timings,
             )
-            qwen_model_id = "Qwen/Qwen2.5-VL-7B-Instruct"
+            qwen_model_id = vlm_config["model_id"]
             model_timings["qwen"] = measure_model_download(
                 qwen_model_id, timings, "qwen_download_sec"
             )
             wp("analyzing", 55, "Qwen snapshot ready, loading model...")
             try:
                 with timings.measure("qwen_load_sec"):
-                    vlm_model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
+                    # Pin dtype, device, and attention: T4 (sm75) has
+                    # no bf16 tensor cores, so an unpinned dtype can
+                    # land on a slow path, and an auto device_map can
+                    # silently CPU-offload layers. sdpa is the
+                    # attention backend available on this stack.
+                    loader_cls = (
+                        Qwen3VLForConditionalGeneration
+                        if vlm_config["loader_class"] == "Qwen3VLForConditionalGeneration"
+                        else Qwen2_5_VLForConditionalGeneration
+                    )
+                    vlm_model = loader_cls.from_pretrained(
                         qwen_model_id,
-                        quantization_config=bnb_config,
-                        device_map="auto",
+                        **vlm_load_kwargs(vlm_config, torch, BitsAndBytesConfig),
                     )
                     vlm_processor = AutoProcessor.from_pretrained(qwen_model_id)
             finally:
                 if model_timings["qwen"] is not None:
                     model_timings["qwen"]["load_sec"] = timings.get("qwen_load_sec")
+                    # Placement evidence rides model_timings into
+                    # progress.json and qwen_raw.json. On a load
+                    # failure vlm_model may not exist: honest nulls.
+                    model_timings["qwen"].update(
+                        qwen_placement_evidence(locals().get("vlm_model"))
+                    )
+                    model_timings["qwen"].update(gpu_memory_evidence(torch))
             wp("analyzing", 55, "Qwen loaded, scoring slices...")
 
             system_prompt = (
@@ -2349,11 +2703,9 @@ def run_pipeline(args: argparse.Namespace) -> int:
             qwen_gen_stats: list[dict] = []
 
             def _generate_qwen(msgs, max_new_tokens=QWEN_MAX_NEW_TOKENS, do_sample=False, temperature=None):
-                t_in = vlm_processor.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
-                imgs, vids = process_vision_info(msgs)
-                inp = vlm_processor(
-                    text=[t_in], images=imgs, videos=vids, padding=True, return_tensors="pt"
-                ).to("cuda")
+                inp = build_vlm_inputs(
+                    vlm_processor, process_vision_info, msgs, vlm_config
+                )
                 # No repetition_penalty: on structured JSON it taxes
                 # every repeated key/quote token and slows decode for
                 # no quality gain. Greedy main call, sampled retry.
@@ -2384,6 +2736,11 @@ def run_pipeline(args: argparse.Namespace) -> int:
                         "max_new_tokens": max_new_tokens,
                     }
                 )
+                if model_timings.get("qwen") is not None:
+                    # Peak counters now include this generate, so the
+                    # per-slice qwen_raw checkpoint carries the real
+                    # 5-frame + 5-HUD-crop VRAM footprint.
+                    model_timings["qwen"].update(gpu_memory_evidence(torch))
                 return vlm_processor.decode(out_ids, skip_special_tokens=True).strip()
 
             for plan in slices:
@@ -2395,9 +2752,18 @@ def run_pipeline(args: argparse.Namespace) -> int:
                 if following is not None:
                     start_frame_prefetch(following)
                 slice_timings: dict = {}
+                # frame_extract_sec is the prefetch thread duration;
+                # frame_wait_sec is how long this main thread actually
+                # blocked on it. The gap between the two is the part
+                # prefetch already hid behind GPU work, so only the
+                # wait is exposed analyzing wall time.
+                frame_wait_start = time.monotonic()
                 (frames, hud_crops, frame_times), frame_sec = frame_futures.pop(index).result()
+                frame_wait_sec = time.monotonic() - frame_wait_start
                 slice_timings["frame_extract_sec"] = round(frame_sec, 3)
+                slice_timings["frame_wait_sec"] = round(frame_wait_sec, 3)
                 timings.record("frame_extract_sec", frame_sec)
+                timings.record("frame_wait_sec", frame_wait_sec)
 
                 transcript_text = slice_transcript_text(
                     speech_segments, plan["slice_start_sec"], plan["slice_end_sec"]
@@ -2422,22 +2788,35 @@ def run_pipeline(args: argparse.Namespace) -> int:
                 ]
 
                 retry_count = 0
+                gen_stats_start = len(qwen_gen_stats)
 
-                def _retry_qwen_json(bad_raw: str, _messages=messages) -> str:
+                def _retry_qwen_json(
+                    bad_raw: str,
+                    _messages=messages,
+                    _gen_stats_start=gen_stats_start,
+                ) -> str:
                     nonlocal retry_count
                     retry_count += 1
-                    retry_msgs = _messages + [
-                        {"role": "assistant", "content": [{"type": "text", "text": bad_raw}]},
-                        {
-                            "role": "user",
-                            "content": [
-                                {
-                                    "type": "text",
-                                    "text": "Outputmu bukan JSON valid (kurang koma antar field). Balas HANYA objek JSON valid tanpa teks lain.",
-                                }
-                            ],
-                        },
-                    ]
+                    # Text-only syntax repair by default; the 10
+                    # images are re-sent only when the raw looks
+                    # truncated (see build_qwen_json_retry_messages).
+                    # This is the one retry repair_and_parse_qwen_json
+                    # allows, and it goes through _generate_qwen so
+                    # its tokens count in the slice stats either way.
+                    main_call = (
+                        qwen_gen_stats[_gen_stats_start]
+                        if len(qwen_gen_stats) > _gen_stats_start
+                        else {}
+                    )
+                    retry_msgs, used_images = build_qwen_json_retry_messages(
+                        bad_raw,
+                        _messages,
+                        generated_tokens=main_call.get("generated_tokens"),
+                    )
+                    print(
+                        "[qwen_json_repair] retry "
+                        + ("full-image (raw looks truncated)" if used_images else "text-only")
+                    )
                     return _generate_qwen(
                         retry_msgs,
                         max_new_tokens=QWEN_MAX_NEW_TOKENS,
@@ -2457,7 +2836,6 @@ def run_pipeline(args: argparse.Namespace) -> int:
                     slices_completed=len(slice_results),
                     slices_total=len(slices),
                 )
-                gen_stats_start = len(qwen_gen_stats)
                 gen_start = time.monotonic()
                 raw_output = _generate_qwen(messages, max_new_tokens=QWEN_MAX_NEW_TOKENS)
                 qwen_parsed, raw_output = repair_and_parse_qwen_json(
@@ -2507,13 +2885,10 @@ def run_pipeline(args: argparse.Namespace) -> int:
                         seg["text"]
                         for seg in segments_in_range(speech_segments, core_start, core_end)
                     )
-                    nearest = min(
-                        range(len(frame_times)),
-                        key=lambda k: abs(frame_times[k] - core_start),
-                    )
                     hook_start = time.monotonic()
                     # No core transcript -> honest empty hook; never
-                    # fall back to the full slice transcript or frame.
+                    # fall back to the full slice transcript. Text
+                    # only: no frame is attached to the hook call.
                     beat = validate_attention_beat(
                         qwen_parsed,
                         speech_segments,
@@ -2524,7 +2899,6 @@ def run_pipeline(args: argparse.Namespace) -> int:
                         core_transcript,
                         qwen_parsed["ringkasan_visual"],
                         _generate_qwen,
-                        frames=[frames[nearest]],
                         attention_line=(
                             beat[1]
                             if beat is not None and core_start <= beat[0] < core_end
@@ -2579,8 +2953,8 @@ def run_pipeline(args: argparse.Namespace) -> int:
         **commit_provenance,
         "video": str(video_path),
         "whisper_model": "openai/whisper-large-v3-turbo",
-        "vlm_model": "Qwen/Qwen2.5-VL-7B-Instruct",
-        "vlm_quantization": "4-bit",
+        "vlm_model": effective_vlm_model_id,
+        "vlm_quantization": effective_vlm_quantization,
     }
     candidates = build_candidates_from_slices(
         [slice_results[i] for i in sorted(slice_results)],
@@ -2664,6 +3038,14 @@ def main() -> int:
         "validate restores whisper.json and qwen_raw.json and rebuilds candidates.",
     )
     ap.add_argument("--install-deps", action="store_true", help="Install pinned pip deps before imports")
+    ap.add_argument(
+        "--vlm-model",
+        default=None,
+        choices=sorted(VLM_MODELS),
+        help="VLM checkpoint: qwen3-vl-8b-bnb-4bit (default, pre-quantized) "
+        "or qwen2.5-vl-7b (fallback, runtime 4-bit). Also read from "
+        "SIDE_VLM_MODEL.",
+    )
     ap.add_argument(
         "--n-frames",
         type=int,

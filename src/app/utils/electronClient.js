@@ -1522,6 +1522,26 @@ function createElectronClient(options = {}) {
         },
       }),
 
+    getColabVlmModel: () =>
+      invokeValidated("getColabVlmModel", [], {
+        allowMissing: true,
+        fallback: () => ({ vlmModel: "qwen3-vl-8b-bnb-4bit" }),
+        validate: (res) => {
+          if (!isPlainObject(res) || !isNonEmptyString(res.vlmModel))
+            failMalformed("getColabVlmModel", "expected { vlmModel }");
+          return res;
+        },
+      }),
+
+    setColabVlmModel: (vlmModel) =>
+      invokeValidated("setColabVlmModel", [vlmModel], {
+        validate: (res) => {
+          if (!isPlainObject(res) || !isNonEmptyString(res.vlmModel))
+            failMalformed("setColabVlmModel", "expected { vlmModel }");
+          return res;
+        },
+      }),
+
     getColabCliStatus: () =>
       invokeValidated("getColabCliStatus", [], {
         allowMissing: true,

@@ -14,6 +14,7 @@ const {
 const { updateSessionRecord, readSessionRecord } = require("./sessionRecord");
 const { buildAlreadyRunningError } = require("./analysisOwner");
 const { provisionDriveToken, DRIVE_TOKEN_REMOTE_PATH } = require("./driveProvision");
+const { resolveVlmModel } = require("./vlmModel");
 
 // In-app Colab analysis targets short or pre-sliced VODs (e.g. 180s slices).
 const MAX_COLAB_SLICE_DURATION_SEC = 600;
@@ -433,6 +434,19 @@ function createColabAnalysisRunner(opts) {
 
   const activeJobs = new Map();
 
+  // VLM selection: explicit per-job value, then persisted Settings
+  // via opts.getVlmModel, then the Qwen3 default. Invalid values
+  // throw before provisioning.
+  function resolveJobVlmModel(explicit) {
+    const configured =
+      explicit !== undefined && explicit !== null && explicit !== ""
+        ? explicit
+        : typeof opts.getVlmModel === "function"
+          ? opts.getVlmModel()
+          : undefined;
+    return resolveVlmModel(configured);
+  }
+
   // Live heartbeat trackers, one per polling attempt. Power-resume
   // (main.js) resets all of them so a sleep gap does not false-positive
   // PIPELINE_TIMEOUT (spec Section 3.9).
@@ -583,6 +597,7 @@ function createColabAnalysisRunner(opts) {
     jobDir,
     forceNewRuntime,
     cancelState,
+    vlmModel,
     // Phase 2 re-attach: { runtimeName, sessionName, runtimeId } from a
     // probe-confirmed session record. Skips provisioning, upload,
     // install, and launch and resumes polling the same session.
@@ -594,6 +609,7 @@ function createColabAnalysisRunner(opts) {
     const mergeScriptPath = path.join(repoRoot, "worker", "merge_colab_candidates.py");
     const importScriptPath = path.join(repoRoot, "worker", "import_colab_transcript.py");
     const notebookCommit = resolveNotebookCommit(repoRoot, opts.notebookCommit);
+    const vlm = resolveJobVlmModel(vlmModel);
     // Phase 3: Drive backup settings from the OAuth manager. A missing
     // provider or a read failure disables Drive backup for the attempt.
     let driveSettings = { enabled: false, folderId: null };
@@ -810,6 +826,7 @@ function createColabAnalysisRunner(opts) {
           "  '--output-dir', '/content/output',",
           `  '--job-id', ${JSON.stringify(jobId)},`,
           `  '--notebook-commit', ${JSON.stringify(notebookCommit)},`,
+          `  '--vlm-model', ${JSON.stringify(vlm.key)},`,
           "  '--install-deps',",
           ...(driveProvisioned
             ? [
@@ -1181,10 +1198,11 @@ function createColabAnalysisRunner(opts) {
     });
   }
 
-  async function startColabJob({ vodId, vodPath, durationSec }) {
+  async function startColabJob({ vodId, vodPath, durationSec, vlmModel }) {
     if (!vodId || !vodPath) {
       throw new Error("vodId and vodPath are required for Colab analysis.");
     }
+    const vlm = resolveJobVlmModel(vlmModel);
     if (!fsApi.existsSync(vodPath)) {
       throw new Error(`VOD file not found: ${vodPath}`);
     }
@@ -1240,6 +1258,7 @@ function createColabAnalysisRunner(opts) {
             jobDir,
             forceNewRuntime: false,
             cancelState,
+            vlmModel: vlm.key,
           });
         } catch (err) {
           const classified =
@@ -1252,6 +1271,7 @@ function createColabAnalysisRunner(opts) {
               jobDir,
               forceNewRuntime: true,
               cancelState,
+              vlmModel: vlm.key,
             });
           } else {
             throw classified;
