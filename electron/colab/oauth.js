@@ -4,6 +4,7 @@ const crypto = require("crypto");
 const fs = require("fs");
 const http = require("http");
 const path = require("path");
+const { redactSensitiveText } = require("./redact");
 
 const COLAB_SCOPE = "https://www.googleapis.com/auth/colaboratory";
 const DRIVE_FILE_SCOPE = "https://www.googleapis.com/auth/drive.file";
@@ -14,7 +15,7 @@ const MANUAL_REDIRECT_URI = "http://127.0.0.1:1/callback";
 
 class ColabAuthError extends Error {
   constructor(code, message, options) {
-    super(message, options);
+    super(redactSensitiveText(message), options);
     this.name = "ColabAuthError";
     this.code = code;
   }

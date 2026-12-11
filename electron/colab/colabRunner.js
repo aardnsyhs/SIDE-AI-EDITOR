@@ -4,7 +4,7 @@ const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
 const { spawn: spawnDefault, execFileSync } = require("child_process");
-const { ColabMcpError, classifyColabError } = require("./mcpClient");
+const { ColabMcpError, classifyColabError, redactSensitiveText } = require("./mcpClient");
 const { updateSessionRecord, readSessionRecord } = require("./sessionRecord");
 const { buildAlreadyRunningError } = require("./analysisOwner");
 const { provisionDriveToken, DRIVE_TOKEN_REMOTE_PATH } = require("./driveProvision");
@@ -132,9 +132,15 @@ function buildErrorHint(code) {
         fallbackHint:
           "Colab denied the request (HTTP 403). Check the Google account permissions and sign in again.",
       };
+    case "HTTP_408":
+      return {
+        retryable: true,
+        fallbackHint: "Colab request timed out (HTTP 408). Wait a moment and retry.",
+      };
     case "HTTP_500":
     case "HTTP_502":
     case "HTTP_503":
+    case "HTTP_5XX":
       return {
         retryable: true,
         fallbackHint:
@@ -282,7 +288,7 @@ function checkFreeSpace(fsApi, dirPath, requiredBytes, opts = {}) {
   try {
     st = fsApi.statfsSync(dirPath);
   } catch (err) {
-    return { ...base, ok: true, error: err.message };
+    return { ...base, ok: true, error: redactSensitiveText(err.message) };
   }
   const free = (st.bavail ?? st.bfree ?? 0) * (st.bsize || 0);
   if (free < required) {
@@ -505,7 +511,7 @@ function createColabAnalysisRunner(opts) {
       if (log && typeof log.warn === "function") {
         log.warn("colab_session_record_write_failed", {
           jobDir,
-          error: err.message,
+          error: redactSensitiveText(err.message),
         });
       }
     }
@@ -801,7 +807,7 @@ function createColabAnalysisRunner(opts) {
             log.warn("colab_mcp_drive_provision_failed", {
               jobId,
               vodId,
-              error: provisioned.error || "unknown error",
+              error: redactSensitiveText(provisioned.error || "unknown error"),
             });
           }
         } else if (driveSettings.enabled && log && typeof log.warn === "function") {
@@ -815,6 +821,10 @@ function createColabAnalysisRunner(opts) {
 
         if (cancelState.canceled) return { canceled: true };
 
+        // MCP ordering audit (2026-12-11): this backend has no restore
+        // uploads into /content/output (uploads go to /content/ root),
+        // and this launch code creates the directory before the
+        // pipeline starts, so no ensure-dir step is needed here.
         const cmd = [
           "import os, pathlib, subprocess",
           "os.makedirs('/content/output', exist_ok=True)",
@@ -1162,6 +1172,9 @@ function createColabAnalysisRunner(opts) {
     if (error) {
       const code = error && error.code ? error.code : "COLAB_MCP_ERROR";
       const hint = buildErrorHint(code);
+      const safeMessage = redactSensitiveText(
+        error && error.message ? error.message : String(error),
+      );
       writeColabCheckpoint(fsApi, jobDir, {
         job_id: jobId,
         vod_id: vodId,
@@ -1169,17 +1182,17 @@ function createColabAnalysisRunner(opts) {
         status: "FAILED",
         source: "colab",
         analysis_owner: `colab:${jobId}`,
-        error_message: error.message,
+        error_message: safeMessage,
         created_at: createdAt,
       });
       if (log && typeof log.error === "function") {
-        log.error("colab_job_failed", { jobId, vodId, code, message: error.message });
+        log.error("colab_job_failed", { jobId, vodId, code, message: safeMessage });
       }
       emitProgress(jobId, vodId, {
         stage: "FAILED",
         status: "FAILED",
         percent: 0,
-        error: error.message,
+        error: safeMessage,
         errorCode: code,
         retryable: hint.retryable,
         fallbackHint: hint.fallbackHint,

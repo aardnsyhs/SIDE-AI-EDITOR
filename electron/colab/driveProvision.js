@@ -17,6 +17,7 @@
 // without Drive backup (the pipeline args simply omit --drive-backup).
 
 const fsDefault = require("fs");
+const { redactSensitiveText } = require("./redact");
 const os = require("os");
 const pathDefault = require("path");
 
@@ -47,7 +48,7 @@ async function provisionDriveToken(opts = {}) {
   } catch (err) {
     return {
       provisioned: false,
-      error: `Could not get a Drive access token: ${err && err.message ? err.message : String(err)}`,
+      error: `Could not get a Drive access token: ${redactSensitiveText(err && err.message ? err.message : String(err))}`,
     };
   }
   if (typeof token !== "string" || !token.trim()) {
@@ -76,7 +77,7 @@ async function provisionDriveToken(opts = {}) {
   } catch (err) {
     return {
       provisioned: false,
-      error: `Could not provision the Drive access token: ${err && err.message ? err.message : String(err)}`,
+      error: `Could not provision the Drive access token: ${redactSensitiveText(err && err.message ? err.message : String(err))}`,
     };
   } finally {
     try {

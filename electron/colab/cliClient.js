@@ -4,7 +4,7 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const { spawn: spawnDefault } = require("child_process");
-const { ColabMcpError, classifyColabError } = require("./mcpClient");
+const { ColabMcpError, classifyColabError, redactSensitiveText } = require("./mcpClient");
 
 const WSL_PATH_PREAMBLE =
   'export PATH="$HOME/.local/bin:$HOME/.venv/colab-cli/bin:/usr/local/bin:$PATH"';
@@ -89,10 +89,13 @@ function classifyCliError(text, exitCode) {
     lower.includes("login required")
   ) {
     const urlMatch = raw.match(/https:\/\/accounts\.google\.com\/[^\s"']+/i);
+    // The sign-in URL stays on err.loginUrl for the UI action only. The
+    // message itself never embeds it: messages reach logs and
+    // checkpoint.json, and OAuth URLs carry sensitive query parameters.
     const err = new ColabMcpError(
       "CLI_NOT_LOGGED_IN",
       urlMatch
-        ? `Colab CLI requires Google sign-in. Open ${urlMatch[0]} or run 'colab new' once in WSL.`
+        ? "Colab CLI requires Google sign-in. Use the sign-in link in the app or run 'colab new' once in WSL."
         : "Colab CLI is not logged in. Run 'colab new -s test --gpu T4' once in WSL to sign in.",
     );
     if (urlMatch) err.loginUrl = urlMatch[0];
@@ -119,6 +122,55 @@ function classifyCliError(text, exitCode) {
   }
 
   return classifyColabError(raw || `colab exited with code ${exitCode}`);
+}
+
+/**
+ * Transient transport/server failures worth a bounded retry on idempotent
+ * operations (upload/download overwrite the same destination, status
+ * reads, package install). Permanent failures never retry: auth/login,
+ * session lost, disk full, permission, quota, missing WSL/CLI, and other
+ * 4xx. HTTP 408/429 and 5xx retry. opts.retryTimeout=false excludes
+ * DEADLINE_EXCEEDED (install: a 600s timeout retry would double a long
+ * wait for little gain).
+ */
+function isTransientColabError(err, { retryTimeout = true } = {}) {
+  const code = err && err.code ? String(err.code) : "";
+  if (code === "DEADLINE_EXCEEDED") return retryTimeout;
+  return (
+    code === "CONNECTION_RESET" ||
+    code === "RESOURCE_EXHAUSTED" ||
+    code === "HTTP_408" ||
+    code.startsWith("HTTP_5")
+  );
+}
+
+/**
+ * Safe one-line description of a colab CLI invocation for timeout and
+ * retry diagnostics: subcommand, session, and the remote path where one
+ * exists. Never stdin code, env values, or local filesystem paths.
+ */
+function describeColabCommand(colabArgs, operationOverride) {
+  const args = Array.isArray(colabArgs) ? colabArgs.map(String) : [];
+  const sub = args[0] || "unknown";
+  const sIdx = args.indexOf("-s");
+  const sessionName = sIdx >= 0 && args[sIdx + 1] ? args[sIdx + 1] : null;
+  let remotePath = null;
+  if (sub === "upload") remotePath = args[args.length - 1] || null;
+  if (sub === "download") {
+    const positional = args.filter((a, i) => i > 0 && a !== "-s" && a !== sessionName);
+    remotePath = positional[0] || null;
+  }
+  const operation = operationOverride || `colab ${sub}`;
+  const parts = [operation];
+  if (sessionName) parts.push(`session=${sessionName}`);
+  if (remotePath && remotePath.startsWith("/content/")) {
+    parts.push(`remote=${remotePath}`);
+  }
+  if (sub === "install") {
+    const pkgs = args.filter((a, i) => i > 0 && a !== "-s" && a !== sessionName);
+    parts.push(`packages=${pkgs.length}`);
+  }
+  return { commandName: parts.join(" "), operation, sessionName };
 }
 
 /**
@@ -197,6 +249,69 @@ function createColabCliClient(opts = {}) {
     Number.isFinite(opts.killTimeoutMs) && opts.killTimeoutMs > 0
       ? opts.killTimeoutMs
       : 15_000;
+  // Transient-retry pacing. Injectable so tests never sleep for real;
+  // production backoff is 1s, then 2s, then 4s (base doubling).
+  const defaultSleepFn =
+    typeof opts.sleepFn === "function"
+      ? opts.sleepFn
+      : (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const defaultRetryBackoffMs =
+    Number.isFinite(opts.retryBackoffMs) && opts.retryBackoffMs >= 0
+      ? opts.retryBackoffMs
+      : 1000;
+
+  /**
+   * Bounded retry for idempotent operations only. Callers opt in per
+   * operation (see the audit in docs/colab-cli-wsl-spec.md): uploads and
+   * downloads overwrite the same destination, status reads are pure,
+   * install is idempotent. Never used for newSession (could provision a
+   * duplicate runtime), the pipeline launch exec, logout, or arbitrary
+   * execCode. Cancellation is checked before every retry so a cancel
+   * during backoff spawns no further child.
+   */
+  async function withTransientRetry(label, fn, retryOpts = {}) {
+    const maxAttempts =
+      Number.isInteger(retryOpts.maxAttempts) && retryOpts.maxAttempts > 0
+        ? retryOpts.maxAttempts
+        : 3;
+    const sleepFn =
+      typeof retryOpts.sleepFn === "function" ? retryOpts.sleepFn : defaultSleepFn;
+    const backoffBaseMs =
+      Number.isFinite(retryOpts.retryBackoffMs) && retryOpts.retryBackoffMs >= 0
+        ? retryOpts.retryBackoffMs
+        : defaultRetryBackoffMs;
+    let lastErr = null;
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      try {
+        return await fn(attempt);
+      } catch (err) {
+        lastErr = err;
+        const canceled =
+          typeof retryOpts.isCanceled === "function" && retryOpts.isCanceled();
+        if (
+          canceled ||
+          attempt >= maxAttempts ||
+          !isTransientColabError(err, { retryTimeout: retryOpts.retryTimeout !== false })
+        ) {
+          throw err;
+        }
+        const backoffMs = backoffBaseMs * 2 ** (attempt - 1);
+        logAt("warn", "colab_cli_transient_retry", {
+          command: label,
+          attempt,
+          maxAttempts,
+          code: err && err.code ? err.code : null,
+          backoffMs,
+          error: redactSensitiveText(err && err.message ? err.message : String(err)),
+        });
+        await sleepFn(backoffMs);
+        if (typeof retryOpts.isCanceled === "function" && retryOpts.isCanceled()) {
+          throw err;
+        }
+      }
+    }
+    throw lastErr;
+  }
 
   function logAt(level, msg, data) {
     if (log && typeof log[level] === "function") log[level](msg, data);
@@ -214,23 +329,28 @@ function createColabCliClient(opts = {}) {
     try {
       killResult = await runWslCommand(
         ["-e", "bash", "-c", `pkill -f ${shellQuote(sessionName)} || true`],
-        { timeoutMs: killTimeoutMs },
+        {
+          timeoutMs: killTimeoutMs,
+          commandName: `wsl pkill session=${sessionName}`,
+          operation: "wsl pkill",
+          sessionName,
+        },
       );
     } catch (err) {
       logAt("warn", "colab_wsl_orphan_kill_failed", {
         sessionName,
-        error: err.message,
+        error: redactSensitiveText(err.message),
       });
-      return { attempted: true, killed: false, error: err.message };
+      return { attempted: true, killed: false, error: redactSensitiveText(err.message) };
     }
     let sessionsOutput = null;
     try {
-      const listed = await sessions();
+      const listed = await sessions({ maxAttempts: 1 });
       sessionsOutput = (listed.stdout || "").trim();
     } catch (err) {
       logAt("warn", "colab_wsl_orphan_verify_failed", {
         sessionName,
-        error: err.message,
+        error: redactSensitiveText(err.message),
       });
     }
     const leftover =
@@ -249,7 +369,19 @@ function createColabCliClient(opts = {}) {
     };
   }
 
-  function runWslCommand(wslArgs, { stdinText = null, timeoutMs = 120_000, onChild = null, killSessionName = null } = {}) {
+  function runWslCommand(
+    wslArgs,
+    {
+      stdinText = null,
+      timeoutMs = 120_000,
+      onChild = null,
+      killSessionName = null,
+      commandName = null,
+      operation = null,
+      sessionName = null,
+    } = {},
+  ) {
+    const safeCommandName = commandName || "wsl command";
     return new Promise((resolve, reject) => {
       const proc = spawnFn("wsl.exe", wslArgs, {
         stdio: ["pipe", "pipe", "pipe"],
@@ -286,7 +418,13 @@ function createColabCliClient(opts = {}) {
                 reject(
                   new ColabMcpError(
                     "DEADLINE_EXCEEDED",
-                    `WSL colab command timed out after ${Math.round(timeoutMs / 1000)}s.`,
+                    `WSL colab command timed out after ${Math.round(timeoutMs / 1000)}s: ${safeCommandName}.`,
+                    {
+                      commandName: safeCommandName,
+                      operation: operation || safeCommandName,
+                      sessionName: sessionName || killSessionName || null,
+                      timeoutMs,
+                    },
                   ),
                 );
               })();
@@ -304,7 +442,13 @@ function createColabCliClient(opts = {}) {
         if (timer) clearTimeout(timer);
         if (settled) return;
         settled = true;
-        reject(classifyCliError(`wsl.exe spawn error: ${err.message}`, -1));
+        const spawnErr = classifyCliError(
+          `wsl.exe spawn error (${safeCommandName}): ${err.message}`,
+          -1,
+        );
+        spawnErr.commandName = safeCommandName;
+        spawnErr.operation = operation || safeCommandName;
+        reject(spawnErr);
       });
 
       proc.on("close", (code) => {
@@ -325,33 +469,55 @@ function createColabCliClient(opts = {}) {
 
   async function runColab(colabArgs, optsRun = {}) {
     const cmdLine = `${WSL_PATH_PREAMBLE}; colab ${colabArgs.map(shellQuote).join(" ")}`;
+    const described = describeColabCommand(colabArgs, optsRun.operation);
     // The -s session name identifies the in-WSL process to kill if this
     // call times out (m6): pkill targets that name only.
-    const sIdx = colabArgs.indexOf("-s");
-    const killSessionName =
-      sIdx >= 0 && colabArgs[sIdx + 1] ? String(colabArgs[sIdx + 1]) : null;
+    const killSessionName = described.sessionName;
+    const wslOpts = { ...optsRun };
+    delete wslOpts.operation;
     const res = await runWslCommand(["-e", "bash", "-c", cmdLine], {
-      ...optsRun,
+      ...wslOpts,
       killSessionName: optsRun.killSessionName || killSessionName,
+      commandName: described.commandName,
+      operation: described.operation,
+      sessionName: described.sessionName,
     });
     if (res.code !== 0) {
-      throw classifyCliError(`${res.stderr}\n${res.stdout}`, res.code);
+      const classified = classifyCliError(`${res.stderr}\n${res.stdout}`, res.code);
+      classified.commandName = described.commandName;
+      classified.operation = described.operation;
+      if (described.sessionName) classified.sessionName = described.sessionName;
+      throw classified;
     }
     return res;
   }
 
-  async function checkWslAvailable() {
+  async function checkWslAvailable({ timeoutMs = 15_000, ...retryOpts } = {}) {
     try {
-      const res = await runWslCommand(["--status"], { timeoutMs: 15_000 });
+      // Pure status read: one transient retry, then report as before.
+      const res = await withTransientRetry(
+        "wsl --status",
+        () =>
+          runWslCommand(["--status"], {
+            timeoutMs,
+            commandName: "wsl --status",
+            operation: "wsl --status",
+          }),
+        { maxAttempts: 2, ...retryOpts },
+      );
       return { available: res.code === 0, output: (res.stdout || res.stderr).trim() };
     } catch (err) {
-      return { available: false, error: err.message };
+      return { available: false, error: redactSensitiveText(err.message) };
     }
   }
 
-  async function checkCliVersion() {
+  async function checkCliVersion({ timeoutMs = 15_000, ...retryOpts } = {}) {
     try {
-      const res = await runColab(["version"], { timeoutMs: 15_000 });
+      const res = await withTransientRetry(
+        "colab version",
+        () => runColab(["version"], { timeoutMs }),
+        { maxAttempts: 2, ...retryOpts },
+      );
       const text = `${res.stdout}\n${res.stderr}`.trim();
       const match = text.match(/Version:\s*([^\s\r\n]+)/i);
       return {
@@ -366,15 +532,16 @@ function createColabCliClient(opts = {}) {
         return {
           installed: null,
           version: null,
-          error: err.message,
+          error: redactSensitiveText(err.message),
           code: err.code,
+          commandName: err.commandName || "colab version",
           timedOut: true,
         };
       }
       return {
         installed: false,
         version: null,
-        error: err.message,
+        error: redactSensitiveText(err.message),
         code: err.code,
       };
     }
@@ -382,15 +549,36 @@ function createColabCliClient(opts = {}) {
 
   async function newSession(sessionName, { gpu = "T4", timeoutMs = 660_000, onChild = null } = {}) {
     // Provisioning takes ~5 minutes; default timeout is 11 minutes (>= 10 min spec requirement).
-    return await runColab(["new", "-s", sessionName, "--gpu", gpu], { timeoutMs, onChild });
-  }
-
-  async function upload(sessionName, localWinPath, remotePath, { timeoutMs = 300_000, onChild = null } = {}) {
-    const wslLocal = toWslPath(localWinPath);
-    return await runColab(["upload", "-s", sessionName, wslLocal, remotePath], {
+    // No transient retry: a timed-out provision may still create the
+    // runtime, and a blind retry could orphan a duplicate session. The
+    // timeout error names the command instead.
+    return await runColab(["new", "-s", sessionName, "--gpu", gpu], {
       timeoutMs,
       onChild,
+      operation: "colab new",
     });
+  }
+
+  async function upload(
+    sessionName,
+    localWinPath,
+    remotePath,
+    { timeoutMs = 300_000, onChild = null, ...retryOpts } = {},
+  ) {
+    const wslLocal = toWslPath(localWinPath);
+    // Idempotent overwrite of the same remote path: transient failures
+    // (HTTP 5xx/408/429, connection reset, timeout) retry up to 3 total
+    // attempts. Callers with their own retry loop (chunk parts) pass
+    // maxAttempts: 1 so attempts never multiply.
+    return await withTransientRetry(
+      describeColabCommand(["upload", "-s", sessionName, wslLocal, remotePath]).commandName,
+      () =>
+        runColab(["upload", "-s", sessionName, wslLocal, remotePath], {
+          timeoutMs,
+          onChild,
+        }),
+      retryOpts,
+    );
   }
 
   /**
@@ -413,14 +601,21 @@ function createColabCliClient(opts = {}) {
       timeoutMsPerChunk = 300_000,
       onProgress = null,
       onChild = null,
+      isCanceled = null,
+      sleepFn = null,
+      retryBackoffMs = null,
     } = {},
   ) {
     const size = fs.statSync(localWinPath).size;
     const plan = planUploadChunks(size, chunkBytes);
     if (plan.length <= 1) {
+      // Small file: plain upload owns the transient retry (3 attempts).
       return await upload(sessionName, localWinPath, remotePath, {
         timeoutMs: timeoutMsPerChunk,
         onChild,
+        isCanceled,
+        sleepFn,
+        retryBackoffMs,
       });
     }
 
@@ -466,7 +661,9 @@ function createColabCliClient(opts = {}) {
       // One full upload pass: each part gets up to 3 attempts (1s between
       // attempts), then the parts are reassembled on the runtime. A
       // reassembly verification failure retries the whole pass once; a
-      // part that fails 3 times aborts the job, as before.
+      // part that fails 3 times aborts the job, as before. The part loop
+      // owns the retry, so each plain upload is capped at 1 attempt:
+      // total per part stays 3, never 3x3.
       let uploadedBytes = 0;
       async function attemptFullUpload() {
         uploadedBytes = 0;
@@ -477,13 +674,21 @@ function createColabCliClient(opts = {}) {
               await upload(sessionName, partLocalPaths[i], partRemotePaths[i], {
                 timeoutMs: timeoutMsPerChunk,
                 onChild,
+                maxAttempts: 1,
               });
               lastPartError = null;
               break;
             } catch (partErr) {
               lastPartError = partErr;
               if (attempt < 2) {
-                await new Promise((resolve) => setTimeout(resolve, 1000));
+                if (typeof isCanceled === "function" && isCanceled()) break;
+                const partSleep =
+                  typeof sleepFn === "function" ? sleepFn : defaultSleepFn;
+                await partSleep(
+                  Number.isFinite(retryBackoffMs) && retryBackoffMs >= 0
+                    ? retryBackoffMs
+                    : 1000,
+                );
               }
             }
           }
@@ -499,6 +704,9 @@ function createColabCliClient(opts = {}) {
           }
         }
 
+        // Reassembly is a deterministic overwrite plus size verify, so a
+        // transient exec failure may retry. A size mismatch is not
+        // transient and still earns exactly one full re-upload below.
         await execCode(
           sessionName,
           buildReassembleCode({
@@ -506,7 +714,15 @@ function createColabCliClient(opts = {}) {
             partPaths: partRemotePaths,
             expectedSize: size,
           }),
-          { timeoutMs: 120_000, onChild },
+          {
+            timeoutMs: 120_000,
+            onChild,
+            operation: "colab exec reassemble-upload",
+            retryTransient: true,
+            isCanceled,
+            sleepFn,
+            retryBackoffMs,
+          },
         );
       }
 
@@ -537,50 +753,104 @@ function createColabCliClient(opts = {}) {
     }
   }
 
-  async function download(sessionName, remotePath, localWinPath, { timeoutMs = 120_000, onChild = null } = {}) {
+  async function download(
+    sessionName,
+    remotePath,
+    localWinPath,
+    { timeoutMs = 120_000, onChild = null, ...retryOpts } = {},
+  ) {
     const wslLocal = toWslPath(localWinPath);
-    return await runColab(["download", "-s", sessionName, remotePath, wslLocal], {
-      timeoutMs,
-      onChild,
-    });
+    // Idempotent overwrite of the same local path: transient retry by
+    // default. Poll, checkpoint, and final-download callers own their
+    // own retry cadence and pass maxAttempts: 1 so attempts never
+    // multiply and poll strike counting stays exact.
+    return await withTransientRetry(
+      describeColabCommand(["download", "-s", sessionName, remotePath, wslLocal])
+        .commandName,
+      () =>
+        runColab(["download", "-s", sessionName, remotePath, wslLocal], {
+          timeoutMs,
+          onChild,
+        }),
+      retryOpts,
+    );
   }
 
   async function install(
     sessionName,
     packages = PINNED_COLAB_PACKAGES,
-    { timeoutMs = 600_000, onChild = null } = {},
+    { timeoutMs = 600_000, onChild = null, ...retryOpts } = {},
   ) {
-    return await runColab(["install", "-s", sessionName, ...packages], {
-      timeoutMs,
-      onChild,
-    });
+    // Package install is idempotent, so one extra attempt on a transient
+    // transport/server failure. A 600s timeout does not retry: doubling
+    // that wait helps nobody and the named timeout is diagnosable.
+    return await withTransientRetry(
+      describeColabCommand(["install", "-s", sessionName, ...packages]).commandName,
+      () =>
+        runColab(["install", "-s", sessionName, ...packages], {
+          timeoutMs,
+          onChild,
+        }),
+      { maxAttempts: 2, retryTimeout: false, ...retryOpts },
+    );
   }
 
   async function execCode(
     sessionName,
     pythonCode,
-    { timeoutMs = 120_000, execTimeoutSec = 60, env = {}, onChild = null } = {},
+    {
+      timeoutMs = 120_000,
+      execTimeoutSec = 60,
+      env = {},
+      onChild = null,
+      operation = "colab exec",
+      retryTransient = false,
+      ...retryOpts
+    } = {},
   ) {
     const args = ["exec", "-s", sessionName, "--timeout", String(execTimeoutSec)];
     for (const [k, v] of Object.entries(env || {})) {
       args.push("--env", `${k}=${v}`);
     }
-    return await runColab(args, { stdinText: pythonCode, timeoutMs, onChild });
+    // Arbitrary code never retries by default: the caller must opt in
+    // with retryTransient for a provably idempotent snippet (ensure
+    // output dir, reassemble upload). The launch exec and the state
+    // probe stay single-attempt. Env values and stdin code never enter
+    // the command description.
+    const run = () =>
+      runColab(args, { stdinText: pythonCode, timeoutMs, onChild, operation });
+    if (!retryTransient) return await run();
+    return await withTransientRetry(
+      describeColabCommand(args, operation).commandName,
+      run,
+      retryOpts,
+    );
   }
 
   async function stop(sessionName) {
+    // No retry here: quit cleanup already retries a failed stop, and a
+    // stop timeout is not job-critical. The error names the command.
     return await runColab(["stop", "-s", sessionName], { timeoutMs: 30_000 });
   }
 
-  async function sessions() {
-    return await runColab(["sessions"], { timeoutMs: 20_000 });
+  async function sessions({ timeoutMs = 20_000, ...retryOpts } = {}) {
+    return await withTransientRetry(
+      "colab sessions",
+      () => runColab(["sessions"], { timeoutMs }),
+      { maxAttempts: 2, ...retryOpts },
+    );
   }
 
-  async function usage() {
-    return await runColab(["usage"], { timeoutMs: 20_000 });
+  async function usage({ timeoutMs = 20_000, ...retryOpts } = {}) {
+    return await withTransientRetry(
+      "colab usage",
+      () => runColab(["usage"], { timeoutMs }),
+      { maxAttempts: 2, ...retryOpts },
+    );
   }
 
   async function logout() {
+    // Auth side effect, not job-critical: no retry, named timeout.
     return await runColab(["logout"], { timeoutMs: 20_000 });
   }
 
@@ -610,6 +880,8 @@ module.exports = {
   sanitizeSessionName,
   shellQuote,
   classifyCliError,
+  isTransientColabError,
+  describeColabCommand,
   planUploadChunks,
   partRemotePath,
   buildReassembleCode,

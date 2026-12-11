@@ -48,6 +48,20 @@ function isValidSessionRecord(record) {
     }
   }
   if (record.last_stage !== undefined && !isNullableString(record.last_stage)) return false;
+  // Restore outcome for the latest resume attempt: requested vs the
+  // effective stage after any restore downgrade.
+  if (
+    record.requested_resume_stage !== undefined &&
+    !isNullableString(record.requested_resume_stage)
+  ) {
+    return false;
+  }
+  if (
+    record.effective_resume_stage !== undefined &&
+    !isNullableString(record.effective_resume_stage)
+  ) {
+    return false;
+  }
   if (record.checkpoint_manifest !== undefined && !isNullableString(record.checkpoint_manifest)) {
     return false;
   }

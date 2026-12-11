@@ -4,6 +4,7 @@ const { Client } = require("@modelcontextprotocol/sdk/client/index.js");
 const {
   StreamableHTTPClientTransport,
 } = require("@modelcontextprotocol/sdk/client/streamableHttp.js");
+const { redactSensitiveText } = require("./redact");
 
 const COLAB_MCP_ENDPOINT = "https://colaboratory.googleapis.com/mcp";
 const ALLOWED_TOOLS = Object.freeze([
@@ -20,9 +21,18 @@ const ALLOWED_TOOLS = Object.freeze([
 
 class ColabMcpError extends Error {
   constructor(code, message, options) {
-    super(message, options);
+    super(redactSensitiveText(message), options);
     this.name = "ColabMcpError";
     this.code = code;
+    // Structured diagnostic fields (commandName, operation, sessionName,
+    // timeoutMs) ride along without entering the message text. loginUrl
+    // is deliberately NOT set here: classifyCliError attaches it as a
+    // property for the sign-in UI action, and it must never be logged.
+    if (options && typeof options === "object") {
+      for (const field of ["commandName", "operation", "sessionName", "timeoutMs"]) {
+        if (options[field] !== undefined) this[field] = options[field];
+      }
+    }
   }
 }
 
@@ -46,6 +56,12 @@ function classifyColabError(errOrText) {
     return new ColabMcpError(
       "RESOURCE_EXHAUSTED",
       msg || "Colab API rate limit reached.",
+    );
+  }
+  if (/\b408\b/.test(msg) || upper.includes("REQUEST TIMEOUT")) {
+    return new ColabMcpError(
+      "HTTP_408",
+      msg || "Colab request timed out (HTTP 408).",
     );
   }
   if (upper.includes("DEADLINE_EXCEEDED") || upper.includes("504") || upper.includes("TIMEOUT")) {
@@ -101,7 +117,12 @@ function classifyColabError(errOrText) {
       msg || "No space left on device.",
     );
   }
-  if (upper.includes("ECONNRESET") || upper.includes("SOCKET HANG UP")) {
+  if (
+    upper.includes("ECONNRESET") ||
+    upper.includes("SOCKET HANG UP") ||
+    upper.includes("ECONNABORTED") ||
+    upper.includes("ETIMEDOUT")
+  ) {
     return new ColabMcpError(
       "CONNECTION_RESET",
       msg || "Connection to Colab was reset.",
@@ -135,6 +156,12 @@ function classifyColabError(errOrText) {
     return new ColabMcpError(
       "HTTP_503",
       msg || "Colab service unavailable (HTTP 503).",
+    );
+  }
+  if (/\b5\d\d\b/.test(msg)) {
+    return new ColabMcpError(
+      "HTTP_5XX",
+      msg || "Colab server error (HTTP 5xx).",
     );
   }
   return new ColabMcpError("COLAB_MCP_ERROR", msg || "Colab MCP call failed.");
@@ -266,5 +293,6 @@ module.exports = {
   ALLOWED_TOOLS,
   ColabMcpError,
   classifyColabError,
+  redactSensitiveText,
   createColabMcpClient,
 };

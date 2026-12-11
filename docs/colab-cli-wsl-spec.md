@@ -613,3 +613,49 @@ durability works without any Drive setup.
   (spec R-1) is UNKNOWN until a live run exercises it. The 750
   GB/day cap wording for a personal Google One account is UNKNOWN
   (design R-3) and irrelevant at this workload.
+
+## 13. Resume-restore resilience (2026-12-11)
+
+Live jobs `mxipmwg0` (restore upload HTTP 500 killed the resume)
+and `mxipg1bh` (unnamed 120s `DEADLINE_EXCEEDED`) set this
+contract:
+
+- Restore ordering: on a resume attempt the runner creates
+  `/content/output` on the fresh runtime with one ensure-dir exec
+  before the first restore upload. Ensure-dir failure is a
+  redacted warning, never fatal by itself.
+- Restore failure never kills the job. The effective resume
+  stage downgrades by dependency (analyze needs `whisper.json`;
+  validate needs `whisper.json` and `qwen_raw.json`), covering
+  upload failure, missing or corrupt local copy, and failed
+  Drive repair. Launch uses the effective stage; transcribe
+  omits `--resume-from-stage`. Logs:
+  `colab_cli_restore_failed`, `colab_cli_restore_skipped`,
+  `colab_cli_restore_ensure_dir_failed`,
+  `colab_cli_restore_effective_stage`. The session record carries
+  `requested_resume_stage` and `effective_resume_stage`.
+- Transient retry: plain upload and download retry HTTP 5xx,
+  408, 429, connection reset, and timeout up to 3 total attempts
+  (1s/2s backoff). Permanent errors never retry. Callers with
+  their own loop (chunk parts, final download, poll, checkpoint
+  download) cap the plain call at 1 attempt so totals stay
+  bounded. Status reads (`wsl --status`, `version`, `sessions`,
+  `usage`) retry once; install retries once except on timeout;
+  reassemble and ensure-dir execs opt in. `new`, launch exec,
+  probe exec, `stop`, and `logout` never auto-retry.
+- Timeout errors name the command (subcommand, session, remote
+  path or operation label) and carry `commandName`, `operation`,
+  `sessionName`, `timeoutMs`. No stdin, env values, or local
+  paths. Budgets: status and version 15s, sessions, usage, and
+  logout 20s, stop 30s, probe exec 30s, poll download 45s,
+  ensure-dir exec 60s, reassemble exec 120s, checkpoint and
+  final downloads 120s, plain upload and Drive token upload
+  300s, chunk parts 300s each, install 600s, launch exec 600s,
+  new session 660s.
+- Redaction: every Colab error message strips URL query strings
+  and fragments, Bearer values, and token or secret key-value
+  forms (`electron/colab/redact.js`, applied in the error
+  constructors and at direct logging sites). The sign-in URL
+  lives only on `err.loginUrl` for the UI action.
+- MCP backend: no restore uploads and launch creates
+  `/content/output` first, so no ensure-dir step applies.

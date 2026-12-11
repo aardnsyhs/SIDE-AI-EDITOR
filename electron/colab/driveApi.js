@@ -10,6 +10,7 @@
 // DRIVE_ERROR otherwise. Nothing here throws a raw fetch error.
 
 const fsDefault = require("fs");
+const { redactSensitiveText } = require("./redact");
 const pathDefault = require("path");
 
 const DRIVE_API_BASE = "https://www.googleapis.com/drive/v3";
@@ -17,7 +18,7 @@ const DRIVE_FOLDER_MIME = "application/vnd.google-apps.folder";
 
 class DriveApiError extends Error {
   constructor(code, message, options) {
-    super(message, options);
+    super(redactSensitiveText(message), options);
     this.name = "DriveApiError";
     this.code = code;
   }

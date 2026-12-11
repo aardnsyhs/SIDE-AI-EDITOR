@@ -8044,9 +8044,23 @@ test("Colab CLI state probe: never-downloaded progress skips the probe and warns
 // real session-lost RUNTIME_CRASH) or "done" (first poll already done).
 // The runner under test owns the resume loop; the harness only records
 // session names, restores, launch code, and downloads.
-async function runColabResumeScenario({ plan, logLines, sessionsStdout, maxResumes = 2 }) {
+async function runColabResumeScenario({
+  plan,
+  logLines,
+  sessionsStdout,
+  maxResumes = 2,
+  // Restore-upload failure plan, driven through the REAL cli client
+  // (fake wsl.exe spawn) so the transient retry under test is the
+  // production one, not a mock of it. Shape:
+  // { failures: { "whisper.json": 1 | Infinity } } fails that many
+  // restore upload attempts with a realistic Contents API HTTP 500
+  // whose URL carries a dummy proxy token query.
+  restoreFailures = null,
+  ensureDirFails = false,
+  corruptWhisperBeforeResume = false,
+}) {
   const { createColabCliRunner } = require("../../electron/colab/cliRunner");
-  const { classifyCliError } = require("../../electron/colab/cliClient");
+  const { classifyCliError, createColabCliClient } = require("../../electron/colab/cliClient");
   const { EventEmitter } = require("events");
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-colab-resume-"));
   const vodPath = path.join(tmpDir, "slice.mp4");
@@ -8056,8 +8070,52 @@ async function runColabResumeScenario({ plan, logLines, sessionsStdout, maxResum
   const uploads = [];
   const launchCodes = [];
   const downloadCalls = [];
+  const calls = [];
+  const restoreUploadAttempts = {};
   let lastCrashAttempt = 0;
   let crashPolls = 0;
+  // Real client for restore uploads only: its spawn fails per
+  // restoreFailures with the live HTTP 500 shape (dummy token only).
+  const restoreClient = createColabCliClient({
+    sleepFn: async () => {},
+    retryBackoffMs: 1,
+    log: logLines
+      ? {
+          info: (msg, data) => logLines.push({ level: "info", msg, data }),
+          warn: (msg, data) => logLines.push({ level: "warn", msg, data }),
+          error: (msg, data) => logLines.push({ level: "error", msg, data }),
+        }
+      : undefined,
+    spawn: (_exe, args) => {
+      const cmd = args[3] || "";
+      const proc = new EventEmitter();
+      proc.stdin = { write: () => {}, end: () => {} };
+      proc.stdout = new EventEmitter();
+      proc.stderr = new EventEmitter();
+      proc.kill = () => {};
+      setImmediate(() => {
+        const match = cmd.match(/'\/content\/output\/([^']+)'/);
+        const fileName = match ? match[1] : "unknown";
+        restoreUploadAttempts[fileName] =
+          (restoreUploadAttempts[fileName] || 0) + 1;
+        calls.push(`restore-upload:${fileName}#${restoreUploadAttempts[fileName]}`);
+        const allowedFailures =
+          restoreFailures && restoreFailures[fileName] !== undefined
+            ? restoreFailures[fileName]
+            : 0;
+        if (restoreUploadAttempts[fileName] <= allowedFailures) {
+          proc.stderr.emit(
+            "data",
+            `HTTP 500 Internal Server Error for url: https://runtime.example/api/contents/content/output/${fileName}?authuser=0&colab-runtime-proxy-token=DUMMY_PROXY_TOKEN`,
+          );
+          proc.emit("close", 1);
+          return;
+        }
+        proc.emit("close", 0);
+      });
+      return proc;
+    },
+  });
   const runner = createColabCliRunner({
     cli: {
       checkWslAvailable: async () => ({ available: true }),
@@ -8070,21 +8128,47 @@ async function runColabResumeScenario({ plan, logLines, sessionsStdout, maxResum
       }),
       newSession: async (name) => {
         newSessionNames.push(name);
+        if (corruptWhisperBeforeResume && name.endsWith("-r1")) {
+          for (const jobEntry of fs.readdirSync(tmpDir)) {
+            const whisperPath = path.join(
+              tmpDir, jobEntry, "colab_jobs", jobEntry, "output", "whisper.json",
+            );
+            if (fs.existsSync(whisperPath)) {
+              fs.writeFileSync(whisperPath, "{corrupt");
+            }
+          }
+        }
       },
-      upload: async (session, local, remote) => {
+      upload: async (session, local, remote, uploadOpts) => {
         uploads.push({ session, local, remote });
+        calls.push(`upload:${remote}`);
+        if (restoreFailures && remote.startsWith("/content/output/")) {
+          return restoreClient.upload(session, local, remote, uploadOpts || {});
+        }
+        return undefined;
       },
       uploadChunked: async () => {},
       install: async () => {},
       execCode: async (_session, code) => {
+        if (typeof code === "string" && code.includes("OUTPUT_DIR_READY")) {
+          calls.push("exec:ensure-output-dir");
+          if (ensureDirFails) {
+            throw classifyCliError(
+              "HTTP 500 Internal Server Error for url: https://runtime.example/api/contents/content/output?authuser=0&colab-runtime-proxy-token=DUMMY_PROXY_TOKEN",
+              1,
+            );
+          }
+          return { stdout: "OUTPUT_DIR_READY\n" };
+        }
         if (typeof code === "string" && code.includes("/content/colab_pipeline.py")) {
+          calls.push("exec:launch");
           launchCodes.push({ session: _session, code });
           return { stdout: `RUNTIME_ID=${PROBE_BOOT_ID_A}\nLAUNCHED pid=123\n` };
         }
         // State probe: a crashing attempt throws the real session-lost
         // error, built by the real classifier, not a hand-picked code.
         const attempt = newSessionNames.length;
-        if (plan[attempt - 1] === "crash") {
+        if (plan[attempt - 1] === "crash" || plan[attempt - 1] === "crash-validate") {
           throw classifyCliError(
             "[colab] Session 'side-job-x' appears to be lost (404/401). Cleaning up.",
             1,
@@ -8109,7 +8193,7 @@ async function runColabResumeScenario({ plan, logLines, sessionsStdout, maxResum
           return;
         }
         const attempt = newSessionNames.length;
-        if (plan[attempt - 1] === "crash") {
+        if (plan[attempt - 1] === "crash" || plan[attempt - 1] === "crash-validate") {
           // Per-attempt counter: every crashing attempt observes one
           // successful poll, then 3 failures that trigger the probe.
           if (attempt !== lastCrashAttempt) {
@@ -8119,7 +8203,9 @@ async function runColabResumeScenario({ plan, logLines, sessionsStdout, maxResum
           crashPolls += 1;
           if (crashPolls === 1) {
             fs.mkdirSync(path.dirname(dest), { recursive: true });
-            fs.writeFileSync(dest, JSON.stringify({ stage: "analyzing", percent: 55 }));
+            const stage =
+              plan[attempt - 1] === "crash-validate" ? "validating" : "analyzing";
+            fs.writeFileSync(dest, JSON.stringify({ stage, percent: 55 }));
             return;
           }
           throw new Error("File or directory not found: /content/output/progress.json");
@@ -8180,6 +8266,8 @@ async function runColabResumeScenario({ plan, logLines, sessionsStdout, maxResum
     uploads,
     launchCodes,
     downloadCalls,
+    calls,
+    restoreUploadAttempts,
   };
 }
 
@@ -8544,7 +8632,7 @@ test("Phase 1 resume: RUNTIME_CRASH after a whisper checkpoint resumes as side-<
     assert.ok(resumeLine, "resume is logged");
     assert.strictEqual(resumeLine.data.attempt, 1);
     assert.strictEqual(resumeLine.data.resumeStage, "analyze");
-    assert.deepStrictEqual(resumeLine.data.skippedStages, ["transcribing"]);
+    assert.deepStrictEqual(resumeLine.data.plannedSkippedStages, ["transcribing"]);
   } finally {
     fs.rmSync(result.tmpDir, { recursive: true, force: true });
   }
@@ -12222,6 +12310,395 @@ test("Phase 3 IPC: get-drive-status, set-drive-backup-enabled validation, setup-
       handlers.get("colab:setup-drive-folder")(),
       /Sign in again to grant Drive/,
     );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Resume-restore resilience: HTTP 500 restore upload retries, ensure-dir runs first, job resumes analyze, dummy token never surfaces", async () => {
+  const logLines = [];
+  const result = await runColabResumeScenario({
+    plan: ["crash", "done"],
+    logLines,
+    restoreFailures: { "whisper.json": 1 },
+  });
+  try {
+    assert.ok(result.completeEvent, "job must complete after one transient restore failure");
+    assert.strictEqual(result.checkpoint.status, "COMPLETED");
+    assert.strictEqual(
+      result.restoreUploadAttempts["whisper.json"],
+      2,
+      "one HTTP 500 plus one successful retry",
+    );
+    const ensureIdx = result.calls.indexOf("exec:ensure-output-dir");
+    const firstRestoreIdx = result.calls.indexOf("restore-upload:whisper.json#1");
+    assert.ok(ensureIdx >= 0, "ensure-dir exec ran on the resume attempt");
+    assert.ok(
+      firstRestoreIdx > ensureIdx,
+      `ensure-dir must precede the first restore upload, calls: ${result.calls.join(", ")}`,
+    );
+    assert.ok(
+      result.launchCodes[1].code.includes("--resume-from-stage") &&
+        result.launchCodes[1].code.includes("analyze"),
+      "successful restore keeps the analyze resume",
+    );
+    const effective = logLines.find((l) => l.msg === "colab_cli_restore_effective_stage");
+    assert.ok(effective, "effective stage is logged");
+    assert.strictEqual(effective.data.effectiveStage, "analyze");
+    assert.deepStrictEqual(effective.data.skippedStages, ["transcribing"]);
+    const surfaced = JSON.stringify({ logLines, events: result.events, checkpoint: result.checkpoint });
+    assert.ok(!surfaced.includes("DUMMY_PROXY_TOKEN"), "dummy proxy token must not surface");
+    assert.ok(!surfaced.includes("colab-runtime-proxy-token"), "token query must not surface");
+    assert.ok(!surfaced.includes("authuser"), "authuser query must not surface");
+  } finally {
+    fs.rmSync(result.tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Resume-restore resilience: persistent restore failure downgrades analyze to transcribe and the job still completes", async () => {
+  const logLines = [];
+  const result = await runColabResumeScenario({
+    plan: ["crash", "done"],
+    logLines,
+    restoreFailures: { "whisper.json": Infinity },
+  });
+  try {
+    assert.ok(result.completeEvent, "restore failure must never kill the job");
+    assert.strictEqual(result.checkpoint.status, "COMPLETED");
+    assert.strictEqual(
+      result.restoreUploadAttempts["whisper.json"],
+      3,
+      "bounded at 3 total upload attempts",
+    );
+    assert.ok(
+      !result.launchCodes[1].code.includes("--resume-from-stage"),
+      "downgraded launch is a full transcribe run with no resume flag",
+    );
+    const failed = logLines.find((l) => l.msg === "colab_cli_restore_failed");
+    assert.ok(failed, "restore failure is logged");
+    assert.strictEqual(failed.data.fileName, "whisper.json");
+    assert.strictEqual(failed.data.code, "HTTP_500");
+    const effective = logLines.find((l) => l.msg === "colab_cli_restore_effective_stage");
+    assert.strictEqual(effective.data.requestedStage, "analyze");
+    assert.strictEqual(effective.data.effectiveStage, "transcribe");
+    assert.deepStrictEqual(effective.data.skippedStages, []);
+    assert.deepStrictEqual(effective.data.failedFiles, ["whisper.json"]);
+    const record = JSON.parse(
+      fs.readFileSync(path.join(result.tmpDir, result.jobId, "colab_session.json"), "utf8"),
+    );
+    assert.strictEqual(record.requested_resume_stage, "analyze");
+    assert.strictEqual(record.effective_resume_stage, "transcribe");
+    const surfaced = JSON.stringify({ logLines, events: result.events, checkpoint: result.checkpoint });
+    assert.ok(!surfaced.includes("DUMMY_PROXY_TOKEN"), "dummy proxy token must not surface");
+  } finally {
+    fs.rmSync(result.tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Resume-restore resilience: validate dependencies downgrade correctly (qwen fail to analyze, whisper fail to transcribe)", async () => {
+  const { computeEffectiveResumeStage } = require("../../electron/colab/cliRunner");
+  assert.strictEqual(computeEffectiveResumeStage("validate", { "whisper.json": true, "qwen_raw.json": true }), "validate");
+  assert.strictEqual(computeEffectiveResumeStage("validate", { "whisper.json": true, "qwen_raw.json": false }), "analyze");
+  assert.strictEqual(computeEffectiveResumeStage("validate", { "whisper.json": false, "qwen_raw.json": true }), "transcribe");
+  assert.strictEqual(computeEffectiveResumeStage("analyze", { "whisper.json": false }), "transcribe");
+  assert.strictEqual(computeEffectiveResumeStage("transcribe", {}), "transcribe");
+
+  const qwenLog = [];
+  const qwenFail = await runColabResumeScenario({
+    plan: ["crash-validate", "done"],
+    logLines: qwenLog,
+    restoreFailures: { "qwen_raw.json": Infinity },
+  });
+  try {
+    assert.ok(qwenFail.completeEvent, "qwen restore failure must not kill the job");
+    assert.ok(
+      qwenFail.launchCodes[1].code.includes("--resume-from-stage") &&
+        qwenFail.launchCodes[1].code.includes("analyze") &&
+        !qwenFail.launchCodes[1].code.includes("validate"),
+      "validate downgrades to analyze when only qwen restore fails",
+    );
+    const effective = qwenLog.find((l) => l.msg === "colab_cli_restore_effective_stage");
+    assert.strictEqual(effective.data.requestedStage, "validate");
+    assert.strictEqual(effective.data.effectiveStage, "analyze");
+  } finally {
+    fs.rmSync(qwenFail.tmpDir, { recursive: true, force: true });
+  }
+
+  const whisperLog = [];
+  const whisperFail = await runColabResumeScenario({
+    plan: ["crash-validate", "done"],
+    logLines: whisperLog,
+    restoreFailures: { "whisper.json": Infinity },
+  });
+  try {
+    assert.ok(whisperFail.completeEvent, "whisper restore failure must not kill the job");
+    assert.ok(
+      !whisperFail.launchCodes[1].code.includes("--resume-from-stage"),
+      "validate downgrades to transcribe when whisper restore fails, even though qwen restored",
+    );
+    const effective = whisperLog.find((l) => l.msg === "colab_cli_restore_effective_stage");
+    assert.strictEqual(effective.data.effectiveStage, "transcribe");
+    assert.deepStrictEqual(effective.data.restoredFiles, ["qwen_raw.json"]);
+  } finally {
+    fs.rmSync(whisperFail.tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Resume-restore resilience: corrupt local whisper and failed ensure-dir both fall back without killing the job", async () => {
+  const corruptLog = [];
+  const corrupt = await runColabResumeScenario({
+    plan: ["crash", "done"],
+    logLines: corruptLog,
+    corruptWhisperBeforeResume: true,
+  });
+  try {
+    assert.ok(corrupt.completeEvent, "corrupt local copy must downgrade, not kill");
+    assert.ok(
+      !corrupt.launchCodes[1].code.includes("--resume-from-stage"),
+      "missing/corrupt restore skip downgrades to transcribe",
+    );
+    assert.ok(
+      corruptLog.some((l) => l.msg === "colab_cli_restore_skipped"),
+      "the skip is logged",
+    );
+    const effective = corruptLog.find((l) => l.msg === "colab_cli_restore_effective_stage");
+    assert.strictEqual(effective.data.effectiveStage, "transcribe");
+  } finally {
+    fs.rmSync(corrupt.tmpDir, { recursive: true, force: true });
+  }
+
+  const ensureLog = [];
+  const ensure = await runColabResumeScenario({
+    plan: ["crash", "done"],
+    logLines: ensureLog,
+    ensureDirFails: true,
+    restoreFailures: { "whisper.json": 0 },
+  });
+  try {
+    assert.ok(ensure.completeEvent, "ensure-dir failure alone must not kill the job");
+    assert.ok(
+      ensure.launchCodes[1].code.includes("analyze"),
+      "uploads still proceed after an ensure-dir failure",
+    );
+    const warn = ensureLog.find((l) => l.msg === "colab_cli_restore_ensure_dir_failed");
+    assert.ok(warn, "ensure-dir failure is logged");
+    assert.ok(!JSON.stringify(ensureLog).includes("DUMMY_PROXY_TOKEN"));
+  } finally {
+    fs.rmSync(ensure.tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Colab error redaction: contents URL query, Bearer, and key-value secrets stripped; loginUrl kept as property only", async () => {
+  const { classifyCliError } = require("../../electron/colab/cliClient");
+  const { classifyColabError, ColabMcpError, redactSensitiveText } = require("../../electron/colab/mcpClient");
+  const contents =
+    "HTTP 500 Internal Server Error for url: https://runtime.example/api/contents/content/output/whisper.json?authuser=0&colab-runtime-proxy-token=DUMMY_PROXY_TOKEN";
+  for (const err of [classifyCliError(contents, 1), classifyColabError(contents)]) {
+    assert.strictEqual(err.code, "HTTP_500");
+    assert.ok(err.message.includes("https://runtime.example/api/contents/content/output/whisper.json"));
+    assert.ok(!err.message.includes("DUMMY_PROXY_TOKEN"));
+    assert.ok(!err.message.includes("colab-runtime-proxy-token"));
+    assert.ok(!err.message.includes("authuser"));
+  }
+  const bearer = classifyColabError("401 with Authorization: Bearer DUMMY_BEARER and access_token=DUMMY_KV");
+  assert.ok(!bearer.message.includes("DUMMY_BEARER"));
+  assert.ok(!bearer.message.includes("DUMMY_KV"));
+  const direct = new ColabMcpError("HTTP_503", "503 at https://h.example/p?token=DUMMY_DIRECT");
+  assert.ok(!direct.message.includes("DUMMY_DIRECT"));
+  assert.strictEqual(
+    redactSensitiveText("token expired, please sign in"),
+    "token expired, please sign in",
+    "prose without a value is untouched",
+  );
+  const login = classifyCliError(
+    "Please open https://accounts.google.com/o/oauth2/auth?foo=1 to authenticate",
+    1,
+  );
+  assert.strictEqual(login.code, "CLI_NOT_LOGGED_IN");
+  assert.strictEqual(login.loginUrl, "https://accounts.google.com/o/oauth2/auth?foo=1");
+  assert.ok(!login.message.includes("foo=1"), "message must not embed the sign-in query");
+  assert.strictEqual(classifyColabError("HTTP 408 Request Timeout").code, "HTTP_408");
+  assert.strictEqual(classifyColabError("HTTP 501 Not Implemented").code, "HTTP_5XX");
+});
+
+test("Colab job failure surface: a plain Error carrying a token URL is redacted in checkpoint, log, and event", async () => {
+  const { createColabCliRunner } = require("../../electron/colab/cliRunner");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-colab-redact-"));
+  const vodPath = path.join(tmpDir, "slice.mp4");
+  fs.writeFileSync(vodPath, Buffer.from("mp4"));
+  const events = [];
+  const logLines = [];
+  const runner = createColabCliRunner({
+    cli: {
+      checkWslAvailable: async () => ({ available: true }),
+      checkCliVersion: async () => ({ installed: true, version: "0.8.1" }),
+      sessions: async () => ({ stdout: "side-other\n" }),
+      newSession: async () => {
+        throw new Error(
+          "boom https://runtime.example/api/contents/x?colab-runtime-proxy-token=DUMMY_PROXY_TOKEN",
+        );
+      },
+      stop: async () => {},
+      download: async () => {},
+    },
+    paths: { ANALYSIS_CACHE_DIR: tmpDir, REPO_ROOT: path.resolve(__dirname, "../..") },
+    sendToRenderer: (_ch, msg) => events.push(msg),
+    log: {
+      info: (msg, data) => logLines.push({ msg, data }),
+      warn: (msg, data) => logLines.push({ msg, data }),
+      error: (msg, data) => logLines.push({ msg, data }),
+    },
+    sleepFn: async () => {},
+    pollIntervalMs: 1,
+  });
+  try {
+    const { jobId } = await runner.startColabJob({ vodId: "vod_redact", vodPath, durationSec: 15 });
+    for (let i = 0; i < 40; i++) {
+      if (events.some((e) => e.event === "error")) break;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    const checkpoint = JSON.parse(
+      fs.readFileSync(path.join(tmpDir, jobId, "checkpoint.json"), "utf8"),
+    );
+    assert.strictEqual(checkpoint.status, "FAILED");
+    const surfaced = JSON.stringify({ logLines, events, checkpoint });
+    assert.ok(!surfaced.includes("DUMMY_PROXY_TOKEN"), "token must not reach any surface");
+    assert.ok(checkpoint.error_message.includes("https://runtime.example/api/contents/x"));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Colab CLI transient retry and timeout naming: upload/download/sessions retry, permanent errors do not, timeout names the command without secrets", async () => {
+  const { createColabCliClient } = require("../../electron/colab/cliClient");
+  const { EventEmitter } = require("events");
+
+  function buildClient(handler, logLines) {
+    const calls = [];
+    const client = createColabCliClient({
+      sleepFn: async () => {},
+      retryBackoffMs: 1,
+      killTimeoutMs: 30,
+      log: logLines
+        ? { warn: (msg, data) => logLines.push({ msg, data }), info: () => {}, error: () => {}, debug: () => {} }
+        : undefined,
+      spawn: (_exe, args) => {
+        const cmd = args[3] || args.join(" ");
+        calls.push(cmd);
+        const proc = new EventEmitter();
+        proc.stdin = { write: () => {}, end: () => {} };
+        proc.stdout = new EventEmitter();
+        proc.stderr = new EventEmitter();
+        proc.kill = () => {};
+        const action = handler(cmd, calls.length);
+        if (action && action.hang) return proc;
+        setImmediate(() => {
+          if (action && action.stderr) proc.stderr.emit("data", action.stderr);
+          if (action && action.stdout) proc.stdout.emit("data", action.stdout);
+          proc.emit("close", action && action.code !== undefined ? action.code : 0);
+        });
+        return proc;
+      },
+    });
+    return { client, calls };
+  }
+
+  // Upload: HTTP 500 with a dummy-token contents URL twice, then success.
+  const retryLog = [];
+  let uploadSeen = 0;
+  const up = buildClient((cmd) => {
+    if (!cmd.includes("colab 'upload'")) return { code: 0 };
+    uploadSeen += 1;
+    if (uploadSeen <= 2) {
+      return {
+        code: 1,
+        stderr:
+          "HTTP 500 Internal Server Error for url: https://runtime.example/api/contents/content/output/whisper.json?authuser=0&colab-runtime-proxy-token=DUMMY_PROXY_TOKEN",
+      };
+    }
+    return { code: 0 };
+  }, retryLog);
+  await up.client.upload("side-job-t", "/tmp/whisper.json", "/content/output/whisper.json");
+  assert.strictEqual(uploadSeen, 3, "two transient failures plus success");
+  assert.strictEqual(retryLog.filter((l) => l.msg === "colab_cli_transient_retry").length, 2);
+  assert.ok(!JSON.stringify(retryLog).includes("DUMMY_PROXY_TOKEN"));
+
+  // Permanent error: no retry.
+  let forbiddenSeen = 0;
+  const forb = buildClient(() => {
+    forbiddenSeen += 1;
+    return { code: 1, stderr: "403 Forbidden" };
+  });
+  await assert.rejects(
+    () => forb.client.upload("side-job-t", "/tmp/x.json", "/content/output/x.json"),
+    (err) => err.code === "HTTP_403" && err.commandName.includes("colab upload"),
+  );
+  assert.strictEqual(forbiddenSeen, 1, "403 must not retry");
+
+  // Download: connection reset then success.
+  let downloadSeen = 0;
+  const dl = buildClient(() => {
+    downloadSeen += 1;
+    return downloadSeen === 1 ? { code: 1, stderr: "read ECONNRESET" } : { code: 0 };
+  });
+  await dl.client.download("side-job-t", "/content/output/progress.json", "/tmp/progress.json");
+  assert.strictEqual(downloadSeen, 2);
+
+  // Sessions (safe read): first attempt hangs past a tiny timeout, retry succeeds.
+  let sessionsSeen = 0;
+  const sess = buildClient((cmd) => {
+    if (cmd.includes("colab 'sessions'")) {
+      sessionsSeen += 1;
+      if (sessionsSeen === 1) return { hang: true };
+      return { code: 0, stdout: "side-other\n" };
+    }
+    return { code: 0 };
+  });
+  const listed = await sess.client.sessions({ timeoutMs: 30 });
+  assert.strictEqual(sessionsSeen, 2, "timed-out sessions read retries once");
+  assert.ok(listed.stdout.includes("side-other"));
+
+  // Timeout naming: exec with secret stdin and env must name the
+  // operation and session, and leak neither secret.
+  const execHang = buildClient(() => ({ hang: true }));
+  await assert.rejects(
+    () =>
+      execHang.client.execCode("side-job-t", "print('DUMMY_STDIN_SECRET')", {
+        timeoutMs: 30,
+        operation: "colab exec launch-pipeline",
+        env: { SOME_TOKEN: "DUMMY_ENV_SECRET" },
+      }),
+    (err) => {
+      assert.strictEqual(err.code, "DEADLINE_EXCEEDED");
+      assert.ok(err.message.includes("colab exec launch-pipeline"), err.message);
+      assert.ok(err.message.includes("session=side-job-t"), err.message);
+      assert.ok(!err.message.includes("DUMMY_STDIN_SECRET"));
+      assert.ok(!err.message.includes("DUMMY_ENV_SECRET"));
+      assert.strictEqual(err.operation, "colab exec launch-pipeline");
+      assert.strictEqual(err.sessionName, "side-job-t");
+      assert.strictEqual(err.timeoutMs, 30);
+      return true;
+    },
+  );
+
+  // Chunk parts: persistent HTTP 500 stays at 3 attempts total, never 3x3.
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-colab-partbound-"));
+  try {
+    const bigPath = path.join(tmpDir, "big.mp4");
+    fs.writeFileSync(bigPath, Buffer.alloc(48, 7));
+    let partSeen = 0;
+    const parts = buildClient((cmd) => {
+      if (cmd.includes("colab 'upload'")) {
+        partSeen += 1;
+        return { code: 1, stderr: "HTTP 500 Internal Server Error" };
+      }
+      return { code: 0 };
+    });
+    await assert.rejects(
+      () => parts.client.uploadChunked("side-job-t", bigPath, "/content/big.mp4", { chunkBytes: 24 }),
+      (err) => err.code === "HTTP_500",
+    );
+    assert.strictEqual(partSeen, 3, "part loop owns retry: 3 total, not 9");
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

@@ -487,3 +487,91 @@ privilege, only files the app creates).
   (checkpoint landed during polling, final pass had nothing to
   repair). Verified failing without the fix with the exact live
   ENOENT pattern, passing with it.
+
+## Live fix 2026-12-11: resume restore HTTP 500, unnamed timeout, token in error
+
+- Found live on job `mxipmwg0`: `whisper.json` checkpointed, the
+  runtime was reclaimed during Qwen, the probe correctly reported
+  `runtime_crash`, the resume attempt skipped transcribing, and the
+  restore upload to `/content/output/whisper.json` failed with HTTP
+  500 and killed the job. Root cause: `/content/output` does not
+  exist on a fresh runtime at restore time. Only the launch exec
+  created it, after restore. There was also no retry on the plain
+  upload, and a restore failure was fatal instead of downgrading
+  the resume stage. The HTTP 500 text embedded the Contents API
+  URL with its query string, so the runtime proxy token reached
+  the error surface. Earlier job `mxipg1bh` died
+  `DEADLINE_EXCEEDED` after a 120s WSL timeout with no command
+  named and no retry. Which command that was is UNKNOWN: the 120s
+  budgets in the code are the reassemble exec, checkpoint
+  download, final download default, and the generic exec default.
+  The timeout error now names the command so the next one is
+  diagnosable from the log alone.
+- Fix, CLI runner: before the first restore upload of an attempt,
+  one ensure-dir exec creates `/content/output`
+  (`colab exec ensure-output-dir`, transient retry). Its failure
+  is a redacted warning only; the uploads and the downgrade
+  decide the outcome. Each restore upload failure is caught,
+  logged (`colab_cli_restore_failed`), and downgrades the
+  effective resume stage by dependency: analyze without whisper
+  becomes transcribe; validate without qwen becomes analyze;
+  validate without whisper becomes transcribe even if qwen
+  restored. Missing, corrupt, or Drive-unrepairable local copies
+  downgrade the same way (the old `continue` left the stage
+  unchanged and could launch a stage without its input). Launch
+  args use the effective stage, transcribe omits
+  `--resume-from-stage`, and
+  `colab_cli_restore_effective_stage` plus the session record
+  (`requested_resume_stage`, `effective_resume_stage`) record the
+  truth. The resume-attempt log now says `plannedSkippedStages`.
+- Fix, CLI client: plain `upload` and `download` retry transient
+  failures (HTTP 5xx, 408, 429, connection reset, timeout) up to
+  3 total attempts with 1s/2s backoff. Permanent failures (auth,
+  login, session lost, disk full, permission, other 4xx, quota)
+  never retry. Callers that own a retry loop cap the plain call
+  at 1 attempt so attempts never multiply: chunk parts stay at 3
+  total, final download stays at 3 per file, poll and checkpoint
+  downloads keep their cadence. The Drive token provision upload
+  and the chunked small-file path get the plain-upload retry.
+  Safe reads (`wsl --status`, `colab version`, `sessions`,
+  `usage`) retry once. Install retries once on transient
+  transport or server errors, not on its 600s timeout.
+  Reassemble and ensure-dir execs opt in to transient retry
+  because both are deterministic overwrites. `newSession`, the
+  launch exec, the state probe, `stop`, and `logout` do not
+  retry: provisioning or launching twice is worse than failing
+  with a named command, and quit cleanup already retries stop.
+  Cancellation is checked before every retry.
+- Fix, timeout naming: every WSL timeout error names the command
+  (`colab upload session=... remote=/content/output/whisper.json`,
+  `colab exec launch-pipeline session=...`, `wsl --status`, and
+  so on) and carries `commandName`, `operation`, `sessionName`,
+  and `timeoutMs` fields. Stdin code, env values, and local paths
+  never enter the description.
+- Fix, redaction: `electron/colab/redact.js` strips URL query
+  strings and fragments, Bearer values, and token or secret
+  key-value forms. `ColabMcpError` and `ColabAuthError` apply it
+  to every message, so `classifyCliError` and
+  `classifyColabError` output is safe by construction, and direct
+  `err.message` logging sites in the colab modules call it too
+  (Drive provision and restore, checkpoint download, probe, job
+  failure checkpoint, log, and UI event in both runners). Host
+  and path stay for diagnosis. The Google sign-in URL stays on
+  `err.loginUrl` for the UI sign-in action only; the error
+  message no longer embeds it and no log prints it.
+- MCP ordering audit: the MCP runner has no restore uploads into
+  `/content/output` (its uploads go to `/content/` root) and its
+  launch code creates the directory before the pipeline starts,
+  so no ensure-dir step is needed there. Its job-failure surface
+  got the same redaction.
+- Tests: new Electron tests drive the restore upload through the
+  real CLI client with a fake `wsl.exe` spawn failing like the
+  live CLI (HTTP 500, Contents URL, dummy token query): retry
+  then success with ensure-dir ordered before the first restore
+  upload, persistent failure downgrading analyze to transcribe,
+  validate dependency downgrades both ways, corrupt local copy
+  and failed ensure-dir fallbacks, redaction units plus the job
+  failure surface, and client retry bounds (chunk parts stay at
+  3 attempts, 403 never retries, sessions timeout retries,
+  timeout naming without stdin or env secrets). Live proof on a
+  real reclaim-and-resume is still owed.

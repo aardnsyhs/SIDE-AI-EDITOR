@@ -4,7 +4,7 @@ const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
 const { spawn: spawnDefault } = require("child_process");
-const { ColabMcpError } = require("./mcpClient");
+const { ColabMcpError, redactSensitiveText } = require("./mcpClient");
 const {
   resolveSliceDurationSec,
   resolveNotebookCommit,
@@ -260,6 +260,33 @@ function deriveResumeStage(entries) {
 }
 
 /**
+ * Effective resume stage after restore outcomes are known. Dependencies:
+ * analyze needs whisper.json on the runtime; validate needs whisper.json
+ * AND qwen_raw.json. Any required artifact that was not restored
+ * downgrades to the earliest stage that can rerun safely, so the
+ * pipeline never launches a stage whose input is absent. Restore
+ * failure therefore costs time, never the job.
+ */
+function computeEffectiveResumeStage(requestedStage, restored) {
+  const has = (fileName) => !!(restored && restored[fileName]);
+  if (requestedStage === "validate") {
+    if (has("whisper.json") && has("qwen_raw.json")) return "validate";
+    if (has("whisper.json")) return "analyze";
+    return "transcribe";
+  }
+  if (requestedStage === "analyze") {
+    return has("whisper.json") ? "analyze" : "transcribe";
+  }
+  return "transcribe";
+}
+
+function skippedStagesForStage(stage) {
+  if (stage === "validate") return ["transcribing", "analyzing"];
+  if (stage === "analyze") return ["transcribing"];
+  return [];
+}
+
+/**
  * Validate one local artifact file against its manifest entry (sha256
  * match when an entry exists) plus its JSON shape and job_id rules.
  * Returns { ok: true, entry } or { ok: false, reason }.
@@ -269,7 +296,7 @@ function verifyLocalArtifact(fsApi, jobDir, fileName, localPath, jobId) {
   try {
     buf = fsApi.readFileSync(localPath);
   } catch (err) {
-    return { ok: false, reason: `cannot read ${fileName}: ${err.message}` };
+    return { ok: false, reason: `cannot read ${fileName}: ${redactSensitiveText(err.message)}` };
   }
   const bytes = Buffer.isBuffer(buf) ? buf : Buffer.from(String(buf), "utf8");
   const sha = crypto.createHash("sha256").update(bytes).digest("hex");
@@ -277,7 +304,7 @@ function verifyLocalArtifact(fsApi, jobDir, fileName, localPath, jobId) {
   try {
     data = JSON.parse(bytes.toString("utf8"));
   } catch (err) {
-    return { ok: false, reason: `${fileName} is not valid JSON: ${err.message}` };
+    return { ok: false, reason: `${fileName} is not valid JSON: ${redactSensitiveText(err.message)}` };
   }
   const shape = verifyArtifactObject(fileName, data, jobId);
   if (!shape.ok) return shape;
@@ -349,24 +376,24 @@ async function restoreFromDrive({ fetchFn, getDriveAccessToken, fsApi, log, jobI
     if (log && typeof log.warn === "function") {
       log.warn("colab_cli_drive_restore", { ...base, ok: false, reason: "drive token unavailable" });
     }
-    return { ok: false, reason: `Drive token unavailable: ${err.message}` };
+    return { ok: false, reason: `Drive token unavailable: ${redactSensitiveText(err.message)}` };
   }
   try {
     await downloadDriveFile(fetchFn, token, entry.drive_file_id, localPath, fsApi);
   } catch (err) {
     if (log && typeof log.warn === "function") {
-      log.warn("colab_cli_drive_restore", { ...base, ok: false, reason: err.message, code: err.code || null });
+      log.warn("colab_cli_drive_restore", { ...base, ok: false, reason: redactSensitiveText(err.message), code: err.code || null });
     }
-    return { ok: false, reason: `Drive download failed: ${err.message}` };
+    return { ok: false, reason: `Drive download failed: ${redactSensitiveText(err.message)}` };
   }
   let sha;
   try {
     sha = sha256File(fsApi, localPath);
   } catch (err) {
     if (log && typeof log.warn === "function") {
-      log.warn("colab_cli_drive_restore", { ...base, ok: false, reason: `cannot hash restored file: ${err.message}` });
+      log.warn("colab_cli_drive_restore", { ...base, ok: false, reason: `cannot hash restored file: ${redactSensitiveText(err.message)}` });
     }
-    return { ok: false, reason: `Cannot hash restored file: ${err.message}` };
+    return { ok: false, reason: `Cannot hash restored file: ${redactSensitiveText(err.message)}` };
   }
   if (sha !== entry.sha256) {
     if (log && typeof log.warn === "function") {
@@ -533,6 +560,9 @@ async function probeCliRuntimeState(cli, sessionName, opts = {}) {
       timeoutMs: 30_000,
       execTimeoutSec: 10,
       onChild: opts.onChild || null,
+      // Diagnostic read, single attempt: an inconclusive probe already
+      // has defined handling, and the timeout now names this operation.
+      operation: "colab exec probe-runtime-state",
     });
   } catch (err) {
     return { ok: false, error: err };
@@ -558,7 +588,7 @@ async function classifyPollDownloadFailure(cli, sessionName, pollErr, opts = {})
         outcome: "fail",
         conclusion: "runtime_crash",
         reason: "probe_exec_session_dead",
-        probeError: probeErr.message,
+        probeError: redactSensitiveText(probeErr.message),
       });
       return {
         outcome: "fail",
@@ -574,8 +604,9 @@ async function classifyPollDownloadFailure(cli, sessionName, pollErr, opts = {})
       conclusion: "inconclusive",
       reason: "probe_exec_failed",
       probeCode: probeErr && probeErr.code ? probeErr.code : null,
-      probeError:
+      probeError: redactSensitiveText(
         probeErr && probeErr.message ? probeErr.message : String(probeErr),
+      ),
     });
     const wslCheck = await checkWslDead(cli);
     if (wslCheck && wslCheck.dead) {
@@ -584,7 +615,7 @@ async function classifyPollDownloadFailure(cli, sessionName, pollErr, opts = {})
         outcome: "fail",
         conclusion: "inconclusive",
         reason: "probe_inconclusive_wsl_dead",
-        wslError: wslCheck.error,
+        wslError: redactSensitiveText(wslCheck.error),
       });
       return {
         outcome: "fail",
@@ -612,7 +643,7 @@ async function classifyPollDownloadFailure(cli, sessionName, pollErr, opts = {})
         outcome: "fail",
         conclusion: "inconclusive",
         reason: "probe_inconclusive_wsl_dead",
-        wslError: wslCheck.error,
+        wslError: redactSensitiveText(wslCheck.error),
       });
       return {
         outcome: "fail",
@@ -747,7 +778,7 @@ function createColabCliRunner(opts) {
       if (log && typeof log.warn === "function") {
         log.warn("colab_session_record_write_failed", {
           jobDir,
-          error: err.message,
+          error: redactSensitiveText(err.message),
         });
       }
     }
@@ -778,6 +809,9 @@ function createColabCliRunner(opts) {
     if (error) {
       const code = error && error.code ? error.code : "COLAB_CLI_ERROR";
       const hint = buildCliErrorHint(code, error);
+      const safeMessage = redactSensitiveText(
+        error && error.message ? error.message : String(error),
+      );
       writeColabCheckpoint(fsApi, jobDir, {
         job_id: jobId,
         vod_id: vodId,
@@ -786,17 +820,17 @@ function createColabCliRunner(opts) {
         source: "colab",
         backend: "cli-wsl",
         analysis_owner: `colab:${jobId}`,
-        error_message: error.message,
+        error_message: safeMessage,
         created_at: createdAt,
       });
       if (log && typeof log.error === "function") {
-        log.error("colab_cli_job_failed", { jobId, vodId, code, message: error.message });
+        log.error("colab_cli_job_failed", { jobId, vodId, code, message: safeMessage, commandName: error.commandName || null });
       }
       emitProgress(jobId, vodId, {
         stage: "FAILED",
         status: "FAILED",
         percent: 0,
-        error: error.message,
+        error: safeMessage,
         errorCode: code,
         retryable: hint.retryable,
         fallbackHint: hint.fallbackHint,
@@ -915,6 +949,9 @@ function createColabCliRunner(opts) {
         await cli.download(sessionName, `/content/output/${fileName}`, localPath, {
           timeoutMs: 120_000,
           onChild: trackChild,
+          // Next poll plus the final repair pass own the retry cadence.
+          maxAttempts: 1,
+          isCanceled: () => cancelState.canceled,
         });
       } catch (err) {
         if (log && typeof log.warn === "function") {
@@ -922,10 +959,10 @@ function createColabCliRunner(opts) {
             jobId,
             vodId,
             fileName,
-            error: err.message,
+            error: redactSensitiveText(err.message),
           });
         }
-        return { ok: false, reason: `download failed: ${err.message}` };
+        return { ok: false, reason: `download failed: ${redactSensitiveText(err.message)}` };
       }
       const recorded = recordVerifiedArtifact(
         fsApi,
@@ -967,7 +1004,7 @@ function createColabCliRunner(opts) {
             jobId,
             vodId,
             sessionName,
-            error: err.message,
+            error: redactSensitiveText(err.message),
           });
         }
         return;
@@ -1006,7 +1043,7 @@ function createColabCliRunner(opts) {
     const ver = await cli.checkCliVersion();
     if (ver.timedOut) {
       throw classifyCliError(
-        "google-colab-cli version check timed out after 15s; the CLI may be slow, not missing. Retry the analysis.",
+        `google-colab-cli version check timed out (${redactSensitiveText(ver.error || "colab version")}); the CLI may be slow, not missing. Retry the analysis.`,
         1,
       );
     }
@@ -1082,6 +1119,7 @@ function createColabCliRunner(opts) {
         assertFreeSpace(fsApi, jobDir, vodBytes);
         await cli.uploadChunked(sessionName, vodPath, `/content/${remoteVideoName}`, {
           onChild: trackChild,
+          isCanceled: () => cancelState.canceled,
           onProgress: ({ uploadedBytes, totalBytes }) => {
             const mb = (n) => (n / 1024 / 1024).toFixed(1);
             emitProgress(jobId, vodId, {
@@ -1100,7 +1138,10 @@ function createColabCliRunner(opts) {
           percent: 30,
           message: "CLI (WSL): installing pinned ML dependencies on T4 runtime...",
         });
-        await cli.install(sessionName, undefined, { onChild: trackChild });
+        await cli.install(sessionName, undefined, {
+          onChild: trackChild,
+          isCanceled: () => cancelState.canceled,
+        });
         if (cancelState.canceled) return { canceled: true };
 
         // Phase 3: provision a fresh short-lived Drive access token for
@@ -1113,7 +1154,12 @@ function createColabCliRunner(opts) {
           const provisioned = await provisionDriveToken({
             getTokenFn: opts.getDriveAccessToken,
             uploadFn: (localPath, remotePath) =>
-              cli.upload(sessionName, localPath, remotePath, { onChild: trackChild }),
+              // Plain upload owns the transient retry; provisioning
+              // stays non-fatal if it still fails.
+              cli.upload(sessionName, localPath, remotePath, {
+                onChild: trackChild,
+                isCanceled: () => cancelState.canceled,
+              }),
             remotePath: DRIVE_TOKEN_REMOTE_PATH,
             jobDir,
             fsApi,
@@ -1125,7 +1171,7 @@ function createColabCliRunner(opts) {
             log.warn("colab_cli_drive_provision_failed", {
               jobId,
               vodId,
-              error: provisioned.error || "unknown error",
+              error: redactSensitiveText(provisioned.error || "unknown error"),
             });
           }
         } else if (driveSettings.enabled && log && typeof log.warn === "function") {
@@ -1142,17 +1188,39 @@ function createColabCliRunner(opts) {
         // /content/output/ on the fresh runtime, so the pipeline can skip
         // completed stages. Each local copy is re-checked against the
         // manifest sha256 before upload; a mismatch is skipped (never
-        // uploaded) and the pipeline falls back to the earlier stage on
-        // its own validation, so a bad restore can never poison the run.
+        // uploaded). Live 2026-12-11 (job mxipmwg0): the restore upload
+        // died with HTTP 500 because /content/output does not exist on a
+        // fresh runtime yet (only the launch exec created it, after
+        // restore), there was no retry, and the failure killed the job.
+        // Now: ensure the directory first, plain upload retries
+        // transient failures, and any artifact that still cannot be
+        // restored downgrades the effective resume stage instead of
+        // failing the job or launching a stage without its input.
+        let effectiveResumeStage = resumeStage;
         if (resumeStage !== "transcribe") {
           const entries = readCheckpointManifest(fsApi, jobDir);
           const needed =
             resumeStage === "validate"
               ? ["whisper.json", "qwen_raw.json"]
               : ["whisper.json"];
+          // Phase A: decide which artifacts have a verified local copy
+          // (Drive repair included). Nothing uploads yet.
+          const uploadable = [];
+          const restored = {};
           for (const fileName of needed) {
+            restored[fileName] = false;
             const entry = manifestEntryFor(entries, fileName);
-            if (!entry || entry.verified !== true) continue;
+            if (!entry || entry.verified !== true) {
+              if (log && typeof log.warn === "function") {
+                log.warn("colab_cli_restore_skipped", {
+                  jobId,
+                  vodId,
+                  fileName,
+                  reason: "no verified manifest entry for this artifact",
+                });
+              }
+              continue;
+            }
             let localOk = false;
             try {
               localOk =
@@ -1164,8 +1232,9 @@ function createColabCliRunner(opts) {
             if (!localOk) {
               // Phase 3: a verified Drive copy repairs a missing or
               // corrupt local copy before the pipeline falls back to an
-              // earlier stage. A failed restore only skips the file.
-              const restored = await restoreFromDrive({
+              // earlier stage. A failed restore only skips the file,
+              // and the downgrade below reruns the stage it fed.
+              const driveRestored = await restoreFromDrive({
                 fetchFn: driveFetchFn,
                 getDriveAccessToken: opts.getDriveAccessToken,
                 fsApi,
@@ -1175,22 +1244,110 @@ function createColabCliRunner(opts) {
                 entry,
                 localPath: entry.local_path,
               });
-              if (!restored.ok) {
+              if (!driveRestored.ok) {
                 if (log && typeof log.warn === "function") {
                   log.warn("colab_cli_restore_skipped", {
                     jobId,
                     vodId,
                     fileName,
-                    reason: `local copy missing or sha256 mismatch with the manifest; Drive restore failed: ${restored.reason}`,
+                    reason: redactSensitiveText(
+                      `local copy missing or sha256 mismatch with the manifest; Drive restore failed: ${driveRestored.reason}`,
+                    ),
                   });
                 }
                 continue;
               }
             }
-            await cli.upload(sessionName, entry.local_path, `/content/output/${fileName}`, {
-              onChild: trackChild,
+            uploadable.push({ fileName, entry });
+          }
+          if (cancelState.canceled) return { canceled: true };
+          // Phase B: create /content/output on the fresh runtime before
+          // the first restore upload, once per attempt. A failure here
+          // never kills the restore by itself: the uploads (with their
+          // own retry) and the downgrade decide the outcome.
+          if (uploadable.length > 0 && typeof cli.execCode === "function") {
+            try {
+              await cli.execCode(
+                sessionName,
+                "import os\nos.makedirs('/content/output', exist_ok=True)\nprint('OUTPUT_DIR_READY')",
+                {
+                  timeoutMs: 60_000,
+                  execTimeoutSec: 30,
+                  onChild: trackChild,
+                  operation: "colab exec ensure-output-dir",
+                  retryTransient: true,
+                  isCanceled: () => cancelState.canceled,
+                },
+              );
+            } catch (ensureErr) {
+              if (log && typeof log.warn === "function") {
+                log.warn("colab_cli_restore_ensure_dir_failed", {
+                  jobId,
+                  vodId,
+                  sessionName,
+                  code: ensureErr && ensureErr.code ? ensureErr.code : null,
+                  error: redactSensitiveText(
+                    ensureErr && ensureErr.message
+                      ? ensureErr.message
+                      : String(ensureErr),
+                  ),
+                });
+              }
+            }
+          }
+          // Phase C: upload each artifact. A failure is recorded, never
+          // thrown: the downgrade below reruns the stage it fed.
+          for (const { fileName, entry } of uploadable) {
+            if (cancelState.canceled) return { canceled: true };
+            try {
+              await cli.upload(
+                sessionName,
+                entry.local_path,
+                `/content/output/${fileName}`,
+                {
+                  onChild: trackChild,
+                  isCanceled: () => cancelState.canceled,
+                },
+              );
+              restored[fileName] = true;
+            } catch (uploadErr) {
+              if (cancelState.canceled) return { canceled: true };
+              if (log && typeof log.warn === "function") {
+                log.warn("colab_cli_restore_failed", {
+                  jobId,
+                  vodId,
+                  fileName,
+                  code: uploadErr && uploadErr.code ? uploadErr.code : null,
+                  commandName:
+                    uploadErr && uploadErr.commandName
+                      ? uploadErr.commandName
+                      : null,
+                  error: redactSensitiveText(
+                    uploadErr && uploadErr.message
+                      ? uploadErr.message
+                      : String(uploadErr),
+                  ),
+                });
+              }
+            }
+          }
+          effectiveResumeStage = computeEffectiveResumeStage(resumeStage, restored);
+          if (log && typeof log.info === "function") {
+            log.info("colab_cli_restore_effective_stage", {
+              jobId,
+              vodId,
+              requestedStage: resumeStage,
+              effectiveStage: effectiveResumeStage,
+              skippedStages: skippedStagesForStage(effectiveResumeStage),
+              restoredFiles: needed.filter((f) => restored[f]),
+              failedFiles: needed.filter((f) => !restored[f]),
             });
           }
+          updateSessionRecordBestEffort(jobDir, {
+            requested_resume_stage: resumeStage,
+            effective_resume_stage: effectiveResumeStage,
+            last_seen_at: new Date().toISOString(),
+          });
           if (cancelState.canceled) return { canceled: true };
         }
 
@@ -1264,10 +1421,10 @@ function createColabCliRunner(opts) {
           `  '--video-path', ${JSON.stringify(`/content/${remoteVideoName}`)},`,
           "  '--output-dir', '/content/output',",
           `  '--job-id', ${JSON.stringify(jobId)},`,
-          ...(resumeStage !== "transcribe"
+          ...(effectiveResumeStage !== "transcribe"
             ? [
                 `  '--notebook-commit', ${JSON.stringify(notebookCommit)},`,
-                `  '--resume-from-stage', ${JSON.stringify(resumeStage)},`,
+                `  '--resume-from-stage', ${JSON.stringify(effectiveResumeStage)},`,
                 ...driveLaunchArgs,
                 "]",
               ]
@@ -1291,6 +1448,9 @@ function createColabCliRunner(opts) {
           execTimeoutSec: 0,
           timeoutMs: 600_000,
           onChild: trackChild,
+          // Side-effecting pipeline start: never auto-retried, a timeout
+          // must name this operation so it is not confused with others.
+          operation: "colab exec launch-pipeline",
         });
         launchRuntimeId = extractRuntimeId(launchRes);
         if (!launchRuntimeId && log && typeof log.warn === "function") {
@@ -1351,7 +1511,15 @@ function createColabCliRunner(opts) {
             sessionName,
             "/content/output/progress.json",
             progressLocalPath,
-            { timeoutMs: 45_000, onChild: trackChild },
+            {
+              timeoutMs: 45_000,
+              onChild: trackChild,
+              // The poll loop itself is the retry cadence; strike
+              // counting and the state probe depend on one attempt
+              // per poll.
+              maxAttempts: 1,
+              isCanceled: () => cancelState.canceled,
+            },
           );
           downloadedProgress = fsApi.existsSync(progressLocalPath);
           if (downloadedProgress) {
@@ -1502,7 +1670,7 @@ function createColabCliRunner(opts) {
                         jobId,
                         vodId,
                         fileName: "progress.json",
-                        error: err.message,
+                        error: redactSensitiveText(err.message),
                       });
                     }
                   }
@@ -1591,7 +1759,13 @@ function createColabCliRunner(opts) {
               sessionName,
               `/content/output/${fileName}`,
               localPath,
-              { onChild: trackChild },
+              {
+                onChild: trackChild,
+                // This loop already allows 3 attempts per file; the
+                // plain download must not multiply that to 9.
+                maxAttempts: 1,
+                isCanceled: () => cancelState.canceled,
+              },
             );
             const recorded = recordVerifiedArtifact(
               fsApi,
@@ -1670,7 +1844,7 @@ function createColabCliRunner(opts) {
           sessionName,
           "/content/output/pipeline.log",
           path.join(jobDir, "pipeline.log"),
-          { timeoutMs: 20_000 },
+          { timeoutMs: 20_000, maxAttempts: 1 },
         );
       } catch {
         // Best-effort log capture before session teardown
@@ -1787,7 +1961,10 @@ function createColabCliRunner(opts) {
                 vodId,
                 attempt: resumesUsed,
                 resumeStage: nextStage,
-                skippedStages,
+                // Planned skips only: if restore cannot land an
+                // artifact, colab_cli_restore_effective_stage logs the
+                // downgraded stage and its real skipped stages.
+                plannedSkippedStages: skippedStages,
               });
             }
             if (cancelState.canceled) {
@@ -2014,6 +2191,7 @@ module.exports = {
   buildCliErrorHint,
   createColabCliRunner,
   deriveResumeStage,
+  computeEffectiveResumeStage,
   readCheckpointManifest,
   writeCheckpointManifest,
   verifyArtifactObject,
