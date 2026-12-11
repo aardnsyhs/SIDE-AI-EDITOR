@@ -338,6 +338,6 @@ def test_notebook_cell4_frame_helpers_still_match_pipeline() -> None:
     assert "(FRAME_W, FRAME_H)" in cell4
     assert "int(img.height * 0.40)" in cell4
     assert "assert len(frames) == N_FRAMES" in cell4
-    assert "assert len(frames) == N_FRAMES" in pipeline
+    assert "assert len(frames) == n_frames" in pipeline
     assert "progress.json" not in "".join(cells)
     assert "heartbeat" not in cell4.lower()

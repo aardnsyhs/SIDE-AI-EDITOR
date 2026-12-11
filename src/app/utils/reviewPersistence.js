@@ -13,6 +13,8 @@ function buildReviewStatePayload(jobId, candidates) {
       crop_offset_x: c.crop_offset_x,
       notes: c.notes,
       hook_text: c.hook_text || '',
+      ...(Array.isArray(c.beat_times_sec) ? { beat_times_sec: c.beat_times_sec.slice() } : {}),
+      ...(Array.isArray(c.emphasis_words) ? { emphasis_words: c.emphasis_words.slice() } : {}),
       ...(c.has_custom_subtitles ? { subtitle_cards: cloneSubtitleCards(c.subtitle_cards || []) } : {}),
     };
   }
@@ -182,6 +184,8 @@ function mergeLoadedCandidatesWithLocalEdits(freshCandidates, currentCandidates,
       crop_offset_x: local.crop_offset_x,
       notes: local.notes,
       hook_text: local.hook_text || '',
+      beat_times_sec: Array.isArray(local.beat_times_sec) ? local.beat_times_sec.slice() : fresh.beat_times_sec,
+      emphasis_words: Array.isArray(local.emphasis_words) ? local.emphasis_words.slice() : fresh.emphasis_words,
       subtitle_cards: cloneSubtitleCards(local.subtitle_cards || []),
       has_custom_subtitles: Boolean(local.has_custom_subtitles),
     };

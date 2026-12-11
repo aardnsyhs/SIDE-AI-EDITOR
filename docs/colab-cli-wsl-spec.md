@@ -389,6 +389,32 @@ reconciler/session record and Phase 3 Drive API are out of scope).
 - Upload: each chunk part retries up to 3 times (1s between
   attempts); a reassembly verification failure retries the full
   chunked upload once.
+- Efficiency (2026-12-11, area G): chunk parts upload with bounded
+  concurrency (runner opts in at 3, cap 4, `uploadConcurrency: 1`
+  reverts to sequential; the client default stays sequential). Each
+  worker materializes only its own part file, so temp disk is bounded
+  by concurrency x 24 MiB instead of a full second copy. A part that
+  exhausts its attempts, or a cancel, stops new part claims and new
+  retries; in-flight attempts settle and reassembly never runs on a
+  partial upload. Upload overlaps the pinned-deps install (independent
+  channels; error precedence cancel, then upload, then install).
+  Preflight reads (WSL status, CLI version, collision listing) run
+  concurrently with sequential error precedence; the collision check
+  runs before the attempt try block so a collision never stops the
+  other session. After the final download verifies every output, the
+  session is released before the local merge/import instead of being
+  held idle; a failed release is retried by the finally block, and
+  concurrent stop requests share one `colab stop` call. Every stage
+  logs `colab_cli_stage_timing` (jobId, sessionName, attempt, stage,
+  monotonic durationMs, outcome; overlapped stages flagged), and the
+  chunked upload logs `colab_cli_upload_chunked_timing` with attempts
+  and throughput, so the next live run yields a measured per-stage
+  breakdown. Poll interval stays 30s until that breakdown exists.
+  Warm runtime reuse across jobs is NOT implemented: it needs an
+  explicit idle-TTL lifecycle, /content and token wipe between jobs,
+  install-state verification, and reclaim/quota handling that the
+  current per-job session ownership does not provide. Same-job
+  re-attach and resume-restore remain the safe reuse paths.
 - Probe: when the state probe is inconclusive, a WSL liveness check
   reports `WSL_MISSING` with install guidance instead of a Colab
   error when WSL itself is dead. The classifier maps the live

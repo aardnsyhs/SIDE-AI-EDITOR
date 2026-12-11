@@ -3816,7 +3816,13 @@ test("phase 4c.2: full editing session preserves AI detailed_evidence and speech
     ),
   );
   cards = mergeSubtitleCards(cards, "sub-1");
-  cards = splitSubtitleCard(cards, "sub-1", 14.0);
+  // Pause-aware grouping may make the first cards narrower than the old
+  // fixed-count grouping; split the merged card at its actual midpoint.
+  cards = splitSubtitleCard(
+    cards,
+    "sub-1",
+    (cards[0].start_sec + cards[0].end_sec) / 2,
+  );
   cards = deleteSubtitleCard(cards, cards[1].id);
   projectSubtitleCardsForHandoff(cards, 10.0, 25.0, 60);
 
@@ -10156,7 +10162,7 @@ test("Colab m9 chunk offsets: planUploadChunks covers the file with exact offset
       proc.kill = () => {};
       setImmediate(() => {
         if (cmd.includes("colab 'upload'")) {
-          const m = cmd.match(/(\/tmp\/side-colab-upload-[^']+\/part\d+)/);
+          const m = cmd.match(/'([^']*\/side-colab-upload-[^']+\/part\d+)'/);
           assert.ok(m, `expected a temp part path in upload cmd: ${cmd}`);
           uploadedParts.push(fs.readFileSync(m[1]));
         }
@@ -12702,6 +12708,198 @@ test("Colab CLI transient retry and timeout naming: upload/download/sessions ret
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+
+test("integration: crop guides default off, word sync and null candidate fields are honest", () => {
+  const CropGuide916 = loadJsxComponentForTest(
+    "../../src/app/components/review/CropGuide916.jsx",
+  );
+  const card = {
+    id: "sub-sync",
+    start_sec: 10,
+    end_sec: 12,
+    text: "bang tunggu dulu",
+    source: "ai",
+    words: [
+      { word: "bang", start_sec: 10, end_sec: 10.2 },
+      { word: "tunggu", start_sec: 10.25, end_sec: 10.55 },
+      { word: "dulu", start_sec: 10.6, end_sec: 10.9 },
+    ],
+  };
+  const defaultHtml = renderToStaticMarkup(
+    React.createElement(CropGuide916, {
+      cropOffsetX: Number.NaN,
+      showOverlay: true,
+      activeSubtitleCard: card,
+      activeWordIndex: 1,
+    }),
+  );
+  assert.ok(!defaultHtml.includes("TOP BLUR"));
+  assert.ok(!defaultHtml.includes("CENTER SHARP"));
+  assert.ok(!defaultHtml.includes("NaN%"));
+  assert.ok(defaultHtml.includes('data-testid="live-subtitle-active-word"'));
+  assert.ok(defaultHtml.includes('data-active-word-index="1"'));
+  assert.ok(defaultHtml.includes("bang tunggu dulu"));
+
+  const guidedHtml = renderToStaticMarkup(
+    React.createElement(CropGuide916, {
+      cropOffsetX: null,
+      showOverlay: true,
+      showGuides: true,
+      activeSubtitleCard: { ...card, text: "edited words here" },
+      activeWordIndex: 1,
+    }),
+  );
+  assert.ok(guidedHtml.includes("TOP BLUR"));
+  assert.ok(guidedHtml.includes("CENTER SHARP"));
+  assert.ok(!guidedHtml.includes('data-testid="live-subtitle-active-word"'));
+  assert.ok(!guidedHtml.includes("NaN%"));
+
+  const MasterPlayer = loadJsxComponentForTest(
+    "../../src/app/components/review/MasterPlayer.jsx",
+  );
+  const playerHtml = renderToStaticMarkup(
+    React.createElement(MasterPlayer, {
+      src: "vod-media://vod/vod_test",
+      trimStartSec: 0,
+      trimEndSec: 15,
+      cropOffsetX: 0.5,
+      subtitleCards: [card],
+    }),
+  );
+  assert.ok(!playerHtml.includes("TOP BLUR"));
+  assert.ok(playerHtml.includes('aria-pressed="false"'));
+
+  const CandidateQueue = loadJsxComponentForTest(
+    "../../src/app/components/review/CandidateQueue.jsx",
+  );
+  const queueHtml = renderToStaticMarkup(
+    React.createElement(CandidateQueue, {
+      candidates: [
+        null,
+        {
+          id: "cand-nulls",
+          scenario: null,
+          confidence: null,
+          concordance: null,
+          trim_start_sec: null,
+          trim_end_sec: null,
+          status: "PENDING",
+          speech_segments: [{ text: "halo grup" }],
+        },
+      ],
+      selectedCandidateId: "cand-nulls",
+    }),
+  );
+  assert.ok(queueHtml.includes("UNKNOWN"));
+  assert.ok(queueHtml.includes("N/A"));
+  assert.ok(queueHtml.includes("--:--"));
+  assert.ok(!queueHtml.includes("CONCORDANT"));
+});
+
+test("integration: taxonomy checkpoint validation and metadata pass-through", () => {
+  const { verifyArtifactObject } = require("../../electron/colab/cliRunner");
+  const skor = {
+    lucu: 1,
+    grup: 7,
+    romantis: 0,
+    konfrontasi: 2,
+    aksi: 0,
+    kejar_kejaran: 0,
+    polisi: 0,
+  };
+  for (const kategori of ["grup", "kejar_kejaran", "polisi"]) {
+    const result = verifyArtifactObject(
+      "qwen_raw.json",
+      {
+        model: "Qwen/Qwen2.5-VL-7B-Instruct",
+        quantization: "4bit",
+        raw: "{}",
+        complete: false,
+        slices: [{ slice_index: 0 }],
+        parsed: {
+          kategori_utama: kategori,
+          skor,
+          layak_render: true,
+          ringkasan_visual: "grup ngobrol",
+          hud_verbatim: [],
+          hud_events: [],
+          proper_noun_corrections: [],
+          momen_mulai_detik: 12,
+          momen_selesai_detik: 42,
+        },
+      },
+      "job_taxonomy",
+    );
+    assert.deepStrictEqual(result, { ok: true }, kategori);
+  }
+  const rejected = verifyArtifactObject(
+    "qwen_raw.json",
+    {
+      model: "Qwen/Qwen2.5-VL-7B-Instruct",
+      quantization: "4bit",
+      raw: "{}",
+      parsed: {
+        kategori_utama: "aneh",
+        skor,
+        layak_render: false,
+        ringkasan_visual: "x",
+        hud_verbatim: [],
+        hud_events: [],
+        proper_noun_corrections: [],
+      },
+    },
+    "job_taxonomy",
+  );
+  assert.strictEqual(rejected.ok, false);
+
+  const { synthesizeCandidates } = require("../../src/app/utils/candidateSynthesizer");
+  const synthesized = synthesizeCandidates(null, null, null, null, {
+    candidates: [
+      {
+        candidate_id: "cand-group",
+        scenario: "GROUP_INTERACTION",
+        confidence: null,
+        concordance: null,
+        ranking_score: 0.7,
+        window_start_sec: 100,
+        window_end_sec: 145,
+        core_start_sec: 105,
+        core_end_sec: 140,
+        beat_times_sec: [112.5],
+        emphasis_words: ["KABUR"],
+        speech_segments: [],
+      },
+    ],
+  });
+  assert.strictEqual(synthesized[0].scenario, "GROUP_INTERACTION");
+  assert.strictEqual(synthesized[0].concordance, null);
+  assert.deepStrictEqual(synthesized[0].beat_times_sec, [112.5]);
+  assert.deepStrictEqual(synthesized[0].emphasis_words, ["KABUR"]);
+
+  const {
+    cloneSubtitleCards,
+    projectSubtitleCardsForHandoff,
+  } = require("../../shared/subtitleUtils");
+  const cards = [
+    {
+      id: "sub-meta",
+      start_sec: 10,
+      end_sec: 12,
+      text: "ayo kabur",
+      source: "ai",
+      emphasis_words: ["KABUR"],
+      words: [
+        { word: "ayo", start_sec: 10, end_sec: 10.3 },
+        { word: "kabur", start_sec: 10.4, end_sec: 10.9, emphasis: true },
+      ],
+    },
+  ];
+  assert.deepStrictEqual(cloneSubtitleCards(cards)[0].emphasis_words, ["KABUR"]);
+  assert.strictEqual(cloneSubtitleCards(cards)[0].words[1].emphasis, true);
+  const projected = projectSubtitleCardsForHandoff(cards, 10, 12, 60);
+  assert.deepStrictEqual(projected[0].emphasis_words, ["KABUR"]);
 });
 
 // Summary runner

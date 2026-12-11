@@ -1,0 +1,712 @@
+"""Regression tests for Colab candidate generation, taxonomy, honesty.
+
+Covers: 180s slicing with overlap inside one session, bounded 15-90s
+candidates for a 411.3s input, absolute timestamp offsets, overlap
+dedupe, group interaction preserved at low score, placeholder honesty
+(no invented crop/acoustic/coverage values), per-slice checkpoint
+resume, and single Whisper/Qwen loads with timing instrumentation.
+Model boundaries are faked at the same seams as the durability tests
+(torch/transformers/cv2 modules); Qwen responses are chosen from the
+actual prompt messages the pipeline builds.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import subprocess
+import sys
+import types
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from PIL import Image
+
+import worker.colab_pipeline as pipeline_mod
+from worker.colab_pipeline import (
+    QWEN_SCORE_KEYS,
+    build_candidates_from_slices,
+    build_qwen_user_prompt,
+    normalize_qwen_parsed,
+    plan_slices,
+    qwen_raw_is_complete,
+    refine_core_bounds,
+    run_pipeline,
+    scenario_for_qwen,
+    slice_transcript_text,
+    validate_restored_qwen,
+)
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+NOTEBOOK_PATH = REPO_ROOT / "worker" / "SIDE-AI-EDITOR-Colab-v2.ipynb"
+JOB_ID = "job_411"
+
+
+def make_segments(duration: float = 411.3, step: float = 10.0) -> list[dict]:
+    segments = []
+    t = 0.0
+    while t < duration - 1:
+        segments.append(
+            {
+                "start_sec": round(t, 3),
+                "end_sec": round(min(t + 8.0, duration), 3),
+                "text": f"dialog pada {t:.0f}",
+                "words": [
+                    {"word": "dialog", "start_sec": round(t, 3), "end_sec": round(t + 1.0, 3)},
+                    {"word": "pada", "start_sec": round(t + 1.0, 3), "end_sec": round(t + 2.0, 3)},
+                ],
+            }
+        )
+        t += step
+    return segments
+
+
+def make_parsed(category: str, score: float, moment=None, hud_events=None) -> dict:
+    skor = {key: 1.0 for key in QWEN_SCORE_KEYS}
+    if category in skor:
+        skor[category] = score
+    parsed = {
+        "kategori_utama": category,
+        "skor": skor,
+        "layak_render": bool(score >= 6.0 and category != "netral"),
+        "ringkasan_visual": f"momen {category}",
+        "hud_verbatim": [],
+        "hud_events": hud_events or [],
+        "proper_noun_corrections": [],
+    }
+    if moment is not None:
+        parsed["momen_mulai_detik"], parsed["momen_selesai_detik"] = moment
+    return parsed
+
+
+def slice_result(index, start, end, parsed, hook=""):
+    return {
+        "slice_index": index,
+        "slice_start_sec": float(start),
+        "slice_end_sec": float(end),
+        "raw": json.dumps(parsed),
+        "parsed": parsed,
+        "hook_text": hook,
+        "frame_times_sec": [start + 18.0 * (i + 1) for i in range(5)],
+        "timings_sec": {"qwen_generate_sec": 1.0},
+    }
+
+
+# ---------------------------------------------------------------------------
+# Slice planning and core refinement
+# ---------------------------------------------------------------------------
+
+
+def test_plan_slices_411s_overlaps_and_covers() -> None:
+    slices = plan_slices(411.3)
+    assert [(s["slice_start_sec"], s["slice_end_sec"]) for s in slices] == [
+        (0.0, 180.0),
+        (150.0, 330.0),
+        (300.0, 411.3),
+    ]
+
+
+def test_plan_slices_short_input_single_slice() -> None:
+    assert plan_slices(30.0) == [
+        {"slice_index": 0, "slice_start_sec": 0.0, "slice_end_sec": 30.0}
+    ]
+    assert plan_slices(180.0)[0]["slice_end_sec"] == 180.0
+
+
+def test_plan_slices_short_tail_extends_instead_of_duplicate_slice() -> None:
+    slices = plan_slices(331.0)
+    assert len(slices) == 2
+    assert slices[-1]["slice_end_sec"] == 331.0
+
+
+def test_refine_core_uses_qwen_moment_clamped_to_slice() -> None:
+    parsed = make_parsed("lucu", 8.0, moment=(100.0, 400.0))
+    core_start, core_end, source = refine_core_bounds(
+        150.0, 330.0, parsed, make_segments(), 411.3
+    )
+    assert source == "qwen_moment"
+    assert 150.0 <= core_start < core_end <= 330.0
+    assert core_end - core_start <= 90.0
+
+
+def test_refine_core_falls_back_to_speech_density() -> None:
+    segments = [
+        {"start_sec": 200.0, "end_sec": 208.0, "text": "ramai", "words": []},
+        {"start_sec": 210.0, "end_sec": 218.0, "text": "sekali", "words": []},
+        {"start_sec": 220.0, "end_sec": 228.0, "text": "di sini", "words": []},
+    ]
+    core_start, core_end, source = refine_core_bounds(
+        150.0, 330.0, make_parsed("grup", 7.0), segments, 411.3
+    )
+    assert source == "speech_density"
+    assert core_start <= 200.0 and core_end >= 228.0
+    assert 15.0 <= core_end - core_start <= 90.0
+
+
+def test_slice_transcript_only_contains_slice_segments_with_absolute_times() -> None:
+    text = slice_transcript_text(make_segments(), 150.0, 330.0)
+    assert "[150.0-158.0]" in text
+    assert "[0.0-8.0]" not in text
+    assert "[400.0-408.0]" not in text
+
+
+# ---------------------------------------------------------------------------
+# Taxonomy
+# ---------------------------------------------------------------------------
+
+
+def test_taxonomy_scenario_map_covers_clip_types() -> None:
+    expected = {
+        "lucu": "COMEDIC_MOMENT",
+        "grup": "GROUP_INTERACTION",
+        "romantis": "CHARACTER_INTERACTION",
+        "konfrontasi": "CONFRONTATION",
+        "aksi": "COMBAT_ACTION",
+        "kejar_kejaran": "VEHICLE_PURSUIT",
+        "polisi": "POLICE_ENCOUNTER",
+        "netral": "OTHER",
+        "seru": "CONFRONTATION",  # legacy checkpoint category
+    }
+    for category, scenario in expected.items():
+        parsed = make_parsed(category, 8.0) if category != "seru" else {
+            "kategori_utama": "seru",
+            "skor": {"lucu": 1.0, "seru": 8.0, "romantis": 0.0},
+            "layak_render": True,
+            "ringkasan_visual": "x",
+            "hud_verbatim": [],
+            "hud_events": [],
+            "proper_noun_corrections": [],
+        }
+        assert scenario_for_qwen(normalize_qwen_parsed(parsed)) == scenario
+
+
+def test_low_score_group_interaction_is_not_erased_into_other() -> None:
+    parsed = make_parsed("grup", 3.5)
+    parsed["layak_render"] = True  # model claims layak; machine rule fixes only that
+    normalized = normalize_qwen_parsed(parsed)
+    assert normalized["kategori_utama"] == "grup"
+    assert normalized["layak_render"] is False
+    candidates = build_candidates_from_slices(
+        [slice_result(0, 0, 180, normalized)], make_segments(180.0), 180.0, JOB_ID,
+        {"worker_commit": "abc"},
+    )
+    assert candidates[0]["scenario"] == "GROUP_INTERACTION"
+    assert candidates[0]["layak_render"] is False
+    assert candidates[0]["hook_text"] == ""
+
+
+def test_hud_override_only_breaks_generic_categories() -> None:
+    grup = normalize_qwen_parsed(make_parsed("grup", 8.0, hud_events=["HUD_KILL_FEED"]))
+    assert scenario_for_qwen(grup) == "GROUP_INTERACTION"
+    netral = normalize_qwen_parsed(make_parsed("netral", 1.0, hud_events=["HUD_KILL_FEED"]))
+    assert scenario_for_qwen(netral) == "COMBAT_ACTION"
+
+
+def test_prompt_states_category_and_layak_are_separate() -> None:
+    prompt = build_qwen_user_prompt(150.0, 330.0, 411.3, [168.0, 204.0], "[150.0-158.0] halo")
+    assert "grup" in prompt and "kejar_kejaran" in prompt and "polisi" in prompt
+    assert "WALAUPUN skornya rendah" in prompt
+    assert "momen_mulai_detik" in prompt
+    assert "150.0 sampai 330.0" in prompt
+
+
+def test_normalize_rejects_invalid_category_and_score_key() -> None:
+    with pytest.raises(ValueError):
+        normalize_qwen_parsed(make_parsed("horor", 8.0))
+    bad = make_parsed("lucu", 8.0)
+    bad["skor"]["horor"] = 5.0
+    with pytest.raises(ValueError):
+        normalize_qwen_parsed(bad)
+
+
+# ---------------------------------------------------------------------------
+# Candidate building: bounds, offsets, dedupe, honesty
+# ---------------------------------------------------------------------------
+
+
+def test_411s_yields_multiple_bounded_candidates_with_absolute_offsets() -> None:
+    results = [
+        slice_result(0, 0, 180, make_parsed("lucu", 8.0, (20.0, 70.0)), hook="hook satu"),
+        slice_result(1, 150, 330, make_parsed("grup", 4.0, (200.0, 260.0))),
+        slice_result(2, 300, 411.3, make_parsed("polisi", 7.0, (340.0, 400.0)), hook="hook tiga"),
+    ]
+    candidates = build_candidates_from_slices(
+        results, make_segments(), 411.3, JOB_ID, {"worker_commit": "abc"}
+    )
+    assert len(candidates) == 3
+    for cand in candidates:
+        assert 15.0 <= cand["window_duration_sec"] <= 90.0
+        assert cand["window_duration_sec"] < 411.3
+        assert 0.0 <= cand["window_start_sec"] <= cand["core_start_sec"]
+        assert cand["core_end_sec"] <= cand["window_end_sec"] <= 411.3
+        assert cand["window_start_sec"] <= cand["suggested_trim_in_sec"]
+        assert cand["suggested_trim_out_sec"] <= cand["window_end_sec"]
+        assert cand["actual_pre_margin_sec"] == pytest.approx(
+            cand["core_start_sec"] - cand["window_start_sec"]
+        )
+        # Speech segments keep absolute VOD timestamps inside the window.
+        assert cand["speech_segments"]
+        assert all(
+            cand["window_start_sec"] - 10.0 <= s["start_sec"] < cand["window_end_sec"]
+            for s in cand["speech_segments"]
+        )
+    assert [c["scenario"] for c in candidates] == [
+        "COMEDIC_MOMENT",
+        "GROUP_INTERACTION",
+        "POLICE_ENCOUNTER",
+    ]
+    assert candidates[1]["core_start_sec"] == 200.0
+    assert candidates[2]["speech_segments"][0]["start_sec"] >= 330.0
+
+
+def test_overlap_duplicate_candidates_dedupe_to_higher_score() -> None:
+    results = [
+        slice_result(0, 0, 180, make_parsed("lucu", 6.5, (150.0, 178.0)), hook="hook a"),
+        slice_result(1, 150, 330, make_parsed("grup", 9.0, (152.0, 180.0)), hook="hook b"),
+        slice_result(2, 300, 411.3, make_parsed("polisi", 7.0, (340.0, 400.0)), hook="hook c"),
+    ]
+    candidates = build_candidates_from_slices(
+        results, make_segments(), 411.3, JOB_ID, {"worker_commit": "abc"}
+    )
+    assert len(candidates) == 2
+    kept = candidates[0]
+    assert kept["scenario"] == "GROUP_INTERACTION"
+    assert kept["provenance"]["merged_slice_indices"] == [0, 1]
+
+
+def test_placeholder_honesty_no_invented_measurements() -> None:
+    results = [slice_result(0, 0, 180, make_parsed("lucu", 8.0, (20.0, 70.0)), hook="h")]
+    cand = build_candidates_from_slices(
+        results, make_segments(180.0), 180.0, JOB_ID, {"worker_commit": "abc"}
+    )[0]
+    assert "suggested_crop_offset_x" not in cand
+    assert "acoustic_events" not in cand
+    assert cand["confidence"] is None
+    evidence = cand["evidence_quality"]
+    assert "audio_coverage_pct" not in evidence
+    assert "visual_coverage_pct" not in evidence
+    assert "peak_motion_intensity" not in evidence
+    assert "has_clipping_or_glitch" not in evidence
+    # Speech coverage is measured from the actual segments in the window.
+    assert 0.0 < evidence["speech_coverage_pct"] < 1.0
+    breakdown = cand["score_breakdown"]
+    assert "audio_component" not in breakdown
+    assert "visual_component" not in breakdown
+    assert "concordance_bonus" not in breakdown
+    assert breakdown["qwen_max_score_10"] == 8.0
+    assert breakdown["final_score"] == cand["ranking_score"] == 0.8
+
+
+def test_short_input_candidate_stays_bounded() -> None:
+    segments = [
+        {
+            "start_sec": 0.0,
+            "end_sec": 1.0,
+            "text": "halo dunia",
+            "words": [{"word": "halo", "start_sec": 0.0, "end_sec": 0.5}],
+        }
+    ]
+    legacy = {
+        "kategori_utama": "seru",
+        "skor": {"lucu": 1.0, "seru": 8.0, "romantis": 0.0},
+        "layak_render": True,
+        "ringkasan_visual": "aksi",
+        "hud_verbatim": ["$500"],
+        "hud_events": ["HUD_MONEY_TRANSFER"],
+        "proper_noun_corrections": [],
+    }
+    cand = build_candidates_from_slices(
+        [slice_result(0, 0, 30, legacy, hook="hook")], segments, 30.0, JOB_ID,
+        {"worker_commit": "abc"},
+    )[0]
+    assert cand["scenario"] == "CONFRONTATION"
+    assert 15.0 <= cand["window_duration_sec"] <= 30.0
+    assert cand["window_end_sec"] <= 30.0
+
+
+# ---------------------------------------------------------------------------
+# qwen_raw schema v2 validation
+# ---------------------------------------------------------------------------
+
+
+def qwen_raw_payload(complete: bool, slices: list[dict]) -> dict:
+    first = slices[0]
+    return {
+        "model": "Qwen/Qwen2.5-VL-7B-Instruct",
+        "quantization": "4-bit",
+        "raw": first["raw"],
+        "parsed": first["parsed"],
+        "hook_text": first["hook_text"],
+        "frame_times_sec": first["frame_times_sec"],
+        "duration_sec": 411.3,
+        "schema_version": 2,
+        "complete": complete,
+        "slices": [
+            {
+                "slice_index": s["slice_index"],
+                "slice_start_sec": s["slice_start_sec"],
+                "slice_end_sec": s["slice_end_sec"],
+                "raw": s["raw"],
+                "parsed": s["parsed"],
+                "hook_text": s["hook_text"],
+                "frame_times_sec": s["frame_times_sec"],
+                "timings_sec": {},
+            }
+            for s in slices
+        ],
+    }
+
+
+def test_qwen_raw_partial_is_shape_valid_but_not_complete() -> None:
+    partial = qwen_raw_payload(False, [slice_result(0, 0, 180, make_parsed("lucu", 8.0))])
+    assert validate_restored_qwen(partial)
+    assert not qwen_raw_is_complete(partial)
+    full = qwen_raw_payload(
+        True,
+        [
+            slice_result(0, 0, 180, make_parsed("lucu", 8.0)),
+            slice_result(1, 150, 330, make_parsed("grup", 4.0)),
+            slice_result(2, 300, 411.3, make_parsed("polisi", 7.0)),
+        ],
+    )
+    assert validate_restored_qwen(full)
+    assert qwen_raw_is_complete(full)
+
+
+def test_qwen_raw_legacy_single_slice_still_complete() -> None:
+    legacy = {
+        "model": "Qwen/Qwen2.5-VL-7B-Instruct",
+        "quantization": "4-bit",
+        "raw": "{}",
+        "parsed": {
+            "kategori_utama": "seru",
+            "skor": {"lucu": 1.0, "seru": 8.0, "romantis": 0.0},
+            "layak_render": True,
+            "ringkasan_visual": "aksi",
+            "hud_verbatim": [],
+            "hud_events": [],
+            "proper_noun_corrections": [],
+        },
+        "hook_text": "hook",
+        "frame_times_sec": [3.0, 9.0, 15.0, 21.0, 27.0],
+        "duration_sec": 30.0,
+    }
+    assert validate_restored_qwen(legacy)
+    assert qwen_raw_is_complete(legacy)
+
+
+# ---------------------------------------------------------------------------
+# run_pipeline integration with faked model boundaries
+# ---------------------------------------------------------------------------
+
+
+class _FakeTensor:
+    shape = (1, 10)
+
+    def __getitem__(self, key):
+        return self
+
+
+class _FakeInputs(dict):
+    def __init__(self) -> None:
+        super().__init__(input_ids=[0] * 10)
+        self.input_ids = _FakeTensor()
+
+    def to(self, device):
+        return self
+
+
+class _FakeGenIds:
+    def __getitem__(self, key):
+        return self
+
+
+SLICE_RESPONSES = {
+    0.0: ("lucu", 8.0, (20.0, 70.0)),
+    150.0: ("grup", 4.0, (200.0, 260.0)),
+    300.0: ("polisi", 7.0, (340.0, 400.0)),
+}
+
+
+class _FakeProcessor:
+    """Answers from the prompt the pipeline actually built."""
+
+    def __init__(self, calls: dict) -> None:
+        self._calls = calls
+        self._pending = ""
+
+    def apply_chat_template(self, msgs, tokenize=False, add_generation_prompt=True):
+        text = "\n".join(
+            part.get("text", "")
+            for msg in msgs
+            for part in msg["content"]
+            if isinstance(part, dict)
+        )
+        self._calls["prompts"].append(text)
+        if "hook pembuka" in text:
+            self._pending = "Siapa yang berani menantang mereka?"
+        else:
+            match = re.search(r"Analisis slice ([\d.]+) sampai", text)
+            start = float(match.group(1)) if match else 0.0
+            category, score, moment = SLICE_RESPONSES[start]
+            self._pending = json.dumps(make_parsed(category, score, moment))
+        return "prompt"
+
+    def __call__(self, text=None, images=None, videos=None, padding=True, return_tensors=None):
+        return _FakeInputs()
+
+    def decode(self, ids, skip_special_tokens=True):
+        return self._pending
+
+    @property
+    def tokenizer(self):
+        return object()
+
+    @property
+    def feature_extractor(self):
+        return object()
+
+
+@pytest.fixture()
+def colab_fakes_411(monkeypatch):
+    calls = {"whisper_load": 0, "qwen_load": 0, "frames": 0, "prompts": []}
+    fake_torch = types.ModuleType("torch")
+    fake_torch.float16 = "float16"
+    fake_torch.cuda = SimpleNamespace(
+        is_available=lambda: True,
+        empty_cache=lambda: None,
+        memory_allocated=lambda: 123_456_789,
+        memory_reserved=lambda: 234_567_890,
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+
+    transformers = types.ModuleType("transformers")
+
+    class _FakeWhisperModel:
+        @classmethod
+        def from_pretrained(cls, *args, **kwargs):
+            calls["whisper_load"] += 1
+            return object()
+
+    class _FakeAutoProcessor:
+        @classmethod
+        def from_pretrained(cls, *args, **kwargs):
+            return _FakeProcessor(calls)
+
+    class _FakeBitsAndBytesConfig:
+        def __init__(self, *args, **kwargs):
+            pass
+
+    class _FakeQwenModel:
+        @classmethod
+        def from_pretrained(cls, *args, **kwargs):
+            calls["qwen_load"] += 1
+            return SimpleNamespace(generate=lambda **kw: _FakeGenIds())
+
+    def _fake_pipeline(task, model=None, tokenizer=None, feature_extractor=None, dtype=None):
+        chunks = []
+        for seg in make_segments():
+            for word in seg["words"]:
+                chunks.append(
+                    {"text": word["word"], "timestamp": [word["start_sec"], word["end_sec"]]}
+                )
+        return lambda audio, **kwargs: {"text": "dialog pada", "chunks": chunks}
+
+    transformers.AutoModelForSpeechSeq2Seq = _FakeWhisperModel
+    transformers.AutoProcessor = _FakeAutoProcessor
+    transformers.BitsAndBytesConfig = _FakeBitsAndBytesConfig
+    transformers.Qwen2_5_VLForConditionalGeneration = _FakeQwenModel
+    transformers.pipeline = _fake_pipeline
+    monkeypatch.setitem(sys.modules, "transformers", transformers)
+
+    cv2 = types.ModuleType("cv2")
+    cv2.CAP_PROP_FPS = 5
+    cv2.CAP_PROP_FRAME_COUNT = 7
+    cv2.CAP_PROP_POS_FRAMES = 1
+    cv2.COLOR_BGR2RGB = 4
+
+    class _FakeCapture:
+        def get(self, prop):
+            if prop == cv2.CAP_PROP_FPS:
+                return 30.0
+            if prop == cv2.CAP_PROP_FRAME_COUNT:
+                return 12339  # 411.3s at 30fps
+            return 0
+
+        def set(self, prop, value):
+            return True
+
+        def read(self):
+            calls["frames"] += 1
+            return True, object()
+
+        def release(self):
+            pass
+
+    cv2.VideoCapture = lambda path: _FakeCapture()
+    cv2.cvtColor = lambda frame, code: frame
+    monkeypatch.setitem(sys.modules, "cv2", cv2)
+
+    qwen_vl_utils = types.ModuleType("qwen_vl_utils")
+    qwen_vl_utils.process_vision_info = lambda msgs: ([], [])
+    monkeypatch.setitem(sys.modules, "qwen_vl_utils", qwen_vl_utils)
+
+    monkeypatch.setattr(
+        subprocess, "run", lambda *args, **kwargs: SimpleNamespace(returncode=0)
+    )
+    monkeypatch.setattr(pipeline_mod, "install_dependencies", lambda: None)
+    monkeypatch.setattr(
+        Image, "fromarray", lambda arr, mode=None: Image.new("RGB", (1920, 1080))
+    )
+    return calls
+
+
+def _make_args(tmp_path: Path, resume_from_stage: str = "transcribe") -> argparse.Namespace:
+    video = tmp_path / "vod.mp4"
+    video.write_bytes(b"mp4")
+    return argparse.Namespace(
+        video_path=str(video),
+        output_dir=str(tmp_path / "output"),
+        job_id=JOB_ID,
+        notebook_commit="testsha",
+        snapshot_commit=None,
+        progress_file=None,
+        install_deps=False,
+        resume_from_stage=resume_from_stage,
+    )
+
+
+def test_run_pipeline_411s_slices_once_loaded_models(tmp_path, colab_fakes_411) -> None:
+    calls = colab_fakes_411
+    assert run_pipeline(_make_args(tmp_path)) == 0
+    out = tmp_path / "output"
+    assert calls["whisper_load"] == 1
+    assert calls["qwen_load"] == 1
+    assert calls["frames"] == 15  # 5 frames x 3 slices, extracted once each
+
+    qwen_raw = json.loads((out / "qwen_raw.json").read_text(encoding="utf-8"))
+    assert qwen_raw["complete"] is True
+    assert qwen_raw["schema_version"] == 2
+    assert [s["slice_index"] for s in qwen_raw["slices"]] == [0, 1, 2]
+    assert qwen_raw["parsed"]["kategori_utama"] == "lucu"  # first-slice mirror
+    assert "qwen_generate_sec" in qwen_raw["timings_sec"]
+    assert "whisper_transcribe_sec" in qwen_raw["timings_sec"]
+    assert "frame_extract_sec" in qwen_raw["timings_sec"]
+
+    data = json.loads((out / "candidates.json").read_text(encoding="utf-8"))
+    candidates = data["candidates"]
+    assert len(candidates) == 3
+    assert all(15.0 <= c["window_duration_sec"] <= 90.0 for c in candidates)
+    assert all(c["window_duration_sec"] < 411.3 for c in candidates)
+    assert [c["scenario"] for c in candidates] == [
+        "COMEDIC_MOMENT",
+        "GROUP_INTERACTION",
+        "POLICE_ENCOUNTER",
+    ]
+    # Hook only where layak; the low-score group candidate keeps its
+    # category, gets no hook generate, and stays PENDING for review.
+    assert candidates[0]["hook_text"]
+    assert candidates[1]["hook_text"] == ""
+    assert candidates[1]["layak_render"] is False
+    assert candidates[2]["hook_text"]
+    assert data["summary"]["layak_count"] == 2
+    assert data["summary"]["slices"] == 3
+    done = json.loads((out / ".done").read_text(encoding="utf-8"))
+    assert done == {"job_id": JOB_ID, "candidates": 3, "layak_render": True}
+    progress = json.loads((out / "progress.json").read_text(encoding="utf-8"))
+    assert progress["stage"] == "done"
+    assert "pipeline_total_sec" in progress["timings_sec"]
+    # Slice prompts carry only that slice's transcript.
+    slice_prompts = [p for p in calls["prompts"] if "Analisis slice" in p]
+    assert len(slice_prompts) == 3
+    assert "[400.0-408.0]" not in slice_prompts[0]
+
+
+def test_validate_resume_from_complete_slices_skips_models(tmp_path, colab_fakes_411) -> None:
+    calls = colab_fakes_411
+    out = tmp_path / "output"
+    out.mkdir(parents=True)
+    (out / "whisper.json").write_text(
+        json.dumps(
+            {
+                "model": "openai/whisper-large-v3-turbo",
+                "language": "indonesian",
+                "text": "dialog pada",
+                "segments": make_segments(),
+            }
+        ),
+        encoding="utf-8",
+    )
+    payload = qwen_raw_payload(
+        True,
+        [
+            slice_result(0, 0, 180, make_parsed("lucu", 8.0, (20.0, 70.0)), hook="hook satu"),
+            slice_result(1, 150, 330, make_parsed("grup", 4.0, (200.0, 260.0))),
+            slice_result(2, 300, 411.3, make_parsed("polisi", 7.0, (340.0, 400.0)), hook="hook tiga"),
+        ],
+    )
+    (out / "qwen_raw.json").write_text(json.dumps(payload), encoding="utf-8")
+    assert run_pipeline(_make_args(tmp_path, resume_from_stage="validate")) == 0
+    assert calls["whisper_load"] == 0
+    assert calls["qwen_load"] == 0
+    assert calls["frames"] == 0
+    data = json.loads((out / "candidates.json").read_text(encoding="utf-8"))
+    assert len(data["candidates"]) == 3
+    assert data["candidates"][1]["scenario"] == "GROUP_INTERACTION"
+
+
+def test_analyze_resume_reuses_partial_slices(tmp_path, colab_fakes_411) -> None:
+    calls = colab_fakes_411
+    out = tmp_path / "output"
+    out.mkdir(parents=True)
+    (out / "whisper.json").write_text(
+        json.dumps(
+            {
+                "model": "openai/whisper-large-v3-turbo",
+                "language": "indonesian",
+                "text": "dialog pada",
+                "segments": make_segments(),
+            }
+        ),
+        encoding="utf-8",
+    )
+    partial = qwen_raw_payload(
+        False,
+        [slice_result(0, 0, 180, make_parsed("lucu", 8.0, (20.0, 70.0)), hook="hook satu")],
+    )
+    (out / "qwen_raw.json").write_text(json.dumps(partial), encoding="utf-8")
+    assert run_pipeline(_make_args(tmp_path, resume_from_stage="analyze")) == 0
+    assert calls["whisper_load"] == 0
+    assert calls["qwen_load"] == 1
+    assert calls["frames"] == 10  # only slices 1 and 2 extracted
+    slice_prompts = [p for p in calls["prompts"] if "Analisis slice" in p]
+    assert len(slice_prompts) == 2
+    qwen_raw = json.loads((out / "qwen_raw.json").read_text(encoding="utf-8"))
+    assert qwen_raw["complete"] is True
+    assert len(qwen_raw["slices"]) == 3
+
+
+# ---------------------------------------------------------------------------
+# Notebook mirror
+# ---------------------------------------------------------------------------
+
+
+def test_notebook_mirrors_taxonomy_slicing_and_honesty() -> None:
+    nb = json.loads(NOTEBOOK_PATH.read_text(encoding="utf-8"))
+    source = "\n".join("".join(cell["source"]) for cell in nb["cells"])
+    for token in (
+        "SLICE_SEC = 180",
+        "SLICE_OVERLAP_SEC = 30",
+        '"grup": "GROUP_INTERACTION"',
+        '"kejar_kejaran": "VEHICLE_PURSUIT"',
+        '"polisi": "POLICE_ENCOUNTER"',
+        "plan_slices",
+        "build_candidates_from_slices",
+        "momen_mulai_detik",
+        '"complete"',
+    ):
+        assert token in source, token
+    assert '"suggested_crop_offset_x": 0.50' not in source
+    assert '"audio_coverage_pct": 1.0' not in source

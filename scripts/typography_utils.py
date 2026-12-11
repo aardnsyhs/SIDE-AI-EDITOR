@@ -98,6 +98,70 @@ def css_color_to_ass(color_str: str, opacity_override: float | None = None) -> s
     return f"&H{ass_alpha:02X}{b:02X}{g:02X}{r:02X}"
 
 
+# Mode 1 (improved dialogue) "bumbu" defaults. Every value is wired into the
+# generated ASS document; there are no enable/disable toggles. A config file
+# without a mode1_bumbu section resolves to these defaults so older configs
+# still render with the same Mode 1 treatment.
+MODE1_BUMBU_DEFAULTS: dict[str, Any] = {
+    "active_word_color": "#FFD60A",
+    "emphasis_overshoot_pct": 118.0,
+    "emphasis_scale_pct": 112.0,
+    "emphasis_pop_ms": 140.0,
+    "max_emphasis_words_per_clip": 2,
+    "headline_font_size_px": 34.0,
+    "headline_anchor_y": 150.0,
+    "headline_opacity": 0.92,
+    "headline_fade_ms": 250.0,
+    "hook_fade_in_ms": 60.0,
+    "hook_fade_out_ms": 180.0,
+}
+
+
+def _resolve_mode1_bumbu(
+    cfg: dict[str, Any],
+    *,
+    color_converter: Callable[..., str],
+    number_validator: Callable[..., float],
+    str_validator: Callable[[dict[str, Any], str, str], str],
+) -> dict[str, Any]:
+    raw = cfg.get("mode1_bumbu")
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise ValueError("typography.mode1_bumbu configuration must be a JSON object")
+    merged = {**MODE1_BUMBU_DEFAULTS, **raw}
+    ctx = "typography.mode1_bumbu"
+    active_color = str_validator(merged, "active_word_color", ctx)
+    color_converter(active_color)
+    return {
+        "active_word_color": active_color,
+        # Emphasis keeps the black subtitle outline: a colored outline breaks
+        # QA gate_6 outlined-fill detection when the emphasis word sits alone
+        # on a line (proven on a real render). Distinction is scale + pop +
+        # active color instead.
+        "emphasis_overshoot_pct": number_validator(
+            merged, "emphasis_overshoot_pct", ctx, min_val=100.0, max_val=150.0
+        ),
+        "emphasis_scale_pct": number_validator(
+            merged, "emphasis_scale_pct", ctx, min_val=100.0, max_val=140.0
+        ),
+        "emphasis_pop_ms": number_validator(merged, "emphasis_pop_ms", ctx, min_val=0.0),
+        "max_emphasis_words_per_clip": int(
+            number_validator(merged, "max_emphasis_words_per_clip", ctx, min_val=0.0, max_val=4.0)
+        ),
+        "headline_font_size_px": number_validator(
+            merged, "headline_font_size_px", ctx, min_val=10.0
+        ),
+        "headline_anchor_y": number_validator(merged, "headline_anchor_y", ctx, min_val=0.0),
+        "headline_opacity": number_validator(
+            merged, "headline_opacity", ctx, min_val=0.0, max_val=1.0
+        ),
+        "headline_fade_ms": number_validator(merged, "headline_fade_ms", ctx, min_val=0.0),
+        "hook_fade_in_ms": number_validator(merged, "hook_fade_in_ms", ctx, min_val=0.0),
+        "hook_fade_out_ms": number_validator(merged, "hook_fade_out_ms", ctx, min_val=0.0),
+    }
+
+
 def _resolve_typography_settings_with(
     typo_cfg: dict[str, Any] | None = None,
     *,
@@ -192,6 +256,12 @@ def _resolve_typography_settings_with(
             "text_color": wm_text_color,
             "shadow_enabled": wm_shadow["enabled"],
         },
+        "mode1_bumbu": _resolve_mode1_bumbu(
+            cfg,
+            color_converter=to_ass,
+            number_validator=req_num,
+            str_validator=req_str,
+        ),
     }
 
 
@@ -280,11 +350,26 @@ def _parse_ttf_cmap_format4(cmap: bytes, sub_off: int) -> dict[int, int]:
     return char_to_gid
 
 
+# Parsed TTF metrics are immutable per font file version; ASS generation asks
+# for the subtitle font three times (scale, measure, hook measure). Cache by
+# (path, mtime_ns, size) so repeat renders in one process skip re-parsing.
+_TTF_METRICS_CACHE: dict[tuple[str, int, int], dict[str, Any]] = {}
+
+
 def _read_ttf_metrics_with(
     font_path: Path,
     *,
     cmap_parser: Callable[[bytes, int], dict[int, int]] | None = None,
 ) -> dict[str, Any]:
+    cache_key: tuple[str, int, int] | None = None
+    if cmap_parser is None:
+        try:
+            stat = Path(font_path).stat()
+            cache_key = (str(Path(font_path).resolve()), stat.st_mtime_ns, stat.st_size)
+        except OSError:
+            cache_key = None
+        if cache_key is not None and cache_key in _TTF_METRICS_CACHE:
+            return _TTF_METRICS_CACHE[cache_key]
     parse_cmap = _parse_ttf_cmap_format4 if cmap_parser is None else cmap_parser
     data = Path(font_path).read_bytes()
     if len(data) < 12 or data[:4] not in (b"\x00\x01\x00\x00", b"OTTO", b"true", b"typ1"):
@@ -344,12 +429,15 @@ def _read_ttf_metrics_with(
                 char_to_gid = parse_cmap(cmap, sub_off)
                 break
 
-    return {
+    metrics = {
         "units_per_em": units_per_em,
         "libass_scale_factor": span / float(units_per_em),
         "advances": advances,
         "char_to_gid": char_to_gid,
     }
+    if cache_key is not None:
+        _TTF_METRICS_CACHE[cache_key] = metrics
+    return metrics
 
 
 def _read_ttf_metrics(font_path: Path) -> dict[str, Any]:
@@ -461,6 +549,240 @@ def wrap_subtitle_lines(
     return lines
 
 
+# Indonesian function words that should never become kinetic emphasis words.
+_MODE1_STOPWORDS = frozenset(
+    {
+        "yang", "dan", "di", "ke", "dari", "ini", "itu", "aku", "kamu", "dia",
+        "kita", "kami", "mereka", "ada", "tidak", "nggak", "gak", "ga", "ya",
+        "sudah", "udah", "akan", "bisa", "juga", "sama", "untuk", "dengan",
+        "pada", "dalam", "kalau", "kalo", "tapi", "atau", "jadi", "aja",
+        "saja", "lah", "dong", "sih", "nih", "tuh", "kok", "kan", "bang",
+        "mas", "kak", "pak", "bu", "the", "a", "an", "is", "to", "of",
+    }
+)
+
+
+def _word_core(token: str) -> str:
+    return re.sub(r"[^0-9A-Za-zÀ-ÿ-]", "", token).lower()
+
+
+def normalize_card_words(
+    raw_words: Any,
+    *,
+    offset_sec: float,
+    card_start_sec: float,
+    card_end_sec: float,
+) -> list[dict[str, Any]]:
+    """
+    Normalizes raw word timings to clip-relative seconds clamped to the card
+    window. ``offset_sec`` is subtracted from every raw timestamp (trim_start
+    for VOD-absolute words, 0 for already-projected handoff words). Invalid
+    entries are dropped; the caller keeps the raw list untouched elsewhere.
+    """
+    if not isinstance(raw_words, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for raw in raw_words:
+        if not isinstance(raw, dict):
+            continue
+        word = raw.get("word")
+        if not isinstance(word, str) or not word.strip():
+            continue
+        try:
+            start = float(raw["start_sec"]) - offset_sec
+            end = float(raw["end_sec"]) - offset_sec
+        except (KeyError, TypeError, ValueError):
+            continue
+        if end < start:
+            continue
+        start = max(card_start_sec, min(card_end_sec, start))
+        end = max(start, min(card_end_sec, end))
+        if end <= card_start_sec or start >= card_end_sec:
+            continue
+        entry: dict[str, Any] = {
+            "word": word.strip().upper(),
+            "start_sec": round(start, 3),
+            "end_sec": round(end, 3),
+        }
+        if raw.get("emphasis") is True:
+            entry["emphasis"] = True
+        out.append(entry)
+    out.sort(key=lambda w: (w["start_sec"], w["end_sec"]))
+    return out
+
+
+def _detect_words_offset(
+    raw_words: Any, trim_start: float, card_start_sec: float, card_end_sec: float
+) -> float:
+    """
+    Handoff-projected cards carry clip-relative word times; raw cards may
+    carry VOD-absolute times. Prefer clip-relative when any word overlaps the
+    card window; otherwise fall back to subtracting trim_start when that
+    makes words overlap. Deterministic, no guessing beyond those two cases.
+    """
+    if trim_start <= 0 or not isinstance(raw_words, list):
+        return 0.0
+
+    def overlaps(offset: float) -> bool:
+        for raw in raw_words:
+            if not isinstance(raw, dict):
+                continue
+            try:
+                start = float(raw["start_sec"]) - offset
+                end = float(raw["end_sec"]) - offset
+            except (KeyError, TypeError, ValueError):
+                continue
+            if end > card_start_sec and start < card_end_sec:
+                return True
+        return False
+
+    if overlaps(0.0):
+        return 0.0
+    return trim_start if overlaps(trim_start) else 0.0
+
+
+def card_word_tokens(card: dict[str, Any]) -> list[dict[str, Any]]:
+    """
+    Returns display tokens for a resolved card aligned to its (authoritative)
+    text, each with clip-relative start/end seconds. Uses real word timings
+    when the normalized words line up 1:1 with the text tokens; otherwise
+    (edited text, missing timings) splits the card window evenly so the
+    word-by-word color progression still runs, on estimated timing.
+    """
+    text = str(card.get("text", "")).strip()
+    tokens = text.split()
+    if not tokens:
+        return []
+    card_start = card["startFrame"] / 60.0
+    card_end = card["endFrame"] / 60.0
+    words = card.get("words_clip")
+    if not isinstance(words, list) or not words:
+        words = normalize_card_words(
+            card.get("words"),
+            offset_sec=0.0,
+            card_start_sec=card_start,
+            card_end_sec=card_end,
+        )
+    explicit = card.get("emphasis_words")
+    explicit_set = (
+        {str(e).upper() for e in explicit} if isinstance(explicit, list) else set()
+    )
+    if len(words) == len(tokens) and all(
+        _word_core(w["word"]) == _word_core(tok) for w, tok in zip(words, tokens, strict=True)
+    ):
+        return [
+            {
+                "word": tok,
+                "start_sec": float(w["start_sec"]),
+                "end_sec": float(w["end_sec"]),
+                "emphasis": bool(w.get("emphasis")) or tok.upper() in explicit_set,
+                "timed": True,
+            }
+            for w, tok in zip(words, tokens, strict=True)
+        ]
+    span = max(0.01, card_end - card_start)
+    step = span / len(tokens)
+    return [
+        {
+            "word": tok,
+            "start_sec": round(card_start + idx * step, 3),
+            "end_sec": round(card_start + (idx + 1) * step, 3),
+            "emphasis": tok.upper() in explicit_set,
+            "timed": False,
+        }
+        for idx, tok in enumerate(tokens)
+    ]
+
+
+def card_has_karaoke_source(card: dict[str, Any]) -> bool:
+    """
+    Karaoke/emphasis rendering requires a timing source: normalized or raw
+    word timings, or explicit emphasis metadata. Cards without any of those
+    (e.g. manually typed cards) keep the legacy plain subtitle rendering.
+    """
+    return bool(
+        card.get("words_clip") or card.get("words") or card.get("emphasis_words")
+    )
+
+
+def plan_mode1_bumbu(
+    subtitles: list[dict[str, Any]],
+    *,
+    max_emphasis_words: int = 2,
+    hook_window_sec: float = 0.0,
+) -> dict[str, Any]:
+    """
+    Plans Mode 1 bumbu once per clip so ASS, filtergraph beats, and SFX pops
+    all agree: up to ``max_emphasis_words`` kinetic punch words per clip
+    (explicit metadata wins; otherwise longest-held content words, preferring
+    distinct cards) plus camera beat times (emphasis starts and dialogue
+    restarts after a >=0.6s pause). Cards starting inside the hook window are
+    suppressed in ASS, so they contribute no emphasis or beats.
+    """
+    per_card_tokens: list[list[dict[str, Any]]] = []
+    explicit: list[tuple[int, int, float]] = []
+    candidates: list[tuple[float, int, int, float]] = []
+    for card_idx, card in enumerate(subtitles):
+        tokens = card_word_tokens(card)
+        per_card_tokens.append(tokens)
+        if card["startFrame"] / 60.0 < hook_window_sec:
+            continue
+        if not card_has_karaoke_source(card):
+            continue
+        for word_idx, tok in enumerate(tokens):
+            if tok["emphasis"]:
+                explicit.append((card_idx, word_idx, tok["start_sec"]))
+                continue
+            core = _word_core(tok["word"])
+            duration = tok["end_sec"] - tok["start_sec"]
+            if len(core) < 4 or core in _MODE1_STOPWORDS:
+                continue
+            if tok["timed"] and duration < 0.28:
+                continue
+            score = duration * 2.0 + min(len(core), 10) * 0.05
+            if word_idx == len(tokens) - 1:
+                score += 0.15
+            candidates.append((score, card_idx, word_idx, tok["start_sec"]))
+
+    chosen: list[tuple[int, int, float]] = []
+    if explicit:
+        chosen = sorted(explicit, key=lambda e: e[2])[:max(0, max_emphasis_words)]
+    else:
+        used_cards: set[int] = set()
+        for _score, card_idx, word_idx, start in sorted(candidates, reverse=True):
+            if len(chosen) >= max(0, max_emphasis_words):
+                break
+            if card_idx in used_cards and len(subtitles) > 1:
+                continue
+            chosen.append((card_idx, word_idx, start))
+            used_cards.add(card_idx)
+        if len(chosen) < max(0, max_emphasis_words):
+            for _score, card_idx, word_idx, start in sorted(candidates, reverse=True):
+                if len(chosen) >= max(0, max_emphasis_words):
+                    break
+                if (card_idx, word_idx, start) not in chosen:
+                    chosen.append((card_idx, word_idx, start))
+
+    emphasis = {(card_idx, word_idx) for card_idx, word_idx, _ in chosen}
+    emphasis_times = sorted(start for _, _, start in chosen)
+
+    beats: list[float] = list(emphasis_times)
+    prev_end: float | None = None
+    for card in subtitles:
+        start = card["startFrame"] / 60.0
+        end = card["endFrame"] / 60.0
+        if start >= hook_window_sec and prev_end is not None and start - prev_end >= 0.6:
+            beats.append(start)
+        prev_end = end if prev_end is None else max(prev_end, end)
+
+    return {
+        "emphasis": emphasis,
+        "emphasis_times_sec": [round(t, 3) for t in emphasis_times],
+        "beat_times_sec": [round(t, 3) for t in sorted(set(beats))],
+        "per_card_tokens": per_card_tokens,
+    }
+
+
 def chunk_speech_to_subtitle_cards(
     speech_segments: list[dict[str, Any]],
     trim_start: float,
@@ -496,22 +818,44 @@ def chunk_speech_to_subtitle_cards(
         total_duration = s_end - s_start
         chunk_duration = total_duration / max(1, len(chunks))
 
+        # Real word timings (VOD-absolute in speech segments) ride along
+        # clip-relative so Mode 1 karaoke coloring uses actual speech timing
+        # on the legacy path too. Only when they line up 1:1 with the text.
+        timed_words = normalize_card_words(
+            seg.get("words"),
+            offset_sec=trim_start,
+            card_start_sec=s_start - trim_start,
+            card_end_sec=s_end - trim_start,
+        )
+        use_timed = len(timed_words) == len(words) and all(
+            _word_core(w["word"]) == _word_core(tok) for w, tok in zip(timed_words, words, strict=True)
+        )
+
         for idx, chunk in enumerate(chunks):
-            c_start_sec = s_start + (idx * chunk_duration) - trim_start
-            c_end_sec = c_start_sec + chunk_duration
+            chunk_words = (
+                timed_words[idx * chunk_size : (idx + 1) * chunk_size] if use_timed else []
+            )
+            if chunk_words:
+                c_start_sec = chunk_words[0]["start_sec"]
+                c_end_sec = max(chunk_words[-1]["end_sec"], c_start_sec + 0.05)
+            else:
+                c_start_sec = s_start + (idx * chunk_duration) - trim_start
+                c_end_sec = c_start_sec + chunk_duration
 
             start_frame = max(0, int(round(c_start_sec * fps)))
             end_frame = max(start_frame + 1, int(round(c_end_sec * fps)))
 
             card_text = " ".join(chunk).upper()
-            cards.append(
-                {
-                    "id": f"sub-{card_idx}",
-                    "startFrame": start_frame,
-                    "endFrame": end_frame,
-                    "text": card_text,
-                }
-            )
+            card: dict[str, Any] = {
+                "id": f"sub-{card_idx}",
+                "startFrame": start_frame,
+                "endFrame": end_frame,
+                "text": card_text,
+            }
+            if chunk_words:
+                card["words"] = chunk_words
+                card["words_clip"] = chunk_words
+            cards.append(card)
             card_idx += 1
 
     return cards
@@ -577,7 +921,28 @@ def _resolve_subtitle_cards_with(
             "text": text,
         }
         if isinstance(card.get("words"), list):
+            # Raw words stay verbatim (provenance); words_clip is the
+            # normalized clip-relative copy Mode 1 karaoke timing consumes.
             out_card["words"] = card["words"]
+            card_start_sec = start_frame / fps
+            card_end_sec = end_frame / fps
+            offset = (
+                trim_start
+                if "startFrame" not in card
+                else _detect_words_offset(
+                    card["words"], trim_start, card_start_sec, card_end_sec
+                )
+            )
+            words_clip = normalize_card_words(
+                card["words"],
+                offset_sec=offset,
+                card_start_sec=card_start_sec,
+                card_end_sec=card_end_sec,
+            )
+            if words_clip:
+                out_card["words_clip"] = words_clip
+        if isinstance(card.get("emphasis_words"), list):
+            out_card["emphasis_words"] = card["emphasis_words"]
 
         resolved.append(out_card)
         min_start_frame = end_frame
@@ -599,6 +964,47 @@ def resolve_subtitle_cards(
     return _resolve_subtitle_cards_with(candidate, trim_start, trim_end, fps=fps)
 
 
+def _ass_time(sec: float) -> str:
+    sec = max(0.0, float(sec))
+    return f"{int(sec // 3600):01d}:{int((sec % 3600) // 60):02d}:{sec % 60:05.2f}"
+
+
+def _escape_ass_text(text: str) -> str:
+    return text.replace("\\", "\\\\").replace("{", "\\{").replace("}", "\\}")
+
+
+def _wrap_token_lines(
+    tokens: list[dict[str, Any]],
+    paragraph_ids: list[int],
+    measure_width_fn: Callable[[str], float],
+    max_width_px: float,
+) -> list[list[int]] | None:
+    """
+    Greedy word wrap returning lines of token indices, honoring explicit
+    paragraph breaks. Returns None when a single token exceeds the max width
+    (caller falls back to plain wrapped text for that card).
+    """
+    lines: list[list[int]] = []
+    current: list[int] = []
+    current_para: int | None = None
+
+    def line_width(idxs: list[int]) -> float:
+        return measure_width_fn(" ".join(tokens[i]["word"] for i in idxs))
+
+    for idx, tok in enumerate(tokens):
+        if measure_width_fn(tok["word"]) > max_width_px:
+            return None
+        para = paragraph_ids[idx] if idx < len(paragraph_ids) else 0
+        if current and (para != current_para or line_width([*current, idx]) > max_width_px):
+            lines.append(current)
+            current = []
+        current.append(idx)
+        current_para = para
+    if current:
+        lines.append(current)
+    return lines
+
+
 def _render_ass_document(
     subtitles: list[dict[str, Any]],
     watermark_text: str | None,
@@ -609,6 +1015,7 @@ def _render_ass_document(
     typo: dict[str, Any],
     hook_text: str | None = None,
     hook_duration_sec: float = TECH_01_HOOK_WINDOW_SEC,
+    bumbu_plan: dict[str, Any] | None = None,
     font_resolver: Callable[..., Path] | None = None,
     scale_reader: Callable[[Path], float] | None = None,
     color_converter: Callable[..., str] | None = None,
@@ -676,6 +1083,16 @@ def _render_ass_document(
     hook_measure_width = build_measurer(sub_font_path, hook_font_px)
     hook_line_pitch_px = hook_font_px * float(sub_cfg["line_height"])
 
+    bumbu = {**MODE1_BUMBU_DEFAULTS, **(typo.get("mode1_bumbu") or {})}
+    active_color_tag = f"\\1c{to_ass(bumbu['active_word_color'])}&"
+    emphasis_scale = float(bumbu["emphasis_scale_pct"])
+    emphasis_pop_ms = int(round(float(bumbu["emphasis_pop_ms"])))
+    headline_font_px = float(bumbu["headline_font_size_px"])
+    headline_font_size = round(headline_font_px * wm_scale, 2)
+    headline_primary = to_ass("#FFFFFF", opacity_override=float(bumbu["headline_opacity"]))
+    headline_measure_width = build_measurer(wm_font_path, headline_font_px)
+    headline_line_pitch_px = headline_font_px * 1.2
+
     header = f"""[Script Info]
 Title: SIDE TikTok Vertical Master
 ScriptType: v4.00+
@@ -689,33 +1106,32 @@ Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour,
 Style: Watermark,{wm_cfg["font_family"]},{wm_font_size:g},{wm_primary},&H00000000,&H00000000,&H00000000,{wm_bold},0,0,0,100,100,{wm_spacing:g},0,1,0,{wm_shadow_dist},5,{sub_margin_x},{sub_margin_x},0,1
 Style: Subtitle,{sub_cfg["font_family"]},{sub_font_size:g},{sub_primary},&H00000000,{sub_outline_color},{sub_back_color},0,0,0,0,100,100,0,0,1,{sub_outline_width:g},{sub_shadow_dist:g},5,{sub_margin_x},{sub_margin_x},0,1
 Style: Hook,{sub_cfg["font_family"]},{hook_font_size:g},&H00FFFFFF,&H00000000,&H00000000,{sub_back_color},-1,0,0,0,100,100,0,0,1,{hook_outline_width:g},{sub_shadow_dist:g},5,{sub_margin_x},{sub_margin_x},0,1
+Style: Headline,{wm_cfg["font_family"]},{headline_font_size:g},{headline_primary},&H00000000,&H00000000,{sub_back_color},-1,0,0,0,100,100,0,0,1,2,1,5,{sub_margin_x},{sub_margin_x},0,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
     # Watermark persistent across entire duration
-    wm_end_h = int(duration_sec // 3600)
-    wm_end_m = int((duration_sec % 3600) // 60)
-    wm_end_s = duration_sec % 60
-    wm_end_str = f"{wm_end_h:01d}:{wm_end_m:02d}:{wm_end_s:05.2f}"
-
     lines = [
         header,
-        f"Dialogue: 0,0:00:00.00,{wm_end_str},Watermark,,0,0,0,,{{\\pos({center_x},{wm_center_y})}}{resolved_wm_text}\n",
+        f"Dialogue: 0,0:00:00.00,{_ass_time(duration_sec)},Watermark,,0,0,0,,{{\\pos({center_x},{wm_center_y})}}{_escape_ass_text(resolved_wm_text)}\n",
     ]
 
     clean_hook = hook_text.strip().upper() if isinstance(hook_text, str) and hook_text.strip() else ""
     active_hook_window = 0.0
     if clean_hook and hook_duration_sec > 0 and duration_sec > 0:
         active_hook_window = min(duration_sec, float(hook_duration_sec))
-        hk_h = int(active_hook_window // 3600)
-        hk_m = int((active_hook_window % 3600) // 60)
-        hk_s = active_hook_window % 60
-        hk_end_str = f"{hk_h:01d}:{hk_m:02d}:{hk_s:05.2f}"
-        hook_lines = wrap_lines(clean_hook, hook_measure_width, sub_effective_max_width)[
-            :TECH_01_HOOK_MAX_LINES
-        ]
+        hk_end_str = _ass_time(active_hook_window)
+        # Reserve width for the 112% settle-zoom start so the hook never
+        # crosses the safe margins during its entrance.
+        hook_lines = wrap_lines(
+            clean_hook, hook_measure_width, sub_effective_max_width / 1.12
+        )[:TECH_01_HOOK_MAX_LINES]
         hook_line_count = len(hook_lines)
+        hook_fad = (
+            f"\\fad({int(round(float(bumbu['hook_fade_in_ms'])))},"
+            f"{int(round(float(bumbu['hook_fade_out_ms'])))})"
+        )
         for line_idx, line_text in enumerate(hook_lines):
             if not line_text:
                 continue
@@ -723,36 +1139,156 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 center_y + (line_idx - (hook_line_count - 1) / 2.0) * hook_line_pitch_px, 1
             )
             lines.append(
-                f"Dialogue: 2,0:00:00.00,{hk_end_str},Hook,,0,0,0,,{{\\pos({center_x},{line_y:g})}}{line_text}\n"
+                f"Dialogue: 2,0:00:00.00,{hk_end_str},Hook,,0,0,0,,"
+                f"{{\\pos({center_x},{line_y:g}){hook_fad}"
+                f"\\fscx112\\fscy112\\t(0,240,\\fscx100\\fscy100)}}"
+                f"{_escape_ass_text(line_text)}\n"
             )
 
-    for card in subtitles:
+        # Small persistent headline: the hook text stays on screen in the top
+        # blur band after the hook window, fading in as the hook fades out.
+        if duration_sec > active_hook_window + 0.3:
+            headline_lines = wrap_lines(
+                clean_hook, headline_measure_width, sub_effective_max_width
+            )[:2]
+            headline_count = len(headline_lines)
+            headline_fad = f"\\fad({int(round(float(bumbu['headline_fade_ms'])))},0)"
+            for line_idx, line_text in enumerate(headline_lines):
+                if not line_text:
+                    continue
+                line_y = round(
+                    float(bumbu["headline_anchor_y"])
+                    + (line_idx - (headline_count - 1) / 2.0) * headline_line_pitch_px,
+                    1,
+                )
+                lines.append(
+                    f"Dialogue: 2,{hk_end_str},{_ass_time(duration_sec)},Headline,,0,0,0,,"
+                    f"{{\\pos({center_x},{line_y:g}){headline_fad}}}"
+                    f"{_escape_ass_text(line_text)}\n"
+                )
+
+    plan = bumbu_plan
+    if plan is None:
+        plan = plan_mode1_bumbu(
+            subtitles,
+            max_emphasis_words=int(bumbu["max_emphasis_words_per_clip"]),
+            hook_window_sec=active_hook_window,
+        )
+    emphasis_set: set[tuple[int, int]] = plan.get("emphasis", set())
+    per_card_tokens: list[list[dict[str, Any]]] = plan.get("per_card_tokens", [])
+
+    for card_idx, card in enumerate(subtitles):
         s_sec = card["startFrame"] / 60.0
         e_sec = card["endFrame"] / 60.0
         # Suppress normal subtitle cards that start during the active 0-1.5s hook window
         if active_hook_window > 0 and s_sec < active_hook_window:
             continue
 
-        s_h, s_m, s_s = int(s_sec // 3600), int((s_sec % 3600) // 60), s_sec % 60
-        e_h, e_m, e_s = int(e_sec // 3600), int((e_sec % 3600) // 60), e_sec % 60
+        tokens = (
+            per_card_tokens[card_idx]
+            if card_idx < len(per_card_tokens)
+            else card_word_tokens(card)
+        )
+        # Paragraph ids so explicit line breaks in edited text survive wrapping.
+        paragraph_ids: list[int] = []
+        for para_idx, para in enumerate(str(card["text"]).split("\n")):
+            paragraph_ids.extend([para_idx] * len(para.split()))
+        if len(paragraph_ids) != len(tokens):
+            paragraph_ids = [0] * len(tokens)
 
-        s_str = f"{s_h:01d}:{s_m:02d}:{s_s:05.2f}"
-        e_str = f"{e_h:01d}:{e_m:02d}:{e_s:05.2f}"
+        # Reserve horizontal room for the scaled emphasis word so the line
+        # stays inside the safe margins while it is enlarged.
+        reserve = 0.0
+        for word_idx, tok in enumerate(tokens):
+            if (card_idx, word_idx) in emphasis_set:
+                reserve = max(
+                    reserve,
+                    sub_measure_width(tok["word"]) * (emphasis_scale / 100.0 - 1.0),
+                )
+        token_lines = (
+            _wrap_token_lines(
+                tokens,
+                paragraph_ids,
+                sub_measure_width,
+                max(1.0, sub_effective_max_width - reserve),
+            )
+            if card_has_karaoke_source(card)
+            else None
+        )
 
-        wrapped_lines = wrap_lines(card["text"], sub_measure_width, sub_effective_max_width)
-        if not wrapped_lines:
+        if token_lines is None or not tokens:
+            # Over-wide single token: plain wrapped card, no karaoke split.
+            wrapped_lines = wrap_lines(card["text"], sub_measure_width, sub_effective_max_width)
+            line_count = len(wrapped_lines)
+            for line_idx, line_text in enumerate(wrapped_lines):
+                if not line_text:
+                    continue
+                line_y = round(
+                    sub_center_y + (line_idx - (line_count - 1) / 2.0) * sub_line_pitch_px, 1
+                )
+                lines.append(
+                    f"Dialogue: 1,{_ass_time(s_sec)},{_ass_time(e_sec)},Subtitle,,0,0,0,,"
+                    f"{{\\pos({center_x},{line_y:g})}}{_escape_ass_text(line_text)}\n"
+                )
             continue
-        line_count = len(wrapped_lines)
-        for line_idx, line_text in enumerate(wrapped_lines):
-            if not line_text:
+
+        # Karaoke sub-events: a new event at each word start; the active word
+        # holds its color through inter-word gaps until the next word starts.
+        boundaries = sorted(
+            {s_sec, e_sec}
+            | {
+                min(e_sec, max(s_sec, tok["start_sec"]))
+                for tok in tokens
+                if s_sec < tok["start_sec"] < e_sec
+            }
+        )
+        sub_events: list[tuple[float, float, int]] = []
+        for b_idx in range(len(boundaries) - 1):
+            ev_start, ev_end = boundaries[b_idx], boundaries[b_idx + 1]
+            if ev_end - ev_start < 0.01:
                 continue
-            # Preserve CSS line-height pitch around anchor_y instead of Bungee's 2.574x OS/2 span
-            line_y = round(
-                sub_center_y + (line_idx - (line_count - 1) / 2.0) * sub_line_pitch_px, 1
-            )
-            lines.append(
-                f"Dialogue: 1,{s_str},{e_str},Subtitle,,0,0,0,,{{\\pos({center_x},{line_y:g})}}{line_text}\n"
-            )
+            active_idx = -1
+            for word_idx, tok in enumerate(tokens):
+                if tok["start_sec"] <= ev_start + 0.001:
+                    active_idx = word_idx
+            if sub_events and sub_events[-1][2] == active_idx:
+                sub_events[-1] = (sub_events[-1][0], ev_end, active_idx)
+            else:
+                sub_events.append((ev_start, ev_end, active_idx))
+
+        line_count = len(token_lines)
+        for ev_start, ev_end, active_idx in sub_events:
+            for line_idx, token_idxs in enumerate(token_lines):
+                line_y = round(
+                    sub_center_y + (line_idx - (line_count - 1) / 2.0) * sub_line_pitch_px, 1
+                )
+                parts: list[str] = []
+                for word_idx in token_idxs:
+                    word_text = _escape_ass_text(tokens[word_idx]["word"])
+                    is_emphasis = (card_idx, word_idx) in emphasis_set
+                    if is_emphasis and word_idx == active_idx:
+                        overshoot = float(bumbu["emphasis_overshoot_pct"])
+                        parts.append(
+                            f"{{{active_color_tag}"
+                            f"\\fscx100\\fscy100"
+                            f"\\t(0,{emphasis_pop_ms},\\fscx{overshoot:g}\\fscy{overshoot:g})"
+                            f"\\t({emphasis_pop_ms},{emphasis_pop_ms * 2},"
+                            f"\\fscx{emphasis_scale:g}\\fscy{emphasis_scale:g})}}"
+                            f"{word_text}{{\\r}}"
+                        )
+                    elif is_emphasis:
+                        parts.append(
+                            f"{{\\fscx{emphasis_scale:g}\\fscy{emphasis_scale:g}}}"
+                            f"{word_text}{{\\r}}"
+                        )
+                    elif word_idx == active_idx:
+                        parts.append(f"{{{active_color_tag}}}{word_text}{{\\r}}")
+                    else:
+                        parts.append(word_text)
+                lines.append(
+                    f"Dialogue: 1,{_ass_time(ev_start)},{_ass_time(ev_end)},Subtitle,,0,0,0,,"
+                    f"{{\\pos({center_x},{line_y:g})}}{' '.join(parts)}\n"
+                )
 
     with open(ass_path, "w", encoding="utf-8") as f:
         f.writelines(lines)
@@ -765,6 +1301,7 @@ def create_ass_subtitle_file(
     ass_path: str,
     hook_text: str | None = None,
     hook_duration_sec: float = TECH_01_HOOK_WINDOW_SEC,
+    bumbu_plan: dict[str, Any] | None = None,
 ) -> None:
     """
     Generates an Advanced SubStation Alpha (.ass) subtitle file derived directly
@@ -781,6 +1318,7 @@ def create_ass_subtitle_file(
         typo=typo,
         hook_text=hook_text,
         hook_duration_sec=hook_duration_sec,
+        bumbu_plan=bumbu_plan,
         font_resolver=resolve_font_file_path,
         scale_reader=read_ttf_libass_scale_factor,
         color_converter=css_color_to_ass,

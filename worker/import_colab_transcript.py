@@ -38,7 +38,12 @@ Rules (PRD Section 3.3.1, AGENTS.md Section 7):
 Subtitle cards mirror ``shared/subtitleUtils.js``
 ``buildSubtitleCardsFromSpeech`` exactly (target 4 words per card,
 minimum 3, maximum 6, rebalance a trailing tail under 3 words into
-the previous card when it still fits in 6; card start is
+the previous card when it still fits in 6; timed words are first split
+into phrases at speech pauses -- inter-word gap over 0.4s, or after a
+word over 0.8s long, which is how contiguous DTW timings absorb a
+pause -- so a card never spans a pause and post-pause words are not
+displayed before they are spoken; a short phrase stays a small card;
+card start is
 ``max(0, previous card end, first word start)``; card end is at least
 start + 0.1s; words clamped into card bounds; times rounded to
 milliseconds; ids ``sub-1``, ``sub-2``, ... per candidate; source
@@ -87,6 +92,15 @@ MIN_CARD_DURATION_SEC = 0.1
 TARGET_WORDS_PER_CARD = 4
 MIN_WORDS_PER_CARD = 3
 MAX_WORDS_PER_CARD = 6
+# Pause-aware card grouping, mirroring shared/subtitleUtils.js: a card
+# must never span a speech pause, or post-pause words appear on a card
+# that activates at the pre-pause words (subtitles ahead of the voice).
+# Whisper segments only split at gaps > 1.0s, so shorter pauses stayed
+# inside one segment and one card. DTW word timings are contiguous, so
+# a pause is often absorbed into the preceding word's duration instead
+# of appearing as a gap; both shapes break the phrase.
+PAUSE_BREAK_GAP_SEC = 0.4
+PAUSE_ABSORBED_WORD_SEC = 0.8
 
 _JOB_DIR_NAME_RE = re.compile(r"^job_(.+)_([0-9a-f]{8})$")
 
@@ -267,6 +281,38 @@ def _split_tokens_into_groups(tokens: list) -> list[list]:
     return groups
 
 
+def _group_timed_words_into_cards(words: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+    """Group timed words into cards without spanning a speech pause.
+
+    Splits into phrases at pauses (see PAUSE_* constants), then applies
+    the usual 3-6 word grouping inside each phrase. A phrase shorter
+    than MIN_WORDS_PER_CARD stays a small card: showing 1-2 words on
+    time beats padding with post-pause words shown before they are
+    spoken. Mirrors ``groupTimedWordsIntoCards`` in shared JS.
+    """
+    phrases: list[list[dict[str, Any]]] = []
+    phrase: list[dict[str, Any]] = []
+    for i, word in enumerate(words):
+        phrase.append(word)
+        if i + 1 >= len(words):
+            break
+        nxt = words[i + 1]
+        gap_sec = nxt["start_sec"] - word["end_sec"]
+        word_dur_sec = word["end_sec"] - word["start_sec"]
+        pause_break = gap_sec > PAUSE_BREAK_GAP_SEC + WORD_EPSILON or (
+            word_dur_sec > PAUSE_ABSORBED_WORD_SEC + WORD_EPSILON and gap_sec >= -0.05
+        )
+        if pause_break:
+            phrases.append(phrase)
+            phrase = []
+    if phrase:
+        phrases.append(phrase)
+    groups: list[list[dict[str, Any]]] = []
+    for p in phrases:
+        groups.extend(_split_tokens_into_groups(p))
+    return groups
+
+
 def _interpolate_words(tokens: list[str], start: float, end: float) -> list[dict[str, Any]]:
     """Spread tokens evenly across [start, end] so every card has word timings."""
     words: list[dict[str, Any]] = []
@@ -307,7 +353,7 @@ def build_subtitle_cards(segments: list[dict[str, Any]]) -> list[dict[str, Any]]
             for w in raw_words
         ]
         if words:
-            groups = _split_tokens_into_groups(words)
+            groups = _group_timed_words_into_cards(words)
             for group in groups:
                 raw_start = group[0]["start_sec"]
                 raw_end = group[-1]["end_sec"]

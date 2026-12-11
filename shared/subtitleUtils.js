@@ -7,6 +7,19 @@ const WORD_EPSILON = 1e-3;
 const TARGET_WORDS_PER_CARD = 4;
 const MIN_WORDS_PER_CARD = 3;
 const MAX_WORDS_PER_CARD = 6;
+// Pause-aware card grouping (subtitle sync): a card must never span a
+// speech pause. Fixed-count grouping alone put post-pause words on a card
+// that activates at the pre-pause words, so those words were readable up
+// to a pause-length (plus the pre-pause words) before they were spoken --
+// subtitles visibly ahead of the voice. Whisper segments only split at
+// gaps > 1.0s (worker/colab_pipeline.py build_speech_segments), so pauses
+// under that stayed inside one segment and inside one card. Break phrases
+// at inter-word gaps over PAUSE_BREAK_GAP_SEC, and after a word whose
+// duration is over PAUSE_ABSORBED_WORD_SEC: DTW word timings are
+// contiguous, so a pause is often absorbed into the preceding word's end
+// instead of appearing as a gap.
+const PAUSE_BREAK_GAP_SEC = 0.4;
+const PAUSE_ABSORBED_WORD_SEC = 0.8;
 const VALID_SOURCES = new Set(['ai', 'manual']);
 
 function roundSec(value) {
@@ -34,6 +47,37 @@ function splitTokensIntoGroups(tokens) {
   return groups;
 }
 
+// Split timed words into phrases at speech pauses (see constants above),
+// then apply the usual 3-6 word grouping inside each phrase. A phrase
+// shorter than MIN_WORDS_PER_CARD stays a small card: showing 1-2 words
+// on time beats padding the card with words from after the pause, which
+// would display them before they are spoken.
+function groupTimedWordsIntoCards(words) {
+  const phrases = [];
+  let phrase = [];
+  for (let i = 0; i < words.length; i++) {
+    phrase.push(words[i]);
+    const next = words[i + 1];
+    if (!next) break;
+    const gapSec = next.start_sec - words[i].end_sec;
+    const wordDurSec = words[i].end_sec - words[i].start_sec;
+    const pauseBreak =
+      gapSec > PAUSE_BREAK_GAP_SEC + WORD_EPSILON ||
+      (wordDurSec > PAUSE_ABSORBED_WORD_SEC + WORD_EPSILON && gapSec >= -0.05);
+    if (pauseBreak) {
+      phrases.push(phrase);
+      phrase = [];
+    }
+  }
+  if (phrase.length > 0) phrases.push(phrase);
+
+  const groups = [];
+  for (const p of phrases) {
+    groups.push(...splitTokensIntoGroups(p));
+  }
+  return groups;
+}
+
 function cloneWord(w) {
   const copy = {
     word: String(w.word),
@@ -42,6 +86,7 @@ function cloneWord(w) {
   };
   if (w.token_probability !== undefined) copy.token_probability = w.token_probability;
   if (w.alignment_status !== undefined) copy.alignment_status = w.alignment_status;
+  if (w.emphasis !== undefined) copy.emphasis = Boolean(w.emphasis);
   return copy;
 }
 
@@ -57,6 +102,9 @@ function cloneSubtitleCards(cards) {
     };
     if (Array.isArray(card.words)) {
       copy.words = card.words.map(cloneWord);
+    }
+    if (Array.isArray(card.emphasis_words)) {
+      copy.emphasis_words = card.emphasis_words.slice();
     }
     return copy;
   });
@@ -148,7 +196,7 @@ function buildSubtitleCardsFromSpeech(speechSegments) {
       : [];
 
     if (validWords.length > 0) {
-      const wordGroups = splitTokensIntoGroups(validWords);
+      const wordGroups = groupTimedWordsIntoCards(validWords);
       for (const group of wordGroups) {
         const rawStart = group[0].start_sec;
         const rawEnd = group[group.length - 1].end_sec;
@@ -479,6 +527,7 @@ function projectSubtitleCardsForHandoff(cards, trimStartSec, trimEndSec, fps = 6
     }
 
     const outCard = {
+      ...(Array.isArray(card.emphasis_words) ? { emphasis_words: card.emphasis_words.slice() } : {}),
       id: card.id,
       start_sec: relStartSec,
       end_sec: relEndSec,

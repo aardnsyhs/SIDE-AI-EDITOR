@@ -1,12 +1,19 @@
 #!/usr/bin/env python3
 """Colab Plane 1 v2 pipeline worker (extracted from SIDE-AI-EDITOR-Colab-v2.ipynb).
 
-Runs sequentially on a Google Colab T4 GPU runtime without Drive mount:
+Runs on a Google Colab T4 GPU runtime without Drive mount:
 1. Optionally installs pinned dependencies before importing transformers.
-2. Extracts 16 kHz mono WAV and runs Whisper large-v3-turbo (30s chunking + normalization).
-3. Unloads Whisper and loads Qwen2.5-VL-7B-Instruct 4-bit to analyze 5 frames + top 40% HUD crops.
-4. Maps output to CandidateHighlight schema, writes whisper.json, qwen_raw.json, candidates.json,
-   runs Cell 8 fail-closed validation, and writes .done.
+2. Extracts 16 kHz mono WAV and runs Whisper large-v3-turbo once over the
+   whole input (30s chunking + normalization), while CPU frame extraction
+   for the first slice overlaps on a prefetch thread.
+3. Unloads Whisper, loads Qwen2.5-VL-7B-Instruct 4-bit once, and scores
+   each 180s slice (30s overlap) from 5 frames + top 40% HUD crops plus
+   that slice's timestamped transcript only. qwen_raw.json is checkpointed
+   after every slice (complete=false) so an interrupted analyze resumes
+   per slice instead of re-running finished slices.
+4. Refines each slice into a bounded 15-90s candidate, deduplicates
+   overlap duplicates, writes candidates.json, runs fail-closed
+   validation, and writes .done. Per-stage timings ride in progress.json.
 """
 
 from __future__ import annotations
@@ -37,13 +44,55 @@ LOWER_TO_PROPER = {n.lower(): n for n in PROPER_NOUNS}
 LAYAK_MIN_SCORE = 6.0
 N_FRAMES = 5
 FRAME_W, FRAME_H = 960, 540
+# Long inputs are sliced inside one session: Whisper and Qwen each load
+# once, Qwen scores each 180s slice, and candidates are refined to
+# bounded 15-90s windows. The 30s overlap keeps a moment that crosses a
+# slice boundary visible in at least one slice; overlapping candidates
+# are deduplicated in build_candidates_from_slices.
+SLICE_SEC = 180.0
+SLICE_OVERLAP_SEC = 30.0
+CANDIDATE_MIN_SEC = 15.0
+CANDIDATE_MAX_SEC = 90.0
+# Qwen taxonomy. kategori_utama is the OBSERVED clip type and is never
+# erased into "netral" just because the score is low; layak_render is a
+# separate machine rule (max skor >= LAYAK_MIN_SCORE and kategori !=
+# "netral"). "seru" is the legacy category from pre-taxonomy checkpoints
+# and stays accepted on restore, mapping to CONFRONTATION.
+QWEN_SCORE_KEYS = ("lucu", "grup", "romantis", "konfrontasi", "aksi", "kejar_kejaran", "polisi")
+QWEN_LEGACY_SCORE_KEYS = ("lucu", "seru", "romantis")
+QWEN_CATEGORIES = QWEN_SCORE_KEYS + ("seru", "netral")
+SCENARIO_MAP = {
+    "lucu": "COMEDIC_MOMENT",
+    "grup": "GROUP_INTERACTION",
+    "romantis": "CHARACTER_INTERACTION",
+    "konfrontasi": "CONFRONTATION",
+    "seru": "CONFRONTATION",
+    "aksi": "COMBAT_ACTION",
+    "kejar_kejaran": "VEHICLE_PURSUIT",
+    "polisi": "POLICE_ENCOUNTER",
+    "netral": "OTHER",
+}
+SUPPORTED_SCENARIOS = {
+    "VEHICLE_PURSUIT",
+    "COMBAT_ACTION",
+    "POLICE_ENCOUNTER",
+    "CONFRONTATION",
+    "COMEDIC_MOMENT",
+    "CHARACTER_INTERACTION",
+    "GROUP_INTERACTION",
+    "OTHER",
+    "UNKNOWN",
+}
+HUD_EVENTS = {"HUD_KILL_FEED", "HUD_MONEY_TRANSFER", "HUD_POLICE_DISPATCH", "HUD_CHAT_LOG"}
 # Resume stages for --resume-from-stage (Phase 1 durability). transcribe
 # runs Whisper, analyze restores whisper.json and re-runs Qwen, validate
 # restores whisper.json + qwen_raw.json and rebuilds candidates.
 RESUME_STAGES = ("transcribe", "analyze", "validate")
-# Exact key set a parsed Qwen object must carry (the same set the
-# fail-closed asserts in run_pipeline enforce, plus "limitations" which
-# the pipeline may append after the assert when it corrects layak_render).
+# Required key set a parsed Qwen object must carry. momen_*_detik are
+# the Qwen-localized moment bounds (absolute seconds); they are optional
+# so legacy checkpoints without them still restore, and the pipeline
+# falls back to speech-density refinement when they are absent/invalid.
+# "limitations" may be appended when the pipeline corrects layak_render.
 QWEN_PARSED_KEYS = {
     "kategori_utama",
     "skor",
@@ -53,6 +102,7 @@ QWEN_PARSED_KEYS = {
     "hud_events",
     "proper_noun_corrections",
 }
+QWEN_OPTIONAL_KEYS = {"momen_mulai_detik", "momen_selesai_detik", "limitations"}
 PINNED_PACKAGES = [
     "transformers==4.57.1",
     "accelerate==1.10.0",
@@ -422,74 +472,543 @@ def apply_proper_nouns(text: str) -> str:
     return re.sub(pattern, repl, text, flags=re.IGNORECASE)
 
 
+class StageTimings:
+    """Per-stage wall-clock timings for progress.json and logs.
+
+    Only stages the pipeline itself can observe are recorded (install,
+    audio extract, model load, transcribe, per-slice frame extraction /
+    Qwen generate / hook, candidate build). Provision, upload and
+    download happen in the runner and are not claimed here.
+    """
+
+    def __init__(self) -> None:
+        self._started = time.monotonic()
+        self._values: dict[str, float] = {}
+
+    def record(self, name: str, seconds: float) -> None:
+        self._values[name] = round(self._values.get(name, 0.0) + max(0.0, seconds), 3)
+        print(f"[timing] {name}={seconds:.2f}s cumulative={self._values[name]:.2f}s")
+
+    @contextlib.contextmanager
+    def measure(self, name: str):
+        start = time.monotonic()
+        try:
+            yield
+        finally:
+            self.record(name, time.monotonic() - start)
+
+    def snapshot(self) -> dict:
+        return {**self._values, "pipeline_total_sec": round(time.monotonic() - self._started, 3)}
+
+
+def plan_slices(
+    duration_sec: float,
+    slice_sec: float = SLICE_SEC,
+    overlap_sec: float = SLICE_OVERLAP_SEC,
+) -> list[dict]:
+    """Plan overlapping analysis slices covering [0, duration_sec].
+
+    Short inputs stay one slice. A short tail (<=45s past the last full
+    slice) extends that slice instead of paying a whole extra Qwen call
+    for a near-duplicate overlap window.
+    """
+    duration = float(duration_sec)
+    if duration <= 0:
+        raise ValueError(f"duration_sec harus positif, dapat {duration_sec!r}")
+    slice_len = max(30.0, float(slice_sec))
+    step = max(15.0, slice_len - max(0.0, min(float(overlap_sec), slice_len - 15.0)))
+    slices: list[dict] = []
+    start = 0.0
+    while True:
+        end = min(start + slice_len, duration)
+        if end < duration and duration - end <= 45.0:
+            end = duration
+        slices.append(
+            {
+                "slice_index": len(slices),
+                "slice_start_sec": round(start, 3),
+                "slice_end_sec": round(end, 3),
+            }
+        )
+        if end >= duration:
+            return slices
+        start += step
+
+
+def segments_in_range(segments: list[dict], start_sec: float, end_sec: float) -> list[dict]:
+    """Speech segments overlapping [start_sec, end_sec], absolute times kept."""
+    return [
+        s
+        for s in segments
+        if _is_finite_number(s.get("start_sec"))
+        and _is_finite_number(s.get("end_sec"))
+        and float(s["end_sec"]) > start_sec
+        and float(s["start_sec"]) < end_sec
+    ]
+
+
+def slice_transcript_text(segments: list[dict], start_sec: float, end_sec: float) -> str:
+    """Timestamped transcript for one slice only (never the full VOD).
+
+    Absolute timestamps let Qwen localize the moment in the same
+    coordinate system the candidate bounds use.
+    """
+    lines = [
+        f"[{float(s['start_sec']):.1f}-{float(s['end_sec']):.1f}] {s['text']}"
+        for s in segments_in_range(segments, start_sec, end_sec)
+    ]
+    return "\n".join(lines) if lines else "(tidak ada dialog tertranskrip di slice ini)"
+
+
+def normalize_qwen_parsed(qwen: dict) -> dict:
+    """Validate one parsed Qwen object and apply the machine layak rule.
+
+    The observed kategori_utama is preserved even when every score is
+    below the layak threshold; only layak_render is corrected. Unknown
+    extra keys are stripped with a limitation instead of killing a long
+    job, but an invalid category, score, HUD event or proper-noun
+    correction fails closed.
+    """
+    if not isinstance(qwen, dict):
+        raise ValueError("parsed Qwen bukan objek JSON.")
+    missing = QWEN_PARSED_KEYS - set(qwen.keys())
+    if missing:
+        raise ValueError(f"parsed Qwen kehilangan key: {sorted(missing)}")
+    out = {k: qwen[k] for k in QWEN_PARSED_KEYS | QWEN_OPTIONAL_KEYS if k in qwen}
+    limitations = list(out.get("limitations") or [])
+    extra = set(qwen.keys()) - QWEN_PARSED_KEYS - QWEN_OPTIONAL_KEYS
+    if extra:
+        limitations.append(f"Key Qwen di luar skema dibuang: {sorted(extra)}.")
+    if out["kategori_utama"] not in QWEN_CATEGORIES:
+        raise ValueError(f"kategori_utama tidak valid: {out['kategori_utama']!r}")
+    if not isinstance(out["skor"], dict) or not out["skor"]:
+        raise ValueError("skor Qwen harus objek tidak kosong.")
+    skor: dict[str, float] = {}
+    for key, value in out["skor"].items():
+        if key not in QWEN_SCORE_KEYS and key != "seru":
+            raise ValueError(f"key skor tidak valid: {key!r}")
+        try:
+            number = float(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"skor {key} bukan angka: {value!r}") from exc
+        if isinstance(value, bool) or not math.isfinite(number) or not 0.0 <= number <= 10.0:
+            raise ValueError(f"skor {key} di luar 0-10: {value!r}")
+        skor[key] = number
+    out["skor"] = skor
+    if isinstance(out["layak_render"], str):
+        out["layak_render"] = out["layak_render"].strip().lower() in {"true", "1", "ya", "yes"}
+    if not isinstance(out["layak_render"], bool):
+        raise ValueError("layak_render Qwen harus boolean.")
+    if not isinstance(out["ringkasan_visual"], str):
+        raise ValueError("ringkasan_visual Qwen harus string.")
+    for key in ("hud_verbatim", "hud_events", "proper_noun_corrections"):
+        if not isinstance(out[key], list):
+            raise ValueError(f"{key} Qwen harus list.")
+    for ev in out["hud_events"]:
+        if ev not in HUD_EVENTS:
+            raise ValueError(f"hud_events tidak valid: {ev!r}")
+    for corr in out["proper_noun_corrections"]:
+        if not isinstance(corr, dict) or corr.get("koreksi") not in PROPER_NOUNS:
+            raise ValueError(f"proper_noun_corrections tidak valid: {corr!r}")
+    for key in ("momen_mulai_detik", "momen_selesai_detik"):
+        if key in out and not _is_finite_number(out[key]):
+            limitations.append(f"{key} Qwen bukan angka berhingga, batas momen diabaikan.")
+            del out[key]
+    max_score = max(skor.values())
+    expected_layak = bool(max_score >= LAYAK_MIN_SCORE and out["kategori_utama"] != "netral")
+    if out["layak_render"] != expected_layak:
+        out["layak_render"] = expected_layak
+        limitations.append(
+            "layak_render dikoreksi oleh aturan mesin karena tidak konsisten dengan skor."
+        )
+    category_score = skor.get(out["kategori_utama"])
+    if category_score is not None and category_score < max_score - 2.0:
+        limitations.append(
+            "kategori_utama dipertahankan sebagai kategori teramati walau skornya "
+            f"({category_score:.1f}) jauh di bawah skor tertinggi ({max_score:.1f})."
+        )
+    if limitations:
+        out["limitations"] = limitations
+    return out
+
+
+def scenario_for_qwen(qwen: dict) -> str:
+    """Scenario from the observed category; HUD only breaks generic ties."""
+    scenario = SCENARIO_MAP[qwen["kategori_utama"]]
+    if qwen["kategori_utama"] in {"netral", "seru", "konfrontasi"}:
+        if "HUD_KILL_FEED" in qwen["hud_events"]:
+            return "COMBAT_ACTION"
+        if "HUD_POLICE_DISPATCH" in qwen["hud_events"]:
+            return "POLICE_ENCOUNTER"
+    return scenario
+
+
+def _clamp_core(start: float, end: float, duration_sec: float) -> tuple[float, float]:
+    """Force core bounds to [0, duration] and 15-90s (or the whole input)."""
+    duration = float(duration_sec)
+    target_min = min(CANDIDATE_MIN_SEC, duration)
+    target_max = min(CANDIDATE_MAX_SEC, duration)
+    start = max(0.0, min(float(start), duration))
+    end = max(0.0, min(float(end), duration))
+    if end < start:
+        start, end = end, start
+    length = end - start
+    if length > target_max:
+        center = (start + end) / 2.0
+        start, end = center - target_max / 2.0, center + target_max / 2.0
+    elif length < target_min:
+        center = (start + end) / 2.0 if length > 0 else start
+        start, end = center - target_min / 2.0, center + target_min / 2.0
+    if start < 0.0:
+        end -= start
+        start = 0.0
+    if end > duration:
+        start -= end - duration
+        end = duration
+    start = max(0.0, start)
+    end = min(duration, max(end, start + min(target_min, duration - start)))
+    return round(start, 3), round(end, 3)
+
+
+def refine_core_bounds(
+    slice_start_sec: float,
+    slice_end_sec: float,
+    parsed: dict,
+    speech_segments: list[dict],
+    duration_sec: float,
+) -> tuple[float, float, str]:
+    """Bounded core for one slice: Qwen moment if valid, else densest speech."""
+    moment_start = parsed.get("momen_mulai_detik")
+    moment_end = parsed.get("momen_selesai_detik")
+    if _is_finite_number(moment_start) and _is_finite_number(moment_end):
+        start = max(float(slice_start_sec), float(moment_start))
+        end = min(float(slice_end_sec), float(moment_end))
+        if end - start >= 5.0:
+            core_start, core_end = _clamp_core(start, end, duration_sec)
+            return core_start, core_end, "qwen_moment"
+    slice_len = max(0.0, float(slice_end_sec) - float(slice_start_sec))
+    window_len = min(CANDIDATE_MAX_SEC, max(CANDIDATE_MIN_SEC, min(60.0, slice_len)))
+    window_len = min(window_len, float(duration_sec))
+    in_slice = segments_in_range(speech_segments, slice_start_sec, slice_end_sec)
+    if not in_slice:
+        center = (float(slice_start_sec) + float(slice_end_sec)) / 2.0
+        core_start, core_end = _clamp_core(
+            center - window_len / 2.0, center + window_len / 2.0, duration_sec
+        )
+        return core_start, core_end, "slice_center_no_speech"
+    starts = {float(slice_start_sec)}
+    for seg in in_slice:
+        starts.add(max(float(slice_start_sec), min(float(seg["start_sec"]), float(slice_end_sec))))
+    best_start, best_score = float(slice_start_sec), -1.0
+    for start in sorted(starts):
+        start = min(start, max(float(slice_start_sec), float(slice_end_sec) - window_len))
+        end = start + window_len
+        speech_sec = 0.0
+        words = 0
+        for seg in in_slice:
+            overlap = min(float(seg["end_sec"]), end) - max(float(seg["start_sec"]), start)
+            if overlap > 0:
+                speech_sec += overlap
+                words += len(seg.get("words") or [])
+        score = speech_sec + 0.01 * words
+        if score > best_score:
+            best_start, best_score = start, score
+    core_start, core_end = _clamp_core(best_start, best_start + window_len, duration_sec)
+    return core_start, core_end, "speech_density"
+
+
+def _speech_coverage(segments: list[dict], start_sec: float, end_sec: float) -> tuple[float, int]:
+    """Measured speech coverage fraction and word count inside a window."""
+    intervals = []
+    words = 0
+    for seg in segments_in_range(segments, start_sec, end_sec):
+        intervals.append(
+            (max(float(seg["start_sec"]), start_sec), min(float(seg["end_sec"]), end_sec))
+        )
+        for word in seg.get("words") or []:
+            if _is_finite_number(word.get("start_sec")) and start_sec <= float(word["start_sec"]) < end_sec:
+                words += 1
+    covered = 0.0
+    cursor = None
+    for start, end in sorted(intervals):
+        if cursor is None or start > cursor:
+            covered += max(0.0, end - start)
+            cursor = end
+        elif end > cursor:
+            covered += end - cursor
+            cursor = end
+    span = max(0.001, end_sec - start_sec)
+    return round(min(1.0, covered / span), 3), words
+
+
+def build_candidates_from_slices(
+    slice_results: list[dict],
+    speech_segments: list[dict],
+    duration_sec: float,
+    job_id: str,
+    provenance_base: dict,
+) -> list[dict]:
+    """Build bounded, deduplicated candidates from per-slice Qwen results.
+
+    One candidate per slice before dedupe. Overlapping cores (overlap at
+    least half the shorter core, the overlap-slice duplicate case) keep
+    the higher ranking score. Fields the pipeline does not measure
+    (crop offset, acoustic events, calibrated confidence, motion,
+    clipping) are absent, never placeholder numbers; downstream
+    defaults (importer, candidate synthesizer) already tolerate absence.
+    """
+    duration = float(duration_sec)
+    built: list[dict] = []
+    for result in sorted(slice_results, key=lambda r: r["slice_index"]):
+        parsed = normalize_qwen_parsed(result["parsed"])
+        slice_start = float(result["slice_start_sec"])
+        slice_end = float(result["slice_end_sec"])
+        core_start, core_end, core_source = refine_core_bounds(
+            slice_start, slice_end, parsed, speech_segments, duration
+        )
+        core_len = core_end - core_start
+        extra = max(0.0, min(5.0, CANDIDATE_MAX_SEC - core_len))
+        pre = min(3.0, extra, core_start)
+        post = min(2.0, extra - pre, duration - core_end)
+        leftover = extra - pre - post
+        add_pre = min(leftover, core_start - pre)
+        pre += add_pre
+        post += min(leftover - add_pre, duration - core_end - post)
+        window_start = round(core_start - pre, 3)
+        window_end = round(core_end + post, 3)
+        if window_end - window_start < min(CANDIDATE_MIN_SEC, duration):
+            need = min(CANDIDATE_MIN_SEC, duration) - (window_end - window_start)
+            grow_pre = min(need / 2.0, window_start)
+            window_start = round(window_start - grow_pre, 3)
+            window_end = round(min(duration, window_end + (need - grow_pre)), 3)
+            window_start = round(max(0.0, window_end - min(CANDIDATE_MIN_SEC, duration)), 3)
+        pre = round(core_start - window_start, 3)
+        post = round(window_end - core_end, 3)
+
+        window_segments = []
+        for seg in segments_in_range(speech_segments, window_start, window_end):
+            clean = {**seg, "text_clean": apply_proper_nouns(seg["text"])}
+            if isinstance(seg.get("words"), list):
+                clean["words"] = [
+                    {**w, "word": apply_proper_nouns(w["word"])} for w in seg["words"]
+                ]
+            window_segments.append(clean)
+        speech_coverage, word_count = _speech_coverage(
+            speech_segments, window_start, window_end
+        )
+        hud_real = [t for t in parsed["hud_verbatim"] if t.strip().lower() != "tidak terbaca"]
+        if hud_real and window_segments:
+            concordance = "CONCORDANT"
+        elif hud_real:
+            concordance = "VISUAL_ONLY"
+        elif window_segments:
+            concordance = "AUDIO_ONLY"
+        else:
+            concordance = "DISCORDANT"
+        max_score = max(parsed["skor"].values())
+        ranking_score = round(max_score / 10.0, 4)
+        category_score = parsed["skor"].get(parsed["kategori_utama"])
+        hook_text = result.get("hook_text") or ""
+        limitations = list(parsed.get("limitations") or []) + [
+            f"Kandidat dari slice {result['slice_index']} "
+            f"({slice_start:.1f}-{slice_end:.1f}s), core dari {core_source}.",
+            "Skor Qwen adalah label model, bukan skor deterministik candidate_scorer.py. "
+            "Wajib review manusia sebelum render.",
+            "HUD dari VLM bersifat advisory; WinRT OCR lokal tetap jadi bukti pendukung jika tersedia.",
+            "Crop offset, acoustic events, motion dan clipping tidak diukur pipeline ini; "
+            "field-nya sengaja tidak ada, bukan nol.",
+        ]
+        if not parsed["layak_render"] and not hook_text:
+            limitations.append("Hook tidak dibuat karena kandidat tidak layak_render.")
+        built.append(
+            {
+                "candidate_id": "",  # assigned after dedupe, in time order
+                "hook_text": hook_text,
+                "scenario": scenario_for_qwen(parsed),
+                "layak_render": bool(parsed["layak_render"]),
+                "ranking_score": ranking_score,
+                # No calibrated confidence exists; the Qwen score already
+                # rides in ranking_score. Null renders as unavailable in
+                # the review UI instead of a relabeled duplicate.
+                "confidence": None,
+                "concordance": concordance,
+                "core_start_sec": core_start,
+                "core_end_sec": core_end,
+                "pre_context_sec": pre,
+                "post_context_sec": post,
+                "actual_pre_margin_sec": pre,
+                "actual_post_margin_sec": post,
+                "window_start_sec": window_start,
+                "window_end_sec": window_end,
+                "window_duration_sec": round(window_end - window_start, 3),
+                "suggested_trim_in_sec": core_start,
+                "suggested_trim_out_sec": core_end,
+                "trigger_reason": (
+                    f"Qwen kategori={parsed['kategori_utama']} skor_tertinggi={max_score:.1f}/10; "
+                    f"HUD={parsed['hud_events'] or 'tidak ada bukti HUD'}"
+                ),
+                "reasoning_tags": [
+                    f"qwen:{parsed['kategori_utama']}",
+                    f"hud:{','.join(parsed['hud_events']) or 'none'}",
+                    f"core:{core_source}",
+                ],
+                "limitations": limitations,
+                "speech_summary": parsed["ringkasan_visual"],
+                "speech_segments": window_segments,
+                "visual_cues": [parsed["ringkasan_visual"]]
+                + [f"HUD: {t}" for t in parsed["hud_verbatim"][:5]],
+                "score_breakdown": {
+                    "basis": "qwen_label_and_measured_speech_only",
+                    "qwen_max_score_10": max_score,
+                    **(
+                        {"qwen_category_score_10": category_score}
+                        if category_score is not None
+                        else {}
+                    ),
+                    "speech_coverage_pct": speech_coverage,
+                    "speech_words_per_minute": round(
+                        word_count / max((window_end - window_start) / 60.0, 0.001), 1
+                    ),
+                    "hud_event_count": len(parsed["hud_events"]),
+                    "final_score": ranking_score,
+                },
+                "evidence_quality": {
+                    "speech_coverage_pct": speech_coverage,
+                    "speech_segment_count": len(window_segments),
+                    "speech_word_count": word_count,
+                    "visual_frames_sampled": len(result.get("frame_times_sec") or []),
+                    "hud_lines_observed": len(hud_real),
+                    "concordance_level": concordance,
+                    "missing_modalities": [
+                        "acoustic_yamnet",
+                        "motion_scenedetect",
+                        "crop_detection",
+                    ],
+                },
+                "status": "PENDING",
+                "notes": "",
+                "provenance": {
+                    **provenance_base,
+                    "job_id": job_id,
+                    "slice_index": result["slice_index"],
+                    "slice_start_sec": slice_start,
+                    "slice_end_sec": slice_end,
+                    "core_source": core_source,
+                    "frame_times_sec": result.get("frame_times_sec") or [],
+                    "qwen_kategori": parsed["kategori_utama"],
+                    "qwen_skor": parsed["skor"],
+                    "qwen_layak_render": bool(parsed["layak_render"]),
+                    "hud_verbatim": parsed["hud_verbatim"],
+                    "hud_events": parsed["hud_events"],
+                    **(
+                        {"slice_timings_sec": result["timings_sec"]}
+                        if result.get("timings_sec")
+                        else {}
+                    ),
+                },
+                "_merged_slice_indices": [result["slice_index"]],
+            }
+        )
+
+    kept: list[dict] = []
+    for cand in sorted(
+        built, key=lambda c: (-c["ranking_score"], c["core_start_sec"], c["provenance"]["slice_index"])
+    ):
+        duplicate_of = None
+        for other in kept:
+            overlap = min(cand["core_end_sec"], other["core_end_sec"]) - max(
+                cand["core_start_sec"], other["core_start_sec"]
+            )
+            shorter = min(
+                cand["core_end_sec"] - cand["core_start_sec"],
+                other["core_end_sec"] - other["core_start_sec"],
+            )
+            if shorter > 0 and overlap / shorter >= 0.5:
+                duplicate_of = other
+                break
+        if duplicate_of is None:
+            kept.append(cand)
+        else:
+            duplicate_of["_merged_slice_indices"].extend(cand["_merged_slice_indices"])
+    kept.sort(key=lambda c: (c["core_start_sec"], c["core_end_sec"]))
+    for index, cand in enumerate(kept, start=1):
+        cand["candidate_id"] = f"colab-{job_id}-{index:03d}"
+        merged = sorted(set(cand.pop("_merged_slice_indices")))
+        cand["provenance"]["merged_slice_indices"] = merged
+        if len(merged) > 1:
+            cand["limitations"].append(
+                f"Kandidat slice overlap {merged} digabung, yang dipertahankan skor tertinggi."
+            )
+    return kept
+
+
 def validate_outputs(output_dir: Path, untimed_word_count: int) -> None:
+    """Fail-closed self-check over every candidate in candidates.json."""
     p = output_dir / "candidates.json"
     assert p.exists(), "candidates.json tidak ditemukan."
     data = json.loads(p.read_text(encoding="utf-8"))
-    c = data["candidates"][0]
-
+    candidates = data.get("candidates") or []
+    total_duration = float(data.get("total_duration_sec") or 0.0)
     checks = [
-        ("satu kandidat", len(data["candidates"]) == 1),
-        ("candidate_id ada", bool(c["candidate_id"])),
+        ("minimal satu kandidat", len(candidates) >= 1),
         (
-            "scenario valid",
-            c["scenario"]
-            in {
-                "VEHICLE_PURSUIT",
-                "COMBAT_ACTION",
-                "POLICE_ENCOUNTER",
-                "CONFRONTATION",
-                "COMEDIC_MOMENT",
-                "CHARACTER_INTERACTION",
-                "OTHER",
-                "UNKNOWN",
-            },
-        ),
-        ("ranking_score 0-1", 0.0 <= c["ranking_score"] <= 1.0),
-        (
-            "core di dalam window",
-            c["window_start_sec"] <= c["core_start_sec"] < c["core_end_sec"] <= c["window_end_sec"],
-        ),
-        (
-            "speech_segments dari Whisper",
-            len(c["speech_segments"]) > 0
-            and all("start_sec" in s and "end_sec" in s for s in c["speech_segments"]),
-        ),
-        (
-            "timestamp monoton",
-            all(
-                c["speech_segments"][i]["start_sec"] < c["speech_segments"][i + 1]["start_sec"]
-                for i in range(len(c["speech_segments"]) - 1)
-            ),
+            "candidate_id unik",
+            len({c.get("candidate_id") for c in candidates}) == len(candidates)
+            and all(c.get("candidate_id") for c in candidates),
         ),
         ("qwen_raw tersimpan", (output_dir / "qwen_raw.json").exists()),
         ("whisper tersimpan", (output_dir / "whisper.json").exists()),
     ]
-    if c["window_duration_sec"] <= 90.0:
-        checks.append(("window 15-90 detik (Gate 7)", 15.0 <= c["window_duration_sec"] <= 90.0))
-
-    word_checks_ok = True
-    for s in c["speech_segments"]:
-        seg_words = s.get("words") or []
-        for i, w in enumerate(seg_words):
-            ok = (
-                isinstance(w.get("word"), str)
-                and w["word"].strip() != ""
-                and isinstance(w.get("start_sec"), (int, float))
-                and not isinstance(w.get("start_sec"), bool)
-                and isinstance(w.get("end_sec"), (int, float))
-                and not isinstance(w.get("end_sec"), bool)
-                and math.isfinite(w["start_sec"])
-                and math.isfinite(w["end_sec"])
-                and w["start_sec"] <= w["end_sec"]
-                and s["start_sec"] - 0.001 <= w["start_sec"]
-                and w["end_sec"] <= s["end_sec"] + 0.001
-                and (i == 0 or w["start_sec"] >= seg_words[i - 1]["start_sec"])
-            )
-            if not ok:
-                word_checks_ok = False
-    checks.append(("kata punya timestamp valid di dalam segmen", word_checks_ok))
-
+    for c in candidates:
+        label = c.get("candidate_id") or "?"
+        window_len = float(c["window_end_sec"]) - float(c["window_start_sec"])
+        checks.extend(
+            [
+                (f"{label} scenario valid", c["scenario"] in SUPPORTED_SCENARIOS),
+                (f"{label} ranking_score 0-1", 0.0 <= c["ranking_score"] <= 1.0),
+                (
+                    f"{label} confidence null atau 0-1",
+                    c.get("confidence") is None or 0.0 <= c["confidence"] <= 1.0,
+                ),
+                (
+                    f"{label} window/core/trim bounded",
+                    0.0 <= c["window_start_sec"] <= c["core_start_sec"] < c["core_end_sec"]
+                    <= c["window_end_sec"] <= total_duration + 0.001
+                    and c["window_start_sec"] <= c["suggested_trim_in_sec"]
+                    < c["suggested_trim_out_sec"] <= c["window_end_sec"],
+                ),
+                (
+                    f"{label} window 15-90 detik (Gate 7)",
+                    window_len <= CANDIDATE_MAX_SEC + 0.001
+                    and window_len >= min(CANDIDATE_MIN_SEC, total_duration) - 0.001,
+                ),
+                (
+                    f"{label} timestamp monoton",
+                    all(
+                        c["speech_segments"][i]["start_sec"]
+                        < c["speech_segments"][i + 1]["start_sec"]
+                        for i in range(len(c["speech_segments"]) - 1)
+                    ),
+                ),
+            ]
+        )
+        word_checks_ok = True
+        for s in c["speech_segments"]:
+            seg_words = s.get("words") or []
+            for i, w in enumerate(seg_words):
+                ok = (
+                    isinstance(w.get("word"), str)
+                    and w["word"].strip() != ""
+                    and _is_finite_number(w.get("start_sec"))
+                    and _is_finite_number(w.get("end_sec"))
+                    and w["start_sec"] <= w["end_sec"]
+                    and s["start_sec"] - 0.001 <= w["start_sec"]
+                    and w["end_sec"] <= s["end_sec"] + 0.001
+                    and (i == 0 or w["start_sec"] >= seg_words[i - 1]["start_sec"])
+                )
+                if not ok:
+                    word_checks_ok = False
+        checks.append((f"{label} kata punya timestamp valid di dalam segmen", word_checks_ok))
     failed = [name for name, ok in checks if not ok]
     if failed:
         raise AssertionError(f"Self-check gagal: {failed} (untimed={untimed_word_count})")
@@ -551,7 +1070,7 @@ def fill_missing_frames(
     if not missing:
         return frames, hud_crops, frame_times
     print(
-        f"[frames] cv2 hanya dapat {len(frames)}/{N_FRAMES} frame,"
+        f"[frames] cv2 hanya dapat {len(frames)}/{len(target_times)} frame,"
         f" fallback ke ffmpeg untuk {len(missing)} frame..."
     )
     for t in missing:
@@ -624,11 +1143,41 @@ def load_restored_whisper(output_dir: Path) -> dict | None:
     return data
 
 
+def _validate_qwen_parsed_shape(parsed) -> bool:
+    if not isinstance(parsed, dict):
+        return False
+    if not QWEN_PARSED_KEYS.issubset(parsed.keys()):
+        return False
+    if not set(parsed.keys()).issubset(QWEN_PARSED_KEYS | QWEN_OPTIONAL_KEYS):
+        return False
+    # Restored checkpoints are strict: fresh Qwen output may carry
+    # string scores/booleans that normalize_qwen_parsed coerces, but a
+    # checkpoint written by the pipeline always has real types, so a
+    # string here means the file was not written by a finished stage.
+    if not isinstance(parsed["layak_render"], bool):
+        return False
+    if not isinstance(parsed["skor"], dict) or not all(
+        _is_finite_number(value) for value in parsed["skor"].values()
+    ):
+        return False
+    try:
+        normalize_qwen_parsed(parsed)
+    except (ValueError, TypeError):
+        return False
+    return True
+
+
 def validate_restored_qwen(data) -> bool:
-    """Check a restored qwen_raw.json: required keys, a parsed object
-    with exactly the asserted key set (plus optional limitations), a
-    valid kategori_utama, skor values in 0-10, and a boolean
-    layak_render. No job_id check: qwen_raw.json carries no job_id."""
+    """Check a restored qwen_raw.json shape (complete or partial).
+
+    Top-level raw/parsed mirror the first slice so older checkpoint
+    verifiers keep working; schema v2 adds slices[] plus a complete
+    flag. A partial file (complete=false, written after each slice) is
+    shape-valid here but must not be treated as finished analysis:
+    qwen_raw_is_complete separates the two. Legacy files without
+    slices/complete are complete single-slice results. No job_id check:
+    qwen_raw.json carries no job_id.
+    """
     if not isinstance(data, dict):
         return False
     if not isinstance(data.get("model"), str) or not data["model"]:
@@ -637,34 +1186,98 @@ def validate_restored_qwen(data) -> bool:
         return False
     if not isinstance(data.get("raw"), str) or not data["raw"].strip():
         return False
-    parsed = data.get("parsed")
-    if not isinstance(parsed, dict):
+    if not _validate_qwen_parsed_shape(data.get("parsed")):
         return False
-    if not QWEN_PARSED_KEYS.issubset(parsed.keys()):
-        return False
-    if not set(parsed.keys()).issubset(QWEN_PARSED_KEYS | {"limitations"}):
-        return False
-    if parsed["kategori_utama"] not in {"lucu", "seru", "romantis", "netral"}:
-        return False
-    skor = parsed["skor"]
-    if not isinstance(skor, dict):
-        return False
-    for key, value in skor.items():
-        if key not in {"lucu", "seru", "romantis"}:
+    slices = data.get("slices")
+    if slices is not None:
+        if not isinstance(slices, list) or not slices:
             return False
-        if not _is_finite_number(value) or not 0.0 <= float(value) <= 10.0:
-            return False
-    if not isinstance(parsed["layak_render"], bool):
-        return False
-    if not isinstance(parsed["ringkasan_visual"], str):
-        return False
-    if not isinstance(parsed["hud_verbatim"], list):
-        return False
-    if not isinstance(parsed["hud_events"], list):
-        return False
-    if not isinstance(parsed["proper_noun_corrections"], list):
+        seen = set()
+        for entry in slices:
+            if not isinstance(entry, dict):
+                return False
+            index = entry.get("slice_index")
+            if not isinstance(index, int) or isinstance(index, bool) or index < 0 or index in seen:
+                return False
+            seen.add(index)
+            if not _is_finite_number(entry.get("slice_start_sec")) or not _is_finite_number(
+                entry.get("slice_end_sec")
+            ):
+                return False
+            if float(entry["slice_end_sec"]) <= float(entry["slice_start_sec"]):
+                return False
+            if not isinstance(entry.get("raw"), str) or not entry["raw"].strip():
+                return False
+            if not _validate_qwen_parsed_shape(entry.get("parsed")):
+                return False
+            if not isinstance(entry.get("hook_text"), str):
+                return False
+            frame_times = entry.get("frame_times_sec")
+            if not isinstance(frame_times, list) or not all(
+                _is_finite_number(t) for t in frame_times
+            ):
+                return False
+    if "complete" in data and not isinstance(data["complete"], bool):
         return False
     return True
+
+
+def qwen_raw_is_complete(data) -> bool:
+    """True when qwen_raw.json holds finished analysis for every slice."""
+    if not validate_restored_qwen(data):
+        return False
+    if data.get("complete") is False:
+        return False
+    slices = data.get("slices")
+    if isinstance(slices, list) and slices:
+        duration = data.get("duration_sec")
+        if not _is_finite_number(duration) or float(duration) <= 0:
+            return False
+        ordered = sorted(slices, key=lambda e: e["slice_index"])
+        if [e["slice_index"] for e in ordered] != list(range(len(ordered))):
+            return False
+        if abs(float(ordered[0]["slice_start_sec"])) > 0.001:
+            return False
+        if abs(float(ordered[-1]["slice_end_sec"]) - float(duration)) > 0.01:
+            return False
+    return True
+
+
+def slice_results_from_qwen_raw(data: dict, duration_override: float | None = None) -> list[dict]:
+    """Per-slice results from a qwen_raw dict, legacy files included."""
+    slices = data.get("slices")
+    if isinstance(slices, list) and slices:
+        return [
+            {
+                "slice_index": entry["slice_index"],
+                "slice_start_sec": float(entry["slice_start_sec"]),
+                "slice_end_sec": float(entry["slice_end_sec"]),
+                "raw": entry["raw"],
+                "parsed": entry["parsed"],
+                "hook_text": entry.get("hook_text") or "",
+                "frame_times_sec": entry.get("frame_times_sec") or [],
+                "timings_sec": entry.get("timings_sec") or {},
+            }
+            for entry in sorted(slices, key=lambda e: e["slice_index"])
+        ]
+    duration = float(data.get("duration_sec") or duration_override or 0.0)
+    frame_times = data.get("frame_times_sec") or []
+    if not frame_times and duration > 0:
+        # Legacy checkpoint without stored frame metadata: reconstruct
+        # the evenly spaced targets the original run sampled.
+        frame_times = [round((i + 0.5) * duration / N_FRAMES, 2) for i in range(N_FRAMES)]
+    return [
+        {
+            "slice_index": 0,
+            "slice_start_sec": 0.0,
+            "slice_end_sec": duration,
+            "raw": data["raw"],
+            "parsed": data["parsed"],
+            "hook_text": data.get("hook_text") or "",
+            "frame_times_sec": frame_times,
+            "timings_sec": {},
+        }
+    ]
 
 
 def load_restored_qwen(output_dir: Path) -> dict | None:
@@ -759,9 +1372,84 @@ def _derive_video_duration_sec(video_path: Path) -> float | None:
         return None
 
 
+def build_qwen_user_prompt(
+    slice_start_sec: float,
+    slice_end_sec: float,
+    duration_sec: float,
+    frame_times: list[float],
+    transcript_text: str,
+) -> str:
+    """Per-slice Qwen prompt: observed category, separate layak rule."""
+    frame_labels = ", ".join(f"t={t:.1f}s" for t in frame_times)
+    return f"""Analisis slice {slice_start_sec:.1f} sampai {slice_end_sec:.1f} detik dari video {duration_sec:.1f} detik ini. Ada {len(frame_times)} frame pada {frame_labels} (detik absolut dari awal video), masing-masing dikirim sebagai full frame + crop HUD atas.
+
+Transkrip Whisper slice ini dengan timestamp absolut (sumber kebenaran, JANGAN diubah isinya):
+{transcript_text}
+
+Tugas:
+1. Deskripsikan lokasi dan aksi karakter secara singkat (1-2 kalimat).
+2. Ekstrak teks HUD/chat yang TERLIHAT JELAS saja, verbatim, ke dalam list hud_verbatim. Jika tidak terbaca, tulis "tidak terbaca". Jangan menebak angka uang atau nama.
+3. Petakan bukti HUD ke kategori berikut HANYA jika ada bukti visualnya: HUD_KILL_FEED, HUD_MONEY_TRANSFER, HUD_POLICE_DISPATCH, HUD_CHAT_LOG. Jika tidak ada, list kosong.
+4. Usulkan koreksi proper noun HANYA dari allowlist ini: {PROPER_NOUNS}. Format: {{"asli": "bonar", "koreksi": "Bonar"}}. Jangan koreksi kata lain.
+5. Beri skor 0.0 sampai 10.0 untuk tiap kategori: lucu (komedi), grup (interaksi 3+ karakter: nongkrong, bercanda bareng, rapat geng), romantis (bucin/pendekatan), konfrontasi (adu mulut, ancaman, ketegangan antar karakter), aksi (tembak-menembak/perkelahian), kejar_kejaran (pursuit kendaraan), polisi (encounter polisi: razia, tilang, penangkapan, negosiasi dengan polisi). 0 berarti tidak ada unsur itu sama sekali, 10 berarti sangat kuat.
+6. Tentukan kategori_utama dari kategori yang PALING TERAMATI di slice ini, WALAUPUN skornya rendah. Gunakan "netral" HANYA jika tidak ada kategori di atas yang teramati sama sekali. Skor rendah bukan alasan mengganti kategori teramati menjadi netral.
+7. layak_render true HANYA jika skor tertinggi minimal {LAYAK_MIN_SCORE} dan kategori_utama bukan netral. Ini keputusan terpisah dari kategori_utama.
+8. Tentukan momen terbaik slice ini: momen_mulai_detik dan momen_selesai_detik dalam detik absolut dari awal video, di dalam rentang slice {slice_start_sec:.1f}-{slice_end_sec:.1f}, durasi 15 sampai 90 detik.
+
+Balas HANYA dalam JSON valid dengan persis key berikut, tanpa teks lain di luar JSON:
+{{
+  "kategori_utama": "<lucu | grup | romantis | konfrontasi | aksi | kejar_kejaran | polisi | netral>",
+  "skor": {{"lucu": <float 0.0-10.0>, "grup": <float 0.0-10.0>, "romantis": <float 0.0-10.0>, "konfrontasi": <float 0.0-10.0>, "aksi": <float 0.0-10.0>, "kejar_kejaran": <float 0.0-10.0>, "polisi": <float 0.0-10.0>}},
+  "layak_render": <true/false sesuai aturan skor di atas>,
+  "momen_mulai_detik": <float detik absolut>,
+  "momen_selesai_detik": <float detik absolut>,
+  "ringkasan_visual": "<1-2 kalimat: lokasi dan aksi karakter>",
+  "hud_verbatim": ["<teks HUD/chat yang terlihat jelas>"],
+  "hud_events": ["<HUD_KILL_FEED jika ada bukti>"],
+  "proper_noun_corrections": [{{"asli": "<kata asli>", "koreksi": "<nama dari allowlist>"}}]
+}}
+Catatan: yang di dalam <...> di atas adalah placeholder, BUKAN nilai yang harus kamu salin. Isi skor dan boolean dari analisismu sendiri, jangan salin contoh.
+"""
+
+
+def extract_slice_frames(video_path, slice_start_sec, slice_end_sec, n_frames, cv2_module, image_module):
+    """Extract n_frames evenly spaced inside one slice (absolute times).
+
+    CPU work with its own VideoCapture, so it can run in a prefetch
+    thread while the GPU is busy with Whisper or the previous slice's
+    Qwen generate. Fail-closed: fewer than n_frames raises.
+    """
+    slice_len = float(slice_end_sec) - float(slice_start_sec)
+    target_times = [
+        float(slice_start_sec) + (i + 0.5) * slice_len / n_frames for i in range(n_frames)
+    ]
+    cap = cv2_module.VideoCapture(str(video_path))
+    try:
+        fps = cap.get(cv2_module.CAP_PROP_FPS) or 30.0
+        frames, hud_crops, frame_times = [], [], []
+        for t in target_times:
+            cap.set(cv2_module.CAP_PROP_POS_FRAMES, int(t * fps))
+            ret, frame = cap.read()
+            if not ret:
+                continue
+            rgb = cv2_module.cvtColor(frame, cv2_module.COLOR_BGR2RGB)
+            full, hud = frame_outputs(image_module.fromarray(rgb))
+            frames.append(full)
+            hud_crops.append(hud)
+            frame_times.append(round(float(t), 2))
+    finally:
+        cap.release()
+    frames, hud_crops, frame_times = fill_missing_frames(
+        Path(video_path), frames, hud_crops, frame_times, target_times
+    )
+    assert len(frames) == n_frames, f"Hanya dapat {len(frames)}/{n_frames} frame."
+    return frames, hud_crops, frame_times
+
+
 @_with_heartbeat
 def run_pipeline(args: argparse.Namespace) -> int:
     os.environ["USE_TF"] = "0"
+    timings = StageTimings()
 
     video_path = Path(args.video_path)
     output_dir = Path(args.output_dir)
@@ -775,6 +1463,21 @@ def run_pipeline(args: argparse.Namespace) -> int:
     assert video_path.exists(), f"Video tidak ditemukan: {video_path}"
 
     job_id = args.job_id or video_path.stem
+    # Quality-affecting knobs stay at current defaults unless the
+    # operator explicitly configures them (n_frames 5, slice 180/30).
+    n_frames = int(getattr(args, "n_frames", None) or N_FRAMES)
+    slice_sec = float(getattr(args, "slice_sec", None) or SLICE_SEC)
+    slice_overlap_sec = float(
+        getattr(args, "slice_overlap_sec", None)
+        if getattr(args, "slice_overlap_sec", None) is not None
+        else SLICE_OVERLAP_SEC
+    )
+    assert 1 <= n_frames <= 10, f"--n-frames harus 1-10, dapat {n_frames}"
+
+    def wp(stage: str, percent: int, message: str, **extra) -> None:
+        write_progress(
+            progress_path, stage, percent, message, timings_sec=timings.snapshot(), **extra
+        )
 
     # Phase 3 Drive backup: off by default. After each artifact write,
     # maybe_backup_drive uploads it to Drive (resumable, verified) and
@@ -832,181 +1535,277 @@ def run_pipeline(args: argparse.Namespace) -> int:
         _record_drive_backup_in_progress(progress_path, drive_backup)
 
     if args.install_deps:
-        write_progress(progress_path, "installing", 5, "Installing pinned Colab runtime dependencies...")
-        install_dependencies()
+        wp("installing", 5, "Installing pinned Colab runtime dependencies...")
+        with timings.measure("install_deps_sec"):
+            install_dependencies()
 
-    import cv2
-    import torch
-    from PIL import Image
-    from qwen_vl_utils import process_vision_info
-    from transformers import (
-        AutoModelForSpeechSeq2Seq,
-        AutoProcessor,
-        BitsAndBytesConfig,
-        Qwen2_5_VLForConditionalGeneration,
-        pipeline,
-    )
+    with timings.measure("import_sec"):
+        import cv2
+        import torch
+        from PIL import Image
+        from qwen_vl_utils import process_vision_info
+        from transformers import (
+            AutoModelForSpeechSeq2Seq,
+            AutoProcessor,
+            BitsAndBytesConfig,
+            Qwen2_5_VLForConditionalGeneration,
+            pipeline,
+        )
 
     assert torch.cuda.is_available(), "Butuh runtime GPU T4. Runtime tanpa GPU."
 
-    # Phase 1 resume: restore whisper.json when resuming into analyze
-    # or validate, and skip Whisper entirely. A missing or invalid
-    # restored file falls back to the transcribe stage (full run).
     resume_stage = (getattr(args, "resume_from_stage", None) or "transcribe").strip().lower()
     if resume_stage not in RESUME_STAGES:
         raise ValueError(f"--resume-from-stage must be one of {', '.join(RESUME_STAGES)}, got {resume_stage!r}.")
+
+    # Restore decisions first: they decide whether frame extraction can
+    # overlap Whisper and whether Qwen loads at all.
     restored_whisper = None
     if resume_stage in ("analyze", "validate"):
         restored_whisper = load_restored_whisper(output_dir)
         if restored_whisper is None:
             print("[resume] whisper.json missing or invalid, falling back to transcribe.")
             resume_stage = "transcribe"
-    hook_text = None
-    if restored_whisper is not None:
-        transkrip_penuh = restored_whisper["text"]
-        speech_segments = restored_whisper["segments"]
-        untimed_word_count = 0
-        write_progress(progress_path, "transcribing", 15, "Restored whisper.json from checkpoint, skipping Whisper.")
-    else:
 
-        audio_wav = "/content/temp_16k.wav"
-        write_progress(progress_path, "transcribing", 15, "Extracting 16kHz audio and running Whisper large-v3-turbo...")
-        subprocess.run(
-            ["ffmpeg", "-y", "-i", str(video_path), "-ar", "16000", "-ac", "1", "-f", "wav", audio_wav],
-            check=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-
-        model_id = "openai/whisper-large-v3-turbo"
-        record_peak_memory(progress_path, "transcribing", 15, "Extracting 16kHz audio and running Whisper large-v3-turbo...")
-        stt_model = AutoModelForSpeechSeq2Seq.from_pretrained(
-            model_id,
-            dtype=torch.float16,
-            low_cpu_mem_usage=True,
-            device_map="cuda",
-        )
-        stt_processor = AutoProcessor.from_pretrained(model_id)
-        pipe = pipeline(
-            "automatic-speech-recognition",
-            model=stt_model,
-            tokenizer=stt_processor.tokenizer,
-            feature_extractor=stt_processor.feature_extractor,
-            dtype=torch.float16,
-        )
-        result = pipe(
-            audio_wav,
-            return_timestamps="word",
-            chunk_length_s=30,
-            ignore_warning=True,
-            generate_kwargs={"language": "indonesian", "task": "transcribe"},
-        )
-
-        word_items = []
-        untimed_word_count = 0
-        for chunk in result["chunks"]:
-            text = (chunk["text"] or "").strip()
-            if not text:
-                continue
-            ts = chunk["timestamp"]
-            if ts is None or ts[0] is None or ts[1] is None:
-                word_items.append({"word": text, "start_sec": None, "end_sec": None})
-                untimed_word_count += 1
-                continue
-            word_items.append(
-                {
-                    "word": text,
-                    "start_sec": round(float(ts[0]), 3),
-                    "end_sec": round(float(ts[1]), 3),
-                }
-            )
-
-        timed_indexed = [(i, w) for i, w in enumerate(word_items) if w["start_sec"] is not None]
-        assert timed_indexed, "Whisper tidak menghasilkan kata ber-timestamp."
-        timed_clean = clean_timed_words(timed_indexed)
-
-        untimed = [(i, w) for i, w in enumerate(word_items) if w["start_sec"] is None]
-        seq = []
-        ui = 0
-        for oi, w in timed_clean:
-            while ui < len(untimed) and untimed[ui][0] < oi:
-                seq.append(untimed[ui][1])
-                ui += 1
-            seq.append(w)
-        seq.extend(w for _, w in untimed[ui:])
-
-        speech_segments = build_speech_segments(seq)
-        assert speech_segments, "Whisper tidak menghasilkan segmen."
-        transkrip_penuh = result["text"].strip()
-
-        (output_dir / "whisper.json").write_text(
-            json.dumps(
-                {
-                    "model": model_id,
-                    "language": "indonesian",
-                    "text": transkrip_penuh,
-                    "segments": speech_segments,
-                },
-                ensure_ascii=False,
-                indent=2,
-            ),
-            encoding="utf-8",
-        )
-        maybe_backup_drive("whisper.json", output_dir / "whisper.json")
-
-        del pipe, stt_model, stt_processor
-        gc.collect()
-        torch.cuda.empty_cache()
-        try:
-            ctypes.CDLL("libc.so.6").malloc_trim(0)
-        except Exception:
-            pass
-
-    # Phase 1 resume: restore qwen_raw.json when resuming into
-    # validate, and skip frame extraction and the Qwen load entirely.
-    # The stored hook_text is reused, so validate needs no model.
-    # Frame times and duration come from the stored fields when
-    # present; otherwise duration is re-derived from the video and
-    # frame times are evenly spaced targets. Any failure falls back
-    # to the analyze stage (frames re-extracted, Qwen re-run).
     restored_qwen = None
-    frame_times = []
-    duration_sec = 0.0
-    if resume_stage == "validate":
+    qwen_complete = False
+    if resume_stage in ("analyze", "validate"):
         restored_qwen = load_restored_qwen(output_dir)
-        if restored_qwen is not None and "hook_text" not in restored_qwen:
-            print("[resume] qwen_raw.json has no stored hook_text, falling back to analyze.")
-            restored_qwen = None
         if restored_qwen is not None:
-            qwen = restored_qwen["parsed"]
-            raw_output = restored_qwen["raw"]
-            hook_text = restored_qwen["hook_text"]
-            max_score = max(float(v) for v in qwen["skor"].values())
-            max_cat = max(qwen["skor"], key=lambda k: float(qwen["skor"][k]))
-            stored_times = restored_qwen.get("frame_times_sec")
-            stored_duration = restored_qwen.get("duration_sec")
+            qwen_complete = qwen_raw_is_complete(restored_qwen)
             if (
-                isinstance(stored_times, list)
-                and len(stored_times) == N_FRAMES
-                and all(_is_finite_number(t) for t in stored_times)
-                and _is_finite_number(stored_duration)
-                and stored_duration > 0
+                qwen_complete
+                and not restored_qwen.get("slices")
+                and "hook_text" not in restored_qwen
             ):
-                frame_times = [round(float(t), 2) for t in stored_times]
-                duration_sec = float(stored_duration)
-            else:
-                derived = _derive_video_duration_sec(video_path)
-                if derived is None:
-                    print("[resume] cannot re-derive video duration, falling back to analyze.")
-                    restored_qwen = None
-                else:
-                    duration_sec = derived
-                    frame_times = [round((i + 0.5) * derived / N_FRAMES, 2) for i in range(N_FRAMES)]
-        if restored_qwen is not None:
+                print("[resume] qwen_raw.json has no stored hook_text, falling back to analyze.")
+                restored_qwen = None
+                qwen_complete = False
+            elif resume_stage == "validate" and not qwen_complete:
+                print("[resume] qwen_raw.json is partial, falling back to analyze for missing slices.")
+                resume_stage = "analyze"
+            elif resume_stage == "analyze" and qwen_complete:
+                # Explicit analyze means re-run Qwen; a complete
+                # checkpoint is not silently reused. Partial slices
+                # below are reused, that is crash recovery, not a rerun.
+                restored_qwen = None
+                qwen_complete = False
+    analyze_needed = not (resume_stage == "validate" and qwen_complete)
+
+    duration_sec = 0.0
+    if restored_qwen is not None and _is_finite_number(restored_qwen.get("duration_sec")):
+        duration_sec = float(restored_qwen["duration_sec"])
+    if duration_sec <= 0:
+        with timings.measure("duration_probe_sec"):
+            duration_sec = _derive_video_duration_sec(video_path) or 0.0
+    slices = plan_slices(duration_sec, slice_sec, slice_overlap_sec) if duration_sec > 0 else []
+
+    # Partial-slice reuse: completed slices from an interrupted analyze
+    # whose bounds still match the current slice plan are kept; only
+    # missing slices pay frame extraction + Qwen again.
+    slice_results: dict[int, dict] = {}
+    if restored_qwen is not None and not qwen_complete and slices:
+        plan_by_index = {s["slice_index"]: s for s in slices}
+        for entry in slice_results_from_qwen_raw(restored_qwen):
+            planned = plan_by_index.get(entry["slice_index"])
+            if (
+                planned is not None
+                and abs(entry["slice_start_sec"] - planned["slice_start_sec"]) <= 0.01
+                and abs(entry["slice_end_sec"] - planned["slice_end_sec"]) <= 0.01
+            ):
+                slice_results[entry["slice_index"]] = entry
+        if slice_results:
+            print(f"[resume] reusing {len(slice_results)} completed Qwen slice(s) from partial qwen_raw.json.")
+
+    # Frame prefetch: CPU extraction for the next needed slice overlaps
+    # GPU work (Whisper first, then the previous slice's Qwen generate).
+    # One slice ahead bounds memory; each extraction owns its capture.
+    from concurrent.futures import ThreadPoolExecutor
+
+    frame_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="frame-prefetch")
+    frame_futures: dict[int, object] = {}
+
+    def start_frame_prefetch(slice_plan: dict) -> None:
+        index = slice_plan["slice_index"]
+        if index in frame_futures or index in slice_results:
+            return
+
+        def _extract():
+            start = time.monotonic()
+            result = extract_slice_frames(
+                video_path,
+                slice_plan["slice_start_sec"],
+                slice_plan["slice_end_sec"],
+                n_frames,
+                cv2,
+                Image,
+            )
+            return result, time.monotonic() - start
+
+        frame_futures[index] = frame_executor.submit(_extract)
+
+    def next_needed_slice(after_index: int = -1) -> dict | None:
+        for plan in slices:
+            if plan["slice_index"] > after_index and plan["slice_index"] not in slice_results:
+                return plan
+        return None
+
+    try:
+        if analyze_needed and slices:
+            first_needed = next_needed_slice()
+            if first_needed is not None:
+                start_frame_prefetch(first_needed)
+
+        if restored_whisper is not None:
+            transkrip_penuh = restored_whisper["text"]
+            speech_segments = restored_whisper["segments"]
+            untimed_word_count = 0
+            wp("transcribing", 15, "Restored whisper.json from checkpoint, skipping Whisper.")
+        else:
+            audio_wav = "/content/temp_16k.wav"
+            wp("transcribing", 15, "Extracting 16kHz audio and running Whisper large-v3-turbo...")
+            with timings.measure("audio_extract_sec"):
+                subprocess.run(
+                    ["ffmpeg", "-y", "-i", str(video_path), "-ar", "16000", "-ac", "1", "-f", "wav", audio_wav],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+
+            model_id = "openai/whisper-large-v3-turbo"
+            record_peak_memory(progress_path, "transcribing", 15, "Extracting 16kHz audio and running Whisper large-v3-turbo...")
+            with timings.measure("whisper_load_sec"):
+                stt_model = AutoModelForSpeechSeq2Seq.from_pretrained(
+                    model_id,
+                    dtype=torch.float16,
+                    low_cpu_mem_usage=True,
+                    device_map="cuda",
+                )
+                stt_processor = AutoProcessor.from_pretrained(model_id)
+                pipe = pipeline(
+                    "automatic-speech-recognition",
+                    model=stt_model,
+                    tokenizer=stt_processor.tokenizer,
+                    feature_extractor=stt_processor.feature_extractor,
+                    dtype=torch.float16,
+                )
+            with timings.measure("whisper_transcribe_sec"):
+                result = pipe(
+                    audio_wav,
+                    return_timestamps="word",
+                    chunk_length_s=30,
+                    ignore_warning=True,
+                    generate_kwargs={"language": "indonesian", "task": "transcribe"},
+                )
+
+            word_items = []
+            untimed_word_count = 0
+            for chunk in result["chunks"]:
+                text = (chunk["text"] or "").strip()
+                if not text:
+                    continue
+                ts = chunk["timestamp"]
+                if ts is None or ts[0] is None or ts[1] is None:
+                    word_items.append({"word": text, "start_sec": None, "end_sec": None})
+                    untimed_word_count += 1
+                    continue
+                word_items.append(
+                    {
+                        "word": text,
+                        "start_sec": round(float(ts[0]), 3),
+                        "end_sec": round(float(ts[1]), 3),
+                    }
+                )
+
+            timed_indexed = [(i, w) for i, w in enumerate(word_items) if w["start_sec"] is not None]
+            assert timed_indexed, "Whisper tidak menghasilkan kata ber-timestamp."
+            timed_clean = clean_timed_words(timed_indexed)
+
+            untimed = [(i, w) for i, w in enumerate(word_items) if w["start_sec"] is None]
+            seq = []
+            ui = 0
+            for oi, w in timed_clean:
+                while ui < len(untimed) and untimed[ui][0] < oi:
+                    seq.append(untimed[ui][1])
+                    ui += 1
+                seq.append(w)
+            seq.extend(w for _, w in untimed[ui:])
+
+            speech_segments = build_speech_segments(seq)
+            assert speech_segments, "Whisper tidak menghasilkan segmen."
+            transkrip_penuh = result["text"].strip()
+
+            (output_dir / "whisper.json").write_text(
+                json.dumps(
+                    {
+                        "model": model_id,
+                        "language": "indonesian",
+                        "text": transkrip_penuh,
+                        "segments": speech_segments,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            maybe_backup_drive("whisper.json", output_dir / "whisper.json")
+
+            del pipe, stt_model, stt_processor
+            gc.collect()
+            torch.cuda.empty_cache()
+            try:
+                ctypes.CDLL("libc.so.6").malloc_trim(0)
+            except Exception as exc:
+                print(f"[memory] malloc_trim unavailable: {exc}")
+
+        if duration_sec <= 0:
+            duration_sec = _derive_video_duration_sec(video_path) or 0.0
+            assert duration_sec > 0, "Tidak bisa membaca durasi video."
+            slices = plan_slices(duration_sec, slice_sec, slice_overlap_sec)
+
+        def write_qwen_raw(complete: bool) -> None:
+            ordered = [slice_results[i] for i in sorted(slice_results)]
+            first = ordered[0]
+            payload = {
+                "model": "Qwen/Qwen2.5-VL-7B-Instruct",
+                "quantization": "4-bit",
+                # Top-level raw/parsed/hook/frame_times mirror the first
+                # slice for older checkpoint verifiers; slices[] is the
+                # schema v2 source of truth.
+                "raw": first["raw"],
+                "parsed": first["parsed"],
+                "hook_text": first.get("hook_text") or "",
+                "frame_times_sec": first.get("frame_times_sec") or [],
+                "duration_sec": round(duration_sec, 3),
+                "schema_version": 2,
+                "complete": complete,
+                "slice_sec": slice_sec,
+                "slice_overlap_sec": slice_overlap_sec,
+                "n_frames": n_frames,
+                "slices": [
+                    {
+                        "slice_index": entry["slice_index"],
+                        "slice_start_sec": entry["slice_start_sec"],
+                        "slice_end_sec": entry["slice_end_sec"],
+                        "raw": entry["raw"],
+                        "parsed": entry["parsed"],
+                        "hook_text": entry.get("hook_text") or "",
+                        "frame_times_sec": entry.get("frame_times_sec") or [],
+                        "timings_sec": entry.get("timings_sec") or {},
+                    }
+                    for entry in ordered
+                ],
+                "timings_sec": timings.snapshot(),
+            }
+            tmp = output_dir / "qwen_raw.json.tmp"
+            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, output_dir / "qwen_raw.json")
+
+        if not analyze_needed:
+            for entry in slice_results_from_qwen_raw(restored_qwen, duration_sec):
+                slice_results[entry["slice_index"]] = entry
             # A stale candidates.json / .done from another job must
-            # never be mistaken for this job's output: drop any that
-            # fail the job_id check before the validate stage rebuilds
-            # them.
+            # never be mistaken for this job's output.
             for _stale_name, _validator in (("candidates.json", validate_restored_candidates), (".done", validate_restored_done)):
                 _stale_path = output_dir / _stale_name
                 if _stale_path.exists():
@@ -1017,302 +1816,191 @@ def run_pipeline(args: argparse.Namespace) -> int:
                     if not _validator(_stale_data, job_id):
                         print(f"[resume] dropping stale {_stale_name} with a mismatched job_id.")
                         _stale_path.unlink()
-    if restored_qwen is None:
+            wp("analyzing", 55, "Restored complete qwen_raw.json from checkpoint, skipping Qwen.")
+        else:
+            wp(
+                "analyzing",
+                55,
+                f"Running Qwen2.5-VL-7B-Instruct over {len(slices)} slice(s)...",
+            )
+            bnb_config = BitsAndBytesConfig(
+                load_in_4bit=True,
+                bnb_4bit_compute_dtype=torch.float16,
+                bnb_4bit_use_double_quant=True,
+            )
+            record_peak_memory(progress_path, "analyzing", 55, "Running Qwen2.5-VL-7B-Instruct...")
+            with timings.measure("qwen_load_sec"):
+                vlm_model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
+                    "Qwen/Qwen2.5-VL-7B-Instruct",
+                    quantization_config=bnb_config,
+                    device_map="auto",
+                )
+                vlm_processor = AutoProcessor.from_pretrained("Qwen/Qwen2.5-VL-7B-Instruct")
 
-        write_progress(progress_path, "analyzing", 55, "Extracting keyframes and running Qwen2.5-VL-7B-Instruct...")
-        cap = cv2.VideoCapture(str(video_path))
-        fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-        duration_sec = total_frames / fps if fps else 0.0
-        assert duration_sec > 0, "Tidak bisa membaca durasi video."
+            system_prompt = (
+                "Kamu adalah editor TikTok/Shorts @side.ox, spesialis GTA V Roleplay FiveM Indonesia. "
+                "Kamu jujur dan konservatif: jangan mengarang teks HUD, nama, angka uang, atau dialog yang tidak terlihat / terdengar jelas. "
+                "Jika teks tidak terbaca, tulis 'tidak terbaca', jangan menebak. "
+                "Jangan mengubah isi dialog — transkrip Whisper adalah sumber kebenaran."
+            )
 
-        target_times = [(i + 0.5) * duration_sec / N_FRAMES for i in range(N_FRAMES)]
-        frames = []
-        hud_crops = []
-        frame_times = []
-        for t in target_times:
-            cap.set(cv2.CAP_PROP_POS_FRAMES, int(t * fps))
-            ret, frame = cap.read()
-            if not ret:
-                continue
-            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            full, hud = frame_outputs(Image.fromarray(rgb))
-            frames.append(full)
-            hud_crops.append(hud)
-            frame_times.append(round(float(t), 2))
-        cap.release()
-        frames, hud_crops, frame_times = fill_missing_frames(
-            video_path, frames, hud_crops, frame_times, target_times
-        )
-        assert len(frames) == N_FRAMES, f"Hanya dapat {len(frames)}/{N_FRAMES} frame."
+            def _generate_qwen(msgs, max_new_tokens=1200):
+                t_in = vlm_processor.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
+                imgs, vids = process_vision_info(msgs)
+                inp = vlm_processor(
+                    text=[t_in], images=imgs, videos=vids, padding=True, return_tensors="pt"
+                ).to("cuda")
+                gen_ids = vlm_model.generate(**inp, max_new_tokens=max_new_tokens, do_sample=False, repetition_penalty=1.15)
+                out_ids = gen_ids[0, inp.input_ids.shape[1] :]
+                return vlm_processor.decode(out_ids, skip_special_tokens=True).strip()
 
-        bnb_config = BitsAndBytesConfig(
-            load_in_4bit=True,
-            bnb_4bit_compute_dtype=torch.float16,
-            bnb_4bit_use_double_quant=True,
-        )
-        record_peak_memory(progress_path, "analyzing", 55, "Extracting keyframes and running Qwen2.5-VL-7B-Instruct...")
-        vlm_model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
-            "Qwen/Qwen2.5-VL-7B-Instruct",
-            quantization_config=bnb_config,
-            device_map="auto",
-        )
-        vlm_processor = AutoProcessor.from_pretrained("Qwen/Qwen2.5-VL-7B-Instruct")
+            for plan in slices:
+                index = plan["slice_index"]
+                if index in slice_results:
+                    continue
+                start_frame_prefetch(plan)
+                following = next_needed_slice(after_index=index)
+                if following is not None:
+                    start_frame_prefetch(following)
+                slice_timings: dict[str, float] = {}
+                (frames, hud_crops, frame_times), frame_sec = frame_futures.pop(index).result()
+                slice_timings["frame_extract_sec"] = round(frame_sec, 3)
+                timings.record("frame_extract_sec", frame_sec)
 
-        system_prompt = (
-            "Kamu adalah editor TikTok/Shorts @side.ox, spesialis GTA V Roleplay FiveM Indonesia. "
-            "Kamu jujur dan konservatif: jangan mengarang teks HUD, nama, angka uang, atau dialog yang tidak terlihat / terdengar jelas. "
-            "Jika teks tidak terbaca, tulis 'tidak terbaca', jangan menebak. "
-            "Jangan mengubah isi dialog — transkrip Whisper adalah sumber kebenaran."
-        )
-        frame_labels = ", ".join(f"t={t:.1f}s" for t in frame_times)
-        user_prompt = f"""Analisis klip {duration_sec:.1f} detik ini. Ada {N_FRAMES} frame pada {frame_labels}, masing-masing dikirim sebagai full frame + crop HUD atas.
+                transcript_text = slice_transcript_text(
+                    speech_segments, plan["slice_start_sec"], plan["slice_end_sec"]
+                )
+                user_prompt = build_qwen_user_prompt(
+                    plan["slice_start_sec"],
+                    plan["slice_end_sec"],
+                    duration_sec,
+                    frame_times,
+                    transcript_text,
+                )
+                content = []
+                for img, hud, t in zip(frames, hud_crops, frame_times, strict=True):
+                    content.append({"type": "text", "text": f"Frame pada t={t:.1f}s — full frame:"})
+                    content.append({"type": "image", "image": img})
+                    content.append({"type": "text", "text": f"Frame pada t={t:.1f}s — crop HUD atas:"})
+                    content.append({"type": "image", "image": hud})
+                content.append({"type": "text", "text": user_prompt})
+                messages = [
+                    {"role": "system", "content": [{"type": "text", "text": system_prompt}]},
+                    {"role": "user", "content": content},
+                ]
 
-    Transkrip Whisper (sumber kebenaran, JANGAN diubah isinya):
-    "{transkrip_penuh}"
-
-    Tugas:
-    1. Deskripsikan lokasi dan aksi karakter secara singkat (1-2 kalimat).
-    2. Ekstrak teks HUD/chat yang TERLIHAT JELAS saja, verbatim, ke dalam list hud_verbatim. Jika tidak terbaca, tulis "tidak terbaca". Jangan menebak angka uang atau nama.
-    3. Petakan bukti HUD ke kategori berikut HANYA jika ada bukti visualnya: HUD_KILL_FEED, HUD_MONEY_TRANSFER, HUD_POLICE_DISPATCH, HUD_CHAT_LOG. Jika tidak ada, list kosong.
-    4. Usulkan koreksi proper noun HANYA dari allowlist ini: {PROPER_NOUNS}. Format: {{"asli": "bonar", "koreksi": "Bonar"}}. Jangan koreksi kata lain.
-    5. Beri skor 0.0 sampai 10.0 untuk lucu, seru, dan romantis. 0 berarti tidak ada unsur itu sama sekali, 10 berarti sangat kuat.
-    6. Tentukan kategori_utama dari skor tertinggi. Jika skor tertinggi di bawah {LAYAK_MIN_SCORE}, kategori_utama harus "netral".
-
-    Balas HANYA dalam JSON valid dengan persis key berikut, tanpa teks lain di luar JSON:
-    {{
-      "kategori_utama": "<lucu | seru | romantis | netral>",
-      "skor": {{"lucu": <float 0.0-10.0>, "seru": <float 0.0-10.0>, "romantis": <float 0.0-10.0>}},
-      "layak_render": <true/false sesuai aturan skor di atas>,
-      "ringkasan_visual": "<1-2 kalimat: lokasi dan aksi karakter>",
-      "hud_verbatim": ["<teks HUD/chat yang terlihat jelas>"],
-      "hud_events": ["<HUD_KILL_FEED jika ada bukti>"],
-      "proper_noun_corrections": [{{"asli": "<kata asli>", "koreksi": "<nama dari allowlist>"}}]
-    }}
-    Catatan: yang di dalam <...> di atas adalah placeholder, BUKAN nilai yang harus kamu salin. Isi skor dan boolean dari analisismu sendiri, jangan salin contoh.
-    """
-        content = []
-        for img, hud, t in zip(frames, hud_crops, frame_times):
-            content.append({"type": "text", "text": f"Frame pada t={t:.1f}s — full frame:"})
-            content.append({"type": "image", "image": img})
-            content.append({"type": "text", "text": f"Frame pada t={t:.1f}s — crop HUD atas:"})
-            content.append({"type": "image", "image": hud})
-        content.append({"type": "text", "text": user_prompt})
-
-        messages = [
-            {"role": "system", "content": [{"type": "text", "text": system_prompt}]},
-            {"role": "user", "content": content},
-        ]
-        def _generate_qwen(msgs, max_new_tokens=1200):
-            t_in = vlm_processor.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
-            imgs, vids = process_vision_info(msgs)
-            inp = vlm_processor(
-                text=[t_in], images=imgs, videos=vids, padding=True, return_tensors="pt"
-            ).to("cuda")
-            gen_ids = vlm_model.generate(**inp, max_new_tokens=max_new_tokens, do_sample=False, repetition_penalty=1.15)
-            out_ids = gen_ids[0, inp.input_ids.shape[1] :]
-            return vlm_processor.decode(out_ids, skip_special_tokens=True).strip()
-
-        raw_output = _generate_qwen(messages, max_new_tokens=1200)
-
-        def _retry_qwen_json(bad_raw: str) -> str:
-            retry_msgs = messages + [
-                {"role": "assistant", "content": [{"type": "text", "text": bad_raw}]},
-                {
-                    "role": "user",
-                    "content": [
+                def _retry_qwen_json(bad_raw: str, _messages=messages) -> str:
+                    retry_msgs = _messages + [
+                        {"role": "assistant", "content": [{"type": "text", "text": bad_raw}]},
                         {
-                            "type": "text",
-                            "text": "Outputmu bukan JSON valid (kurang koma antar field). Balas HANYA objek JSON valid tanpa teks lain.",
-                        }
-                    ],
-                },
-            ]
-            t_in = vlm_processor.apply_chat_template(retry_msgs, tokenize=False, add_generation_prompt=True)
-            imgs, vids = process_vision_info(retry_msgs)
-            inp = vlm_processor(
-                text=[t_in], images=imgs, videos=vids, padding=True, return_tensors="pt"
-            ).to("cuda")
-            gen_ids = vlm_model.generate(**inp, max_new_tokens=1200, do_sample=True, temperature=0.2, repetition_penalty=1.15)
-            return vlm_processor.decode(gen_ids[0, inp.input_ids.shape[1] :], skip_special_tokens=True).strip()
+                            "role": "user",
+                            "content": [
+                                {
+                                    "type": "text",
+                                    "text": "Outputmu bukan JSON valid (kurang koma antar field). Balas HANYA objek JSON valid tanpa teks lain.",
+                                }
+                            ],
+                        },
+                    ]
+                    t_in = vlm_processor.apply_chat_template(retry_msgs, tokenize=False, add_generation_prompt=True)
+                    imgs, vids = process_vision_info(retry_msgs)
+                    inp = vlm_processor(
+                        text=[t_in], images=imgs, videos=vids, padding=True, return_tensors="pt"
+                    ).to("cuda")
+                    gen_ids = vlm_model.generate(**inp, max_new_tokens=1200, do_sample=True, temperature=0.2, repetition_penalty=1.15)
+                    return vlm_processor.decode(gen_ids[0, inp.input_ids.shape[1] :], skip_special_tokens=True).strip()
 
-        qwen, raw_output = repair_and_parse_qwen_json(raw_output, retry_fn=_retry_qwen_json)
-        qwen["skor"] = {k: float(v) for k, v in qwen["skor"].items()}
-        if isinstance(qwen["layak_render"], str):
-            qwen["layak_render"] = qwen["layak_render"].strip().lower() in {"true", "1", "ya", "yes"}
+                gen_start = time.monotonic()
+                raw_output = _generate_qwen(messages, max_new_tokens=1200)
+                qwen_parsed, raw_output = repair_and_parse_qwen_json(
+                    raw_output, retry_fn=_retry_qwen_json
+                )
+                qwen_parsed = normalize_qwen_parsed(qwen_parsed)
+                slice_timings["qwen_generate_sec"] = round(time.monotonic() - gen_start, 3)
+                timings.record("qwen_generate_sec", slice_timings["qwen_generate_sec"])
 
-        assert set(qwen.keys()) == {
-            "kategori_utama",
-            "skor",
-            "layak_render",
-            "ringkasan_visual",
-            "hud_verbatim",
-            "hud_events",
-            "proper_noun_corrections",
-        }
-        assert qwen["kategori_utama"] in {"lucu", "seru", "romantis", "netral"}
-        for k, v in qwen["skor"].items():
-            assert k in {"lucu", "seru", "romantis"} and isinstance(v, (int, float)) and 0.0 <= float(v) <= 10.0
-        for corr in qwen["proper_noun_corrections"]:
-            assert corr["koreksi"] in PROPER_NOUNS
-        for ev in qwen["hud_events"]:
-            assert ev in {"HUD_KILL_FEED", "HUD_MONEY_TRANSFER", "HUD_POLICE_DISPATCH", "HUD_CHAT_LOG"}
+                # Hook only for layak slices, scoped to the refined
+                # core transcript; non-layak candidates keep an honest
+                # empty hook instead of paying a generate call.
+                hook_text = ""
+                if qwen_parsed["layak_render"]:
+                    core_start, core_end, _source = refine_core_bounds(
+                        plan["slice_start_sec"],
+                        plan["slice_end_sec"],
+                        qwen_parsed,
+                        speech_segments,
+                        duration_sec,
+                    )
+                    core_transcript = " ".join(
+                        seg["text"]
+                        for seg in segments_in_range(speech_segments, core_start, core_end)
+                    )
+                    nearest = min(
+                        range(len(frame_times)),
+                        key=lambda k: abs(frame_times[k] - core_start),
+                    )
+                    hook_start = time.monotonic()
+                    hook_text = draft_hook_text(
+                        core_transcript or transcript_text,
+                        qwen_parsed["ringkasan_visual"],
+                        _generate_qwen,
+                        frames=[frames[nearest]],
+                    )
+                    slice_timings["hook_generate_sec"] = round(
+                        time.monotonic() - hook_start, 3
+                    )
+                    timings.record("hook_generate_sec", slice_timings["hook_generate_sec"])
 
-        max_score = max(float(v) for v in qwen["skor"].values())
-        max_cat = max(qwen["skor"], key=lambda k: float(qwen["skor"][k]))
-        expected_layak = bool(max_score >= LAYAK_MIN_SCORE and qwen["kategori_utama"] != "netral")
-        if bool(qwen["layak_render"]) != expected_layak:
-            qwen["layak_render"] = expected_layak
-            qwen.setdefault("limitations", []).append(
-                "layak_render dikoreksi oleh aturan mesin karena tidak konsisten dengan skor."
-            )
-        if qwen["kategori_utama"] != "netral" and qwen["kategori_utama"] != max_cat and max_score >= LAYAK_MIN_SCORE:
-            qwen.setdefault("limitations", []).append(
-                f"kategori_utama bukan skor tertinggi (tertinggi: {max_cat})."
-            )
-
-        # Draft the hook here, while Qwen and the frames are still
-        # loaded, and store it in qwen_raw.json so the validate stage
-        # (and a validate resume) can reuse it without loading Qwen.
-        hook_text = draft_hook_text(transkrip_penuh, qwen["ringkasan_visual"], _generate_qwen, frames=frames)
-
-        (output_dir / "qwen_raw.json").write_text(
-            json.dumps(
-                {
-                    "model": "Qwen/Qwen2.5-VL-7B-Instruct",
-                    "quantization": "4-bit",
+                slice_results[index] = {
+                    "slice_index": index,
+                    "slice_start_sec": plan["slice_start_sec"],
+                    "slice_end_sec": plan["slice_end_sec"],
                     "raw": raw_output,
-                    "parsed": qwen,
+                    "parsed": qwen_parsed,
                     "hook_text": hook_text,
                     "frame_times_sec": frame_times,
-                    "duration_sec": round(duration_sec, 3),
-                },
-                ensure_ascii=False,
-                indent=2,
-            ),
-            encoding="utf-8",
-        )
-        maybe_backup_drive("qwen_raw.json", output_dir / "qwen_raw.json")
+                    "timings_sec": slice_timings,
+                }
+                # Incremental checkpoint: a crash after this slice
+                # resumes from here instead of re-running every slice.
+                # Local write only; Drive backup waits for the final
+                # complete file so backup bandwidth is not wasted.
+                write_qwen_raw(complete=False)
+                percent = 55 + int(35 * len(slice_results) / max(len(slices), 1))
+                wp(
+                    "analyzing",
+                    percent,
+                    f"Qwen slice {index + 1}/{len(slices)} done "
+                    f"({plan['slice_start_sec']:.0f}-{plan['slice_end_sec']:.0f}s).",
+                )
+            write_qwen_raw(complete=True)
+            maybe_backup_drive("qwen_raw.json", output_dir / "qwen_raw.json")
+    finally:
+        frame_executor.shutdown(wait=False, cancel_futures=True)
 
-    write_progress(progress_path, "validating", 90, "Building candidate_highlights payload and running self-check...")
-    scenario_map = {
-        "lucu": "COMEDIC_MOMENT",
-        "seru": "CONFRONTATION",
-        "romantis": "CHARACTER_INTERACTION",
-        "netral": "OTHER",
+    wp("validating", 90, "Building candidate_highlights payload and running self-check...")
+    build_start = time.monotonic()
+    provenance_base = {
+        "source": "colab-plane1-v2",
+        "worker_commit": notebook_commit,
+        # worker_commit is the required field (importer validates it);
+        # notebook_commit is the same value under its explicit name.
+        **commit_provenance,
+        "video": str(video_path),
+        "whisper_model": "openai/whisper-large-v3-turbo",
+        "vlm_model": "Qwen/Qwen2.5-VL-7B-Instruct",
+        "vlm_quantization": "4-bit",
     }
-    scenario = scenario_map[qwen["kategori_utama"]]
-    if "HUD_KILL_FEED" in qwen["hud_events"]:
-        scenario = "COMBAT_ACTION"
-    elif "HUD_POLICE_DISPATCH" in qwen["hud_events"]:
-        scenario = "POLICE_ENCOUNTER"
-
-    hud_real = [t for t in qwen["hud_verbatim"] if t.strip().lower() != "tidak terbaca"]
-    ranking_score = round(max_score / 10.0, 4)
-    confidence = ranking_score
-
-    core_start = speech_segments[0]["start_sec"]
-    core_end = speech_segments[-1]["end_sec"]
-    window_start, window_end = 0.0, round(duration_sec, 3)
-    pre_context = min(3.0, core_start - window_start)
-    post_context = min(2.0, window_end - core_end)
-
-    speech_segments_clean = []
-    for s in speech_segments:
-        clean = {**s, "text_clean": apply_proper_nouns(s["text"])}
-        if isinstance(s.get("words"), list):
-            clean["words"] = [{**w, "word": apply_proper_nouns(w["word"])} for w in s["words"]]
-        speech_segments_clean.append(clean)
-
-    # Use the hook drafted in the analyze stage (or restored from
-    # qwen_raw.json on a validate resume); draft one only when no
-    # hook is available, which cannot happen on a validate resume
-    # because a missing stored hook falls back to analyze.
-    if hook_text is None:
-        hook_text = draft_hook_text(transkrip_penuh, qwen["ringkasan_visual"], _generate_qwen, frames=frames)
-
-    candidate = {
-        "candidate_id": f"colab-{job_id}-001",
-        "hook_text": hook_text,
-        "scenario": scenario,
-        "ranking_score": ranking_score,
-        "confidence": confidence,
-        "concordance": "CONCORDANT" if hud_real and speech_segments else "AUDIO_ONLY",
-        "core_start_sec": round(core_start, 3),
-        "core_end_sec": round(core_end, 3),
-        "pre_context_sec": round(pre_context, 3),
-        "post_context_sec": round(post_context, 3),
-        "actual_pre_margin_sec": round(core_start - window_start, 3),
-        "actual_post_margin_sec": round(window_end - core_end, 3),
-        "window_start_sec": window_start,
-        "window_end_sec": window_end,
-        "window_duration_sec": round(window_end - window_start, 3),
-        "suggested_trim_in_sec": round(core_start, 3),
-        "suggested_trim_out_sec": round(core_end, 3),
-        "suggested_crop_offset_x": 0.50,
-        "trigger_reason": (
-            f"Qwen kategori={qwen['kategori_utama']} skor_tertinggi={max_score:.1f}/10; "
-            f"HUD={qwen['hud_events'] or 'tidak ada bukti HUD'}"
-        ),
-        "reasoning_tags": [
-            f"qwen:{qwen['kategori_utama']}",
-            f"hud:{','.join(qwen['hud_events']) or 'none'}",
-        ],
-        "limitations": qwen.get("limitations", [])
-        + [
-            "Slice-level candidate (satu kandidat per slice). Untuk VOD panjang, jalankan per subslice_180s lalu gabungkan di window_clusterer lokal.",
-            "Skor Qwen adalah label model, bukan skor deterministik candidate_scorer.py. Wajib review manusia sebelum render.",
-            "HUD dari VLM bersifat advisory; WinRT OCR lokal tetap jadi bukti pendukung jika tersedia.",
-        ],
-        "speech_summary": qwen["ringkasan_visual"],
-        "speech_segments": speech_segments_clean,
-        "acoustic_events": [],
-        "visual_cues": [qwen["ringkasan_visual"]] + [f"HUD: {t}" for t in qwen["hud_verbatim"][:5]],
-        "score_breakdown": {
-            "audio_component": 0.0,
-            "speech_component": ranking_score,
-            "visual_component": round(0.5 if hud_real else 0.0, 4),
-            "concordance_bonus": 0.0,
-            "penalties": {},
-            "raw_composite": ranking_score,
-            "final_score": ranking_score,
-        },
-        "evidence_quality": {
-            "audio_coverage_pct": 1.0,
-            "speech_coverage_pct": round((core_end - core_start) / max(duration_sec, 0.001), 3),
-            "visual_coverage_pct": 1.0,
-            "peak_motion_intensity": 0.0,
-            "concordance_level": "CONCORDANT" if hud_real and speech_segments else "AUDIO_ONLY",
-            "missing_modalities": ["acoustic_yamnet", "motion_scenedetect"],
-            "has_clipping_or_glitch": False,
-        },
-        "status": "PENDING",
-        "notes": (
-            f"Transkrip bersih (saran Qwen, bukan sumber kebenaran): {qwen.get('transkrip_bersih', '')}"
-            if "transkrip_bersih" in qwen
-            else ""
-        ),
-        "provenance": {
-            "source": "colab-plane1-v2",
-            "worker_commit": notebook_commit,
-            # worker_commit is the required field (importer validates it);
-            # notebook_commit is the same value under its explicit name.
-            # snapshot_commit is only set when the operator supplied the
-            # pushed snapshot SHA; otherwise provenance is local-head only.
-            **commit_provenance,
-            "job_id": job_id,
-            "video": str(video_path),
-            "whisper_model": "openai/whisper-large-v3-turbo",
-            "vlm_model": "Qwen/Qwen2.5-VL-7B-Instruct",
-            "vlm_quantization": "4-bit",
-            "frame_times_sec": frame_times,
-            "qwen_kategori": qwen["kategori_utama"],
-            "qwen_skor": qwen["skor"],
-            "qwen_layak_render": bool(qwen["layak_render"]),
-            "hud_verbatim": qwen["hud_verbatim"],
-            "hud_events": qwen["hud_events"],
-        },
-    }
+    candidates = build_candidates_from_slices(
+        [slice_results[i] for i in sorted(slice_results)],
+        speech_segments,
+        duration_sec,
+        job_id,
+        provenance_base,
+    )
+    assert candidates, "Tidak ada kandidat yang dibangun."
+    layak_count = sum(1 for c in candidates if c["layak_render"])
+    timings.record("candidate_build_sec", time.monotonic() - build_start)
 
     output = {
         "vod_id": job_id,
@@ -1321,27 +2009,33 @@ def run_pipeline(args: argparse.Namespace) -> int:
         "total_duration_sec": round(duration_sec, 3),
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "generator_version": "colab-plane1-v2",
-        "candidates": [candidate],
-        "summary": {"total": 1, "layak_render": bool(qwen["layak_render"])},
+        "candidates": candidates,
+        "summary": {
+            "total": len(candidates),
+            "layak_render": bool(layak_count),
+            "layak_count": layak_count,
+            "slices": len(slice_results),
+            "timings_sec": timings.snapshot(),
+        },
     }
     (output_dir / "candidates.json").write_text(
         json.dumps(output, ensure_ascii=False, indent=2), encoding="utf-8"
     )
     maybe_backup_drive("candidates.json", output_dir / "candidates.json")
-    validate_outputs(output_dir, untimed_word_count)
+    with timings.measure("validate_sec"):
+        validate_outputs(output_dir, untimed_word_count)
     pathlib.Path(output_dir / ".done").write_text(
         json.dumps(
             {
                 "job_id": job_id,
-                "candidates": 1,
-                "layak_render": bool(qwen["layak_render"]),
+                "candidates": len(candidates),
+                "layak_render": bool(layak_count),
             }
         ),
         encoding="utf-8",
     )
     maybe_backup_drive(".done", output_dir / ".done")
-    write_progress(
-        progress_path,
+    wp(
         "done",
         100,
         "Colab Plane 1 pipeline complete.",
@@ -1378,6 +2072,25 @@ def main() -> int:
         "validate restores whisper.json and qwen_raw.json and rebuilds candidates.",
     )
     ap.add_argument("--install-deps", action="store_true", help="Install pinned pip deps before imports")
+    ap.add_argument(
+        "--n-frames",
+        type=int,
+        default=N_FRAMES,
+        help="Frames sampled per slice (default 5). Lower values trade HUD/visual "
+        "evidence for speed; change only with measured quality comparison.",
+    )
+    ap.add_argument(
+        "--slice-sec",
+        type=float,
+        default=SLICE_SEC,
+        help="Analysis slice length in seconds for long inputs (default 180).",
+    )
+    ap.add_argument(
+        "--slice-overlap-sec",
+        type=float,
+        default=SLICE_OVERLAP_SEC,
+        help="Overlap between consecutive slices in seconds (default 30).",
+    )
     ap.add_argument(
         "--drive-backup",
         action="store_true",

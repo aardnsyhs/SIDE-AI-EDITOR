@@ -11,13 +11,13 @@ import re
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 _BASE_DIR = str(Path(__file__).resolve().parent.parent)
 if _BASE_DIR not in sys.path:
     sys.path.insert(0, _BASE_DIR)
 
-from scripts.runtime_safety import configure_logging, decode_stderr_excerpt, run_subprocess
+from scripts.runtime_safety import configure_logging, decode_stderr_excerpt, run_subprocess  # noqa: E402 - repo-root sys.path bootstrap above
 
 _config_loader: Any = importlib.import_module("scripts.config_loader")
 
@@ -102,7 +102,7 @@ def validate_bgm_asset(bgm_path: str, timeout_sec: int = 15) -> dict:
     }
 
 
-def measure_integrated_lufs(media_path: str, trim_start: float = 0.0, duration: Optional[float] = None, timeout_sec: int = 25) -> Optional[float]:
+def measure_integrated_lufs(media_path: str, trim_start: float = 0.0, duration: float | None = None, timeout_sec: int = 25) -> float | None:
     """Measure EBU R128 integrated loudness (LUFS) for gain matching."""
     cmd = ["ffmpeg", "-nostdin"]
     if trim_start > 0.0:
@@ -140,8 +140,8 @@ def measure_integrated_lufs(media_path: str, trim_start: float = 0.0, duration: 
 
 
 def compute_bgm_gain_db(
-    voice_lufs: Optional[float],
-    bgm_lufs: Optional[float],
+    voice_lufs: float | None,
+    bgm_lufs: float | None,
     baseline_relative_db: float = -14.0,
 ) -> float:
     """
@@ -155,7 +155,7 @@ def compute_bgm_gain_db(
     return -18.0
 
 
-def build_bgm_input_args(bgm_path: str, duration_sec: float, bgm_duration_sec: Optional[float] = None) -> list:
+def build_bgm_input_args(bgm_path: str, duration_sec: float, bgm_duration_sec: float | None = None) -> list:
     """Build FFmpeg input flags that loop short BGM or trim long BGM cleanly to clip duration."""
     args = []
     if bgm_duration_sec is None or bgm_duration_sec < duration_sec:
@@ -164,18 +164,98 @@ def build_bgm_input_args(bgm_path: str, duration_sec: float, bgm_duration_sec: O
     return args
 
 
+SFX_POP_DEFAULTS = {
+    "peak_amplitude": 0.16,
+    "decay_per_sec": 26.0,
+    "start_hz": 880.0,
+    "end_hz": 360.0,
+    "duration_sec": 0.2,
+}
+MAX_SFX_POPS = 4
+
+
+def resolve_sfx_pop_settings(cfg: dict | None = None) -> dict:
+    """Mode 1 SFX pop synthesis settings from config/audio.json sfx_pops."""
+    raw = {}
+    if cfg is None:
+        try:
+            raw = get_audio_config().get("sfx_pops") or {}
+        except Exception:
+            raw = {}
+    elif isinstance(cfg, dict):
+        raw = cfg.get("sfx_pops") or {}
+    if not isinstance(raw, dict):
+        raise ValueError("audio.sfx_pops configuration must be a JSON object")
+    merged = {**SFX_POP_DEFAULTS, **raw}
+    settings = {key: float(merged[key]) for key in SFX_POP_DEFAULTS}
+    if not 0.0 < settings["peak_amplitude"] <= 0.5:
+        raise ValueError("audio.sfx_pops.peak_amplitude must be in (0, 0.5]")
+    if settings["duration_sec"] <= 0 or settings["decay_per_sec"] <= 0:
+        raise ValueError("audio.sfx_pops duration/decay must be positive")
+    return settings
+
+
+def build_sfx_pop_chain(
+    sfx_times_sec: list,
+    duration_sec: float,
+    sample_rate: int = 48000,
+    settings: dict | None = None,
+    out_label: str = "sfx_pops",
+) -> str:
+    """
+    Synthesizes short pitch-drop pops (no external SFX assets exist in the
+    repo) at the given clip-relative times. Returns a filter_complex fragment
+    producing [out_label] trimmed to duration_sec, or "" when no times.
+    Each pop: sine sweeping start_hz->end_hz with exponential decay, peak
+    amplitude from config (~-16 dBFS at the default 0.16), delayed into place.
+    """
+    times = sorted({round(float(t), 3) for t in (sfx_times_sec or []) if 0.0 <= float(t) < duration_sec})
+    times = times[:MAX_SFX_POPS]
+    if not times:
+        return ""
+    cfg = resolve_sfx_pop_settings() if settings is None else settings
+    amp = cfg["peak_amplitude"]
+    decay = cfg["decay_per_sec"]
+    sweep = cfg["start_hz"] - cfg["end_hz"]
+    pop_dur = cfg["duration_sec"]
+    expr = f"{amp:g}*sin(2*PI*({cfg['start_hz']:g}-{sweep:g}*t)*t)*exp(-t*{decay:g})"
+    # adelay shifts timestamps rather than inserting silence, so a silent
+    # anchor starting at t=0 pins the amix timeline; without it pops land
+    # early and the last pop is truncated (proven on a real render).
+    parts = [
+        f"anullsrc=r={int(sample_rate)}:cl=stereo,atrim=0:{duration_sec:.3f},"
+        f"asetpts=PTS-STARTPTS,aformat=sample_fmts=fltp:channel_layouts=stereo[sfx_anchor]"
+    ]
+    labels = ["[sfx_anchor]"]
+    for idx, t in enumerate(times):
+        label = f"sfx_pop_{idx}"
+        delay_ms = int(round(t * 1000))
+        parts.append(
+            f"aevalsrc=exprs='{expr}|{expr}':s={int(sample_rate)}:d={pop_dur:g},"
+            f"aformat=sample_fmts=fltp:channel_layouts=stereo,"
+            f"adelay={delay_ms}|{delay_ms}[{label}]"
+        )
+        labels.append(f"[{label}]")
+    parts.append(
+        f"{''.join(labels)}amix=inputs={len(labels)}:duration=first:normalize=0,"
+        f"atrim=0:{duration_sec:.3f}[{out_label}]"
+    )
+    return ";".join(parts) + ";"
+
+
 def build_bgm_sidechain_mix_filter(
     voice_pre_filter: str,
     duration_sec: float,
     audio_settings: dict,
     bgm_cfg: dict,
     bgm_gain_db: float = -18.0,
-    measured_loudnorm: Optional[dict] = None,
+    measured_loudnorm: dict | None = None,
     headroom_db: float = 0.45,
     voice_input_idx: int = 0,
     bgm_input_idx: int = 1,
     fade_in_sec: float = 0.5,
     fade_out_sec: float = 0.8,
+    sfx_times_sec: list | None = None,
 ) -> str:
     """
     Build deterministic dialogue + sidechain-ducked BGM filter_complex graph.
@@ -230,12 +310,21 @@ def build_bgm_sidechain_mix_filter(
         f"threshold=0.05:ratio=4:attack={attack_ms:g}:release={release_ms:g}:knee=2.828[ducked_bgm];"
     )
 
-    mix_chain = (
-        f"[clean_voice][ducked_bgm]amix=inputs=2:duration=first:normalize=0[mixed];"
-        f"[mixed]{ln_filter},{limiter}[master_out]"
-    )
+    # Mode 1 SFX pops join after ducking (they are not speech, so they must
+    # not trigger the sidechain) and before loudnorm/limiter.
+    sfx_chain = build_sfx_pop_chain(sfx_times_sec or [], dur, sample_rate=sample_rate)
+    if sfx_chain:
+        mix_chain = (
+            f"[clean_voice][ducked_bgm][sfx_pops]amix=inputs=3:duration=first:normalize=0[mixed];"
+            f"[mixed]{ln_filter},{limiter}[master_out]"
+        )
+    else:
+        mix_chain = (
+            f"[clean_voice][ducked_bgm]amix=inputs=2:duration=first:normalize=0[mixed];"
+            f"[mixed]{ln_filter},{limiter}[master_out]"
+        )
 
-    return voice_chain + bgm_chain + mix_chain
+    return voice_chain + bgm_chain + sfx_chain + mix_chain
 
 
 def build_audio_filter_graph(voice_input_idx: int = 0, bgm_input_idx: int = 1) -> str:

@@ -32,5 +32,18 @@
       "blur_sigma": 12,
       "brightness_offset": -0.02
     }
+  },
+  "mode1_bumbu": {
+    "push_in_total": 0.05,
+    "punch_zoom": 0.045,
+    "hook_punch_zoom": 0.06,
+    "punch_decay_sec": 0.22,
+    "hook_punch_decay_sec": 0.18,
+    "max_beat_punches": 6,
+    "grade_contrast": 1.04,
+    "grade_saturation": 1.08,
+    "grade_brightness": 0.01,
+    "vignette_angle_rad": 0.4,
+    "push_in_scale_flags": "bicubic"
   }
 }

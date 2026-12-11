@@ -37,5 +37,12 @@
     "ducking_attack_ms": 50,
     "ducking_release_ms": 450,
     "pause_swell_threshold_s": 0.8
+  },
+  "sfx_pops": {
+    "peak_amplitude": 0.16,
+    "decay_per_sec": 26.0,
+    "start_hz": 880,
+    "end_hz": 360,
+    "duration_sec": 0.2
   }
 }

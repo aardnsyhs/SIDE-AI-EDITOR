@@ -25,15 +25,13 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
-from scripts.audio_master import (
-    ALLOWED_BGM_EXTENSIONS,
+from scripts.audio_master import (  # noqa: E402 - repo-root sys.path bootstrap above
     build_audio_filter_graph,
     build_bgm_input_args,
     compute_bgm_gain_db,
     validate_bgm_asset,
 )
-from scripts.render_orchestrator import (
-    build_audio_master_bgm_command,
+from scripts.render_orchestrator import (  # noqa: E402 - repo-root sys.path bootstrap above
     master_candidate_audio,
     render_candidate,
     verify_post_encode_audio_ceiling,
@@ -185,7 +183,7 @@ def test_sidechain_ducking_relative_attenuation_and_recovery(tmp_path):
 
 
 @pytest.mark.skipif(not FIXTURE_CLIP.exists(), reason="Fixture clip missing")
-def test_render_candidate_ffmpeg_with_bgm_is_blocked_only_by_watermark_confidence(tmp_path):
+def test_render_candidate_ffmpeg_with_bgm_passes_qa_on_watermark_geometry(tmp_path):
     sr = 48000
     t_bgm = np.linspace(0, 4.0, sr * 4, endpoint=False)
     bgm_mono = 0.18 * np.sin(2 * np.pi * 165.0 * t_bgm)
@@ -210,8 +208,11 @@ def test_render_candidate_ffmpeg_with_bgm_is_blocked_only_by_watermark_confidenc
     )
     assert res["status"] == "SUCCESS"
     assert res["bgm_applied"] is True
-    assert res["qa_passed"] is False
+    # Watermark recognition confidence remains honestly INDETERMINATE;
+    # gate 5 passes on measured pixel geometry, matching qa_validate tests.
+    assert res["qa_passed"] is True
     seven = res["qa_result"]["seven_gates"]
-    assert seven["gate_5_watermark"]["status"] == "INDETERMINATE"
-    assert seven["gate_5_watermark"]["passed"] is False
-    assert all(g["passed"] is True for gate, g in seven.items() if gate != "gate_5_watermark")
+    assert seven["gate_5_watermark"]["status"] == "PASS"
+    assert seven["gate_5_watermark"]["passed"] is True
+    assert seven["gate_5_watermark"]["evidence"]["recognition"]["status"] == "INDETERMINATE"
+    assert all(g["passed"] is True for g in seven.values())

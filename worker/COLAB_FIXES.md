@@ -575,3 +575,59 @@ privilege, only files the app creates).
   3 attempts, 403 never retries, sessions timeout retries,
   timeout naming without stdin or env secrets). Live proof on a
   real reclaim-and-resume is still owed.
+
+## Candidate generation, taxonomy, honesty, efficiency (2026-12-11)
+
+Job `mxir1tlx` completed with one 411.3s full-span `OTHER` candidate.
+Root cause: the worker built exactly one slice-level candidate with
+window `0..duration`, Qwen categories were only
+lucu/seru/romantis/netral, low scores were forced to netral/OTHER, and
+several evidence fields were placeholders.
+
+- Slicing: long inputs are sliced inside one session into 180s slices
+  with 30s overlap (`--slice-sec`, `--slice-overlap-sec`). Whisper runs
+  once over the whole input; Qwen loads once and scores each slice from
+  5 frames + HUD crops (`--n-frames`, default 5) plus that slice's
+  timestamped transcript only. Qwen localizes the moment
+  (`momen_mulai_detik`/`momen_selesai_detik`, absolute seconds);
+  invalid/absent bounds fall back to densest-speech refinement. Cores
+  and windows are bounded to 15-90s (whole input only when shorter),
+  trim equals core, margins are actual. Overlapping cores (overlap at
+  least half the shorter core) dedupe to the higher ranking score.
+- Taxonomy: lucu->COMEDIC_MOMENT, grup->GROUP_INTERACTION,
+  romantis->CHARACTER_INTERACTION, konfrontasi->CONFRONTATION,
+  aksi->COMBAT_ACTION, kejar_kejaran->VEHICLE_PURSUIT,
+  polisi->POLICE_ENCOUNTER, netral->OTHER. Legacy `seru` checkpoints
+  still restore as CONFRONTATION. kategori_utama is the observed type
+  and is preserved at low score; layak_render is the separate machine
+  rule (max skor >= 6 and kategori != netral). HUD events only override
+  generic categories (netral/seru/konfrontasi).
+- Honesty: no invented crop offset, acoustic events, calibrated
+  confidence, audio/visual coverage, motion or clipping values; those
+  fields are absent (downstream defaults tolerate absence) and
+  confidence is null. score_breakdown carries only the Qwen label and
+  measured speech values; evidence_quality carries measured speech
+  coverage/counts, sampled frame count and observed HUD lines.
+- Durability: qwen_raw.json schema v2 adds `slices[]`, `complete`,
+  slice config and timings; top-level raw/parsed/hook_text/
+  frame_times_sec mirror the first slice for older verifiers. It is
+  written after every slice with complete=false (local only; Drive
+  backup waits for the final complete file), so an interrupted analyze
+  reuses finished slices whose bounds match the plan and only re-runs
+  missing slices. Validate resume requires complete; partial downgrades
+  to analyze. Legacy single-slice qwen_raw.json still restores.
+- Efficiency: per-stage timings (install, import, duration probe, audio
+  extract, Whisper load/transcribe, frame extract, Qwen load/generate,
+  hook generate, candidate build, validate, pipeline total) ride in
+  progress.json, qwen_raw.json and the candidates summary, with
+  per-slice timings in each slice entry and candidate provenance. CPU
+  frame extraction for the next slice prefetches on one thread while
+  the GPU runs Whisper (first slice) or the previous slice's Qwen
+  generate; one slice ahead bounds memory. Hooks are drafted only for
+  layak slices, scoped to the core transcript. faster-whisper and
+  5->3 frames are NOT default changes: frames are configurable for a
+  measured A/B, and a Whisper backend swap needs word-timestamp quality
+  measurement first; the timing instrumentation is the measurement base.
+  Notebook mirror: same helpers, taxonomy, slicing, checkpoint and
+  timings; frame prefetch overlaps Qwen generate (cells run
+  sequentially, so Whisper overlap is CLI-pipeline only).

@@ -11,17 +11,17 @@ Pipeline Architecture:
 5. Multiplexing, Container Compliance, and QA Validation
 """
 
+import argparse
+import importlib
+import json
 import os
 import re
+import shutil
+import subprocess
 import sys
-import json
+import tempfile
 import time
 import uuid
-import shutil
-import argparse
-import tempfile
-import importlib
-import subprocess
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -35,14 +35,15 @@ if os.path.normcase(_BASE_DIR_STR) not in {
 }:
     sys.path.insert(0, _BASE_DIR_STR)
 
-from scripts.audio_master import (
+from scripts.audio_master import (  # noqa: E402 - repo-root sys.path bootstrap above
     build_bgm_input_args,
     build_bgm_sidechain_mix_filter,
+    build_sfx_pop_chain,
     compute_bgm_gain_db,
     measure_integrated_lufs,
     validate_bgm_asset,
 )
-from scripts.runtime_safety import (
+from scripts.runtime_safety import (  # noqa: E402 - repo-root sys.path bootstrap above
     AUDIO_MEASURE_TIMEOUT_SEC,
     QA_CHECK_TIMEOUT_SEC,
     QSV_PROBE_TIMEOUT_SEC,
@@ -346,10 +347,54 @@ def build_audio_master_command(
     out_audio_path: str,
     audio_settings: dict = None,
     measured_loudnorm: dict = None,
-    headroom_db: float = AAC_TRUE_PEAK_HEADROOM_DB
+    headroom_db: float = AAC_TRUE_PEAK_HEADROOM_DB,
+    sfx_times_sec: list = None,
 ) -> list:
-    """Builds the FFmpeg command for mastering candidate audio from config/audio.json."""
+    """Builds the FFmpeg command for mastering candidate audio from config/audio.json.
+
+    With Mode 1 SFX pop times, switches to a filter_complex graph that mixes
+    synthesized pops under the voice before loudnorm/limiter, in the same
+    single encode pass (no extra mastering pass)."""
     settings = resolve_audio_settings() if audio_settings is None else audio_settings
+    sfx_chain = build_sfx_pop_chain(
+        sfx_times_sec or [], duration, sample_rate=int(settings["sample_rate_hz"])
+    )
+    if sfx_chain:
+        pre_chain = _build_pre_loudnorm_filter(settings)
+        official_tp = float(settings["true_peak_limit_dbfs"])
+        internal_tp = round(official_tp - max(0.0, float(headroom_db)), 2)
+        linear_ceiling = min(1.0, max(0.0625, round(10.0 ** (internal_tp / 20.0), 4)))
+        ln_filter = (
+            f"loudnorm=I={settings['integrated_lufs']}:"
+            f"TP={internal_tp}:LRA={settings['lra_max']}"
+        )
+        if measured_loudnorm:
+            ln_filter += (
+                f":measured_I={measured_loudnorm['input_i']}:"
+                f"measured_TP={measured_loudnorm['input_tp']}:"
+                f"measured_LRA={measured_loudnorm['input_lra']}:"
+                f"measured_thresh={measured_loudnorm['input_thresh']}:"
+                f"offset={measured_loudnorm['target_offset']}:linear=true"
+            )
+        limiter = f"alimiter=limit={linear_ceiling}:attack=2:release=50:level=disabled"
+        filter_complex = (
+            f"[0:a]aresample={int(settings['sample_rate_hz'])},"
+            f"aformat=sample_fmts=fltp:channel_layouts=stereo,{pre_chain}[clean_voice];"
+            f"{sfx_chain}"
+            f"[clean_voice][sfx_pops]amix=inputs=2:duration=first:normalize=0[mixed];"
+            f"[mixed]{ln_filter},{limiter}[master_out]"
+        )
+        return [
+            "ffmpeg", "-y",
+            "-ss", str(trim_start),
+            "-t", str(duration),
+            "-i", source_path,
+            "-filter_complex", filter_complex,
+            "-map", "[master_out]",
+            *build_audio_output_args(settings),
+            "-vn",
+            out_audio_path,
+        ]
     audio_filter = build_audio_filter_chain(
         settings,
         measured_loudnorm=measured_loudnorm,
@@ -373,17 +418,34 @@ def _measure_source_loudnorm_stats(
     trim_start: float,
     duration: float,
     audio_settings: dict,
-    internal_tp: float
+    internal_tp: float,
+    sfx_times_sec: list = None,
 ) -> dict | None:
     pre_chain = _build_pre_loudnorm_filter(audio_settings)
-    pass1_filter = (
-        f"{pre_chain},loudnorm=I={audio_settings['integrated_lufs']}:"
+    ln = (
+        f"loudnorm=I={audio_settings['integrated_lufs']}:"
         f"TP={internal_tp}:LRA={audio_settings['lra_max']}:print_format=json"
     )
-    cmd = [
-        "ffmpeg", "-ss", str(trim_start), "-t", str(duration),
-        "-i", source_path, "-af", pass1_filter, "-vn", "-f", "null", "-",
-    ]
+    sfx_chain = build_sfx_pop_chain(
+        sfx_times_sec or [], duration, sample_rate=int(audio_settings["sample_rate_hz"])
+    )
+    if sfx_chain:
+        # Measure the same mix the final encode produces (voice + pops).
+        pass1_graph = (
+            f"[0:a]aresample={int(audio_settings['sample_rate_hz'])},"
+            f"aformat=sample_fmts=fltp:channel_layouts=stereo,{pre_chain}[clean_voice];"
+            f"{sfx_chain}"
+            f"[clean_voice][sfx_pops]amix=inputs=2:duration=first:normalize=0,{ln}"
+        )
+        cmd = [
+            "ffmpeg", "-ss", str(trim_start), "-t", str(duration),
+            "-i", source_path, "-filter_complex", pass1_graph, "-vn", "-f", "null", "-",
+        ]
+    else:
+        cmd = [
+            "ffmpeg", "-ss", str(trim_start), "-t", str(duration),
+            "-i", source_path, "-af", f"{pre_chain},{ln}", "-vn", "-f", "null", "-",
+        ]
     timeout_sec = compute_media_timeout_sec(duration, multiplier=3.0, minimum=AUDIO_MEASURE_TIMEOUT_SEC)
     try:
         res = run_subprocess(
@@ -425,6 +487,7 @@ def build_audio_master_bgm_command(
     bgm_cfg: dict = None,
     measured_loudnorm: dict = None,
     headroom_db: float = AAC_TRUE_PEAK_HEADROOM_DB,
+    sfx_times_sec: list = None,
 ) -> list:
     """Builds FFmpeg two-input command mixing gameplay audio + sidechain-ducked BGM."""
     settings = resolve_audio_settings() if audio_settings is None else audio_settings
@@ -440,6 +503,7 @@ def build_audio_master_bgm_command(
         headroom_db=headroom_db,
         voice_input_idx=0,
         bgm_input_idx=1,
+        sfx_times_sec=sfx_times_sec,
     )
     bgm_inputs = build_bgm_input_args(bgm_path, duration, bgm_duration_sec=bgm_duration_sec)
     return [
@@ -466,6 +530,7 @@ def _measure_bgm_mix_loudnorm_stats(
     audio_settings: dict,
     bgm_cfg: dict,
     internal_tp: float,
+    sfx_times_sec: list = None,
 ) -> dict | None:
     pre_chain = _build_pre_loudnorm_filter(audio_settings)
     attack_ms = float(bgm_cfg.get("ducking_attack_ms", 50))
@@ -482,9 +547,19 @@ def _measure_bgm_mix_loudnorm_stats(
         f"highpass=f=70,lowpass=f=14000,afade=t=in:st=0:d={fin:.3f},afade=t=out:st={fout_start:.3f}:d={fout:.3f},"
         f"volume={bgm_gain_db:.2f}dB[base_bgm];"
         f"[base_bgm][sc_voice]sidechaincompress=threshold=0.05:ratio=4:attack={attack_ms:g}:release={release_ms:g}:knee=2.828[ducked_bgm];"
-        f"[clean_voice][ducked_bgm]amix=inputs=2:duration=first:normalize=0,"
-        f"loudnorm=I={audio_settings['integrated_lufs']}:TP={internal_tp}:LRA={audio_settings['lra_max']}:print_format=json"
     )
+    sfx_chain = build_sfx_pop_chain(sfx_times_sec or [], dur, sample_rate=sr)
+    if sfx_chain:
+        pass1_graph += (
+            sfx_chain
+            + f"[clean_voice][ducked_bgm][sfx_pops]amix=inputs=3:duration=first:normalize=0,"
+            f"loudnorm=I={audio_settings['integrated_lufs']}:TP={internal_tp}:LRA={audio_settings['lra_max']}:print_format=json"
+        )
+    else:
+        pass1_graph += (
+            f"[clean_voice][ducked_bgm]amix=inputs=2:duration=first:normalize=0,"
+            f"loudnorm=I={audio_settings['integrated_lufs']}:TP={internal_tp}:LRA={audio_settings['lra_max']}:print_format=json"
+        )
     bgm_inputs = build_bgm_input_args(bgm_path, duration, bgm_duration_sec=bgm_duration_sec)
     cmd = [
         "ffmpeg", "-ss", str(trim_start), "-t", str(duration), "-i", source_path,
@@ -526,6 +601,7 @@ def master_candidate_audio(
     duration: float,
     out_audio_path: str,
     bgm_path: str = None,
+    sfx_times_sec: list = None,
 ) -> bool:
     """
     Applies two-pass audio mastering conforming to config/audio.json with internal
@@ -559,6 +635,7 @@ def master_candidate_audio(
                 settings,
                 bgm_cfg,
                 internal_tp,
+                sfx_times_sec=sfx_times_sec,
             )
             cmd = build_audio_master_bgm_command(
                 source_path,
@@ -572,6 +649,7 @@ def master_candidate_audio(
                 bgm_cfg=bgm_cfg,
                 measured_loudnorm=measured,
                 headroom_db=headroom_db,
+                sfx_times_sec=sfx_times_sec,
             )
             audio_timeout = compute_media_timeout_sec(duration, multiplier=6.0, minimum=120.0)
             try:
@@ -601,7 +679,7 @@ def master_candidate_audio(
 
     for headroom_db in (AAC_TRUE_PEAK_HEADROOM_DB, AAC_RETRY_HEADROOM_DB):
         internal_tp = round(official_tp - headroom_db, 2)
-        measured = _measure_source_loudnorm_stats(source_path, trim_start, duration, settings, internal_tp)
+        measured = _measure_source_loudnorm_stats(source_path, trim_start, duration, settings, internal_tp, sfx_times_sec=sfx_times_sec)
         cmd = build_audio_master_command(
             source_path,
             trim_start,
@@ -610,6 +688,7 @@ def master_candidate_audio(
             audio_settings=settings,
             measured_loudnorm=measured,
             headroom_db=headroom_db,
+            sfx_times_sec=sfx_times_sec,
         )
         audio_timeout = compute_media_timeout_sec(duration, multiplier=6.0, minimum=120.0)
         try:
@@ -648,18 +727,103 @@ def build_ass_filter_arg(ass_path: str) -> str:
     return f"ass='{escaped_ass}'"
 
 
+# Mode 1 (improved dialogue) video bumbu defaults; config/layout.json
+# mode1_bumbu overrides. Every value changes the generated filtergraph.
+MODE1_VIDEO_BUMBU_DEFAULTS = {
+    "push_in_total": 0.05,
+    "punch_zoom": 0.045,
+    "hook_punch_zoom": 0.06,
+    "punch_decay_sec": 0.22,
+    "hook_punch_decay_sec": 0.18,
+    "max_beat_punches": 6,
+    "grade_contrast": 1.04,
+    "grade_saturation": 1.08,
+    "grade_brightness": 0.01,
+    "vignette_angle_rad": 0.40,
+    "push_in_scale_flags": "bicubic",
+}
+
+
+def resolve_mode1_video_bumbu(layout: dict = None) -> dict:
+    cfg = get_layout_config() if layout is None else layout
+    raw = cfg.get("mode1_bumbu") if isinstance(cfg, dict) else None
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise ValueError("layout.mode1_bumbu configuration must be a JSON object")
+    merged = {**MODE1_VIDEO_BUMBU_DEFAULTS, **raw}
+    out = {}
+    for key in MODE1_VIDEO_BUMBU_DEFAULTS:
+        if key == "push_in_scale_flags":
+            flags = str(merged[key]).strip()
+            if flags not in ("bicubic", "bilinear", "fast_bilinear", "lanczos", "spline"):
+                raise ValueError(f"layout.mode1_bumbu.push_in_scale_flags unsupported: {flags!r}")
+            out[key] = flags
+        elif key == "max_beat_punches":
+            out[key] = max(0, min(12, int(merged[key])))
+        else:
+            out[key] = float(merged[key])
+    if not 0.0 <= out["push_in_total"] <= 0.25:
+        raise ValueError("layout.mode1_bumbu.push_in_total must be in [0, 0.25]")
+    if out["punch_decay_sec"] <= 0 or out["hook_punch_decay_sec"] <= 0:
+        raise ValueError("layout.mode1_bumbu punch decay values must be positive")
+    return out
+
+
+def build_mode1_zoom_expression(
+    duration_sec: float,
+    beat_times_sec: list = None,
+    hook_window_sec: float = 0.0,
+    bumbu: dict = None,
+) -> str:
+    """
+    FFmpeg expression for center-band zoom factor z(t): a slow push-in across
+    the whole clip, a quick punch at the hook-to-dialogue transition, and
+    decaying punch-ins on dialogue beats. Commas are escaped for filtergraph
+    embedding. Beat count is capped so expression cost stays bounded.
+    """
+    cfg = resolve_mode1_video_bumbu() if bumbu is None else bumbu
+    dur = max(0.1, float(duration_sec or 0.1))
+    terms = [f"1+{cfg['push_in_total']:g}*min(t/{dur:g}\\,1)"]
+    if hook_window_sec and hook_window_sec > 0 and cfg["hook_punch_zoom"] > 0:
+        terms.append(
+            f"{cfg['hook_punch_zoom']:g}*exp(-max(t-{hook_window_sec:g}\\,0)"
+            f"/{cfg['hook_punch_decay_sec']:g})*gt(t\\,{hook_window_sec:g})"
+        )
+    beats = sorted({round(float(b), 3) for b in (beat_times_sec or []) if 0.0 < float(b) < dur})
+    # Keep the earliest beats when capping: dialogue restarts cluster early in
+    # short clips and later punches read as noise once the push-in has landed.
+    for beat in beats[: cfg["max_beat_punches"]]:
+        if cfg["punch_zoom"] > 0:
+            terms.append(
+                f"{cfg['punch_zoom']:g}*exp(-max(t-{beat:g}\\,0)"
+                f"/{cfg['punch_decay_sec']:g})*gt(t\\,{beat:g})"
+            )
+    return "+".join(terms)
+
+
 def build_base_filter_graph(
     x_offset_pct: float,
     ass_path: str = None,
     out_label: str = "base_video",
+    duration_sec: float = None,
+    beat_times_sec: list = None,
+    hook_window_sec: float = 0.0,
+    layout: dict = None,
 ) -> str:
     """
     Builds the 1080x1920 3-band layout FFmpeg filter_complex graph from config/layout.json.
     Optionally chains libass subtitle and watermark compositing in the same filter graph.
+
+    Mode 1 bumbu rides in this same single pass (no extra encode): the center
+    band gets a slow push-in plus beat/hook punch-ins via a time-varying
+    scale expression feeding a fixed crop, then a light grade and vignette.
+    Grade/vignette sit on the center band before overlay so subtitles and
+    watermark (ASS, after overlay) stay ungraded and QA geometry is unchanged.
     """
-    layout = get_layout_config()
-    canvas = layout.get("canvas", {})
-    bands = layout.get("bands", {})
+    layout_cfg = get_layout_config() if layout is None else layout
+    canvas = layout_cfg.get("canvas", {})
+    bands = layout_cfg.get("bands", {})
     top_blur = bands.get("top_blur", {})
     center_sharp = bands.get("center_sharp", {})
 
@@ -672,7 +836,25 @@ def build_base_filter_graph(
     overlay_y = center_sharp.get("y_start", 460)
 
     clamp_offset = max(0.0, min(1.0, float(x_offset_pct)))
-    crop_x_expr = f"(in_w-{center_w})*{clamp_offset:.4f}"
+    bumbu = resolve_mode1_video_bumbu(layout_cfg)
+    zoom_expr = build_mode1_zoom_expression(
+        duration_sec or 30.0,
+        beat_times_sec=beat_times_sec,
+        hook_window_sec=hook_window_sec,
+        bumbu=bumbu,
+    )
+    # scale eval=frame re-evaluates dimensions per frame from t; crop then
+    # takes the fixed center window, x honoring the candidate crop offset and
+    # y centered so punch-ins zoom toward frame center.
+    center_chain = (
+        f"scale=w='ceil(iw*{center_h}/ih*({zoom_expr})/2)*2'"
+        f":h='ceil({center_h}*({zoom_expr})/2)*2'"
+        f":eval=frame:flags={bumbu['push_in_scale_flags']},"
+        f"crop={center_w}:{center_h}:x='(in_w-{center_w})*{clamp_offset:.4f}':y='(in_h-{center_h})/2',"
+        f"eq=contrast={bumbu['grade_contrast']:g}:saturation={bumbu['grade_saturation']:g}"
+        f":brightness={bumbu['grade_brightness']:g},"
+        f"vignette=angle={bumbu['vignette_angle_rad']:g}"
+    )
 
     overlay_tail = f",{build_ass_filter_arg(ass_path)}" if ass_path else ""
 
@@ -680,7 +862,7 @@ def build_base_filter_graph(
         f"[0:v]split=2[raw_main][raw_bg];"
         f"[raw_bg]scale={canvas.get('width', 1080)}:{canvas.get('height', 1920)}:force_original_aspect_ratio=increase,"
         f"crop={canvas.get('width', 1080)}:{canvas.get('height', 1920)},{bg_blur_filter}[bg_blur];"
-        f"[raw_main]scale=-1:{center_h},crop={center_w}:{center_h}:{crop_x_expr}:0[center_gameplay];"
+        f"[raw_main]{center_chain}[center_gameplay];"
         f"[bg_blur][center_gameplay]overlay=0:{overlay_y}{overlay_tail}[{out_label}]"
     )
 
@@ -772,7 +954,9 @@ def render_qsv_base_video(
     x_offset_pct: float,
     out_video_path: str,
     encoder: str = "h264_qsv",
-    fallback_allowed: bool = True
+    fallback_allowed: bool = True,
+    beat_times_sec: list = None,
+    hook_window_sec: float = 0.0,
 ) -> tuple[bool, str]:
     """
     Renders the 1080x1920 60fps 3-band layout using hardware acceleration:
@@ -781,7 +965,14 @@ def render_qsv_base_video(
     - Bottom blur band: 460px (gblur sigma 12, brightness -0.02)
     Returns (success, actual_encoder_used).
     """
-    filter_graph = build_base_filter_graph(x_offset_pct, ass_path=None, out_label="base_video")
+    filter_graph = build_base_filter_graph(
+        x_offset_pct,
+        ass_path=None,
+        out_label="base_video",
+        duration_sec=duration,
+        beat_times_sec=beat_times_sec,
+        hook_window_sec=hook_window_sec,
+    )
 
     def build_cmd(active_encoder: str) -> list:
         return [
@@ -898,6 +1089,7 @@ def create_ass_subtitle_file(
     ass_path: str,
     hook_text: str | None = None,
     hook_duration_sec: float = _typography_utils.TECH_01_HOOK_WINDOW_SEC,
+    bumbu_plan: dict | None = None,
 ) -> None:
     """
     Generates an Advanced SubStation Alpha (.ass) subtitle file derived directly
@@ -914,6 +1106,7 @@ def create_ass_subtitle_file(
         typo=typo,
         hook_text=hook_text,
         hook_duration_sec=hook_duration_sec,
+        bumbu_plan=bumbu_plan,
         font_resolver=resolve_font_file_path,
         scale_reader=read_ttf_libass_scale_factor,
         color_converter=css_color_to_ass,
@@ -983,13 +1176,22 @@ def render_fused_qsv_ass(
     final_out_path: str,
     encoder: str = "h264_qsv",
     fallback_allowed: bool = True,
+    beat_times_sec: list = None,
+    hook_window_sec: float = 0.0,
 ) -> tuple[bool, str]:
     """
     Single-pass FFmpeg fused pipeline: 3-band layout + libass subtitles + hardware QSV
     encoding (with explicit libx264 fallback) + AAC stream copy and faststart muxing.
     Writes via an atomic temp MP4 in the destination directory and promotes only on success.
     """
-    filter_graph = build_base_filter_graph(x_offset_pct, ass_path=ass_path, out_label="out_v")
+    filter_graph = build_base_filter_graph(
+        x_offset_pct,
+        ass_path=ass_path,
+        out_label="out_v",
+        duration_sec=duration,
+        beat_times_sec=beat_times_sec,
+        hook_window_sec=hook_window_sec,
+    )
     final_path = Path(final_out_path)
     tmp_out_path = str(final_path.with_name(f".{final_path.stem}.{uuid.uuid4().hex[:8]}.tmp.mp4"))
 
@@ -1239,7 +1441,7 @@ def render_candidate(
     source_path: str,
     output_dir: Path,
     job_id: str,
-    engine: str = "remotion",
+    engine: str = "ffmpeg",
     encoder_pref: str = "auto",
     event_callback=None,
     handoff_path: str = None,
@@ -1294,7 +1496,41 @@ def render_candidate(
         validate_bgm_asset(resolved_bgm)
 
     try:
-        # Step 1: Audio Mastering (with optional local BGM sidechain ducking)
+        t0 = time.perf_counter()
+        subtitle_cards = resolve_subtitle_cards(candidate, trim_start, trim_end)
+        hook_text = candidate.get("hook_text") or None
+        hook_window_sec = (
+            min(duration, _typography_utils.TECH_01_HOOK_WINDOW_SEC)
+            if hook_text and str(hook_text).strip()
+            else 0.0
+        )
+        bumbu_cfg = resolve_typography_settings().get("mode1_bumbu") or {}
+        bumbu_plan = _typography_utils.plan_mode1_bumbu(
+            subtitle_cards,
+            max_emphasis_words=int(bumbu_cfg.get("max_emphasis_words_per_clip", 2)),
+            hook_window_sec=hook_window_sec,
+        )
+        explicit_beats = candidate.get("beat_times_sec")
+        beat_times = list(bumbu_plan["beat_times_sec"])
+        if isinstance(explicit_beats, list):
+            beat_times = sorted(
+                {*beat_times, *(float(b) for b in explicit_beats if isinstance(b, (int, float)))}
+            )
+        sfx_times = list(bumbu_plan["emphasis_times_sec"])
+        if hook_window_sec > 0 and duration > hook_window_sec:
+            sfx_times = sorted({hook_window_sec, *sfx_times})
+        t_bumbu_plan = time.perf_counter() - t0
+        print(json.dumps({
+            "event": "mode1_bumbu_plan",
+            "candidate_id": cid,
+            "emphasis_times_sec": bumbu_plan["emphasis_times_sec"],
+            "beat_times_sec": beat_times,
+            "sfx_times_sec": sfx_times,
+            "hook_window_sec": hook_window_sec,
+            "plan_sec": round(t_bumbu_plan, 4),
+        }), flush=True)
+
+        # Step 1: Audio Mastering (BGM sidechain ducking + Mode 1 SFX pops)
         emit("AUDIO_MASTERING", 15)
         t0 = time.perf_counter()
         ok_audio = master_candidate_audio(
@@ -1303,14 +1539,13 @@ def render_candidate(
             duration,
             master_audio_path,
             bgm_path=resolved_bgm,
+            sfx_times_sec=sfx_times,
         )
         t_audio = time.perf_counter() - t0
         if not ok_audio:
             raise RuntimeError(f"Audio mastering failed for candidate {cid}")
 
         encoder = probe_hardware_encoder(preference=encoder_pref)
-        subtitle_cards = resolve_subtitle_cards(candidate, trim_start, trim_end)
-        hook_text = candidate.get("hook_text") or None
         composited = False
 
         if engine != "remotion":
@@ -1318,7 +1553,8 @@ def render_candidate(
             render_mode = "fused_single_pass"
             t0 = time.perf_counter()
             create_ass_subtitle_file(
-                subtitle_cards, watermark_text, duration, ass_path, hook_text=hook_text
+                subtitle_cards, watermark_text, duration, ass_path,
+                hook_text=hook_text, bumbu_plan=bumbu_plan,
             )
             t_ass_gen = time.perf_counter() - t0
 
@@ -1334,6 +1570,8 @@ def render_candidate(
                 master_audio_path,
                 str(final_output_path),
                 encoder=encoder,
+                beat_times_sec=beat_times,
+                hook_window_sec=hook_window_sec,
             )
             t_fused = time.perf_counter() - t0
             if not ok_fused:
@@ -1344,7 +1582,8 @@ def render_candidate(
             emit("BASE_VIDEO_RENDER", 35)
             t0 = time.perf_counter()
             ok_base, actual_encoder = render_qsv_base_video(
-                source_path, trim_start, duration, crop_offset_x, str(public_base_video_path), encoder=encoder
+                source_path, trim_start, duration, crop_offset_x, str(public_base_video_path),
+                encoder=encoder, beat_times_sec=beat_times, hook_window_sec=hook_window_sec,
             )
             t_base = time.perf_counter() - t0
             if not ok_base:
@@ -1369,7 +1608,8 @@ def render_candidate(
                 render_mode = "staged_remotion_fallback_ass"
                 t_ass0 = time.perf_counter()
                 create_ass_subtitle_file(
-                    subtitle_cards, watermark_text, duration, ass_path, hook_text=hook_text
+                    subtitle_cards, watermark_text, duration, ass_path,
+                    hook_text=hook_text, bumbu_plan=bumbu_plan,
                 )
                 t_ass_gen = time.perf_counter() - t_ass0
 
@@ -1445,12 +1685,20 @@ def render_candidate(
             "encoder": actual_encoder,
             "engine": "remotion" if composited else "ffmpeg_ass",
             "subtitle_count": len(subtitle_cards),
+            "mode1_bumbu": {
+                "emphasis_times_sec": bumbu_plan["emphasis_times_sec"],
+                "beat_times_sec": beat_times,
+                "sfx_times_sec": sfx_times,
+                "hook_window_sec": hook_window_sec,
+                "ass_bumbu_applied": render_mode != "staged_remotion" or not composited,
+            },
             "bgm_applied": bool(resolved_bgm),
             "bgm_path": str(resolved_bgm) if resolved_bgm else None,
             "qa_passed": qa_passed,
             "qa_result": qa_result,
             "stage_timings_sec": {
                 "render_mode": render_mode,
+                "bumbu_plan_sec": round(t_bumbu_plan, 4),
                 "audio_mastering_sec": round(t_audio, 3),
                 "base_video_sec": round(t_base, 3),
                 "ass_generation_sec": round(t_ass_gen, 3),
@@ -1479,7 +1727,7 @@ def render_handoff(
     handoff_path: str,
     output_dir: str = None,
     candidate_id: str = None,
-    engine: str = "remotion",
+    engine: str = "ffmpeg",
     encoder: str = "auto",
     allow_short_fixture: bool = False,
     bgm_path: str = None,
@@ -1487,8 +1735,17 @@ def render_handoff(
     """
     Main orchestration entry point: processes handoff file and renders approved moments.
     """
-    with open(handoff_path, "r", encoding="utf-8") as f:
+    with open(handoff_path, encoding="utf-8") as f:
         handoff = json.load(f)
+
+    # Validate the requested work before touching BGM/source files: an
+    # empty handoff is invalid regardless of whether its paths still exist.
+    approved_list = handoff.get("approved_candidates", [])
+    if candidate_id:
+        approved_list = [c for c in approved_list if c.get("candidate_id") == candidate_id]
+
+    if not approved_list:
+        raise ValueError("No matching approved candidates to render")
 
     effective_bgm = bgm_path if bgm_path else handoff.get("bgm_path")
     if effective_bgm:
@@ -1498,13 +1755,6 @@ def render_handoff(
     source_path = handoff.get("source_path")
     if not source_path or not os.path.exists(source_path):
         raise FileNotFoundError(f"Source VOD file not found: {source_path}")
-
-    approved_list = handoff.get("approved_candidates", [])
-    if candidate_id:
-        approved_list = [c for c in approved_list if c.get("candidate_id") == candidate_id]
-
-    if not approved_list:
-        raise ValueError("No matching approved candidates to render")
 
     out_base = Path(output_dir) if output_dir else BASE_DIR / "out/renders" / job_id
     out_base.mkdir(parents=True, exist_ok=True)
@@ -1518,7 +1768,6 @@ def render_handoff(
 
     rendered_results = []
     for idx, cand in enumerate(approved_list):
-        cid = cand.get("candidate_id")
         def on_event(ev):
             print(json.dumps(ev), flush=True)
 
@@ -1556,7 +1805,7 @@ if __name__ == "__main__":
     parser.add_argument("--handoff", required=True, help="Path to render_handoff.json")
     parser.add_argument("--candidate", default=None, help="Optional specific candidate ID to render")
     parser.add_argument("--output-dir", default=None, help="Custom output directory")
-    parser.add_argument("--engine", default="remotion", choices=["remotion", "ffmpeg"], help="Compositing engine")
+    parser.add_argument("--engine", default="ffmpeg", choices=["remotion", "ffmpeg"], help="Compositing engine")
     parser.add_argument("--encoder", default="auto", choices=["auto", "qsv", "cpu"], help="Video encoder preference")
     parser.add_argument("--bgm", default=None, help="Optional local BGM audio file path for sidechain-ducked mixing")
 

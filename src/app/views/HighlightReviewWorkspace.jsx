@@ -1225,6 +1225,8 @@ export default function HighlightReviewWorkspace() {
         acoustic_events: c.acoustic_events || [],
         notes: c.notes || "",
         hook_text: c.hook_text || "",
+        beat_times_sec: Array.isArray(c.beat_times_sec) ? c.beat_times_sec : [],
+        emphasis_words: Array.isArray(c.emphasis_words) ? c.emphasis_words : [],
       })),
     };
 
@@ -2261,7 +2263,12 @@ export default function HighlightReviewWorkspace() {
             ? "minmax(0, 1fr)"
             : candCollapsed
               ? "minmax(0, 1fr) 54px"
-              : "296px minmax(0, 1fr) 54px",
+              : // Candidate column scales with the workspace width
+                // (252px floor keeps cards usable, 296px cap keeps
+                // the preview primary on wide screens). At the
+                // 1280px / 150% DPI screenshot width with the sidebar
+                // expanded (1056px workspace) this is 285px.
+                "clamp(252px, 27%, 296px) minmax(0, 1fr) 54px",
         }}
       >
         {!focusPreview && candCollapsed && (
@@ -2445,7 +2452,18 @@ export default function HighlightReviewWorkspace() {
           ...styles.timelineDock,
           ...(dockHeight !== null
             ? { height: dockHeight, overflow: "hidden" }
-            : {}),
+            : {
+                // Short viewports (1280x720 at 150% DPI): cap the
+                // natural ~330px dock at 42vh so the preview zone
+                // and candidate list keep usable height; the dock
+                // scrolls internally to the BGM lane instead of
+                // squeezing the zone above it. Above ~786px tall
+                // the cap exceeds the natural height and the dock
+                // renders exactly as before. Dragging the splitter
+                // sets an explicit height and overrides the cap.
+                maxHeight: "min(330px, 42vh)",
+                overflowY: "auto",
+              }),
         }}
         aria-label="Timeline dock"
       >
@@ -2757,7 +2775,15 @@ const styles = {
     flexShrink: 0,
   },
   focusChip: {
-    alignSelf: "center",
+    position: "absolute",
+    top: 8,
+    left: "50%",
+    transform: "translateX(-50%)",
+    zIndex: 15,
+    maxWidth: "calc(100% - 16px)",
+    overflow: "hidden",
+    textOverflow: "ellipsis",
+    whiteSpace: "nowrap",
     display: "inline-flex",
     alignItems: "center",
     gap: 8,
@@ -3199,7 +3225,7 @@ const styles = {
     minWidth: 0,
     maxWidth: "100%",
     display: "grid",
-    gridTemplateColumns: "296px minmax(0, 1fr) 54px",
+    gridTemplateColumns: "clamp(252px, 27%, 296px) minmax(0, 1fr) 54px",
     gridTemplateRows: "minmax(0, 1fr)",
     overflow: "hidden",
   },
@@ -3222,6 +3248,8 @@ const styles = {
   },
   leftCol: {
     height: "100%",
+    width: "100%",
+    maxWidth: "100%",
     minHeight: 0,
     minWidth: 0,
     overflow: "hidden",
@@ -3232,25 +3260,39 @@ const styles = {
     alignItems: "center",
     justifyContent: "center",
     gap: 8,
-    padding: "8px 24px",
+    padding: "8px 12px",
     minWidth: 0,
     minHeight: 0,
+    overflow: "hidden",
+    position: "relative",
+    // MasterPlayer sizes its 16:9 viewport from this column's height
+    // (100cqh) so the picture always fits the zone exactly.
+    containerType: "size",
     background: colors.background,
   },
   iconRail: {
     width: 54,
+    minWidth: 0,
+    minHeight: 0,
     background: colors.background,
     borderLeft: `1px solid ${colors.border}`,
     display: "flex",
     flexDirection: "column",
     alignItems: "center",
-    padding: "16px 0",
-    gap: 6,
+    padding: "10px 0",
+    gap: 4,
     zIndex: 5,
+    // Five 40px buttons + the vertical label + close button exceed
+    // a short zone height; scroll the rail instead of clipping the
+    // last buttons under the dock boundary.
+    overflowY: "auto",
+    overflowX: "hidden",
+    scrollbarWidth: "none",
   },
   railBtn: {
     width: 40,
     height: 40,
+    flexShrink: 0,
     borderRadius: 10,
     border: "1px solid transparent",
     background: "transparent",
@@ -3270,13 +3312,16 @@ const styles = {
     letterSpacing: "0.08em",
     color: colors.textSubtle,
     writingMode: "vertical-rl",
-    marginTop: 10,
+    marginTop: 6,
+    minHeight: 0,
+    overflow: "hidden",
+    flexShrink: 1,
   },
   inspectorDrawer: {
     position: "absolute",
     top: 0,
     right: 54,
-    width: 392,
+    width: "min(392px, calc(100% - 54px))",
     maxWidth: "calc(100% - 54px)",
     height: "100%",
     background: colors.surface,

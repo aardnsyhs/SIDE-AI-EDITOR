@@ -29,11 +29,23 @@ import {
   TooltipTrigger,
 } from '../ui/tooltip';
 
+// Placeholder/null candidate fields may arrive from the pipeline area.
+// Absent values render as an explicit unknown marker, never as an
+// invented number (no fake 00:00, 0.0s, 0% or CONCORDANT).
+function finiteOrNull(value) {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
 function fmtTime(sec) {
-  if (sec == null || isNaN(sec)) return '00:00';
-  const m = Math.floor(sec / 60);
-  const s = Math.floor(sec % 60);
+  const value = finiteOrNull(sec);
+  if (value === null) return '--:--';
+  const m = Math.floor(value / 60);
+  const s = Math.floor(value % 60);
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+function textOrNull(value) {
+  return typeof value === 'string' && value.trim().length > 0 ? value.trim() : null;
 }
 
 function getScenarioIcon(scenario) {
@@ -41,6 +53,7 @@ function getScenarioIcon(scenario) {
     case 'VEHICLE_PURSUIT':
       return Car;
     case 'COMBAT':
+    case 'COMBAT_ACTION':
     case 'COLLISION':
       return Swords;
     case 'POLICE_ENCOUNTER':
@@ -70,28 +83,46 @@ export default function CandidateQueue({
   const [statusFilter, setStatusFilter] = useState('ALL');
   const [sortBy, setSortBy] = useState('TIME_ASC');
 
+  const safeCandidates = useMemo(
+    () =>
+      (Array.isArray(candidates) ? candidates : []).filter(
+        (c) => c && typeof c === 'object',
+      ),
+    [candidates],
+  );
+
   // Calculate statistics
-  const approvedCount = candidates.filter((c) => c.status === 'APPROVED').length;
-  const pendingCount = candidates.filter((c) => c.status === 'PENDING').length;
-  const rejectedCount = candidates.filter((c) => c.status === 'REJECTED').length;
+  const approvedCount = safeCandidates.filter((c) => c.status === 'APPROVED').length;
+  const pendingCount = safeCandidates.filter((c) => c.status === 'PENDING').length;
+  const rejectedCount = safeCandidates.filter((c) => c.status === 'REJECTED').length;
 
   const filteredCandidates = useMemo(() => {
-    return candidates
+    // Null/absent sort keys sort last instead of producing NaN
+    // comparisons, which made the order arbitrary.
+    const startOf = (c) => finiteOrNull(c.trim_start_sec) ?? Number.POSITIVE_INFINITY;
+    const durationOf = (c) => {
+      const start = finiteOrNull(c.trim_start_sec);
+      const end = finiteOrNull(c.trim_end_sec);
+      return start === null || end === null
+        ? Number.NEGATIVE_INFINITY
+        : end - start;
+    };
+    const confidenceOf = (c) =>
+      finiteOrNull(c.confidence) ?? Number.NEGATIVE_INFINITY;
+    return safeCandidates
       .filter((c) => {
         if (scenarioFilter !== 'ALL' && c.scenario !== scenarioFilter) return false;
         if (statusFilter !== 'ALL' && c.status !== statusFilter) return false;
         return true;
       })
       .sort((a, b) => {
-        if (sortBy === 'TIME_ASC') return a.trim_start_sec - b.trim_start_sec;
-        if (sortBy === 'TIME_DESC') return b.trim_start_sec - a.trim_start_sec;
-        if (sortBy === 'CONF_DESC') return (b.confidence || 0) - (a.confidence || 0);
-        if (sortBy === 'DUR_DESC') {
-          return (b.trim_end_sec - b.trim_start_sec) - (a.trim_end_sec - a.trim_start_sec);
-        }
+        if (sortBy === 'TIME_ASC') return startOf(a) - startOf(b);
+        if (sortBy === 'TIME_DESC') return startOf(b) - startOf(a);
+        if (sortBy === 'CONF_DESC') return confidenceOf(b) - confidenceOf(a);
+        if (sortBy === 'DUR_DESC') return durationOf(b) - durationOf(a);
         return 0;
       });
-  }, [candidates, scenarioFilter, statusFilter, sortBy]);
+  }, [safeCandidates, scenarioFilter, statusFilter, sortBy]);
 
   useEffect(() => {
     if (onVisibleCandidatesChange) {
@@ -106,8 +137,12 @@ export default function CandidateQueue({
         <div style={styles.titleRow}>
           <h2 style={styles.title}>Candidate Moments</h2>
           <div style={styles.titleRight}>
-            <span style={styles.statsBadge}>
-              {approvedCount} Approved / {candidates.length}
+            <span
+              style={styles.statsBadge}
+              title={`${approvedCount} approved of ${safeCandidates.length} candidates`}
+              aria-label={`${approvedCount} approved of ${safeCandidates.length} candidates`}
+            >
+              {approvedCount}/{safeCandidates.length}
             </span>
             {onCollapse && (
               <Tooltip>
@@ -130,18 +165,18 @@ export default function CandidateQueue({
 
         {/* Status Filter Tabs */}
         <Tabs value={statusFilter} onValueChange={setStatusFilter}>
-          <TabsList className="w-full p-0.5" aria-label="Filter candidates by status">
-            <TabsTrigger value="ALL" className="flex-1 px-1 py-1 text-[10px]" aria-label="Filter by status ALL">
+          <TabsList className="flex w-full min-w-0 p-0.5" aria-label="Filter candidates by status">
+            <TabsTrigger value="ALL" className="min-w-0 flex-1 overflow-hidden text-ellipsis px-0.5 py-1 text-[10px]" aria-label="Filter by status ALL">
               ALL
             </TabsTrigger>
-            <TabsTrigger value="PENDING" className="flex-1 px-1 py-1 text-[10px]" aria-label="Filter by status PENDING">
-              PENDING ({pendingCount})
+            <TabsTrigger value="PENDING" className="min-w-0 flex-1 overflow-hidden text-ellipsis px-0.5 py-1 text-[10px]" aria-label="Filter by status PENDING">
+              PENDING {pendingCount}
             </TabsTrigger>
-            <TabsTrigger value="APPROVED" className="flex-1 px-1 py-1 text-[10px]" aria-label="Filter by status APPROVED">
-              APPROVED ({approvedCount})
+            <TabsTrigger value="APPROVED" className="min-w-0 flex-1 overflow-hidden text-ellipsis px-0.5 py-1 text-[10px]" aria-label="Filter by status APPROVED">
+              APPROVED {approvedCount}
             </TabsTrigger>
-            <TabsTrigger value="REJECTED" className="flex-1 px-1 py-1 text-[10px]" aria-label="Filter by status REJECTED">
-              REJECTED ({rejectedCount})
+            <TabsTrigger value="REJECTED" className="min-w-0 flex-1 overflow-hidden text-ellipsis px-0.5 py-1 text-[10px]" aria-label="Filter by status REJECTED">
+              REJECTED {rejectedCount}
             </TabsTrigger>
           </TabsList>
         </Tabs>
@@ -150,23 +185,26 @@ export default function CandidateQueue({
         <div style={styles.subFilterRow}>
           <div style={{ flex: 1, minWidth: 0 }}>
             <Select value={scenarioFilter} onValueChange={setScenarioFilter}>
-              <SelectTrigger className="h-6 text-[11px]" aria-label="Filter by scenario type">
+              <SelectTrigger className="h-6 min-w-0 px-2 text-[11px] [&>span]:min-w-0" aria-label="Filter by scenario type">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value="ALL">All Scenarios</SelectItem>
                 <SelectItem value="VEHICLE_PURSUIT">Vehicle Pursuit</SelectItem>
-                <SelectItem value="COMBAT">Combat</SelectItem>
+                <SelectItem value="COMBAT_ACTION">Combat Action</SelectItem>
                 <SelectItem value="POLICE_ENCOUNTER">Police Encounter</SelectItem>
                 <SelectItem value="CONFRONTATION">Confrontation</SelectItem>
                 <SelectItem value="GROUP_INTERACTION">Group Interaction</SelectItem>
+                <SelectItem value="CHARACTER_INTERACTION">Character Interaction</SelectItem>
+                <SelectItem value="COMEDIC_MOMENT">Comedic Moment</SelectItem>
+                <SelectItem value="OTHER">Other</SelectItem>
               </SelectContent>
             </Select>
           </div>
 
           <div style={{ flex: 1, minWidth: 0 }}>
             <Select value={sortBy} onValueChange={setSortBy}>
-              <SelectTrigger className="h-6 text-[11px]" aria-label="Sort candidates by">
+              <SelectTrigger className="h-6 min-w-0 px-2 text-[11px] [&>span]:min-w-0" aria-label="Sort candidates by">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
@@ -186,8 +224,8 @@ export default function CandidateQueue({
         role="feed"
         aria-label="Highlight candidate moments"
       >
-        <ScrollArea className="h-full w-full">
-          <div style={{ padding: '6px 10px', display: 'flex', flexDirection: 'column', gap: 6 }}>
+        <ScrollArea className="h-full w-full min-w-0">
+          <div style={styles.listInner}>
         {filteredCandidates.length === 0 ? (
           <div style={styles.empty}>
             <p style={styles.emptyText}>
@@ -199,16 +237,29 @@ export default function CandidateQueue({
             </p>
           </div>
         ) : (
-          filteredCandidates.map((cand) => {
-            const isSelected = cand.id === selectedCandidateId;
-            const Icon = getScenarioIcon(cand.scenario);
-            const duration = Math.max(0, cand.trim_end_sec - cand.trim_start_sec);
+          filteredCandidates.map((cand, candIndex) => {
+            const isSelected = cand.id != null && cand.id === selectedCandidateId;
+            const scenarioLabel = textOrNull(cand.scenario) || 'UNKNOWN';
+            const Icon = getScenarioIcon(scenarioLabel);
+            const trimStart = finiteOrNull(cand.trim_start_sec);
+            const trimEnd = finiteOrNull(cand.trim_end_sec);
+            const duration =
+              trimStart === null || trimEnd === null
+                ? null
+                : Math.max(0, trimEnd - trimStart);
+            const confidence = finiteOrNull(cand.confidence);
+            const concordanceLabel = textOrNull(cand.concordance);
+            const speechText = Array.isArray(cand.speech_segments)
+              ? cand.speech_segments
+                  .map((segment) => textOrNull(segment && segment.text))
+                  .find(Boolean) || null
+              : null;
             const isApproved = cand.status === 'APPROVED';
             const isRejected = cand.status === 'REJECTED';
 
             return (
               <Card
-                key={cand.id}
+                key={cand.id ?? `candidate-${candIndex}`}
                 style={{
                   ...styles.card,
                   ...(isSelected ? styles.selectedCard : {}),
@@ -217,7 +268,7 @@ export default function CandidateQueue({
                 }}
                 onClick={() => onSelectCandidate && onSelectCandidate(cand)}
                 role="article"
-                aria-label={`${cand.scenario} moment at ${fmtTime(cand.trim_start_sec)}`}
+                aria-label={`${scenarioLabel} moment at ${fmtTime(trimStart)}`}
                 tabIndex={0}
                 // Enter selects the card. Space is deliberately NOT handled
                 // here: the MasterPlayer window listener toggles
@@ -235,11 +286,18 @@ export default function CandidateQueue({
                 <div style={styles.cardTop}>
                   <div style={styles.scenarioGroup}>
                     <Icon size={16} aria-hidden="true" style={styles.scenarioIcon} />
-                    <span style={styles.scenarioName}>{cand.scenario}</span>
+                    <span style={styles.scenarioName} title={scenarioLabel}>
+                      {scenarioLabel}
+                    </span>
                   </div>
 
-                  <span style={styles.confidenceScore}>
-                    {cand.confidence != null ? `${Math.round(cand.confidence * 100)}%` : 'N/A'}
+                  <span
+                    style={styles.confidenceScore}
+                    title={confidence === null ? 'No confidence score' : undefined}
+                  >
+                    {confidence === null
+                      ? 'N/A'
+                      : `${Math.round(Math.min(1, Math.max(0, confidence)) * 100)}%`}
                   </span>
                 </div>
 
@@ -247,25 +305,30 @@ export default function CandidateQueue({
                 <div style={styles.cardMid}>
                   <div style={styles.timeSpan}>
                     <Clock size={16} aria-hidden="true" style={styles.timeIcon} />
-                    <span>{fmtTime(cand.trim_start_sec)} - {fmtTime(cand.trim_end_sec)}</span>
+                    <span style={styles.timeText}>
+                      {fmtTime(trimStart)} - {fmtTime(trimEnd)}
+                    </span>
                   </div>
 
                   <span style={styles.durationBadge}>
-                    {duration.toFixed(1)}s
+                    {duration === null ? '--' : `${duration.toFixed(1)}s`}
                   </span>
                 </div>
 
                 {/* Speech text preview snippet if available */}
-                {cand.speech_segments && cand.speech_segments.length > 0 && (
-                  <p style={styles.speechSnippet}>
-                    &ldquo;{cand.speech_segments[0].text}&rdquo;
+                {speechText && (
+                  <p style={styles.speechSnippet} title={speechText}>
+                    &ldquo;{speechText}&rdquo;
                   </p>
                 )}
 
                 {/* Card Bottom: Concordance & Decision Buttons */}
                 <div style={styles.cardBottom}>
-                  <span style={styles.concordanceBadge}>
-                    {cand.concordance || 'CONCORDANT'}
+                  <span
+                    style={styles.concordanceBadge}
+                    title={concordanceLabel || 'No concordance evidence'}
+                  >
+                    {concordanceLabel || '--'}
                   </span>
 
                   <div style={styles.actionsGroup}>
@@ -282,9 +345,9 @@ export default function CandidateQueue({
                         onUpdateStatus && onUpdateStatus(cand.id, isApproved ? 'PENDING' : 'APPROVED');
                       }}
                       title={isApproved ? 'Mark as Pending (A)' : 'Approve for Rendering (A)'}
-                      aria-label={`Approve ${cand.scenario} moment`}
+                      aria-label={`Approve ${scenarioLabel} moment`}
                     >
-                      <CheckCircle2 size={16} aria-hidden="true" />
+                      <CheckCircle2 size={16} aria-hidden="true" className="shrink-0" />
                       <span>{isApproved ? 'Approved' : 'Approve'}</span>
                     </Button>
 
@@ -301,9 +364,9 @@ export default function CandidateQueue({
                         onUpdateStatus && onUpdateStatus(cand.id, isRejected ? 'PENDING' : 'REJECTED');
                       }}
                       title={isRejected ? 'Mark as Pending (R)' : 'Reject moment (R)'}
-                      aria-label={`Reject ${cand.scenario} moment`}
+                      aria-label={`Reject ${scenarioLabel} moment`}
                     >
-                      <XCircle size={16} aria-hidden="true" />
+                      <XCircle size={16} aria-hidden="true" className="shrink-0" />
                       <span>{isRejected ? 'Rejected' : 'Reject'}</span>
                     </Button>
                   </div>
@@ -317,7 +380,7 @@ export default function CandidateQueue({
       </div>
 
       {/* Keyboard review shortcuts (see HighlightReviewWorkspace).
-          Two lines at 296px column width: the full text is kept (the
+          Two lines at the ~285px column width: the full text is kept (the
           interaction harness asserts on "pilih kandidat"), so this
           footer is 2 lines tall and the card/dock compaction below
           budgets for it. */}
@@ -335,11 +398,15 @@ const styles = {
     background: colors.surface,
     borderRight: `1px solid ${colors.borderStrong}`,
     height: '100%',
+    width: '100%',
+    maxWidth: '100%',
     minWidth: 0,
+    boxSizing: 'border-box',
     overflow: 'hidden',
   },
   header: {
-    padding: '8px 12px',
+    padding: '8px 10px',
+    minWidth: 0,
     borderBottom: `1px solid ${colors.border}`,
     display: 'flex',
     flexDirection: 'column',
@@ -350,13 +417,15 @@ const styles = {
     display: 'flex',
     justifyContent: 'space-between',
     alignItems: 'center',
-    gap: 8,
+    gap: 6,
+    minWidth: 0,
   },
   titleRight: {
     display: 'flex',
     alignItems: 'center',
     gap: 6,
     flexShrink: 0,
+    minWidth: 0,
   },
   collapseBtn: {
     width: 26,
@@ -376,15 +445,22 @@ const styles = {
     fontWeight: 700,
     color: colors.text,
     margin: 0,
+    flex: '1 1 auto',
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
   },
   statsBadge: {
-    fontSize: 11,
+    fontSize: 10,
     fontFamily: 'monospace',
+    fontVariantNumeric: 'tabular-nums',
     color: colors.accent,
     background: colors.accentSurface,
-    padding: '2px 6px',
+    padding: '2px 5px',
     borderRadius: 4,
     border: `1px solid ${colors.accentHover}`,
+    whiteSpace: 'nowrap',
   },
   tabsRow: {
     display: 'flex',
@@ -411,6 +487,7 @@ const styles = {
   subFilterRow: {
     display: 'flex',
     gap: 6,
+    minWidth: 0,
   },
   selectInput: {
     flex: 1,
@@ -430,6 +507,27 @@ const styles = {
     display: 'flex',
     flexDirection: 'column',
     gap: 6,
+    // Inline-size container so listInner can pin its width in cqw
+    // units (see listInner). Height stays flex-driven.
+    containerType: 'inline-size',
+  },
+  // Radix ScrollArea wraps this in a display:table div. Percentage
+  // widths inside a table size to max-content, so a nowrap speech
+  // snippet widened the whole list past the panel edge and the
+  // card's right side was cut off (measured 460px card in a 296px
+  // panel). Pinning the width to 100cqw of the list container gives
+  // the table a definite width; every card row also carries
+  // minWidth 0 / ellipsis so text truncates inside the card. Right
+  // padding clears the 14px always-visible Radix scrollbar.
+  listInner: {
+    padding: '6px 18px 6px 8px',
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 6,
+    width: '100cqw',
+    maxWidth: '100cqw',
+    minWidth: 0,
+    boxSizing: 'border-box',
   },
   empty: {
     padding: 24,
@@ -438,6 +536,7 @@ const styles = {
   emptyText: {
     color: colors.textSubtle,
     fontSize: 12,
+    overflowWrap: 'break-word',
   },
   shortcutHint: {
     padding: '5px 10px',
@@ -450,6 +549,8 @@ const styles = {
     lineHeight: 1.4,
     textAlign: 'center',
     flexShrink: 0,
+    minWidth: 0,
+    overflowWrap: 'break-word',
   },
   // All border longhands are fully atomic (per-side width/style/color):
   // React treats borderWidth/borderStyle/borderColor as shorthands for
@@ -477,6 +578,10 @@ const styles = {
     display: 'flex',
     flexDirection: 'column',
     gap: 2,
+    width: '100%',
+    maxWidth: '100%',
+    minWidth: 0,
+    boxSizing: 'border-box',
     cursor: 'pointer',
     transition: 'border-color 0.15s, background 0.15s',
   },
@@ -503,14 +608,19 @@ const styles = {
     display: 'flex',
     justifyContent: 'space-between',
     alignItems: 'center',
+    gap: 8,
+    minWidth: 0,
   },
   scenarioGroup: {
     display: 'flex',
     alignItems: 'center',
     gap: 6,
+    flex: '1 1 auto',
+    minWidth: 0,
   },
   scenarioIcon: {
     color: colors.accent,
+    flexShrink: 0,
   },
   scenarioName: {
     fontSize: 13,
@@ -518,6 +628,10 @@ const styles = {
     color: colors.text,
     letterSpacing: '-0.01em',
     lineHeight: 1.3,
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
   },
   confidenceScore: {
     fontSize: 11,
@@ -529,11 +643,15 @@ const styles = {
     border: `1px solid ${colors.successSurface}`,
     padding: '1px 5px',
     borderRadius: 3,
+    flexShrink: 0,
+    whiteSpace: 'nowrap',
   },
   cardMid: {
     display: 'flex',
     justifyContent: 'space-between',
     alignItems: 'center',
+    gap: 8,
+    minWidth: 0,
   },
   timeSpan: {
     display: 'flex',
@@ -543,9 +661,18 @@ const styles = {
     color: colors.textMuted,
     fontFamily: 'monospace',
     fontVariantNumeric: 'tabular-nums',
+    flex: '1 1 auto',
+    minWidth: 0,
+  },
+  timeText: {
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
   },
   timeIcon: {
     color: colors.textSubtle,
+    flexShrink: 0,
   },
   durationBadge: {
     fontSize: 11,
@@ -555,6 +682,8 @@ const styles = {
     background: colors.border,
     padding: '1px 5px',
     borderRadius: 3,
+    flexShrink: 0,
+    whiteSpace: 'nowrap',
   },
   speechSnippet: {
     fontSize: 12,
@@ -565,11 +694,21 @@ const styles = {
     whiteSpace: 'nowrap',
     overflow: 'hidden',
     textOverflow: 'ellipsis',
+    // Without minWidth 0 the nowrap snippet's min-content is the full
+    // sentence, which forced the card wider than the panel.
+    minWidth: 0,
+    maxWidth: '100%',
   },
   cardBottom: {
     display: 'flex',
     justifyContent: 'space-between',
     alignItems: 'center',
+    // Wraps only at the narrowest column width: concordance keeps its
+    // own line and the decision buttons move below instead of being
+    // pushed past the card edge.
+    flexWrap: 'wrap',
+    gap: 4,
+    minWidth: 0,
     marginTop: 0,
     paddingTop: 4,
     borderTop: `1px solid ${colors.border}`,
@@ -581,16 +720,24 @@ const styles = {
     color: colors.textMuted,
     letterSpacing: '0.04em',
     lineHeight: 1.4,
+    flex: '1 1 auto',
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
   },
   actionsGroup: {
     display: 'flex',
     gap: 4,
+    flexShrink: 0,
+    marginLeft: 'auto',
   },
   actionBtn: {
     display: 'flex',
     alignItems: 'center',
     gap: 3,
-    padding: '2px 6px',
+    padding: '2px 5px',
+    minWidth: 0,
     borderRadius: 3,
     fontSize: 10,
     fontWeight: 600,

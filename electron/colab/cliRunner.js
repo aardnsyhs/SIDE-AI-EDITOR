@@ -14,7 +14,12 @@ const {
   createHeartbeatTracker,
   assertFreeSpace,
 } = require("./colabRunner");
-const { sanitizeSessionName, classifyCliError } = require("./cliClient");
+const {
+  sanitizeSessionName,
+  classifyCliError,
+  RUNNER_UPLOAD_CONCURRENCY,
+  normalizeUploadConcurrency,
+} = require("./cliClient");
 const { updateSessionRecord, readSessionRecord } = require("./sessionRecord");
 const { buildAlreadyRunningError } = require("./analysisOwner");
 const { provisionDriveToken, DRIVE_TOKEN_REMOTE_PATH } = require("./driveProvision");
@@ -95,6 +100,35 @@ const QWEN_PARSED_KEYS = [
   "hud_events",
   "proper_noun_corrections",
 ];
+// Optional parsed keys: Qwen-localized moment bounds (schema v2) and
+// pipeline-appended limitations. Legacy checkpoints without them stay
+// valid; partial qwen_raw.json (complete=false, slices[]) also verifies
+// here by its top-level first-slice mirror, and the pipeline itself
+// downgrades validate to analyze for missing slices.
+const QWEN_OPTIONAL_KEYS = ["momen_mulai_detik", "momen_selesai_detik", "limitations"];
+// Observed clip taxonomy; "seru" is the legacy category from
+// pre-taxonomy checkpoints and stays accepted on restore.
+const QWEN_CATEGORIES = [
+  "lucu",
+  "grup",
+  "romantis",
+  "konfrontasi",
+  "aksi",
+  "kejar_kejaran",
+  "polisi",
+  "seru",
+  "netral",
+];
+const QWEN_SCORE_KEYS = [
+  "lucu",
+  "grup",
+  "romantis",
+  "konfrontasi",
+  "aksi",
+  "kejar_kejaran",
+  "polisi",
+  "seru",
+];
 
 const CHECKPOINT_ARTIFACTS = [
   { fileName: "whisper.json", stage: "transcribing" },
@@ -157,7 +191,7 @@ function verifyArtifactObject(fileName, data, jobId) {
       return { ok: false, reason: "qwen_raw.json has no parsed object" };
     }
     const extra = Object.keys(parsed).filter(
-      (k) => !QWEN_PARSED_KEYS.includes(k) && k !== "limitations",
+      (k) => !QWEN_PARSED_KEYS.includes(k) && !QWEN_OPTIONAL_KEYS.includes(k),
     );
     if (extra.length > 0) {
       return { ok: false, reason: `qwen_raw.json parsed has unexpected keys: ${extra.join(",")}` };
@@ -167,14 +201,16 @@ function verifyArtifactObject(fileName, data, jobId) {
         return { ok: false, reason: `qwen_raw.json parsed is missing ${key}` };
       }
     }
-    if (!["lucu", "seru", "romantis", "netral"].includes(parsed.kategori_utama)) {
+    if (!QWEN_CATEGORIES.includes(parsed.kategori_utama)) {
       return { ok: false, reason: "qwen_raw.json parsed has an invalid kategori_utama" };
     }
     if (
       !parsed.skor ||
       typeof parsed.skor !== "object" ||
-      !["lucu", "seru", "romantis"].every(
-        (k) => isFiniteNumber(parsed.skor[k]) && parsed.skor[k] >= 0 && parsed.skor[k] <= 10,
+      Array.isArray(parsed.skor) ||
+      Object.keys(parsed.skor).length === 0 ||
+      !Object.entries(parsed.skor).every(
+        ([k, v]) => QWEN_SCORE_KEYS.includes(k) && isFiniteNumber(v) && v >= 0 && v <= 10,
       )
     ) {
       return { ok: false, reason: "qwen_raw.json parsed has invalid skor values" };
@@ -880,14 +916,33 @@ function createColabCliRunner(opts) {
     }
   }
 
-  async function stopSessionSafe(sessionName) {
-    if (!sessionName) return;
-    try {
-      await cli.stop(sessionName);
-      activeSessions.delete(sessionName);
-    } catch {
-      // Keep in activeSessions so quit cleanup can retry
-    }
+  // Returns true only when the session is confirmed stopped, so callers
+  // can release early (after final download) without the finally block
+  // paying for a second stop, while a failed stop is still retried by
+  // the finally block / quit cleanup via activeSessions.
+  // Concurrent stop requests for one session (cancel racing the attempt
+  // finally, quit cleanup racing both) share a single cli.stop call
+  // instead of paying for duplicate stops. The entry clears on settle,
+  // so a later retry after a failed stop still runs.
+  const stopInFlight = new Map();
+  function stopSessionSafe(sessionName) {
+    if (!sessionName) return Promise.resolve(true);
+    const existing = stopInFlight.get(sessionName);
+    if (existing) return existing;
+    const promise = (async () => {
+      try {
+        await cli.stop(sessionName);
+        activeSessions.delete(sessionName);
+        return true;
+      } catch {
+        // Keep in activeSessions so quit cleanup can retry
+        return false;
+      } finally {
+        stopInFlight.delete(sessionName);
+      }
+    })();
+    stopInFlight.set(sessionName, promise);
+    return promise;
   }
 
   async function runSingleAttempt({
@@ -929,9 +984,84 @@ function createColabCliRunner(opts) {
     const driveSettings = resolveDriveSettings();
     let driveProvisioned = false;
 
+    // Parallel chunk uploads / overlapped install run several CLI
+    // children at once, so cancel must be able to kill all of them, not
+    // only the most recent. activeChild stays for compatibility.
+    if (!cancelState.activeChildren) cancelState.activeChildren = new Set();
     const trackChild = (proc) => {
       cancelState.activeChild = proc;
+      if (proc) {
+        cancelState.activeChildren.add(proc);
+        if (typeof proc.once === "function") {
+          proc.once("close", () => cancelState.activeChildren.delete(proc));
+        }
+      }
     };
+
+    // Stage timing instrumentation (efficiency, 2026-12-11): one
+    // structured log line per stage with a monotonic duration, so a live
+    // run finally yields a per-stage breakdown (provision / upload /
+    // install / launch / poll / download / import) instead of inference
+    // from progress timestamps. Fields are ids and numbers only: never
+    // paths, tokens, or command text. Overlapped stages (upload and
+    // install run concurrently) carry overlapped: true; their durations
+    // sum to more than wall clock by design.
+    const monotonicNow =
+      typeof opts.monotonicNowFn === "function"
+        ? opts.monotonicNowFn
+        : () => performance.now();
+    function logStageTiming(stage, startedAt, outcome, extra = {}) {
+      if (log && typeof log.info === "function") {
+        log.info("colab_cli_stage_timing", {
+          jobId,
+          vodId,
+          sessionName,
+          attempt: resumeAttempt,
+          reattach: Boolean(reattach),
+          stage,
+          durationMs:
+            extra.durationMs !== undefined
+              ? Math.max(0, Math.round(extra.durationMs))
+              : Math.max(0, Math.round(monotonicNow() - startedAt)),
+          outcome,
+          ...extra,
+        });
+      }
+    }
+    async function timedStage(stage, fn, extra = {}) {
+      const startedAt = monotonicNow();
+      try {
+        const result = await fn();
+        logStageTiming(
+          stage,
+          startedAt,
+          cancelState.canceled ? "canceled" : "ok",
+          extra,
+        );
+        return result;
+      } catch (err) {
+        logStageTiming(stage, startedAt, "error", {
+          ...extra,
+          code: err && err.code ? err.code : null,
+        });
+        throw err;
+      }
+    }
+    // Checkpoint downloads happen inside the poll loop; aggregate them
+    // into the poll timing line instead of logging per artifact.
+    let checkpointDownloadCount = 0;
+    let checkpointDownloadMs = 0;
+    // Set once the session is confirmed stopped after the final
+    // download, so merge/import run without holding the T4 idle and the
+    // finally block does not stop a second time.
+    let sessionReleased = false;
+    // Poll timing is logged from the attempt finally (the loop has many
+    // throw/return exits), with the exact end time captured at loop exit.
+    let pollStartedAt = null;
+    let pollEndedAt = null;
+    let pollCount = 0;
+    let pollOutcome = "error";
+    let lastPollStage = null;
 
     // Download one stage artifact right after the poll observes its
     // stage complete, verify it, and record it in the manifest. A
@@ -939,6 +1069,8 @@ function createColabCliRunner(opts) {
     // final-download repair pass is the last chance.
     async function downloadAndRecordCheckpoint(fileName, stage, runtimeId, driveInfo) {
       const localPath = path.join(sliceOutputDir, fileName);
+      const downloadStartedAt = monotonicNow();
+      checkpointDownloadCount += 1;
       try {
         // The real colab CLI does not create the destination directory:
         // on a fresh job colab_jobs/<jobId>/output does not exist yet
@@ -954,6 +1086,7 @@ function createColabCliRunner(opts) {
           isCanceled: () => cancelState.canceled,
         });
       } catch (err) {
+        checkpointDownloadMs += monotonicNow() - downloadStartedAt;
         if (log && typeof log.warn === "function") {
           log.warn("colab_cli_checkpoint_download_failed", {
             jobId,
@@ -964,6 +1097,7 @@ function createColabCliRunner(opts) {
         }
         return { ok: false, reason: `download failed: ${redactSensitiveText(err.message)}` };
       }
+      checkpointDownloadMs += monotonicNow() - downloadStartedAt;
       const recorded = recordVerifiedArtifact(
         fsApi,
         jobDir,
@@ -1036,11 +1170,34 @@ function createColabCliRunner(opts) {
       message: "CLI (WSL): checking WSL2 and google-colab-cli...",
     });
 
-    const wslStatus = await cli.checkWslAvailable();
+    // Preflight reads are independent (WSL status, CLI version, session
+    // collision listing): run them concurrently instead of paying three
+    // sequential WSL spawns per attempt, but keep the exact error
+    // precedence of the sequential version (WSL, then version, then
+    // collision). The collision check also moves out of the try block
+    // below: previously its throw landed in the catch/finally that
+    // downloads pipeline.log from, and stops, the very session name that
+    // collided, which may be another attempt's live session.
+    const preflightStartedAt = monotonicNow();
+    const [wslResult, verResult, collisionResult] = await Promise.allSettled([
+      cli.checkWslAvailable(),
+      cli.checkCliVersion(),
+      reattach ? Promise.resolve() : checkSessionCollision(),
+    ]);
+    const preflightFailed =
+      wslResult.status === "rejected" ||
+      verResult.status === "rejected" ||
+      collisionResult.status === "rejected" ||
+      !(wslResult.value && wslResult.value.available) ||
+      Boolean(verResult.value && (verResult.value.timedOut || !verResult.value.installed));
+    logStageTiming("preflight", preflightStartedAt, preflightFailed ? "error" : "ok");
+    if (wslResult.status === "rejected") throw wslResult.reason;
+    const wslStatus = wslResult.value;
     if (!wslStatus.available) {
       throw classifyCliError(`wsl.exe not installed: ${wslStatus.error || ""}`, -1);
     }
-    const ver = await cli.checkCliVersion();
+    if (verResult.status === "rejected") throw verResult.reason;
+    const ver = verResult.value;
     if (ver.timedOut) {
       throw classifyCliError(
         `google-colab-cli version check timed out (${redactSensitiveText(ver.error || "colab version")}); the CLI may be slow, not missing. Retry the analysis.`,
@@ -1050,6 +1207,7 @@ function createColabCliRunner(opts) {
     if (!ver.installed) {
       throw classifyCliError("command not found: colab", 127);
     }
+    if (collisionResult.status === "rejected") throw collisionResult.reason;
     if (cancelState.canceled) return { canceled: true };
 
     emitProgress(jobId, vodId, {
@@ -1072,12 +1230,13 @@ function createColabCliRunner(opts) {
           last_seen_at: new Date().toISOString(),
         });
       } else {
-        await checkSessionCollision();
-        await cli.newSession(sessionName, {
-          gpu: "T4",
-          timeoutMs: opts.newSessionTimeoutMs || 660_000,
-          onChild: trackChild,
-        });
+        await timedStage("provision", () =>
+          cli.newSession(sessionName, {
+            gpu: "T4",
+            timeoutMs: opts.newSessionTimeoutMs || 660_000,
+            onChild: trackChild,
+          }),
+        );
         // Only track the session after provision succeeded: a failed
         // newSession must not leave a ghost name for quit cleanup to chase.
         activeSessions.add(sessionName);
@@ -1117,32 +1276,72 @@ function createColabCliRunner(opts) {
           vodBytes = 0;
         }
         assertFreeSpace(fsApi, jobDir, vodBytes);
-        await cli.uploadChunked(sessionName, vodPath, `/content/${remoteVideoName}`, {
-          onChild: trackChild,
-          isCanceled: () => cancelState.canceled,
-          onProgress: ({ uploadedBytes, totalBytes }) => {
-            const mb = (n) => (n / 1024 / 1024).toFixed(1);
-            emitProgress(jobId, vodId, {
-              stage: "COLAB_UPLOADING",
-              status: "RUNNING",
-              percent: 20 + Math.floor((uploadedBytes / totalBytes) * 9),
-              message: `CLI (WSL): uploading ${remoteVideoName} (${mb(uploadedBytes)} / ${mb(totalBytes)} MB)...`,
-            });
+        // Efficiency (2026-12-11): upload and install are independent
+        // (Contents API part writes vs pip install on the runtime; neither
+        // reads the other's output), so they overlap instead of leaving
+        // the provisioned T4 idle through the upload and then idling the
+        // uplink through the install. Chunk parts upload with bounded
+        // concurrency (opts.uploadConcurrency, default 3, cap 4; set 1 to
+        // revert to fully sequential). Failure semantics: both settle
+        // (cancel kills every tracked child), cancel wins, then the
+        // upload error, then the install error, matching the sequential
+        // precedence. A failed side wastes at most the overlapped work on
+        // a session that is about to be stopped anyway.
+        const uploadConcurrency = normalizeUploadConcurrency(
+          opts.uploadConcurrency === undefined
+            ? RUNNER_UPLOAD_CONCURRENCY
+            : opts.uploadConcurrency,
+        );
+        const uploadPromise = timedStage(
+          "upload",
+          () =>
+            cli.uploadChunked(sessionName, vodPath, `/content/${remoteVideoName}`, {
+              concurrency: uploadConcurrency,
+              onChild: trackChild,
+              isCanceled: () => cancelState.canceled,
+              onProgress: ({ uploadedBytes, totalBytes }) => {
+                const mb = (n) => (n / 1024 / 1024).toFixed(1);
+                emitProgress(jobId, vodId, {
+                  stage: "COLAB_UPLOADING",
+                  status: "RUNNING",
+                  percent: 20 + Math.floor((uploadedBytes / totalBytes) * 9),
+                  message: `CLI (WSL): uploading ${remoteVideoName} (${mb(uploadedBytes)} / ${mb(totalBytes)} MB), installing dependencies in parallel...`,
+                });
+              },
+            }),
+          { overlapped: true, concurrency: uploadConcurrency, bytes: vodBytes },
+        );
+        const installPromise = timedStage(
+          "install",
+          () =>
+            cli.install(sessionName, undefined, {
+              onChild: trackChild,
+              isCanceled: () => cancelState.canceled,
+            }),
+          { overlapped: true },
+        );
+        // If the upload lands first, surface the install wait in the UI;
+        // percent never goes backwards (upload progress caps at 29).
+        uploadPromise.then(
+          () => {
+            if (!cancelState.canceled) {
+              emitProgress(jobId, vodId, {
+                stage: "COLAB_INSTALLING",
+                status: "RUNNING",
+                percent: 30,
+                message: "CLI (WSL): installing pinned ML dependencies on T4 runtime...",
+              });
+            }
           },
-        });
+          () => {},
+        );
+        const [uploadResult, installResult] = await Promise.allSettled([
+          uploadPromise,
+          installPromise,
+        ]);
         if (cancelState.canceled) return { canceled: true };
-
-        emitProgress(jobId, vodId, {
-          stage: "COLAB_INSTALLING",
-          status: "RUNNING",
-          percent: 30,
-          message: "CLI (WSL): installing pinned ML dependencies on T4 runtime...",
-        });
-        await cli.install(sessionName, undefined, {
-          onChild: trackChild,
-          isCanceled: () => cancelState.canceled,
-        });
-        if (cancelState.canceled) return { canceled: true };
+        if (uploadResult.status === "rejected") throw uploadResult.reason;
+        if (installResult.status === "rejected") throw installResult.reason;
 
         // Phase 3: provision a fresh short-lived Drive access token for
         // this attempt (including resume attempts). Re-attach skips
@@ -1150,6 +1349,7 @@ function createColabCliRunner(opts) {
         // provisioning failure only disables Drive backup for this
         // attempt; the pipeline runs without --drive-backup and Phase 1
         // local durability continues.
+        const driveProvisionStartedAt = monotonicNow();
         if (driveSettings.enabled && driveSettings.folderId) {
           const provisioned = await provisionDriveToken({
             getTokenFn: opts.getDriveAccessToken,
@@ -1182,6 +1382,11 @@ function createColabCliRunner(opts) {
               "Drive backup is enabled but no Drive folder is configured; run the Drive folder setup in Settings.",
           });
         }
+        if (driveSettings.enabled) {
+          logStageTiming("drive_provision", driveProvisionStartedAt, "ok", {
+            provisioned: driveProvisioned,
+          });
+        }
         if (cancelState.canceled) return { canceled: true };
 
         // Phase 1 resume: restore verified stage artifacts into
@@ -1197,6 +1402,7 @@ function createColabCliRunner(opts) {
         // restored downgrades the effective resume stage instead of
         // failing the job or launching a stage without its input.
         let effectiveResumeStage = resumeStage;
+        const restoreStartedAt = monotonicNow();
         if (resumeStage !== "transcribe") {
           const entries = readCheckpointManifest(fsApi, jobDir);
           const needed =
@@ -1349,6 +1555,10 @@ function createColabCliRunner(opts) {
             last_seen_at: new Date().toISOString(),
           });
           if (cancelState.canceled) return { canceled: true };
+          logStageTiming("restore", restoreStartedAt, "ok", {
+            requestedStage: resumeStage,
+            effectiveStage: effectiveResumeStage,
+          });
         }
 
         // Transmit worker/colab_pipeline.py via exec stdin (reads locally; no extra upload needed)
@@ -1444,14 +1654,16 @@ function createColabCliRunner(opts) {
           percent: 35,
           message: "CLI (WSL): starting Whisper + Qwen2.5-VL pipeline in background...",
         });
-        const launchRes = await cli.execCode(sessionName, launchCode, {
-          execTimeoutSec: 0,
-          timeoutMs: 600_000,
-          onChild: trackChild,
-          // Side-effecting pipeline start: never auto-retried, a timeout
-          // must name this operation so it is not confused with others.
-          operation: "colab exec launch-pipeline",
-        });
+        const launchRes = await timedStage("launch", () =>
+          cli.execCode(sessionName, launchCode, {
+            execTimeoutSec: 0,
+            timeoutMs: 600_000,
+            onChild: trackChild,
+            // Side-effecting pipeline start: never auto-retried, a timeout
+            // must name this operation so it is not confused with others.
+            operation: "colab exec launch-pipeline",
+          }),
+        );
         launchRuntimeId = extractRuntimeId(launchRes);
         if (!launchRuntimeId && log && typeof log.warn === "function") {
           log.warn("colab_cli_runtime_id_missing", {
@@ -1492,7 +1704,9 @@ function createColabCliRunner(opts) {
       // recording it, so the manifest knows about the off-machine copy.
       let lastDriveBackup = {};
 
+      pollStartedAt = monotonicNow();
       for (let poll = 0; poll < maxPolls; poll += 1) {
+        pollCount = poll + 1;
         if (cancelState.canceled) return { canceled: true };
         await sleepFn(pollIntervalMs);
         if (cancelState.canceled) return { canceled: true };
@@ -1632,6 +1846,7 @@ function createColabCliRunner(opts) {
                 });
               }
               lastObservedStage = prog.stage;
+              lastPollStage = prog.stage;
             }
             // Phase 1 durability: when a poll observes a new stage, the
             // previous stage's artifact already exists on the runtime
@@ -1705,6 +1920,8 @@ function createColabCliRunner(opts) {
         }
       }
 
+      pollEndedAt = monotonicNow();
+      pollOutcome = pipelineDone ? "ok" : "error";
       if (!pipelineDone) {
         throw new ColabMcpError(
           "PIPELINE_TIMEOUT",
@@ -1712,6 +1929,7 @@ function createColabCliRunner(opts) {
         );
       }
 
+      const finalDownloadStartedAt = monotonicNow();
       emitProgress(jobId, vodId, {
         stage: "COLAB_DOWNLOADING",
         status: "RUNNING",
@@ -1797,6 +2015,25 @@ function createColabCliRunner(opts) {
           );
         }
       }
+      logStageTiming("download", finalDownloadStartedAt, "ok", {
+        checkpointDownloads: checkpointDownloadCount,
+      });
+      if (cancelState.canceled) return { canceled: true };
+
+      // Every output is verified locally, so the runtime has no further
+      // role: release the T4 now instead of holding it idle through the
+      // local merge/import. A failed stop leaves sessionReleased false
+      // and the finally block retries it; pipeline.log capture on a
+      // later merge/import failure is skipped only when the release
+      // actually succeeded (the pipeline already finished and its
+      // outputs are verified, so the log is diagnostic only).
+      {
+        const stopStartedAt = monotonicNow();
+        sessionReleased = await stopSessionSafe(sessionName);
+        logStageTiming("stop", stopStartedAt, sessionReleased ? "ok" : "error", {
+          early: true,
+        });
+      }
       if (cancelState.canceled) return { canceled: true };
 
       emitProgress(jobId, vodId, {
@@ -1812,33 +2049,41 @@ function createColabCliRunner(opts) {
           : "python";
       const mergedPath = path.join(jobDir, "colab_merged.json");
 
-      await runPythonWorker(
-        spawnFn,
-        pythonExe,
-        [
-          mergeScriptPath,
+      await timedStage("merge", () =>
+        runPythonWorker(
+          spawnFn,
+          pythonExe,
+          [
+            mergeScriptPath,
           path.join(jobDir, "colab_jobs"),
           "--vod-id",
           vodId,
           "-o",
-          mergedPath,
-        ],
-        repoRoot,
-        { timeoutMs: 300_000, onChild: trackChild },
+            mergedPath,
+          ],
+          repoRoot,
+          { timeoutMs: 300_000, onChild: trackChild },
+        ),
       );
       if (cancelState.canceled) return { canceled: true };
 
-      await runPythonWorker(
-        spawnFn,
-        pythonExe,
-        [importScriptPath, mergedPath, "--job-dir", jobDir],
-        repoRoot,
-        { timeoutMs: 300_000, onChild: trackChild },
+      await timedStage("import", () =>
+        runPythonWorker(
+          spawnFn,
+          pythonExe,
+          [importScriptPath, mergedPath, "--job-dir", jobDir],
+          repoRoot,
+          { timeoutMs: 300_000, onChild: trackChild },
+        ),
       );
 
       return { canceled: false, sessionName };
     } catch (err) {
       if (cancelState.canceled) return { canceled: true };
+      // Skip the log capture when the session was already released after
+      // a verified final download: it would only fail against a stopped
+      // session and delay the error report.
+      if (sessionReleased) throw err;
       try {
         await cli.download(
           sessionName,
@@ -1853,7 +2098,28 @@ function createColabCliRunner(opts) {
     } finally {
       if (heartbeat) heartbeatTrackers.delete(heartbeat);
       cancelState.activeChild = null;
-      await stopSessionSafe(sessionName);
+      if (pollStartedAt !== null) {
+        logStageTiming(
+          "poll",
+          pollStartedAt,
+          cancelState.canceled ? "canceled" : pollOutcome,
+          {
+            durationMs: (pollEndedAt || monotonicNow()) - pollStartedAt,
+            pollCount,
+            pollIntervalMs,
+            checkpointDownloads: checkpointDownloadCount,
+            checkpointDownloadMs: Math.round(checkpointDownloadMs),
+            lastStage: lastPollStage,
+          },
+        );
+      }
+      if (!sessionReleased) {
+        const stopStartedAt = monotonicNow();
+        const stopped = await stopSessionSafe(sessionName);
+        logStageTiming("stop", stopStartedAt, stopped ? "ok" : "error", {
+          early: false,
+        });
+      }
     }
   }
 
@@ -1886,6 +2152,7 @@ function createColabCliRunner(opts) {
     const cancelState = {
       canceled: false,
       activeChild: null,
+      activeChildren: new Set(),
       sessionName: sanitizeSessionName(jobId),
       vodId,
     };
@@ -2062,6 +2329,7 @@ function createColabCliRunner(opts) {
     const cancelState = {
       canceled: false,
       activeChild: null,
+      activeChildren: new Set(),
       sessionName,
       vodId: resolvedVodId,
     };
@@ -2146,9 +2414,13 @@ function createColabCliRunner(opts) {
     const state = activeJobs.get(jobId);
     if (!state) return { ok: false, error: "No active Colab CLI job with that ID" };
     state.canceled = true;
-    if (state.activeChild) {
+    // Parallel uploads / overlapped install can have several CLI
+    // children in flight: kill every tracked child, not only the last.
+    const children = new Set(state.activeChildren || []);
+    if (state.activeChild) children.add(state.activeChild);
+    for (const child of children) {
       try {
-        state.activeChild.kill();
+        child.kill();
       } catch {
         // ignore kill error
       }

@@ -68,10 +68,10 @@ def test_qwen_prompt_drafts_hook_text_mocked() -> None:
     long_hook = normalize_hook_text(" ".join(f"w{i}" for i in range(15)))
     assert len(long_hook.split()) == HOOK_MAX_WORDS
 
-    # Notebook Cell 7 stays in sync
+    # Notebook hook persistence stays in sync (cell 6 writes qwen_raw).
     nb = json.loads(Path("worker/SIDE-AI-EDITOR-Colab-v2.ipynb").read_text(encoding="utf-8"))
-    cell7_src = "".join(nb["cells"][7]["source"])
-    assert '"hook_text": hook_text' in cell7_src
+    cell6_src = "".join(nb["cells"][6]["source"])
+    assert '"hook_text": hook_text' in cell6_src
 
 
 def test_merge_preserves_hook_text_verbatim() -> None:

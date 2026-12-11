@@ -14,8 +14,16 @@ export default function CropGuide916({
   cropOffsetX = 0.5,
   onChangeCropOffsetX,
   showOverlay = true,
-  showGuides = true,
+  // Band guides (dashed separators + TOP BLUR / CENTER SHARP /
+  // BOTTOM BLUR labels) are opt-in: they are calibration aids, not
+  // part of the rendered clip, so they stay off until the user
+  // explicitly enables them in MasterPlayer. The watermark is part
+  // of the render preview and is gated separately; the subtitle
+  // overlay is independent of both.
+  showGuides = false,
+  showWatermark = true,
   activeSubtitleCard = null,
+  activeWordIndex = -1,
 }) {
   const cropWindowRef = useRef(null);
   const [cropHeightPx, setCropHeightPx] = useState(0);
@@ -59,7 +67,13 @@ export default function CropGuide916({
   // Portrait width inside a 16:9 viewport: (9/16) / (16/9) = 81 / 256 = 31.640625%.
   const PORTRAIT_WIDTH_PCT = ((canvas.width / canvas.height) / (16 / 9)) * 100;
   const maxLeftPct = 100 - PORTRAIT_WIDTH_PCT;
-  const leftPct = Math.max(0, Math.min(1.0, cropOffsetX)) * maxLeftPct;
+  // A null/NaN crop from the pipeline must not poison the geometry
+  // (NaN% left/width); fall back to the centred default.
+  const safeCropOffsetX =
+    typeof cropOffsetX === 'number' && Number.isFinite(cropOffsetX)
+      ? Math.max(0, Math.min(1, cropOffsetX))
+      : 0.5;
+  const leftPct = safeCropOffsetX * maxLeftPct;
 
   const topBandPct = (bands.top_blur.height / canvas.height) * 100;
   const centerBandPct = (bands.center_sharp.height / canvas.height) * 100;
@@ -81,6 +95,32 @@ export default function CropGuide916({
     activeSubtitleCard && typeof activeSubtitleCard.text === 'string'
       ? activeSubtitleCard.text.trim()
       : '';
+
+  // Word-by-word karaoke highlight (preview only; the rendered clip
+  // keeps the frozen whole-card typography). Only when the card's
+  // word timings line up 1:1 with the displayed text tokens: a
+  // mismatch (edited text, placeholder words) falls back to the
+  // plain whole card rather than highlighting the wrong word or
+  // changing the displayed text. Colour is the only difference
+  // between word states, so line breaks and layout never shift.
+  const subtitleTokens = subtitleText ? subtitleText.split(/\s+/) : [];
+  const timedWords =
+    activeSubtitleCard && Array.isArray(activeSubtitleCard.words)
+      ? activeSubtitleCard.words
+      : null;
+  const hasWordSync =
+    timedWords !== null &&
+    timedWords.length === subtitleTokens.length &&
+    timedWords.length > 0 &&
+    timedWords.every(
+      (w, i) =>
+        w &&
+        typeof w.word === 'string' &&
+        w.word.trim().toLowerCase() === subtitleTokens[i].toLowerCase(),
+    ) &&
+    Number.isInteger(activeWordIndex) &&
+    activeWordIndex >= 0 &&
+    activeWordIndex < subtitleTokens.length;
 
   const subtitleShadowFilter = subCfg.shadow && subCfg.shadow.enabled
     ? `drop-shadow(${subCfg.shadow.offset_x_px}px ${subCfg.shadow.offset_y_px}px ${subCfg.shadow.blur_px}px ${subCfg.shadow.color})`
@@ -108,7 +148,7 @@ export default function CropGuide916({
     if (viewportWidth <= 0) return;
     dragRef.current = {
       startX: e.clientX,
-      startOffset: cropOffsetX,
+      startOffset: safeCropOffsetX,
       viewportWidth,
       moved: false,
     };
@@ -228,7 +268,7 @@ export default function CropGuide916({
             zIndex: 3,
           }}
         >
-          {showGuides && (
+          {showWatermark && (
             <div
               data-testid="live-watermark-overlay"
               aria-hidden="true"
@@ -254,8 +294,9 @@ export default function CropGuide916({
           {subtitleText.length > 0 && (
             <div
               data-testid="live-subtitle-overlay"
+              data-active-word-index={hasWordSync ? activeWordIndex : -1}
               role="region"
-              aria-label="Live 9:16 subtitle preview"
+              aria-label={`Live 9:16 subtitle preview: ${subtitleText}`}
               style={{
                 position: 'absolute',
                 top: subCfg.anchor_y,
@@ -277,7 +318,34 @@ export default function CropGuide916({
                 userSelect: 'none',
               }}
             >
-              {subtitleText}
+              {hasWordSync ? (
+                <span aria-hidden="true">
+                  {subtitleTokens.map((token, tokenIndex) => (
+                    <React.Fragment key={`${tokenIndex}-${token}`}>
+                      {tokenIndex > 0 ? ' ' : ''}
+                      <span
+                        data-testid={
+                          tokenIndex === activeWordIndex
+                            ? 'live-subtitle-active-word'
+                            : undefined
+                        }
+                        style={{
+                          color:
+                            tokenIndex === activeWordIndex
+                              ? colors.skyText
+                              : tokenIndex < activeWordIndex
+                                ? subCfg.text_color
+                                : 'rgba(255, 255, 255, 0.45)',
+                        }}
+                      >
+                        {token}
+                      </span>
+                    </React.Fragment>
+                  ))}
+                </span>
+              ) : (
+                subtitleText
+              )}
             </div>
           )}
         </div>
@@ -333,6 +401,7 @@ const styles = {
     bottom: 0,
     display: 'flex',
     flexDirection: 'column',
+    overflow: 'hidden',
   },
   topBandGuide: {
     borderBottom: '1px dashed rgba(255, 255, 255, 0.35)',
@@ -347,6 +416,11 @@ const styles = {
     fontFamily: 'monospace',
     color: 'rgba(255, 255, 255, 0.6)',
     letterSpacing: '0.05em',
+    maxWidth: 'calc(100% - 8px)',
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    textAlign: 'center',
   },
   centerBandGuide: {
     display: 'flex',
@@ -360,6 +434,11 @@ const styles = {
     color: colors.skyBorder,
     letterSpacing: '0.06em',
     fontWeight: 600,
+    maxWidth: 'calc(100% - 8px)',
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    textAlign: 'center',
   },
   bottomBandGuide: {
     background: 'rgba(255, 255, 255, 0.04)',

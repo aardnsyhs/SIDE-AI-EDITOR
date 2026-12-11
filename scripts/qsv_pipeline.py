@@ -16,17 +16,19 @@ if _BASE_DIR not in sys.path:
 
 try:
     from scripts.render_orchestrator import (
-        resolve_audio_settings,
         build_audio_filter_chain,
         build_audio_output_args,
+        build_base_filter_graph,
+        resolve_audio_settings,
     )
 except ImportError:
     from render_orchestrator import (
-        resolve_audio_settings,
         build_audio_filter_chain,
         build_audio_output_args,
+        build_base_filter_graph,
+        resolve_audio_settings,
     )
-from scripts.runtime_safety import (
+from scripts.runtime_safety import (  # noqa: E402 - repo-root sys.path bootstrap above
     compute_media_timeout_sec,
     configure_logging,
     decode_stderr_excerpt,
@@ -51,9 +53,6 @@ def build_qsv_command(input_vod: str, output_path: str, start_time: str = None, 
     layout = get_layout_config()
     audio_settings = resolve_audio_settings()
     canvas = layout['canvas']
-    bands = layout['bands']
-    top_blur = bands['top_blur']
-    center_sharp = bands['center_sharp']
 
     cmd = ["ffmpeg", "-y"]
     if start_time:
@@ -64,31 +63,20 @@ def build_qsv_command(input_vod: str, output_path: str, start_time: str = None, 
     if duration:
         cmd.extend(["-t", str(duration)])
     
-    # Construct background filter from layout.json
-    filter_type = top_blur.get('filter_type', 'gblur')
-    blur_sigma = top_blur.get('blur_sigma', 12)
-    brightness_offset = top_blur.get('brightness_offset', -0.02)
-    
-    if filter_type == 'gblur':
-        bg_blur_filter = f"gblur=sigma={blur_sigma},eq=brightness={brightness_offset}"
-    elif filter_type == 'boxblur':
-        bg_blur_filter = f"boxblur={blur_sigma}:{blur_sigma},eq=brightness={brightness_offset}"
-    else:
-        bg_blur_filter = f"gblur=sigma={blur_sigma},eq=brightness={brightness_offset}"
-
-    center_h = center_sharp.get('height', 1000)
-    center_w = center_sharp.get('width', 1080)
-    overlay_y = center_sharp.get('y_start', 460)
-
-    # Filter graph: creates calibrated ambient 1080x1920 background + sharp center crop
-    filter_graph = (
-        f"[0:v]split=2[raw_main][raw_bg];"
-        f"[raw_bg]scale={canvas['width']}:{canvas['height']}:force_original_aspect_ratio=increase,"
-        f"crop={canvas['width']}:{canvas['height']},{bg_blur_filter}[bg_blur];"
-        f"[raw_main]scale=-1:{center_h},crop={center_w}:{center_h}[center_gameplay];"
-        f"[bg_blur][center_gameplay]overlay=0:{overlay_y}[base_video]"
+    # Shared 3-band graph builder: same geometry, Mode 1 push-in/punch,
+    # grade and vignette as the orchestrator fused path, in one pass.
+    try:
+        duration_sec = float(duration) if duration is not None else None
+    except (TypeError, ValueError):
+        duration_sec = None
+    filter_graph = build_base_filter_graph(
+        0.5,
+        ass_path=None,
+        out_label="base_video",
+        duration_sec=duration_sec,
+        layout=layout,
     )
-    
+
     cmd.extend([
         "-filter_complex", filter_graph,
         "-map", "[base_video]",

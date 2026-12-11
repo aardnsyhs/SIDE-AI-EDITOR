@@ -4,45 +4,46 @@ Verifies single-source-of-truth compliance, subtitle card generation,
 hardware encoder probing, and end-to-end rendering on fixture clip.
 """
 
-import os
-import sys
 import json
+import os
 import shutil
-import pytest
+import sys
 from pathlib import Path
+
+import pytest
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
-from scripts.render_orchestrator import (
-    probe_hardware_encoder,
+from scripts.qsv_pipeline import build_qsv_command  # noqa: E402 - repo-root sys.path bootstrap above
+from scripts.render_orchestrator import (  # noqa: E402 - repo-root sys.path bootstrap above
+    build_audio_master_command,
+    build_base_filter_graph,
+    build_remotion_props,
+    build_ttf_text_width_measurer,
+    build_video_encode_args,
     chunk_speech_to_subtitle_cards,
-    resolve_subtitle_cards,
+    create_ass_subtitle_file,
+    get_audio_config,
     get_layout_config,
     get_typography_config,
-    get_audio_config,
-    resolve_typography_settings,
-    resolve_audio_settings,
-    build_remotion_props,
-    build_audio_master_command,
+    probe_hardware_encoder,
     read_ttf_libass_scale_factor,
-    resolve_font_file_path,
-    build_ttf_text_width_measurer,
-    wrap_subtitle_lines,
-    verify_post_encode_audio_ceiling,
-    create_ass_subtitle_file,
-    resolve_qa_subtitle_payload,
-    write_qa_metadata_file,
-    run_qa_check,
     render_candidate,
-    build_base_filter_graph,
-    build_video_encode_args,
+    render_fused_qsv_ass,
     render_typography_ffmpeg_ass,
     render_typography_ffmpeg_ass_ex,
-    render_fused_qsv_ass,
+    resolve_audio_settings,
+    resolve_font_file_path,
+    resolve_qa_subtitle_payload,
+    resolve_subtitle_cards,
+    resolve_typography_settings,
+    run_qa_check,
+    verify_post_encode_audio_ceiling,
+    wrap_subtitle_lines,
+    write_qa_metadata_file,
 )
-from scripts.qsv_pipeline import build_qsv_command
 
 FIXTURE_CLIP = BASE_DIR / "tests/fixtures/test_clip.mp4"
 
@@ -698,7 +699,8 @@ def test_stage3_1_orchestrator_real_handoff_populated_empty_edited_missing(tmp_p
     assert qa_emp["gates"]["subtitles"]["status"] == "PASS"
     assert qa_emp["gates"]["subtitles"]["checks"]["subtitle_absent_as_expected"] is True
 
-    # Scenario E: Missing metadata stays INDETERMINATE; independent failed gates remain visible.
+    # Scenario E: Missing metadata stays INDETERMINATE and fail-closed,
+    # while independently measured gates still report their real status.
     cand_missing = {
         "candidate_id": "s31_missing",
         "trim_start_sec": 0.1,
@@ -716,9 +718,9 @@ def test_stage3_1_orchestrator_real_handoff_populated_empty_edited_missing(tmp_p
         allow_short_fixture=True,
     )
     assert res_miss["qa_passed"] is False
-    assert res_miss["qa_result"]["status"] == "FAIL"
-    assert res_miss["qa_result"]["seven_gates"]["gate_3_frame_rate"]["status"] == "FAIL"
-    assert res_miss["qa_result"]["seven_gates"]["gate_5_watermark"]["status"] == "INDETERMINATE"
+    assert res_miss["qa_result"]["status"] == "INDETERMINATE"
+    assert res_miss["qa_result"]["seven_gates"]["gate_3_frame_rate"]["status"] == "PASS"
+    assert res_miss["qa_result"]["seven_gates"]["gate_5_watermark"]["status"] == "PASS"
     assert res_miss["qa_result"]["gates"]["subtitles"]["status"] == "INDETERMINATE"
 
 
@@ -1023,7 +1025,7 @@ def test_render_orchestrator_subprocess_outside_repo_cwd_and_without_pythonpath(
         json.dumps({
             "job_id": "job_bootstrap_test",
             "source_path": str(tmp_path / "missing_source.mp4"),
-            "approved_candidates": [],
+            "approved_candidates": [{"candidate_id": "bootstrap_candidate"}],
         }),
         encoding="utf-8",
     )

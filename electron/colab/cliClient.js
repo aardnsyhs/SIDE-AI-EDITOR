@@ -15,6 +15,21 @@ const WSL_PATH_PREAMBLE =
 // size the MCP backend already proved against the same API.
 const DEFAULT_CHUNK_BYTES = 24 * 1024 * 1024;
 
+// Bounded parallel part uploads (efficiency, 2026-12-11). Each part is a
+// distinct remote path on the Contents API, so parts are independent
+// idempotent overwrites. The client default stays sequential (1): the
+// production runner opts in explicitly because it owns multi-child cancel
+// tracking. The cap matches the repo background-concurrency ceiling (4);
+// the runner uses 3 so one slow part cannot monopolize the uplink and a
+// failure abort still bounds wasted attempts.
+const MAX_UPLOAD_CONCURRENCY = 4;
+const RUNNER_UPLOAD_CONCURRENCY = 3;
+
+function normalizeUploadConcurrency(value) {
+  if (!Number.isFinite(value)) return 1;
+  return Math.min(MAX_UPLOAD_CONCURRENCY, Math.max(1, Math.floor(value)));
+}
+
 const PINNED_COLAB_PACKAGES = Object.freeze([
   "transformers==4.57.1",
   "accelerate==1.10.0",
@@ -584,12 +599,29 @@ function createColabCliClient(opts = {}) {
   /**
    * Upload a file that may exceed the Contents API single-request limit.
    * Files at most chunkBytes take the existing single `upload` path
-   * unchanged. Larger files are split locally by the explicit byte
-   * offsets in planUploadChunks (the whole file is never loaded into
-   * memory), uploaded part by part, then reassembled on the runtime by a
-   * Python snippet that verifies the byte count and deletes the parts.
-   * Local temp parts are removed on success and on failure (best-effort).
-   * Each part gets its own 300s timeout, so the overall call has no single
+   * unchanged. Larger files are split by the explicit byte offsets in
+   * planUploadChunks (the whole file is never loaded into memory),
+   * uploaded part by part, then reassembled on the runtime by a Python
+   * snippet that verifies the byte count and deletes the parts.
+   *
+   * Efficiency (2026-12-11): opts.concurrency > 1 uploads independent
+   * parts in parallel (bounded, see MAX_UPLOAD_CONCURRENCY). Each worker
+   * materializes only its own part file, so local temp disk is bounded by
+   * concurrency x chunkBytes instead of a full second copy of the file,
+   * and splitting overlaps the network instead of preceding it. A part
+   * file is deleted as soon as its part lands; a reassembly-failure
+   * re-upload re-materializes parts from the source offsets.
+   *
+   * Failure semantics are unchanged per part: up to 3 attempts per part
+   * (1s between attempts), plain upload capped at 1 attempt so attempts
+   * never multiply, and exactly one full re-upload on a reassembly size
+   * mismatch. When a part exhausts its attempts (or cancel is observed),
+   * workers claim no new parts and start no new retries; attempts already
+   * in flight settle (cancel also kills tracked children / pkill in the
+   * runner), then the first failure is thrown and reassembly never runs.
+   * Progress reports cumulative uploadedBytes (monotonic) with the index
+   * of the part that just landed, which may complete out of order.
+   * Each part gets its own timeout, so the overall call has no single
    * timeout that a 317 MB file could trip.
    */
   async function uploadChunked(
@@ -599,6 +631,7 @@ function createColabCliClient(opts = {}) {
     {
       chunkBytes = DEFAULT_CHUNK_BYTES,
       timeoutMsPerChunk = 300_000,
+      concurrency = 1,
       onProgress = null,
       onChild = null,
       isCanceled = null,
@@ -618,95 +651,149 @@ function createColabCliClient(opts = {}) {
         retryBackoffMs,
       });
     }
-
+    const workerCount = Math.min(
+      normalizeUploadConcurrency(concurrency),
+      plan.length,
+    );
+    const startedAt = performance.now();
+    let totalAttempts = 0;
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-colab-upload-"));
     try {
-      const partLocalPaths = [];
-      const partSizes = [];
-      // Split by the explicit byte offsets in the plan (m9): each part is
-      // read with fs.readSync at its exact [start, end), never by stream
-      // chunk boundaries, so part contents are exact even if a stream
-      // delivers short reads.
-      const fd = fs.openSync(localWinPath, "r");
-      try {
-        for (const part of plan) {
-          const buf = Buffer.allocUnsafe(part.size);
-          let read = 0;
-          while (read < part.size) {
-            const n = fs.readSync(fd, buf, read, part.size - read, part.start + read);
-            if (n === 0) {
-              throw new Error(
-                `Short read splitting ${localWinPath} at offset ${part.start + read}: expected ${part.size} bytes, got ${read}.`,
-              );
-            }
-            read += n;
-          }
-          const partLocal = path.join(tmpDir, `part${String(part.index + 1).padStart(4, "0")}`);
-          fs.writeFileSync(partLocal, buf);
-          partLocalPaths.push(partLocal);
-          partSizes.push(part.size);
-        }
-      } finally {
-        try {
-          fs.closeSync(fd);
-        } catch {
-          // ignore close error: the parts are already written
-        }
-      }
-
-      const partRemotePaths = partLocalPaths.map((_p, i) =>
-        partRemotePath(remotePath, i, partLocalPaths.length),
+      const partRemotePaths = plan.map((part) =>
+        partRemotePath(remotePath, part.index, plan.length),
       );
 
-      // One full upload pass: each part gets up to 3 attempts (1s between
-      // attempts), then the parts are reassembled on the runtime. A
-      // reassembly verification failure retries the whole pass once; a
-      // part that fails 3 times aborts the job, as before. The part loop
-      // owns the retry, so each plain upload is capped at 1 attempt:
-      // total per part stays 3, never 3x3.
-      let uploadedBytes = 0;
+      // Materialize one part by its explicit [start, end) offsets (m9):
+      // fs.readSync at exact positions, never stream chunk boundaries.
+      // Synchronous reads on a shared fd are atomic in the JS thread, so
+      // parallel workers cannot interleave a read.
+      function materializePart(fd, part) {
+        const buf = Buffer.allocUnsafe(part.size);
+        let read = 0;
+        while (read < part.size) {
+          const n = fs.readSync(fd, buf, read, part.size - read, part.start + read);
+          if (n === 0) {
+            throw new Error(
+              `Short read splitting ${localWinPath} at offset ${part.start + read}: expected ${part.size} bytes, got ${read}.`,
+            );
+          }
+          read += n;
+        }
+        const partLocal = path.join(
+          tmpDir,
+          `part${String(part.index + 1).padStart(4, "0")}`,
+        );
+        fs.writeFileSync(partLocal, buf);
+        return partLocal;
+      }
+
+      // One full upload pass, then reassembly. Returns nothing on
+      // success; throws the first part failure (or the reassembly error).
       async function attemptFullUpload() {
-        uploadedBytes = 0;
-        for (let i = 0; i < partLocalPaths.length; i += 1) {
-          let lastPartError = null;
-          for (let attempt = 0; attempt < 3; attempt += 1) {
-            try {
-              await upload(sessionName, partLocalPaths[i], partRemotePaths[i], {
-                timeoutMs: timeoutMsPerChunk,
-                onChild,
-                maxAttempts: 1,
-              });
-              lastPartError = null;
-              break;
-            } catch (partErr) {
-              lastPartError = partErr;
-              if (attempt < 2) {
-                if (typeof isCanceled === "function" && isCanceled()) break;
-                const partSleep =
-                  typeof sleepFn === "function" ? sleepFn : defaultSleepFn;
-                await partSleep(
-                  Number.isFinite(retryBackoffMs) && retryBackoffMs >= 0
-                    ? retryBackoffMs
-                    : 1000,
-                );
+        let uploadedBytes = 0;
+        let nextIndex = 0;
+        let firstFailure = null;
+        const canceled = () =>
+          typeof isCanceled === "function" && isCanceled();
+        const aborted = () => firstFailure !== null || canceled();
+
+        const fd = fs.openSync(localWinPath, "r");
+        try {
+          async function worker() {
+            while (!aborted()) {
+              const i = nextIndex;
+              nextIndex += 1;
+              if (i >= plan.length) return;
+              const part = plan[i];
+              let partLocal = null;
+              try {
+                partLocal = materializePart(fd, part);
+                let lastPartError = null;
+                for (let attempt = 0; attempt < 3; attempt += 1) {
+                  if (attempt > 0 && aborted()) break;
+                  try {
+                    totalAttempts += 1;
+                    await upload(sessionName, partLocal, partRemotePaths[i], {
+                      timeoutMs: timeoutMsPerChunk,
+                      onChild,
+                      maxAttempts: 1,
+                    });
+                    lastPartError = null;
+                    break;
+                  } catch (partErr) {
+                    lastPartError = partErr;
+                    if (attempt < 2 && !aborted()) {
+                      const partSleep =
+                        typeof sleepFn === "function" ? sleepFn : defaultSleepFn;
+                      await partSleep(
+                        Number.isFinite(retryBackoffMs) && retryBackoffMs >= 0
+                          ? retryBackoffMs
+                          : 1000,
+                      );
+                    }
+                  }
+                }
+                if (lastPartError) {
+                  // Only an exhausted part (or a cancel-interrupted one
+                  // whose error is the real cause) aborts the pass. A
+                  // part stopped purely by another part's failure keeps
+                  // firstFailure as that earlier error.
+                  if (!firstFailure && !canceled()) firstFailure = lastPartError;
+                  return;
+                }
+                uploadedBytes += part.size;
+                if (typeof onProgress === "function") {
+                  onProgress({
+                    uploadedBytes,
+                    totalBytes: size,
+                    chunkIndex: i,
+                    chunkCount: plan.length,
+                  });
+                }
+              } catch (err) {
+                if (!firstFailure) firstFailure = err;
+                return;
+              } finally {
+                if (partLocal) {
+                  try {
+                    fs.rmSync(partLocal, { force: true });
+                  } catch {
+                    // Best-effort: the temp dir removal below is the backstop.
+                  }
+                }
               }
             }
           }
-          if (lastPartError) throw lastPartError;
-          uploadedBytes += partSizes[i];
-          if (typeof onProgress === "function") {
-            onProgress({
-              uploadedBytes,
-              totalBytes: size,
-              chunkIndex: i,
-              chunkCount: partLocalPaths.length,
-            });
+          await Promise.all(
+            Array.from({ length: workerCount }, () => worker()),
+          );
+        } finally {
+          try {
+            fs.closeSync(fd);
+          } catch {
+            // ignore close error: the parts are already uploaded
           }
+        }
+        if (firstFailure) throw firstFailure;
+        if (canceled()) {
+          const err = new Error("Chunked upload canceled before all parts landed.");
+          err.code = "CANCELED";
+          throw err;
+        }
+        if (uploadedBytes !== size) {
+          // Defensive: workers only stop early on failure/cancel, both
+          // handled above, so a short total here means a logic bug.
+          // Fail closed instead of reassembling a partial upload.
+          throw new Error(
+            `Chunked upload incomplete: ${uploadedBytes} of ${size} bytes landed.`,
+          );
         }
 
         // Reassembly is a deterministic overwrite plus size verify, so a
         // transient exec failure may retry. A size mismatch is not
         // transient and still earns exactly one full re-upload below.
+        // partRemotePaths stays in plan order regardless of the order
+        // parts landed in, so reassembly order is unchanged.
         await execCode(
           sessionName,
           buildReassembleCode({
@@ -743,7 +830,34 @@ function createColabCliClient(opts = {}) {
       if (reassemblyFailed) {
         await attemptFullUpload();
       }
-      return { chunked: true, chunkCount: partLocalPaths.length, totalBytes: size };
+      const durationMs = Math.round(performance.now() - startedAt);
+      logAt("info", "colab_cli_upload_chunked_timing", {
+        sessionName,
+        chunkCount: plan.length,
+        totalBytes: size,
+        concurrency: workerCount,
+        attempts: totalAttempts,
+        durationMs,
+        throughputMiBps:
+          durationMs > 0
+            ? Math.round((size / 1024 / 1024 / (durationMs / 1000)) * 100) / 100
+            : null,
+        outcome: "ok",
+      });
+      return { chunked: true, chunkCount: plan.length, totalBytes: size };
+    } catch (err) {
+      logAt("info", "colab_cli_upload_chunked_timing", {
+        sessionName,
+        chunkCount: plan.length,
+        totalBytes: size,
+        concurrency: workerCount,
+        attempts: totalAttempts,
+        durationMs: Math.round(performance.now() - startedAt),
+        outcome:
+          err && err.code === "CANCELED" ? "canceled" : "error",
+        code: err && err.code ? err.code : null,
+      });
+      throw err;
     } finally {
       try {
         fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -876,6 +990,9 @@ function createColabCliClient(opts = {}) {
 module.exports = {
   PINNED_COLAB_PACKAGES,
   DEFAULT_CHUNK_BYTES,
+  MAX_UPLOAD_CONCURRENCY,
+  RUNNER_UPLOAD_CONCURRENCY,
+  normalizeUploadConcurrency,
   toWslPath,
   sanitizeSessionName,
   shellQuote,

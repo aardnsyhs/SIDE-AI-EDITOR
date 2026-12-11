@@ -135,7 +135,7 @@ export default function EvidenceInspector({
         {/* Tab Panels */}
         <div style={{ ...styles.contentBody, overflow: 'hidden', padding: 0 }}>
           <ScrollArea className="h-full w-full">
-            <div style={{ padding: '12px 14px' }}>
+            <div style={{ padding: '12px 14px', width: '100%', maxWidth: '100%', minWidth: 0, boxSizing: 'border-box', overflowWrap: 'anywhere' }}>
         {/* Tab 0: Interactive Subtitle Editor (Slice 4C.2) */}
         <TabsContent value="SUBTITLES" className="mt-0">
           <SubtitleEditorPanel
@@ -212,7 +212,7 @@ export default function EvidenceInspector({
                     <div style={styles.itemHeader}>
                       <span style={styles.itemTime}>{fmtTime(ev.start_sec)}</span>
                       <span style={styles.acousticScore}>
-                        {Math.round((ev.peak_score || ev.mean_score || 0.8) * 100)}%
+                        {ev.peak_score != null || ev.mean_score != null ? `${Math.round((ev.peak_score ?? ev.mean_score) * 100)}%` : 'N/A'}
                       </span>
                     </div>
                     <p style={styles.acousticName}>
@@ -240,7 +240,7 @@ export default function EvidenceInspector({
                 </div>
                 <div style={styles.metaRow}>
                   <dt style={styles.dt}>Concordance:</dt>
-                  <dd style={styles.dd}>{candidate.concordance || 'DISCORDANT'}</dd>
+                  <dd style={styles.dd}>{candidate.concordance || '--'}</dd>
                 </div>
                 <div style={styles.metaRow}>
                   <dt style={styles.dt}>Confidence:</dt>
@@ -275,10 +275,10 @@ export default function EvidenceInspector({
                 <h4 style={styles.provHeading}>Trust & Provenance</h4>
               </div>
               <p style={styles.provText}>
-                Model: Faster-Whisper CPU INT8 + YAMNet AudioSet.
+                Source: {candidate.provenance?.source || candidate.transcript_source || 'Unavailable'}
               </p>
               <p style={styles.provText}>
-                Pipeline: Non-destructive local inspection with SHA-256 verification.
+                Model: {candidate.provenance?.model || candidate.transcript_model || 'Unavailable'}
               </p>
             </div>
           </div>

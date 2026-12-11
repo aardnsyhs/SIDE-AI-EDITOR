@@ -10,6 +10,7 @@ import {
   Eye,
   EyeOff,
   Repeat,
+  Ruler,
 } from 'lucide-react';
 import CropGuide916 from './CropGuide916';
 import { findActiveSubtitleSync } from '../../utils/subtitleUtils';
@@ -47,7 +48,10 @@ export default function MasterPlayer({
   const [isMuted, setIsMuted] = useState(false);
   const [playbackRate, setPlaybackRate] = useState(1.0);
   const [loopTrim, setLoopTrim] = useState(false);
-  const [showGuides, setShowGuides] = useState(true);
+  // Band guides/labels default OFF (calibration aid, toggled with the
+  // Ruler button below). The 9:16 mask itself defaults on so the
+  // crop window, watermark and subtitle preview stay visible.
+  const [showGuides, setShowGuides] = useState(false);
   const [showCropGuide, setShowCropGuide] = useState(true);
   const [videoError, setVideoError] = useState(null);
 
@@ -59,14 +63,48 @@ export default function MasterPlayer({
   // The 9:16 geometry itself is untouched; only the labels are gated.
   const hasVideoSource = Boolean(src) && !videoError;
 
+  // Null/NaN placeholder values from the pipeline must not reach the
+  // slider, the crop geometry or the trim comparisons as NaN.
+  const safeCropOffsetX =
+    typeof cropOffsetX === 'number' && Number.isFinite(cropOffsetX)
+      ? Math.max(0, Math.min(1, cropOffsetX))
+      : 0.5;
+  const safeTrimStartSec =
+    typeof trimStartSec === 'number' && Number.isFinite(trimStartSec)
+      ? Math.max(0, trimStartSec)
+      : 0;
+  const safeTrimEndSec =
+    typeof trimEndSec === 'number' &&
+    Number.isFinite(trimEndSec) &&
+    trimEndSec > safeTrimStartSec
+      ? trimEndSec
+      : safeTrimStartSec + 30;
+
   const sortedSubtitleCards = useMemo(() => {
     if (!Array.isArray(subtitleCards) || subtitleCards.length === 0) return [];
-    return subtitleCards.slice().sort((a, b) => a.start_sec - b.start_sec);
+    return subtitleCards
+      .filter((card) => card && typeof card === 'object')
+      .slice()
+      .sort(
+        (a, b) =>
+          (Number.isFinite(a.start_sec) ? a.start_sec : Number.POSITIVE_INFINITY) -
+          (Number.isFinite(b.start_sec) ? b.start_sec : Number.POSITIVE_INFINITY),
+      );
   }, [subtitleCards]);
 
-  const activeSubtitleCard = useMemo(() => {
-    const { activeCardIndex } = findActiveSubtitleSync(sortedSubtitleCards, currentTime);
-    return activeCardIndex >= 0 ? sortedSubtitleCards[activeCardIndex] : null;
+  const { activeSubtitleCard, activeWordIndex } = useMemo(() => {
+    const sync = findActiveSubtitleSync(sortedSubtitleCards, currentTime);
+    return {
+      activeSubtitleCard:
+        sync.activeCardIndex >= 0
+          ? sortedSubtitleCards[sync.activeCardIndex]
+          : null,
+      // Word-level sync for the preview karaoke highlight. -1 when
+      // the card has no word timings or the playhead is between
+      // words; CropGuide916 then renders the plain whole card.
+      activeWordIndex:
+        typeof sync.activeWordIndex === 'number' ? sync.activeWordIndex : -1,
+    };
   }, [sortedSubtitleCards, currentTime]);
 
   // Reset player position and playing state when the VOD source changes.
@@ -98,12 +136,12 @@ export default function MasterPlayer({
     if (onTimeUpdate) onTimeUpdate(t);
 
     // Loop within trim bounds if enabled
-    if (loopTrim && t >= trimEndSec) {
-      const next = Math.max(0, trimStartSec);
+    if (loopTrim && t >= safeTrimEndSec) {
+      const next = Math.max(0, safeTrimStartSec);
       videoRef.current.currentTime = next;
       lastSyncTimeRef.current = next;
     }
-  }, [loopTrim, trimStartSec, trimEndSec, onTimeUpdate]);
+  }, [loopTrim, safeTrimStartSec, safeTrimEndSec, onTimeUpdate]);
 
   // Tighten active subtitle overlay timing (~30Hz) while video is actively playing.
   useEffect(() => {
@@ -117,8 +155,8 @@ export default function MasterPlayer({
           lastSyncTimeRef.current = t;
           setCurrentTime(t);
           if (onTimeUpdate) onTimeUpdate(t);
-          if (loopTrim && t >= trimEndSec) {
-            v.currentTime = Math.max(0, trimStartSec);
+          if (loopTrim && t >= safeTrimEndSec) {
+            v.currentTime = Math.max(0, safeTrimStartSec);
           }
         }
       }
@@ -128,21 +166,21 @@ export default function MasterPlayer({
     return () => {
       if (rafId !== null) window.cancelAnimationFrame(rafId);
     };
-  }, [isPlaying, loopTrim, trimStartSec, trimEndSec, onTimeUpdate]);
+  }, [isPlaying, loopTrim, safeTrimStartSec, safeTrimEndSec, onTimeUpdate]);
 
   const togglePlay = useCallback(() => {
     if (!videoRef.current) return;
     if (videoRef.current.paused) {
       // If playhead is outside or at end of trim, jump to trimStart
-      if (videoRef.current.currentTime >= trimEndSec || videoRef.current.currentTime < trimStartSec) {
-        videoRef.current.currentTime = Math.max(0, trimStartSec);
+      if (videoRef.current.currentTime >= safeTrimEndSec || videoRef.current.currentTime < safeTrimStartSec) {
+        videoRef.current.currentTime = Math.max(0, safeTrimStartSec);
       }
       videoRef.current.play().then(() => setIsPlaying(true)).catch(() => {});
     } else {
       videoRef.current.pause();
       setIsPlaying(false);
     }
-  }, [trimStartSec, trimEndSec]);
+  }, [safeTrimStartSec, safeTrimEndSec]);
 
   // Click on the video area toggles play/pause; double-click toggles
   // Focus Preview. The crop window's own drag handling stops the click
@@ -191,17 +229,17 @@ export default function MasterPlayer({
 
   const jumpToIn = useCallback(() => {
     if (!videoRef.current) return;
-    videoRef.current.currentTime = Math.max(0, trimStartSec);
-    setCurrentTime(trimStartSec);
-    if (onTimeUpdate) onTimeUpdate(trimStartSec);
-  }, [trimStartSec, onTimeUpdate]);
+    videoRef.current.currentTime = Math.max(0, safeTrimStartSec);
+    setCurrentTime(safeTrimStartSec);
+    if (onTimeUpdate) onTimeUpdate(safeTrimStartSec);
+  }, [safeTrimStartSec, onTimeUpdate]);
 
   const jumpToOut = useCallback(() => {
     if (!videoRef.current) return;
-    videoRef.current.currentTime = Math.min(duration, trimEndSec);
-    setCurrentTime(trimEndSec);
-    if (onTimeUpdate) onTimeUpdate(trimEndSec);
-  }, [duration, trimEndSec, onTimeUpdate]);
+    videoRef.current.currentTime = Math.min(duration, safeTrimEndSec);
+    setCurrentTime(safeTrimEndSec);
+    if (onTimeUpdate) onTimeUpdate(safeTrimEndSec);
+  }, [duration, safeTrimEndSec, onTimeUpdate]);
 
   const changeRate = (rate) => {
     if (!videoRef.current) return;
@@ -291,16 +329,28 @@ export default function MasterPlayer({
 
         {/* 9:16 Portrait Framing Guide & Live Subtitle Overlay */}
         <CropGuide916
-          cropOffsetX={cropOffsetX}
+          cropOffsetX={safeCropOffsetX}
           onChangeCropOffsetX={onChangeCropOffsetX}
           showOverlay={showCropGuide}
           showGuides={showGuides && hasVideoSource}
+          showWatermark={hasVideoSource}
           activeSubtitleCard={activeSubtitleCard}
+          activeWordIndex={activeWordIndex}
         />
       </div>
 
       {/* Primary Transport Controls */}
-      <div style={styles.controlsBar}>
+      <div style={styles.controlsBar} className="master-player-controls">
+        <style>
+          {`
+            @container (max-width: 620px) {
+              .master-player-controls .mp-rate-group,
+              .master-player-controls .mp-crop-label {
+                display: none;
+              }
+            }
+          `}
+        </style>
         <div style={styles.transportGroup}>
           <Tooltip>
             <TooltipTrigger asChild>
@@ -393,17 +443,19 @@ export default function MasterPlayer({
         {/* Crop Offset Slider */}
         <div style={styles.cropSliderGroup}>
           <Crop size={16} aria-hidden="true" style={styles.mutedIcon} />
-          <span style={styles.sliderLabel}>9:16 Crop X:</span>
+          <span style={styles.sliderLabel} className="mp-crop-label" title="9:16 Portrait Horizontal Crop Offset">
+            Crop X:
+          </span>
           <Slider
             min={0}
             max={1}
             step={0.01}
-            value={[cropOffsetX]}
+            value={[safeCropOffsetX]}
             onValueChange={([v]) => onChangeCropOffsetX?.(v)}
             aria-label="9:16 Portrait Horizontal Crop Offset"
-            className="w-[100px]"
+            className="w-[84px] shrink-0"
           />
-          <span style={styles.sliderValue}>{(cropOffsetX * 100).toFixed(0)}%</span>
+          <span style={styles.sliderValue}>{(safeCropOffsetX * 100).toFixed(0)}%</span>
         </div>
 
         {/* View and Audio Controls */}
@@ -422,8 +474,23 @@ export default function MasterPlayer({
             <TooltipContent>Toggle 9:16 Portrait Mask</TooltipContent>
           </Tooltip>
 
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <button
+                style={{ ...styles.iconBtn, ...(showGuides ? styles.activeToggle : {}) }}
+                onClick={() => setShowGuides((p) => !p)}
+                title="Toggle crop band guides"
+                aria-label="Toggle crop band guides"
+                aria-pressed={showGuides}
+              >
+                <Ruler size={16} aria-hidden="true" />
+              </button>
+            </TooltipTrigger>
+            <TooltipContent>Toggle crop band guides</TooltipContent>
+          </Tooltip>
+
           {/* Speed Selector */}
-          <div style={styles.rateGroup}>
+          <div style={styles.rateGroup} className="mp-rate-group">
             {[0.5, 1.0, 1.5, 2.0].map((rate) => (
               <button
                 key={rate}
@@ -460,19 +527,38 @@ export default function MasterPlayer({
 }
 
 const styles = {
+  // The player fills the centre column width; the viewport inside it
+  // is sized by BOTH the column width and the zone height (cqh from
+  // the centre column's container-type: size in
+  // HighlightReviewWorkspace). Before this, the viewport was always
+  // column-width wide, so at 1280x720 (upper zone ~330-400px) it was
+  // either clipped by the grid or flex-squeezed shorter than 16:9,
+  // which letterboxed the video inside a wider box and misaligned
+  // the 9:16 crop overlay with the actual picture. Now the viewport
+  // is always exactly 16:9 and fully inside the zone; the controls
+  // bar keeps the full column width below it, so it never wraps just
+  // because the picture got shorter. 49px = controls bar (43px) +
+  // its 6px top margin.
   playerContainer: {
     display: 'flex',
     flexDirection: 'column',
-    background: colors.background,
-    border: `1px solid ${colors.border}`,
-    borderRadius: 8,
-    overflow: 'hidden',
+    alignItems: 'center',
+    width: '100%',
+    maxWidth: '100%',
+    minWidth: 0,
+    maxHeight: '100%',
+    minHeight: 0,
+    background: 'transparent',
   },
   viewport: {
     position: 'relative',
-    width: '100%',
+    width: 'min(100%, calc((100cqh - 49px) * 16 / 9))',
     aspectRatio: '16 / 9',
+    flexShrink: 0,
     background: colors.black,
+    border: `1px solid ${colors.border}`,
+    borderRadius: 8,
+    boxSizing: 'border-box',
     display: 'flex',
     alignItems: 'center',
     justifyContent: 'center',
@@ -487,6 +573,9 @@ const styles = {
   noSource: {
     color: colors.textSubtle,
     fontSize: 14,
+    padding: '0 12px',
+    textAlign: 'center',
+    overflowWrap: 'break-word',
   },
   errorOverlay: {
     position: 'absolute',
@@ -509,23 +598,36 @@ const styles = {
     display: 'flex',
     alignItems: 'center',
     justifyContent: 'space-between',
-    padding: '6px 12px',
+    width: 'min(100%, 760px)',
+    maxWidth: '100%',
+    minWidth: 0,
+    boxSizing: 'border-box',
+    marginTop: 6,
+    padding: '6px 8px',
     background: colors.surface,
-    borderTop: `1px solid ${colors.border}`,
+    border: `1px solid ${colors.border}`,
+    borderRadius: 8,
     flexWrap: 'wrap',
-    gap: 10,
+    gap: 8,
+    flexShrink: 0,
+    // Narrow centre columns hide the rate group + crop label (see
+    // the container query above) so the bar stays one row tall and
+    // the height-bound viewport math stays exact.
+    containerType: 'inline-size',
   },
   transportGroup: {
     display: 'flex',
     alignItems: 'center',
-    gap: 4,
+    gap: 3,
+    flexShrink: 0,
   },
   iconBtn: {
     display: 'flex',
     alignItems: 'center',
     justifyContent: 'center',
-    width: 30,
-    height: 30,
+    width: 28,
+    height: 28,
+    flexShrink: 0,
     borderRadius: 4,
     background: colors.surfaceRaised,
     border: `1px solid ${colors.border}`,
@@ -550,15 +652,17 @@ const styles = {
   cropSliderGroup: {
     display: 'flex',
     alignItems: 'center',
-    gap: 8,
+    gap: 6,
+    minWidth: 0,
   },
   mutedIcon: {
     color: colors.textMuted,
   },
   sliderLabel: {
-    fontSize: 12,
+    fontSize: 11,
     color: colors.textMuted,
     lineHeight: 1.4,
+    whiteSpace: 'nowrap',
   },
   rangeInput: {
     width: 100,
@@ -566,16 +670,18 @@ const styles = {
     accentColor: colors.accent,
   },
   sliderValue: {
-    fontSize: 12,
+    fontSize: 11,
     fontFamily: 'monospace',
     fontVariantNumeric: 'tabular-nums',
     color: colors.accent,
-    minWidth: 32,
+    minWidth: 28,
+    flexShrink: 0,
   },
   auxGroup: {
     display: 'flex',
     alignItems: 'center',
-    gap: 8,
+    gap: 6,
+    flexShrink: 0,
   },
   rateGroup: {
     display: 'flex',
@@ -588,8 +694,8 @@ const styles = {
     border: 'none',
     borderRight: `1px solid ${colors.border}`,
     color: colors.textMuted,
-    padding: '4px 6px',
-    fontSize: 11,
+    padding: '3px 5px',
+    fontSize: 10,
     cursor: 'pointer',
   },
   activeRateBtn: {

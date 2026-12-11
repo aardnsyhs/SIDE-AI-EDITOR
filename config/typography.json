@@ -37,5 +37,18 @@
     },
     "alignment": "center",
     "margin_above_seam_px": 32
+  },
+  "mode1_bumbu": {
+    "active_word_color": "#FFD60A",
+    "emphasis_overshoot_pct": 118,
+    "emphasis_scale_pct": 112,
+    "emphasis_pop_ms": 140,
+    "max_emphasis_words_per_clip": 2,
+    "headline_font_size_px": 34,
+    "headline_anchor_y": 150,
+    "headline_opacity": 0.92,
+    "headline_fade_ms": 250,
+    "hook_fade_in_ms": 60,
+    "hook_fade_out_ms": 180
   }
 }
