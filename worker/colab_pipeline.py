@@ -3,7 +3,7 @@
 
 Runs on a Google Colab T4 GPU runtime without Drive mount:
 1. Optionally installs pinned dependencies before importing transformers.
-2. Extracts 16 kHz mono WAV and runs Whisper large-v3-turbo once over the
+2. Extracts 16 kHz mono WAV and runs Whisper large-v3 (full, default) once over the
    whole input (30s chunking + normalization), while CPU frame extraction
    for the first slice overlaps on a prefetch thread.
 3. Unloads Whisper, loads the selected Qwen VLM 4-bit once, and scores
@@ -74,6 +74,23 @@ CORE_LONG_JUSTIFY_MIN_SCORE = 8.0
 CORE_LONG_JUSTIFY_MIN_SPEECH_COVERAGE = 0.35
 FALLBACK_CORE_SEC = 45.0
 NO_SPEECH_CORE_SEC = 30.0
+# Complete-beat floor (2026-12-11 live review, Qwen3 run mxj5f6s3):
+# two of three candidates landed on exactly the 15.0s CANDIDATE_MIN_SEC
+# floor and the third at 21.4s; the editor called all three bad and
+# far too short. The prompt asked for the SHORTEST complete moment and
+# _clamp_core only enforced the 15s gate floor, so a short Qwen moment
+# (or an attention re-anchor that kept a near payoff end) collapsed to
+# the floor with no setup/escalation/payoff arc. CANDIDATE_MIN_SEC
+# stays the hard gate floor; cores are expanded to segment boundaries
+# until they reach CORE_TARGET_MIN_SEC, and a core that still cannot
+# reach it is a quality signal (ranking penalty + limitation), not a
+# success.
+CORE_TARGET_MIN_SEC = 25.0
+# When expanding a short core, following speech is included segment by
+# segment while the gap from the current end stays conversational; a
+# longer silence means the beat already ended and padding across it
+# would add dead air, so expansion then prefers earlier setup instead.
+CORE_EXPAND_MAX_GAP_SEC = 2.5
 # Strong-opening rule (Mazino 2026-12-11): the core starts at or just
 # before the strongest dialogue beat, not at flat lead-in banter. If
 # the validated attention beat lands more than
@@ -177,6 +194,42 @@ VLM_MODELS = {
         "quantization": "4-bit",
     },
 }
+
+
+DEFAULT_WHISPER_MODEL = "large-v3"
+WHISPER_MODELS = {
+    # Mazino decision 2026-12-11: large-v3 full is the default
+    # transcription model; turbo stays selectable as fallback, same
+    # allowlist pattern as the VLM selection. Engine stays
+    # transformers: word timestamps come from the same DTW path the
+    # subtitle pipeline already consumes, so timing behavior is
+    # unchanged. faster-whisper/CTranslate2 would change timestamp
+    # production and is not adopted without a timing A/B.
+    "large-v3": {
+        "model_id": "openai/whisper-large-v3",
+        "label": "Whisper large-v3",
+    },
+    "large-v3-turbo": {
+        "model_id": "openai/whisper-large-v3-turbo",
+        "label": "Whisper large-v3-turbo (fallback)",
+    },
+}
+
+
+def resolve_whisper_model(selection=None) -> dict:
+    raw = str(selection or "").strip()
+    if not raw:
+        raw = DEFAULT_WHISPER_MODEL
+    if raw in WHISPER_MODELS:
+        return {"key": raw, **WHISPER_MODELS[raw]}
+    for key, config in WHISPER_MODELS.items():
+        if raw == config["model_id"]:
+            return {"key": key, **config}
+    raise ValueError(
+        "--whisper-model must be one of "
+        + ", ".join(sorted(WHISPER_MODELS))
+        + f", got {selection!r}."
+    )
 
 
 def resolve_vlm_model(selection=None) -> dict:
@@ -1175,14 +1228,22 @@ def scenario_for_qwen(qwen: dict) -> str:
     return scenario
 
 
-def _clamp_core(start: float, end: float, duration_sec: float) -> tuple[float, float]:
-    """Force core bounds to [0, duration] and 15-83.5s (or the whole input).
+def _clamp_core(
+    start: float,
+    end: float,
+    duration_sec: float,
+    min_sec: float = CANDIDATE_MIN_SEC,
+) -> tuple[float, float]:
+    """Force core bounds to [0, duration] and min_sec-83.5s.
 
     83.5s = CANDIDATE_MAX_SEC (88.5s window) minus the 5s context margin,
-    so a maxed core never consumes the whole window.
+    so a maxed core never consumes the whole window. Callers that will
+    expand a short core to segment boundaries pass min_sec=0: the
+    default floor expansion centers the short moment, moving its
+    start into the preceding silence gap before expansion ever runs.
     """
     duration = float(duration_sec)
-    target_min = min(CANDIDATE_MIN_SEC, duration)
+    target_min = min(min_sec, duration)
     target_max = min(CORE_HARD_MAX_SEC, duration)
     start = max(0.0, min(float(start), duration))
     end = max(0.0, min(float(end), duration))
@@ -1204,6 +1265,81 @@ def _clamp_core(start: float, end: float, duration_sec: float) -> tuple[float, f
     start = max(0.0, start)
     end = min(duration, max(end, start + min(target_min, duration - start)))
     return round(start, 3), round(end, 3)
+
+
+def _expand_core_to_complete_beat(
+    core_start: float,
+    core_end: float,
+    slice_start_sec: float,
+    slice_end_sec: float,
+    speech_segments: list[dict],
+    duration_sec: float,
+    beat_start_sec: float | None = None,
+) -> tuple[float, float]:
+    """Grow a short core to a complete beat at segment boundaries.
+
+    Snaps a mid-segment end forward to that segment's end (the payoff
+    sentence finishes), then includes following segments while the gap
+    stays conversational, until CORE_TARGET_MIN_SEC. If the following
+    speech is separated by dead air, earlier setup segments are
+    included instead, but never so far back that a validated attention
+    beat would land later than ATTENTION_MAX_FLAT_LEAD_SEC into the
+    clip. Raw expansion inside the slice is the last resort. Bounds
+    stay inside the slice and the core hard max; _clamp_core remains
+    the final gate-floor enforcement.
+    """
+    lo = max(0.0, float(slice_start_sec))
+    hi = min(float(duration_sec), float(slice_end_sec))
+    start = max(lo, min(float(core_start), hi))
+    end = max(start, min(float(core_end), hi))
+    target = min(CORE_TARGET_MIN_SEC, hi - lo, CORE_HARD_MAX_SEC)
+    segments = sorted(
+        segments_in_range(speech_segments, lo, hi),
+        key=lambda s: float(s["start_sec"]),
+    )
+
+    # Finish the sentence the core end cuts through.
+    for seg in segments:
+        seg_start, seg_end = float(seg["start_sec"]), float(seg["end_sec"])
+        if seg_start < end < seg_end and seg_end - start <= CORE_HARD_MAX_SEC:
+            end = min(hi, seg_end)
+            break
+
+    # Extend the payoff end segment by segment.
+    for seg in segments:
+        if end - start >= target:
+            break
+        seg_start, seg_end = float(seg["start_sec"]), float(seg["end_sec"])
+        if seg_end <= end:
+            continue
+        if seg_start - end > CORE_EXPAND_MAX_GAP_SEC:
+            break
+        end = min(hi, seg_end, start + CORE_HARD_MAX_SEC)
+
+    # Extend the setup start segment by segment, respecting the
+    # strong-opening lead limit when a beat is known.
+    earliest_start = lo
+    if beat_start_sec is not None:
+        earliest_start = max(lo, float(beat_start_sec) - ATTENTION_MAX_FLAT_LEAD_SEC)
+    for seg in reversed(segments):
+        if end - start >= target:
+            break
+        seg_start, seg_end = float(seg["start_sec"]), float(seg["end_sec"])
+        if seg_start >= start:
+            continue
+        if start - seg_end > CORE_EXPAND_MAX_GAP_SEC:
+            break
+        if seg_start < earliest_start:
+            start = earliest_start
+            break
+        start = max(seg_start, end - CORE_HARD_MAX_SEC)
+
+    # Last resort: raw room inside the slice, end first.
+    if end - start < target:
+        end = min(hi, start + target)
+    if end - start < target:
+        start = max(earliest_start, end - target)
+    return _clamp_core(start, end, duration_sec)
 
 
 def _attention_tokens(text: str) -> list[str]:
@@ -1287,6 +1423,96 @@ def _densest_window_start(
     return best_start
 
 
+
+# Independent heat signals (2026-12-11 selection defect): the source
+# contained genuinely heated dialogue Qwen never surfaced, while
+# ordinary conversation scored 8-9. Per-slice Qwen taste alone cannot
+# rank slices against each other, and garbled transcript hides heat
+# from the model. These transcript-measured signals do not rely on
+# Qwen: profanity density, exclamations, laughter, overlapping
+# speech, and speech rate.
+_HEAT_PROFANITY = {
+    "anjing", "bangsat", "kontol", "memek", "tolol", "goblok",
+    "kampret", "sialan", "brengsek", "tai", "asu", "jancok", "cok",
+    "babi", "monyet", "setan", "gila", "anjir", "anjay", "bego",
+    "idiot", "sial", "keparat", "laknat",
+}
+_HEAT_LAUGHTER = ("wkwk", "haha", "ngakak", "hahaha", "wkkw")
+HEAT_OVERRIDE_MIN_SCORE = 6.0
+
+
+def _heat_signals(segments: list[dict], start_sec: float, end_sec: float) -> dict:
+    profanity = 0
+    exclamations = 0
+    laughter = 0
+    words = 0
+    overlaps = 0
+    repetitions = 0
+    silence_gaps = 0
+    turn_rate = 0
+    prev_end = None
+    prev_token = None
+    for seg in segments_in_range(segments, start_sec, end_sec):
+        text = str(seg.get("text") or "")
+        tokens = [t.strip(".,!?;:\"\'()[]").lower() for t in text.split()]
+        words += len(tokens)
+        profanity += sum(1 for t in tokens if t in _HEAT_PROFANITY)
+        exclamations += text.count("!")
+        lowered = text.lower()
+        laughter += sum(lowered.count(marker) for marker in _HEAT_LAUGHTER)
+        for token in tokens:
+            if token and token == prev_token:
+                repetitions += 1
+            if token:
+                prev_token = token
+        seg_start = float(seg["start_sec"])
+        if prev_end is not None and seg_start < prev_end - 0.05:
+            overlaps += 1
+        elif prev_end is not None and seg_start - prev_end >= 1.5:
+            # Long silence inside dialogue: awkwardness signal,
+            # recorded separately from heat.
+            silence_gaps += 1
+        turn_rate += 1
+        prev_end = max(prev_end or 0.0, float(seg["end_sec"]))
+    span_min = max((end_sec - start_sec) / 60.0, 0.001)
+    wpm = words / span_min
+    score = (
+        profanity * 2.0
+        + exclamations * 1.0
+        + laughter * 1.5
+        + overlaps * 1.0
+        + min(3.0, repetitions * 0.5)
+        + max(0.0, min(3.0, (wpm - 160.0) / 40.0))
+    )
+    return {
+        "heat_score": round(score, 3),
+        "profanity_count": profanity,
+        "exclamation_count": exclamations,
+        "laughter_count": laughter,
+        "overlap_count": overlaps,
+        "repetition_count": repetitions,
+        "silence_gap_count": silence_gaps,
+        "segment_turns_per_minute": round(turn_rate / span_min, 1),
+        "words_per_minute": round(wpm, 1),
+    }
+
+
+def _hottest_window(
+    segments: list[dict], slice_start: float, slice_end: float, window_sec: float = 35.0
+) -> tuple[float, float, dict] | None:
+    """Hottest segment-aligned window in the slice by heat signals."""
+    best = None
+    for seg in segments_in_range(segments, slice_start, slice_end):
+        start = max(float(slice_start), float(seg["start_sec"]) - 2.0)
+        end = min(float(slice_end), start + window_sec)
+        if end - start < CANDIDATE_MIN_SEC:
+            continue
+        signals = _heat_signals(segments, start, end)
+        if best is None or signals["heat_score"] > best[2]["heat_score"]:
+            best = (start, end, signals)
+    return best
+
+
 def refine_core_bounds(
     slice_start_sec: float,
     slice_end_sec: float,
@@ -1311,29 +1537,23 @@ def refine_core_bounds(
         start = max(float(slice_start_sec), float(moment_start))
         end = min(float(slice_end_sec), float(moment_end))
         if end - start >= 5.0:
-            core_start, core_end = _clamp_core(start, end, duration_sec)
+            core_start, core_end = _clamp_core(start, end, duration_sec, min_sec=0.0)
             beat = validate_attention_beat(
                 parsed, speech_segments, slice_start_sec, slice_end_sec
             )
             if beat is not None and core_start <= beat[0] < core_end:
                 if beat[0] - core_start > ATTENTION_MAX_FLAT_LEAD_SEC:
                     # Flat opening: re-anchor at the beat with a
-                    # minimal lead-in, keeping the payoff end. Extend
-                    # the end only to reach the 15s minimum.
+                    # minimal lead-in, keeping the payoff end. The
+                    # complete-beat expansion below then grows a
+                    # near payoff end forward instead of collapsing
+                    # to the 15s floor (live defect mxj5f6s3).
                     anchored_start = max(
                         float(slice_start_sec), beat[0] - ATTENTION_LEAD_IN_SEC
                     )
-                    anchored_end = max(
-                        core_end,
-                        end,  # original Qwen payoff end, pre-clamp
-                        min(
-                            float(slice_end_sec),
-                            float(duration_sec),
-                            anchored_start + CANDIDATE_MIN_SEC,
-                        ),
-                    )
+                    anchored_end = max(core_end, end)  # original Qwen payoff end
                     core_start, core_end = _clamp_core(
-                        anchored_start, anchored_end, duration_sec
+                        anchored_start, anchored_end, duration_sec, min_sec=0.0
                     )
             if core_end - core_start > CORE_PREFERRED_MAX_SEC:
                 skor = parsed.get("skor") or {}
@@ -1369,6 +1589,52 @@ def refine_core_bounds(
                         duration_sec,
                     )
                     return core_start, core_end, "qwen_moment_shortened"
+            # Complete-beat floor: a short Qwen moment (the prompt's
+            # old "shortest complete moment" wording) or a re-anchor
+            # with a near payoff end must not collapse to the 15s
+            # gate floor. Expand to segment boundaries first.
+            core_start, core_end = _expand_core_to_complete_beat(
+                core_start,
+                core_end,
+                slice_start_sec,
+                slice_end_sec,
+                speech_segments,
+                duration_sec,
+                beat_start_sec=(
+                    beat[0]
+                    if beat is not None and core_start <= beat[0] < core_end
+                    else None
+                ),
+            )
+            # Heat override: if the slice contains a clearly hotter
+            # window than the Qwen moment (heated dialogue the model
+            # missed), surface that window instead of one mediocre
+            # moment per slice. Conservative threshold so ordinary
+            # profanity in passing never hijacks selection.
+            hottest = _hottest_window(
+                speech_segments, float(slice_start_sec), float(slice_end_sec)
+            )
+            if hottest is not None:
+                hot_start, hot_end, hot_signals = hottest
+                core_heat = _heat_signals(speech_segments, core_start, core_end)
+                overlap = max(
+                    0.0,
+                    min(core_end, hot_end) - max(core_start, hot_start),
+                )
+                if (
+                    hot_signals["heat_score"] >= HEAT_OVERRIDE_MIN_SCORE
+                    and core_heat["heat_score"] < hot_signals["heat_score"] * 0.5
+                    and overlap < 0.5 * min(core_end - core_start, hot_end - hot_start)
+                ):
+                    hot_core_start, hot_core_end = _expand_core_to_complete_beat(
+                        hot_start,
+                        hot_end,
+                        slice_start_sec,
+                        slice_end_sec,
+                        speech_segments,
+                        duration_sec,
+                    )
+                    return hot_core_start, hot_core_end, "heat_signal_override"
             return core_start, core_end, "qwen_moment"
     slice_len = max(0.0, float(slice_end_sec) - float(slice_start_sec))
     window_len = min(FALLBACK_CORE_SEC, max(CANDIDATE_MIN_SEC, slice_len))
@@ -1424,6 +1690,77 @@ def _speech_coverage(segments: list[dict], start_sec: float, end_sec: float) -> 
             cursor = end
     span = max(0.001, end_sec - start_sec)
     return round(min(1.0, covered / span), 3), words
+
+
+def _ranking_score_with_honesty_penalties(
+    max_score_10: float,
+    core_len_sec: float,
+    speech_coverage: float,
+    words_per_minute: float,
+    has_attention_beat: bool,
+    has_speech: bool,
+) -> tuple[float, list[dict]]:
+    """Qwen label discounted by measured quality signals.
+
+    Live defect mxj5f6s3: raw Qwen scores of 8-9/10 rode straight into
+    ranking_score for 15s candidates the editor called bad, so the UI
+    presented them as top moments. The raw label stays in
+    score_breakdown.qwen_max_score_10; ranking_score (what the UI
+    shows as Skor and what dedupe sorts by) is discounted by signals
+    the pipeline actually measures: a core below the complete-beat
+    target, thin speech coverage, sparse words (dead air or
+    unintelligible dialogue), and no transcript-validated attention
+    beat. Each penalty is recorded with its factor so the discount is
+    auditable, never a hidden rescale.
+    """
+    factor = 1.0
+    penalties: list[dict] = []
+
+    def apply(name: str, penalty_factor: float, detail: str) -> None:
+        nonlocal factor
+        factor *= penalty_factor
+        penalties.append(
+            {"signal": name, "factor": penalty_factor, "detail": detail}
+        )
+
+    if core_len_sec < CORE_TARGET_MIN_SEC:
+        # Linear from 0.70 at the 15s gate floor to 1.0 at target.
+        span = max(0.001, CORE_TARGET_MIN_SEC - CANDIDATE_MIN_SEC)
+        ratio = max(0.0, min(1.0, (core_len_sec - CANDIDATE_MIN_SEC) / span))
+        apply(
+            "core_below_target_min",
+            round(0.70 + 0.30 * ratio, 4),
+            f"core {core_len_sec:.1f}s di bawah target beat utuh "
+            f"{CORE_TARGET_MIN_SEC:.0f}s",
+        )
+    if speech_coverage < 0.15:
+        apply(
+            "speech_coverage_very_low",
+            0.80,
+            f"speech coverage {speech_coverage:.2f} di bawah 0.15",
+        )
+    elif speech_coverage < CORE_LONG_JUSTIFY_MIN_SPEECH_COVERAGE:
+        apply(
+            "speech_coverage_low",
+            0.92,
+            f"speech coverage {speech_coverage:.2f} di bawah "
+            f"{CORE_LONG_JUSTIFY_MIN_SPEECH_COVERAGE}",
+        )
+    if has_speech and words_per_minute < 40.0:
+        apply(
+            "words_per_minute_low",
+            0.90,
+            f"{words_per_minute:.0f} kata/menit, dialog jarang atau "
+            "tidak jelas",
+        )
+    if has_speech and not has_attention_beat:
+        apply(
+            "no_validated_attention_beat",
+            0.92,
+            "tidak ada attention line yang terverifikasi di transkrip core",
+        )
+    ranking = round(max(0.0, min(1.0, (max_score_10 / 10.0) * factor)), 4)
+    return ranking, penalties
 
 
 def build_candidates_from_slices(
@@ -1491,7 +1828,6 @@ def build_candidates_from_slices(
         else:
             concordance = "DISCORDANT"
         max_score = max(parsed["skor"].values())
-        ranking_score = round(max_score / 10.0, 4)
         # Validated attention beat (transcript-matched, never the raw
         # Qwen timestamp); absent entirely when it does not validate.
         beat = validate_attention_beat(parsed, speech_segments, slice_start, slice_end)
@@ -1503,6 +1839,26 @@ def build_candidates_from_slices(
             }
             if beat is not None and core_start <= beat[0] < core_end
             else {}
+        )
+        words_per_minute = round(
+            word_count / max((window_end - window_start) / 60.0, 0.001), 1
+        )
+        ranking_score, ranking_penalties = _ranking_score_with_honesty_penalties(
+            max_score,
+            core_len,
+            speech_coverage,
+            words_per_minute,
+            has_attention_beat=bool(attention_fields),
+            has_speech=bool(window_segments),
+        )
+        # Cross-slice heat blend: ranking must compare slices against
+        # each other, not trust per-slice Qwen labels alone. Heat is
+        # measured from the transcript window; a heated core outranks
+        # an ordinary core with the same Qwen label.
+        heat = _heat_signals(speech_segments, window_start, window_end)
+        heat_norm = min(1.0, heat["heat_score"] / 12.0)
+        ranking_score = round(
+            max(0.0, min(1.0, ranking_score * 0.75 + heat_norm * 0.25)), 4
         )
         category_score = parsed["skor"].get(parsed["kategori_utama"])
         hook_text = result.get("hook_text") or ""
@@ -1517,6 +1873,18 @@ def build_candidates_from_slices(
         ]
         if not parsed["layak_render"] and not hook_text:
             limitations.append("Hook tidak dibuat karena kandidat tidak layak_render.")
+        if core_len < CORE_TARGET_MIN_SEC:
+            limitations.append(
+                f"Core {core_len:.1f}s di bawah target beat utuh "
+                f"{CORE_TARGET_MIN_SEC:.0f}s; ekspansi ke batas segmen tidak "
+                "mencapai target, arc mungkin terpotong."
+            )
+        if ranking_penalties:
+            limitations.append(
+                "Skor ranking didiskon dari label Qwen oleh sinyal terukur: "
+                + "; ".join(p["detail"] for p in ranking_penalties)
+                + "."
+            )
         if parsed.get("attention_line") and not attention_fields:
             limitations.append(
                 "attention_line Qwen tidak terverifikasi di transkrip core, "
@@ -1569,11 +1937,13 @@ def build_candidates_from_slices(
                         else {}
                     ),
                     "speech_coverage_pct": speech_coverage,
-                    "speech_words_per_minute": round(
-                        word_count / max((window_end - window_start) / 60.0, 0.001), 1
-                    ),
+                    "speech_words_per_minute": words_per_minute,
+                    "core_duration_sec": round(core_len, 3),
+                    "ranking_penalties": ranking_penalties,
+                    "heat_signals": heat,
                     "hud_event_count": len(parsed["hud_events"]),
                     "final_score": ranking_score,
+                    "heat_score": heat["heat_score"],
                 },
                 "evidence_quality": {
                     "speech_coverage_pct": speech_coverage,
@@ -2127,10 +2497,10 @@ Tugas:
 2. Ekstrak teks HUD/chat yang TERLIHAT JELAS saja, verbatim, ke dalam list hud_verbatim, MAKSIMAL 6 item (pilih yang paling jelas dan relevan). Jika tidak terbaca, tulis "tidak terbaca". Jangan menebak angka uang atau nama.
 3. Petakan bukti HUD ke kategori berikut HANYA jika ada bukti visualnya: HUD_KILL_FEED, HUD_MONEY_TRANSFER, HUD_POLICE_DISPATCH, HUD_CHAT_LOG. Jika tidak ada, list kosong.
 4. Usulkan koreksi proper noun HANYA dari allowlist ini: {PROPER_NOUNS}. Format: {{"asli": "bonar", "koreksi": "Bonar"}}. Jangan koreksi kata lain.
-5. Beri skor 0.0 sampai 10.0 untuk tiap kategori: lucu (komedi), grup (interaksi 3+ karakter: nongkrong, bercanda bareng, rapat geng), romantis (bucin/pendekatan), konfrontasi (adu mulut, ancaman, ketegangan antar karakter), aksi (tembak-menembak/perkelahian), kejar_kejaran (pursuit kendaraan), polisi (encounter polisi: razia, tilang, penangkapan, negosiasi dengan polisi). 0 berarti tidak ada unsur itu sama sekali, 10 berarti sangat kuat.
+5. Beri skor 0.0 sampai 10.0 untuk tiap kategori: lucu (komedi), grup (interaksi 3+ karakter: nongkrong, bercanda bareng, rapat geng), romantis (bucin/pendekatan), konfrontasi (adu mulut, ancaman, ketegangan antar karakter), aksi (tembak-menembak/perkelahian), kejar_kejaran (pursuit kendaraan), polisi (encounter polisi: razia, tilang, penangkapan, negosiasi dengan polisi). Kalibrasi skor dengan jangkar ini, jangan memberi skor tinggi secara default: 0-2 unsur itu tidak ada atau sangat lemah; 3-4 unsur ada tapi datar, momen biasa yang lewat begitu saja; 5-6 cukup menarik tapi arc-nya biasa, tanpa payoff yang jelas; 7 kuat: ada setup, eskalasi, dan payoff/punchline yang utuh dalam satu momen; 8 sangat kuat: payoff-nya mengena dan dialognya jelas; 9-10 langka, hanya untuk momen luar biasa yang pasti berhenti di-scroll viewer. Kebanyakan slice yang wajar berada di 3-6. Penalti wajib: kurangi skor jika dialog tidak jelas/tidak bisa dipahami dari transkrip, jika tidak ada payoff, jika isinya ngobrol ke viewer/chat bukan roleplay antar karakter, atau jika banyak jeda kosong/dead air. Skor 8 ke atas untuk momen yang dialognya tidak jelas atau tanpa payoff adalah kesalahan kalibrasi.
 6. Tentukan kategori_utama dari kategori yang PALING TERAMATI di slice ini, WALAUPUN skornya rendah. Gunakan "netral" HANYA jika tidak ada kategori di atas yang teramati sama sekali. Skor rendah bukan alasan mengganti kategori teramati menjadi netral.
 7. layak_render true HANYA jika skor tertinggi minimal {LAYAK_MIN_SCORE} dan kategori_utama bukan netral. Ini keputusan terpisah dari kategori_utama.
-8. Tentukan momen terbaik slice ini: momen_mulai_detik dan momen_selesai_detik dalam detik absolut dari awal video, di dalam rentang slice {slice_start_sec:.1f}-{slice_end_sec:.1f}, durasi 15 sampai 83.5 detik. Pilih momen TERPENDEK yang utuh (awal konflik sampai punchline/penyelesaian): target 20-45 detik, di atas 60 detik HANYA jika arc dialognya memang tidak bisa dipotong lebih pendek. Jangan memanjangkan momen sampai batas maksimum.
+8. Tentukan momen terbaik slice ini: momen_mulai_detik dan momen_selesai_detik dalam detik absolut dari awal video, di dalam rentang slice {slice_start_sec:.1f}-{slice_end_sec:.1f}, durasi 20 sampai 83.5 detik, target 25-45 detik. Momen harus utuh: ada setup, eskalasi, dan payoff/punchline/penyelesaian. Jangan memilih momen di bawah 20 detik kecuali beat-nya benar-benar selesai di situ; klip 15 detik yang terpotong di tengah arc tidak layak. Di atas 60 detik HANYA jika arc dialognya memang tidak bisa dipotong lebih pendek. Jangan memanjangkan momen sampai batas maksimum, tapi jangan juga memotong setup atau payoff demi pendek.
 9. Dari TRANSKRIP dialog slice ini, pilih SATU baris dialog terkuat yang paling menarik perhatian viewer di detik-detik pertama (konflik, ancaman, punchline, pengungkapan, atau pertanyaan menggantung) — baris yang bisa membuka klip tanpa pemanasan datar. Salin baris itu VERBATIM dari transkrip ke attention_line dan tulis detik absolut mulai baris itu ke attention_start_detik. Jika baris itu mengandung tanda kutip ganda, escape tanda kutipnya di dalam JSON (tulis \\") agar JSON tetap valid. Jika tidak ada dialog, attention_line string kosong dan attention_start_detik 0.
 
 Balas HANYA dalam JSON valid dengan persis key berikut, tanpa teks lain di luar JSON:
@@ -2242,10 +2612,29 @@ def run_pipeline(args: argparse.Namespace) -> int:
     vlm_config = resolve_vlm_model(
         getattr(args, "vlm_model", None) or os.environ.get("SIDE_VLM_MODEL")
     )
+    whisper_config = resolve_whisper_model(
+        getattr(args, "whisper_model", None)
+        or os.environ.get("SIDE_WHISPER_MODEL")
+    )
 
     model_timings: dict[str, dict | None] = {"whisper": None, "qwen": None}
 
+    # Last completed slice's timings, carried on every progress write.
+    # Live defect mxj5f6s3: slice_timings rode only the slice-done
+    # write, and the next slice's "generating" announce overwrote
+    # progress.json seconds later, before the runner's poll could see
+    # it, so no colab_cli_slice_timing line ever reached the log.
+    # Carrying the last record forward (the runner dedupes by
+    # signature) makes each slice's generated_tokens/retry count
+    # observable for a whole slice duration.
+    last_slice_timings: dict = {}
+
     def wp(stage: str, percent: int, message: str, **extra) -> None:
+        if isinstance(extra.get("slice_timings"), dict):
+            last_slice_timings.clear()
+            last_slice_timings.update(extra["slice_timings"])
+        elif last_slice_timings:
+            extra["slice_timings"] = dict(last_slice_timings)
         write_progress(
             progress_path,
             stage,
@@ -2468,7 +2857,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
             wp("transcribing", 15, "Restored whisper.json from checkpoint, skipping Whisper.")
         else:
             audio_wav = "/content/temp_16k.wav"
-            wp("transcribing", 15, "Extracting 16kHz audio and running Whisper large-v3-turbo...")
+            wp("transcribing", 15, f"Extracting 16kHz audio and running {whisper_config['label']}...")
             with timings.measure("audio_extract_sec"):
                 subprocess.run(
                     ["ffmpeg", "-y", "-i", str(video_path), "-ar", "16000", "-ac", "1", "-f", "wav", audio_wav],
@@ -2477,18 +2866,21 @@ def run_pipeline(args: argparse.Namespace) -> int:
                     stderr=subprocess.DEVNULL,
                 )
 
-            model_id = "openai/whisper-large-v3-turbo"
+            model_id = whisper_config["model_id"]
             record_peak_memory(
                 progress_path,
                 "transcribing",
                 15,
-                "Extracting 16kHz audio and running Whisper large-v3-turbo...",
+                f"Extracting 16kHz audio and running {whisper_config['label']}...",
                 timings_sec=timings.snapshot(),
                 model_timings=model_timings,
             )
             model_timings["whisper"] = measure_model_download(
                 model_id, timings, "whisper_download_sec"
             )
+            if model_timings["whisper"] is not None:
+                model_timings["whisper"]["model_id"] = model_id
+                model_timings["whisper"]["model_key"] = whisper_config["key"]
             wp("transcribing", 15, "Whisper snapshot ready, loading model...")
             try:
                 with timings.measure("whisper_load_sec"):
@@ -2519,6 +2911,10 @@ def run_pipeline(args: argparse.Namespace) -> int:
                     generate_kwargs={"language": "indonesian", "task": "transcribe"},
                 )
 
+            if model_timings["whisper"] is not None:
+                model_timings["whisper"]["transcribe_sec"] = timings.get(
+                    "whisper_transcribe_sec"
+                )
             word_items = []
             untimed_word_count = 0
             for chunk in result["chunks"]:
@@ -2952,7 +3348,8 @@ def run_pipeline(args: argparse.Namespace) -> int:
         # notebook_commit is the same value under its explicit name.
         **commit_provenance,
         "video": str(video_path),
-        "whisper_model": "openai/whisper-large-v3-turbo",
+        "whisper_model": whisper_config["model_id"],
+        "whisper_model_key": whisper_config["key"],
         "vlm_model": effective_vlm_model_id,
         "vlm_quantization": effective_vlm_quantization,
     }
@@ -3045,6 +3442,13 @@ def main() -> int:
         help="VLM checkpoint: qwen3-vl-8b-bnb-4bit (default, pre-quantized) "
         "or qwen2.5-vl-7b (fallback, runtime 4-bit). Also read from "
         "SIDE_VLM_MODEL.",
+    )
+    ap.add_argument(
+        "--whisper-model",
+        default=None,
+        choices=sorted(WHISPER_MODELS),
+        help="Whisper checkpoint: large-v3 (default, full) or "
+        "large-v3-turbo (fallback). Also read from SIDE_WHISPER_MODEL.",
     )
     ap.add_argument(
         "--n-frames",

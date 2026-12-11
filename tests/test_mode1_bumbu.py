@@ -136,8 +136,10 @@ def test_ass_karaoke_emphasis_hook_segment_no_headline(tmp_path: Path) -> None:
     # shift +1.5s in the ASS timeline (card 1.5-4.5s renders at 3.0-6.0s).
     content = _ass(tmp_path)
     # Active-word color (ASS BGR for #FFD60A) moves word by word on timings.
-    # Active word: amber + 106% pop settling over 100+100ms.
-    assert "{\\1c&H000AD6FF&\\fscx100\\fscy100\\t(0,100,\\fscx106\\fscy106)\\t(100,200,\\fscx100\\fscy100)}KENAPA{\\r}" in content
+    # Active word: amber color only. Scale transforms resample glyphs
+    # and read as blur during animation (2026-12-11 export evidence).
+    assert "{\\1c&H000AD6FF&}KENAPA{\\r}" in content
+    assert "\\t(" not in content
     assert "Dialogue: 1,0:00:03.45,0:00:03.65,Subtitle" in content
     assert "}DIA{\\r}" in content and "\\1c&H000AD6FF&" in content
     assert "Dialogue: 1,0:00:03.65,0:00:04.50,Subtitle" in content
@@ -145,24 +147,25 @@ def test_ass_karaoke_emphasis_hook_segment_no_headline(tmp_path: Path) -> None:
     # Keyword: held at 112% while waiting (no outline,, peaks 115% over 100ms and settles
     # back to 112% when it becomes active.
     assert "{\\fscx112\\fscy112}SEKARANG{\\r}" in content
-    assert "\\fscx112\\fscy112\\t(0,100,\\fscx115\\fscy115)\\t(100,200,\\fscx112\\fscy112)" in content
+    assert "{\\1c&H000AD6FF&\\fscx112\\fscy112}SEKARANG{\\r}" in content
     # Hook segment: fade + settle zoom, exactly the prepended 0-1.5s.
     hook_lines = [ln for ln in content.splitlines() if ",Hook,," in ln]
     assert hook_lines and all(",0:00:00.00,0:00:01.50,Hook," in ln for ln in hook_lines)
     # Text present from frame 1, hard cut out: no fades.
-    assert all("\\fad(0,0)" in ln and "\\fscx112\\fscy112\\t(0,240," in ln for ln in hook_lines)
+    assert all("\\fad(0,0)" in ln and "\\t(" not in ln for ln in hook_lines)
     # No persistent headline: no style, no events, hook text appears only
     # inside the hook segment.
     assert "Headline" not in content
     # No black outline on subtitle/hook styles: Outline width 0, outline
-    # color fully transparent, soft shadow depth 2 with \blur2 events.
+    # color fully transparent, shadow depth 2, and no \blur tag ever
+    # (libass \blur softens the glyph fill, not only the shadow).
     for style in ("Subtitle", "Hook"):
         line = next(ln for ln in content.splitlines() if ln.startswith(f"Style: {style},"))
         fields = line.split(",")
         assert fields[5] == "&HFF000000"  # OutlineColour transparent
         assert fields[16] == "0"  # Outline width
         assert fields[17] == "2"  # Shadow depth
-    assert "\\blur2" in content
+    assert "\\blur" not in content
     # Watermark runs the full rendered timeline (hook + clip = 11.5s) and
     # its anchor is unchanged.
     assert "Dialogue: 0,0:00:00.00,0:00:11.50,Watermark" in content
@@ -360,3 +363,20 @@ def test_typography_bumbu_config_defaults_and_validation() -> None:
         ]
         == 112.0
     )
+
+
+def test_sfx_event_mapped_set_varies_by_kind() -> None:
+    chain = build_sfx_pop_chain(
+        [
+            {"time_sec": 1.5, "kind": "whoosh", "reason": "hook_transition"},
+            {"time_sec": 6.0, "kind": "whoosh", "reason": "camera_reframe"},
+            {"time_sec": 9.0, "kind": "sub", "reason": "explicit_emphasis"},
+        ],
+        duration_sec=12.0,
+    )
+    assert chain.count("aevalsrc") == 3
+    # Whoosh sweep, sub low sine: not one identical pop repeated.
+    assert "300+900" in chain
+    assert "90-45" in chain
+    # Pitch variation between the two whooshes.
+    assert chain.count("aevalsrc") == 3 and "0.89" in chain

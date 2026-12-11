@@ -18,6 +18,7 @@ const {
 const { readSessionRecord } = require("../colab/sessionRecord");
 const { createAnalysisOwnerChecker } = require("../colab/analysisOwner");
 const { isValidVlmModel, normalizeVlmModel } = require("../colab/vlmModel");
+const { isValidWhisperModel, normalizeWhisperModel } = require("../colab/whisperModel");
 
 const VALID_COLAB_BACKENDS = new Set(["mcp", "cli-wsl"]);
 
@@ -81,6 +82,18 @@ function registerColabIpc(ctx) {
     return vlmModel;
   }
 
+  function readWhisperModelSetting() {
+    return normalizeWhisperModel(readSettings().whisper_model);
+  }
+
+  function writeWhisperModelSetting(whisperModel) {
+    if (!isValidWhisperModel(whisperModel)) {
+      throw new Error(`Invalid whisper_model: ${whisperModel}`);
+    }
+    writeSettings({ whisper_model: whisperModel });
+    return whisperModel;
+  }
+
   // Duration prober for the shared VOD_TOO_LONG guard: ffprobe via the main
   // process context, parsed with parseProbedMeta. Returns seconds or null.
   // When the context does not provide ffprobe (tests), the guard fails
@@ -137,6 +150,7 @@ function registerColabIpc(ctx) {
       probeDurationSec,
       checkAnalysisOwner,
       getVlmModel: readVlmModelSetting,
+      getWhisperModel: readWhisperModelSetting,
     });
 
   const cli = ctx.colabCli || createColabCliClient({ log });
@@ -151,6 +165,7 @@ function registerColabIpc(ctx) {
       probeDurationSec,
       checkAnalysisOwner,
       getVlmModel: readVlmModelSetting,
+      getWhisperModel: readWhisperModelSetting,
       // Phase 3: the CLI runner provisions a fresh Drive access token
       // per attempt from the OAuth manager, and reads Drive backup
       // settings from the same encrypted store.
@@ -269,6 +284,15 @@ function registerColabIpc(ctx) {
   ipcMain.handle("colab:set-vlm-model", async (_e, payload) => {
     const vlmModel = payload && payload.vlmModel;
     return { vlmModel: writeVlmModelSetting(vlmModel) };
+  });
+
+  ipcMain.handle("colab:get-whisper-model", async () => {
+    return { whisperModel: readWhisperModelSetting() };
+  });
+
+  ipcMain.handle("colab:set-whisper-model", async (_e, payload) => {
+    const whisperModel = payload && payload.whisperModel;
+    return { whisperModel: writeWhisperModelSetting(whisperModel) };
   });
 
   ipcMain.handle("colab:get-cli-status", async () => {

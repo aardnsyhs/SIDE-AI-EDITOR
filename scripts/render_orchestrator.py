@@ -1030,9 +1030,26 @@ def build_base_filter_graph(
     )
 
 
-def build_video_encode_args(encoder: str, quality_mode: str = "icq") -> list:
-    """Returns FFmpeg video encoder arguments for h264_qsv or software libx264."""
+DEFAULT_QUALITY_MODE = "vbr18m"
+
+
+def build_video_encode_args(encoder: str, quality_mode: str = DEFAULT_QUALITY_MODE) -> list:
+    """Returns FFmpeg video encoder arguments for h264_qsv or software libx264.
+
+    Production default is VBR 18M target / 20M maxrate: Mazino expects
+    18-20 Mbps exports, while the previous ICQ global_quality 21 default
+    produced a measured 7.5 Mbps on a mostly static scene
+    (2026-12-11 export). "icq" and legacy "vbr16m" stay selectable.
+    libx264 fallback uses CRF 16 so it does not undershoot the target.
+    """
     if encoder == "h264_qsv":
+        if quality_mode == "icq":
+            return [
+                "-c:v", "h264_qsv",
+                "-preset", "veryfast",
+                "-global_quality", "21",
+                "-pix_fmt", "nv12",
+            ]
         if quality_mode == "vbr16m":
             return [
                 "-c:v", "h264_qsv",
@@ -1044,13 +1061,15 @@ def build_video_encode_args(encoder: str, quality_mode: str = "icq") -> list:
         return [
             "-c:v", "h264_qsv",
             "-preset", "veryfast",
-            "-global_quality", "21",
+            "-b:v", "18M",
+            "-maxrate", "20M",
+            "-bufsize", "36M",
             "-pix_fmt", "nv12",
         ]
     return [
         "-c:v", "libx264",
         "-preset", "veryfast",
-        "-crf", "18",
+        "-crf", "16",
         "-pix_fmt", "yuv420p",
     ]
 
@@ -1149,7 +1168,7 @@ def render_qsv_base_video(
             "-map", "[base_video]",
             "-r", "60",
             "-an",
-            *build_video_encode_args(active_encoder, quality_mode="vbr16m"),
+            *build_video_encode_args(active_encoder),
             out_video_path,
         ]
 
@@ -1303,7 +1322,7 @@ def render_typography_ffmpeg_ass_ex(
             "ffmpeg", "-y",
             "-i", base_video_path,
             "-vf", vf_arg,
-            *build_video_encode_args(active_encoder, quality_mode="icq"),
+            *build_video_encode_args(active_encoder),
             "-an",
             out_video_path,
         ]
@@ -1378,7 +1397,7 @@ def render_fused_qsv_ass(
             "-map", "[out_v]",
             "-map", "1:a:0",
             "-r", "60",
-            *build_video_encode_args(active_encoder, quality_mode="icq"),
+            *build_video_encode_args(active_encoder),
             "-c:a", "copy",
             "-movflags", "+faststart",
             tmp_out_path,
@@ -1709,18 +1728,46 @@ def render_candidate(
                     *(float(b) for b in explicit_edit_points if isinstance(b, (int, float))),
                 }
             )
-        # SFX pops run on the render timeline: keyword pops shift by the
-        # hook, plus one sting on the hook-to-clip transition. With BGM
-        # attached the BGM entry is the hook accent instead, never both.
+        # SFX events bind to real beats only (2026-12-11 export: an
+        # identical pop fired mid ordinary conversation because the
+        # auto-selected longest-held keyword word was the trigger).
+        # Whoosh on the hook-to-clip transition and on camera reframe
+        # edit points; tick/sub only on explicit editorial emphasis
+        # metadata. Auto keyword emphasis stays visual, no sound.
+        # With BGM attached the BGM entry is the hook accent instead.
         camera_events = select_camera_events(duration, reframe_times)
-        sfx_times = sorted(
-            {round(t + hook_duration_sec, 3) for t in bumbu_plan["emphasis_times_sec"]}
-            | (
-                {hook_duration_sec}
-                if hook_duration_sec > 0 and not resolved_bgm
-                else set()
-            )
-        )
+        sfx_events: list[dict] = []
+        if hook_duration_sec > 0 and not resolved_bgm:
+            sfx_events.append({
+                "time_sec": round(hook_duration_sec, 3),
+                "kind": "whoosh",
+                "reason": "hook_transition",
+            })
+        for t in camera_events.get("reframe_times_sec") or []:
+            sfx_events.append({
+                "time_sec": round(float(t) + hook_duration_sec, 3),
+                "kind": "whoosh",
+                "reason": "camera_reframe",
+            })
+        explicit_times = bumbu_plan.get("explicit_emphasis_times_sec") or []
+        for i, t in enumerate(explicit_times):
+            sfx_events.append({
+                "time_sec": round(float(t) + hook_duration_sec, 3),
+                "kind": "sub" if i == len(explicit_times) - 1 else "tick",
+                "reason": "explicit_emphasis",
+            })
+        # Cap and space events, tidak lebay: max 4, at least 2s apart,
+        # earlier real beats win.
+        sfx_events.sort(key=lambda e: e["time_sec"])
+        spaced: list[dict] = []
+        for event in sfx_events:
+            if spaced and event["time_sec"] - spaced[-1]["time_sec"] < 2.0:
+                continue
+            spaced.append(event)
+            if len(spaced) >= 4:
+                break
+        sfx_events = spaced
+        sfx_times = sfx_events
         t_bumbu_plan = time.perf_counter() - t0
         print(json.dumps({
             "event": "mode1_bumbu_plan",
@@ -1728,7 +1775,8 @@ def render_candidate(
             "emphasis_times_sec": bumbu_plan["emphasis_times_sec"],
             "reframe_times_sec": reframe_times,
             "camera_events": camera_events,
-            "sfx_times_sec": sfx_times,
+            "sfx_times_sec": [e["time_sec"] for e in sfx_events],
+            "sfx_events": sfx_events,
             "hook_duration_sec": hook_duration_sec,
             "clip_duration_sec": duration,
             "render_duration_sec": render_duration_sec,
@@ -1910,13 +1958,16 @@ def render_candidate(
             "clip_duration_sec": duration,
             "hook_duration_sec": hook_duration_sec,
             "encoder": actual_encoder,
+            "quality_mode": DEFAULT_QUALITY_MODE,
+            "video_bitrate_target": "18M" if actual_encoder == "h264_qsv" else "crf16",
             "engine": "remotion" if composited else "ffmpeg_ass",
             "subtitle_count": len(subtitle_cards),
             "mode1_bumbu": {
                 "emphasis_times_sec": bumbu_plan["emphasis_times_sec"],
                 "reframe_times_sec": reframe_times,
                 "camera_events": camera_events,
-                "sfx_times_sec": sfx_times,
+                "sfx_times_sec": [e["time_sec"] for e in sfx_events],
+                "sfx_events": sfx_events,
                 "hook_duration_sec": hook_duration_sec,
                 "ass_bumbu_applied": render_mode != "staged_remotion" or not composited,
             },

@@ -195,6 +195,37 @@ def resolve_sfx_pop_settings(cfg: dict | None = None) -> dict:
     return settings
 
 
+SFX_EVENT_KINDS = ("pop", "tick", "whoosh", "sub")
+
+
+def _sfx_event_expr(kind: str, idx: int, cfg: dict) -> tuple[str, float]:
+    """Synthesized event-mapped SFX set (no external assets; Earshot was
+    deferred by Mazino 2026-12-09, so variants are synthesized in code).
+    Pitch varies per event index so repeats never sound identical."""
+    pitch = (1.0, 0.89, 1.12, 0.94)[idx % 4]
+    if kind == "whoosh":
+        dur = 0.35
+        expr = (
+            f"0.06*sin(2*PI*(300+900*t/{dur:g})*t*{pitch:g})"
+            f"*sin(PI*t/{dur:g})"
+        )
+        return expr, dur
+    if kind == "sub":
+        dur = 0.4
+        expr = f"0.18*sin(2*PI*(90-45*t/{dur:g})*t*{pitch:g})*exp(-t*9)"
+        return expr, dur
+    if kind == "tick":
+        dur = 0.07
+        expr = f"0.05*sin(2*PI*1800*t*{pitch:g})*exp(-t*60)"
+        return expr, dur
+    amp = cfg["peak_amplitude"]
+    decay = cfg["decay_per_sec"]
+    start = cfg["start_hz"] * pitch
+    sweep = (cfg["start_hz"] - cfg["end_hz"]) * pitch
+    dur = cfg["duration_sec"]
+    return f"{amp:g}*sin(2*PI*({start:g}-{sweep:g}*t)*t)*exp(-t*{decay:g})", dur
+
+
 def build_sfx_pop_chain(
     sfx_times_sec: list,
     duration_sec: float,
@@ -203,35 +234,44 @@ def build_sfx_pop_chain(
     out_label: str = "sfx_pops",
 ) -> str:
     """
-    Synthesizes short pitch-drop pops (no external SFX assets exist in the
-    repo) at the given clip-relative times. Returns a filter_complex fragment
-    producing [out_label] trimmed to duration_sec, or "" when no times.
-    Each pop: sine sweeping start_hz->end_hz with exponential decay, peak
-    amplitude from config (~-20 dBFS at the default 0.10), delayed into place.
+    Synthesizes event-mapped SFX at the given render-timeline times.
+    Entries are floats (legacy pop) or dicts {time_sec, kind, reason}
+    with kind in SFX_EVENT_KINDS: whoosh on transitions/reframes, sub
+    on an explicit payoff beat, tick on explicit keyword emphasis, pop
+    legacy. Returns a filter_complex fragment producing [out_label]
+    trimmed to duration_sec, or "" when no events. Capped at
+    MAX_SFX_POPS events, tidak lebay.
     """
-    times = sorted({round(float(t), 3) for t in (sfx_times_sec or []) if 0.0 <= float(t) < duration_sec})
-    times = times[:MAX_SFX_POPS]
-    if not times:
+    events: list[tuple[float, str]] = []
+    for entry in sfx_times_sec or []:
+        if isinstance(entry, dict):
+            t = float(entry.get("time_sec", -1))
+            kind = str(entry.get("kind") or "pop")
+            if kind not in SFX_EVENT_KINDS:
+                kind = "pop"
+        else:
+            t = float(entry)
+            kind = "pop"
+        if 0.0 <= t < duration_sec:
+            events.append((round(t, 3), kind))
+    events = sorted(set(events))[:MAX_SFX_POPS]
+    if not events:
         return ""
     cfg = resolve_sfx_pop_settings() if settings is None else settings
-    amp = cfg["peak_amplitude"]
-    decay = cfg["decay_per_sec"]
-    sweep = cfg["start_hz"] - cfg["end_hz"]
-    pop_dur = cfg["duration_sec"]
-    expr = f"{amp:g}*sin(2*PI*({cfg['start_hz']:g}-{sweep:g}*t)*t)*exp(-t*{decay:g})"
     # adelay shifts timestamps rather than inserting silence, so a silent
-    # anchor starting at t=0 pins the amix timeline; without it pops land
-    # early and the last pop is truncated (proven on a real render).
+    # anchor starting at t=0 pins the amix timeline; without it events
+    # land early and the last one is truncated (proven on a real render).
     parts = [
         f"anullsrc=r={int(sample_rate)}:cl=stereo,atrim=0:{duration_sec:.3f},"
         f"asetpts=PTS-STARTPTS,aformat=sample_fmts=fltp:channel_layouts=stereo[sfx_anchor]"
     ]
     labels = ["[sfx_anchor]"]
-    for idx, t in enumerate(times):
+    for idx, (t, kind) in enumerate(events):
+        expr, dur = _sfx_event_expr(kind, idx, cfg)
         label = f"sfx_pop_{idx}"
         delay_ms = int(round(t * 1000))
         parts.append(
-            f"aevalsrc=exprs='{expr}|{expr}':s={int(sample_rate)}:d={pop_dur:g},"
+            f"aevalsrc=exprs='{expr}|{expr}':s={int(sample_rate)}:d={dur:g},"
             f"aformat=sample_fmts=fltp:channel_layouts=stereo,"
             f"adelay={delay_ms}|{delay_ms}[{label}]"
         )

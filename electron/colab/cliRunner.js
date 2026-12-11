@@ -28,6 +28,36 @@ const { buildAlreadyRunningError } = require("./analysisOwner");
 const { provisionDriveToken, DRIVE_TOKEN_REMOTE_PATH } = require("./driveProvision");
 const { downloadDriveFile } = require("./driveApi");
 const { resolveVlmModel } = require("./vlmModel");
+const { resolveWhisperModel } = require("./whisperModel");
+
+// Source-file identity for local recovery matching. Re-importing the
+// same file mints a new vodId (live job mxj5f6s3), so recovery keyed
+// only to vodId never matches the natural user action. The checkpoint
+// records size + mtime of the source file; recovery matches by vodId
+// OR by normalized path, and when identity was recorded the current
+// file must still carry it, so a different video overwritten onto the
+// same path does not resurrect stale candidates.
+function sourceFileIdentity(fsApi, vodPath) {
+  try {
+    const stat = fsApi.statSync(vodPath);
+    if (!stat || !Number.isFinite(stat.size)) return {};
+    const identity = { vod_file_size: stat.size };
+    const mtimeMs = stat.mtimeMs !== undefined ? stat.mtimeMs : Date.parse(stat.mtime);
+    if (Number.isFinite(mtimeMs)) identity.vod_file_mtime_ms = Math.round(mtimeMs);
+    return identity;
+  } catch {
+    return {};
+  }
+}
+
+function sameSourcePath(a, b) {
+  if (typeof a !== "string" || typeof b !== "string" || !a || !b) return false;
+  const resolvedA = path.resolve(a);
+  const resolvedB = path.resolve(b);
+  return process.platform === "win32"
+    ? resolvedA.toLowerCase() === resolvedB.toLowerCase()
+    : resolvedA === resolvedB;
+}
 
 function buildCliErrorHint(code, err) {
   // fallbackHint mirrors the plain job message (CLI wording) except
@@ -1104,6 +1134,16 @@ function createColabCliRunner(opts) {
     return resolveVlmModel(configured);
   }
 
+  function resolveJobWhisperModel(explicit) {
+    const configured =
+      explicit !== undefined && explicit !== null && explicit !== ""
+        ? explicit
+        : typeof opts.getWhisperModel === "function"
+          ? opts.getWhisperModel()
+          : undefined;
+    return resolveWhisperModel(configured);
+  }
+
   // Live heartbeat trackers, one per polling attempt. Power-resume
   // (main.js) resets all of them so a sleep gap does not false-positive
   // PIPELINE_TIMEOUT (spec Section 3.9).
@@ -1143,11 +1183,13 @@ function createColabCliRunner(opts) {
   // Phase 2: one terminal-outcome writer shared by start and re-attach,
   // so the two paths cannot drift apart on checkpoint shape or emit.
   function reportJobOutcome({ jobId, vodId, vodPath, jobDir, createdAt, canceled, error }) {
+    const sourceIdentity = sourceFileIdentity(fsApi, vodPath);
     if (canceled) {
       writeColabCheckpoint(fsApi, jobDir, {
         job_id: jobId,
         vod_id: vodId,
         vod_path: vodPath,
+        ...sourceIdentity,
         status: "CANCELED",
         source: "colab",
         backend: "cli-wsl",
@@ -1176,6 +1218,7 @@ function createColabCliRunner(opts) {
         job_id: jobId,
         vod_id: vodId,
         vod_path: vodPath,
+        ...sourceIdentity,
         status: "FAILED",
         source: "colab",
         backend: "cli-wsl",
@@ -1214,6 +1257,7 @@ function createColabCliRunner(opts) {
       job_id: jobId,
       vod_id: vodId,
       vod_path: vodPath,
+      ...sourceIdentity,
       status: "COMPLETED",
       source: "colab",
       backend: "cli-wsl",
@@ -1291,6 +1335,7 @@ function createColabCliRunner(opts) {
     resumeStage = "transcribe",
     resumeAttempt = 0,
     vlmModel,
+    whisperModel,
     // Phase 2 re-attach: { sessionName, runtimeId } from a
     // probe-confirmed session record. Skips provisioning, upload,
     // install, restore, and launch and resumes polling the same session.
@@ -1302,6 +1347,7 @@ function createColabCliRunner(opts) {
     const importScriptPath = path.join(repoRoot, "worker", "import_colab_transcript.py");
     const notebookCommit = resolveNotebookCommit(repoRoot, opts.notebookCommit);
     const vlm = resolveJobVlmModel(vlmModel);
+    const whisper = resolveJobWhisperModel(whisperModel);
     // Resume attempts get a fresh session name (side-<jobId>-r<N>); the
     // first attempt keeps side-<jobId>. A resume never reuses the dead
     // session, and the suffix stays under the 63-char cap by construction.
@@ -2115,6 +2161,7 @@ function createColabCliRunner(opts) {
           `  '--job-id', ${JSON.stringify(jobId)},`,
           `  '--notebook-commit', ${JSON.stringify(notebookCommit)},`,
           `  '--vlm-model', ${JSON.stringify(vlm.key)},`,
+          `  '--whisper-model', ${JSON.stringify(whisper.key)},`,
           ...(effectiveResumeStage !== "transcribe"
             ? [`  '--resume-from-stage', ${JSON.stringify(effectiveResumeStage)},`]
             : []),
@@ -2795,8 +2842,17 @@ function createColabCliRunner(opts) {
   // prove the pipeline completed validate. The 24h window keeps a
   // deliberate re-analysis days later from silently resurrecting stale
   // candidates. Returns the recovered jobId, or null to start fresh.
-  async function recoverLocalCompletedJob({ vodId, vodPath }) {
+  // Matching is by source file, not only vodId: re-importing the same
+  // file mints a new vodId (live job mxj5f6s3 paid a full fresh run
+  // because the old FAILED job carried the previous vodId). A match
+  // needs the same vodId or the same normalized source path; when the
+  // checkpoint recorded file size/mtime, the current file must still
+  // carry that identity. Legacy checkpoints without identity that
+  // match only by path additionally need the artifact duration to
+  // agree with the known VOD duration when one is supplied.
+  async function recoverLocalCompletedJob({ vodId, vodPath, durationSec }) {
     const cacheDir = paths.ANALYSIS_CACHE_DIR;
+    const currentIdentity = sourceFileIdentity(fsApi, vodPath);
     let entries;
     try {
       entries = fsApi.readdirSync(cacheDir, { withFileTypes: true });
@@ -2819,11 +2875,24 @@ function createColabCliRunner(opts) {
         !checkpoint ||
         checkpoint.status !== "FAILED" ||
         checkpoint.backend !== "cli-wsl" ||
-        checkpoint.vod_id !== vodId ||
-        checkpoint.vod_path !== vodPath ||
         checkpoint.job_id !== entry.name
       ) {
         continue;
+      }
+      const sameVodId = checkpoint.vod_id === vodId;
+      const samePath = sameSourcePath(checkpoint.vod_path, vodPath);
+      if (!sameVodId && !samePath) continue;
+      const recordedSize = checkpoint.vod_file_size;
+      const recordedMtime = checkpoint.vod_file_mtime_ms;
+      if (Number.isFinite(recordedSize) || Number.isFinite(recordedMtime)) {
+        if (
+          (Number.isFinite(recordedSize) &&
+            recordedSize !== currentIdentity.vod_file_size) ||
+          (Number.isFinite(recordedMtime) &&
+            recordedMtime !== currentIdentity.vod_file_mtime_ms)
+        ) {
+          continue;
+        }
       }
       const createdMs = Date.parse(checkpoint.created_at || "");
       if (!Number.isFinite(createdMs) || Date.now() - createdMs > 24 * 60 * 60 * 1000) {
@@ -2837,12 +2906,39 @@ function createColabCliRunner(opts) {
           }).ok,
       );
       if (!artifactsOk) continue;
+      const legacyPathOnly =
+        !sameVodId &&
+        !Number.isFinite(recordedSize) &&
+        !Number.isFinite(recordedMtime);
+      if (legacyPathOnly && Number.isFinite(durationSec) && durationSec > 0) {
+        let artifactDuration;
+        try {
+          const payload = JSON.parse(
+            fsApi.readFileSync(path.join(outputDir, "candidates.json"), "utf8"),
+          );
+          artifactDuration = Number(payload && payload.total_duration_sec);
+        } catch {
+          artifactDuration = null;
+        }
+        if (
+          !Number.isFinite(artifactDuration) ||
+          Math.abs(artifactDuration - durationSec) > 1.0
+        ) {
+          continue;
+        }
+      }
       if (!best || createdMs > best.createdMs) {
-        best = { jobId: entry.name, jobDir, createdMs, createdAt: checkpoint.created_at };
+        best = {
+          jobId: entry.name,
+          jobDir,
+          createdMs,
+          createdAt: checkpoint.created_at,
+          matchedBy: sameVodId ? "vod_id" : "source_path",
+        };
       }
     }
     if (!best) return null;
-    const { jobId, jobDir, createdAt } = best;
+    const { jobId, jobDir, createdAt, matchedBy } = best;
     const cancelState = {
       canceled: false,
       activeChild: null,
@@ -2890,7 +2986,7 @@ function createColabCliRunner(opts) {
         { timeoutMs: 300_000, onChild: trackChild },
       );
       if (log && typeof log.info === "function") {
-        log.info("colab_cli_local_recovery_completed", { jobId, vodId });
+        log.info("colab_cli_local_recovery_completed", { jobId, vodId, matchedBy });
       }
       reportJobOutcome({ jobId, vodId, vodPath, jobDir, createdAt });
       return jobId;
@@ -2908,11 +3004,12 @@ function createColabCliRunner(opts) {
     }
   }
 
-  async function startColabJob({ vodId, vodPath, durationSec, vlmModel }) {
+  async function startColabJob({ vodId, vodPath, durationSec, vlmModel, whisperModel }) {
     if (!vodId || !vodPath) {
       throw new Error("vodId and vodPath are required for Colab CLI analysis.");
     }
     const vlm = resolveJobVlmModel(vlmModel);
+    const whisper = resolveJobWhisperModel(whisperModel);
     if (!fsApi.existsSync(vodPath)) {
       throw new Error(`VOD file not found: ${vodPath}`);
     }
@@ -2924,20 +3021,20 @@ function createColabCliRunner(opts) {
     }
     startingVods.add(vodId);
     try {
-      return await startColabJobGuarded({ vodId, vodPath, durationSec, vlmModel: vlm.key });
+      return await startColabJobGuarded({ vodId, vodPath, durationSec, vlmModel: vlm.key, whisperModel: whisper.key });
     } finally {
       startingVods.delete(vodId);
     }
   }
 
-  async function startColabJobGuarded({ vodId, vodPath, durationSec, vlmModel }) {
+  async function startColabJobGuarded({ vodId, vodPath, durationSec, vlmModel, whisperModel }) {
     // Phase 2 per-VOD analysisOwner lock: a live local or other-backend
     // analysis for the same VOD rejects with ALREADY_RUNNING.
     if (typeof opts.checkAnalysisOwner === "function") {
       const owner = opts.checkAnalysisOwner(vodId);
       if (owner) throw buildAlreadyRunningError(owner, vodId);
     }
-    const recoveredJobId = await recoverLocalCompletedJob({ vodId, vodPath });
+    const recoveredJobId = await recoverLocalCompletedJob({ vodId, vodPath, durationSec });
     if (recoveredJobId) return { ok: true, jobId: recoveredJobId, recovered: true };
     // Generate the job identity and register it BEFORE the first await: the
     // duration probe below yields, so a concurrent start for the same VOD
@@ -2964,6 +3061,7 @@ function createColabCliRunner(opts) {
         job_id: jobId,
         vod_id: vodId,
         vod_path: vodPath,
+        ...sourceFileIdentity(fsApi, vodPath),
         status: "RUNNING",
         source: "colab",
         backend: "cli-wsl",
@@ -3004,6 +3102,7 @@ function createColabCliRunner(opts) {
             resumeStage,
             resumeAttempt: resumesUsed,
             vlmModel,
+            whisperModel,
           });
           break;
         } catch (err) {

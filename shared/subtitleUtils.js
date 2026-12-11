@@ -43,6 +43,20 @@ const MAX_WORD_DISPLAY_SEC = PAUSE_ABSORBED_WORD_SEC;
 // time so short hand-checked cards are not cut early.
 const WORDLESS_MAX_SEC_PER_WORD = 1.0;
 const WORDLESS_MIN_DISPLAY_SEC = 2.5;
+// Whisper DTW word-timestamp bias correction (live defect: subtitles
+// still appear before the voice after pause-aware grouping removed
+// every negative constant from this chain; card start was exactly the
+// Whisper word start). FA-Bench (arXiv 2609.32396) measured Whisper
+// word boundaries about 150ms early at both start and end against
+// human-annotated boundaries, durations right to within 16ms, so the
+// correction is a pure +150ms shift of AI cards and their words at
+// display normalization, the one sequence preview and export share.
+// Manual cards are exempt: their timing is the user's explicit edit.
+// Stored cards keep raw Whisper times; recalibrate by comparing card
+// starts against forced alignment or known onsets on a real clip and
+// adjusting this single constant (mirrored in
+// worker/import_colab_transcript.py; keep both in sync).
+const WHISPER_TIMESTAMP_BIAS_SEC = 0.15;
 
 function roundSec(value) {
   return Math.round(value * 1000) / 1000;
@@ -201,6 +215,8 @@ function cardDisplayEndSec(card, nextStartSec = null) {
 //
 // Normalization, AI cards only (manual cards pass through untouched
 // apart from text casing, which export already applied):
+// - AI card and word times shift by WHISPER_TIMESTAMP_BIAS_SEC, the
+//   measured Whisper early-boundary bias correction;
 // - text is uppercased, matching the exported ASS text literally;
 // - a card whose aligned words span a speech pause is split at the
 //   pause, so legacy persisted cards cannot span silence either;
@@ -213,6 +229,22 @@ function normalizeSubtitleCardsForDisplay(cards) {
   if (!Array.isArray(cards) || cards.length === 0) return [];
   const sorted = cloneSubtitleCards(cards)
     .filter((c) => c && typeof c.text === 'string' && c.text.trim().length > 0)
+    .map((c) => {
+      if (c.source === 'manual') return c;
+      const shifted = {
+        ...c,
+        start_sec: roundSec(Number(c.start_sec) + WHISPER_TIMESTAMP_BIAS_SEC),
+        end_sec: roundSec(Number(c.end_sec) + WHISPER_TIMESTAMP_BIAS_SEC),
+      };
+      if (Array.isArray(c.words)) {
+        shifted.words = c.words.map((w) => ({
+          ...w,
+          start_sec: roundSec(Number(w.start_sec) + WHISPER_TIMESTAMP_BIAS_SEC),
+          end_sec: roundSec(Number(w.end_sec) + WHISPER_TIMESTAMP_BIAS_SEC),
+        }));
+      }
+      return shifted;
+    })
     .sort((a, b) => Number(a.start_sec) - Number(b.start_sec));
   const usedIds = new Set(sorted.map((c) => c.id));
 
@@ -1025,6 +1057,7 @@ module.exports = {
   MAX_WORD_DISPLAY_SEC,
   WORDLESS_MAX_SEC_PER_WORD,
   WORDLESS_MIN_DISPLAY_SEC,
+  WHISPER_TIMESTAMP_BIAS_SEC,
   effectiveWordEndSec,
   cardDisplayEndSec,
   wordsAlignWithText,

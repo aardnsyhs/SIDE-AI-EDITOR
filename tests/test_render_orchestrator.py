@@ -62,7 +62,7 @@ def test_single_source_of_truth_configs():
     assert typo["watermark"]["font_size_px"] == 38
     assert typo["subtitles"]["font_family"] == "Bungee Regular"
     assert typo["subtitles"]["anchor_y"] == 1562
-    assert typo["subtitles"]["font_size_px"] == 54
+    assert typo["subtitles"]["font_size_px"] == 60
     assert typo["subtitles"]["stroke_width_px"] == 0  # no black outline (Mazino 2026-12-11)
 
     audio = get_audio_config()
@@ -349,7 +349,7 @@ def test_remotion_props_use_typography_ssot():
     )
     overrides = props["typographyOverrides"]
     assert props["watermarkText"] == "[ SIDE ] • oX"
-    assert overrides["subtitleFontSize"] == 54.0
+    assert overrides["subtitleFontSize"] == 60.0
     assert overrides["subtitleStrokeWidth"] == 0
     assert overrides["subtitleShadow"] is True
     assert overrides["watermarkFontSize"] == 38.0
@@ -373,7 +373,7 @@ def test_remotion_props_follow_typography_config_changes(monkeypatch):
 
 
 def test_ass_generation_uses_typography_config_and_converts_alpha(tmp_path, monkeypatch):
-    # Derived TTF scale factors: Bungee 2574/1000 -> 54px CSS = 139.0 ASS; Montserrat 1219/1000 -> 38px CSS = 46.32 ASS
+    # Derived TTF scale factors: Bungee 2574/1000 -> 60px CSS = 154.44 ASS; Montserrat 1219/1000 -> 38px CSS = 46.32 ASS
     bungee_scale = read_ttf_libass_scale_factor(resolve_font_file_path("Bungee Regular", "assets/fonts/Bungee-Regular.ttf"))
     mont_scale = read_ttf_libass_scale_factor(resolve_font_file_path("Montserrat", None, 700))
     assert bungee_scale == pytest.approx(2.574, abs=1e-4)
@@ -387,11 +387,11 @@ def test_ass_generation_uses_typography_config_and_converts_alpha(tmp_path, monk
         ass_path=str(ass_default),
     )
     default_txt = ass_default.read_text(encoding="utf-8")
-    # No outline: OutlineColour transparent, Outline 0, soft shadow depth 2, BackColour alpha 0.45.
-    assert "Style: Subtitle,Bungee Regular,139,&H00FFFFFF,&H00000000,&HFF000000,&H8C000000,0,0,0,0,100,100,0,0,1,0,2,5,80,80,0,1" in default_txt
+    # No outline: OutlineColour transparent, Outline 0, soft shadow depth 2, BackColour alpha 0.60.
+    assert "Style: Subtitle,Bungee Regular,154.44,&H00FFFFFF,&H00000000,&HFF000000,&H66000000,0,0,0,0,100,100,0,0,1,0,2,5,80,80,0,1" in default_txt
     assert "Style: Watermark,Montserrat,46.32,&H1AFFFFFF,&H00000000,&H00000000,&H00000000,-1,0,0,0,100,100,3.04,0,1,0,0,5,80,80,0,1" in default_txt
     assert "{\\pos(540,428)}[ SIDE ] • oX" in default_txt
-    assert "{\\pos(540,1562)\\blur2}HELLO" in default_txt
+    assert "{\\pos(540,1562)}HELLO" in default_txt
 
     # Mutated config scales subtitle and watermark ASS sizes independently without fixed constants
     import copy
@@ -531,9 +531,9 @@ def test_ass_multiline_natural_wrap_and_line_height(tmp_path, monkeypatch):
     )
     txt = ass_file.read_text(encoding="utf-8")
     assert "WrapStyle: 1" in txt
-    # 54px * 1.2 line_height = 64.8px pitch -> centered around Y=1562 (+/- 32.4px)
-    assert "{\\pos(540,1529.6)\\blur2}RINGGU AMA SUI DANZO LAGI" in txt
-    assert "{\\pos(540,1594.4)\\blur2}NGEJAR" in txt
+    # 60px * 1.2 line_height = 72px pitch -> centered around Y=1562 (+/- 36px)
+    assert "{\\pos(540,1526)}RINGGU AMA SUI DANZO" in txt
+    assert "{\\pos(540,1598)}LAGI NGEJAR" in txt
 
     # Explicit line_height config change dynamically shifts vertical line pitch
     import copy
@@ -549,9 +549,9 @@ def test_ass_multiline_natural_wrap_and_line_height(tmp_path, monkeypatch):
         ass_path=str(ass_tall),
     )
     tall_txt = ass_tall.read_text(encoding="utf-8")
-    # 54 * 1.5 = 81.0 -> 1562 +/- 40.5 = 1521.5 and 1602.5
-    assert "{\\pos(540,1521.5)\\blur2}RINGGU AMA SUI DANZO LAGI" in tall_txt
-    assert "{\\pos(540,1602.5)\\blur2}NGEJAR" in tall_txt
+    # 60 * 1.5 = 90.0 -> 1562 +/- 45 = 1517 and 1607
+    assert "{\\pos(540,1517)}RINGGU AMA SUI DANZO" in tall_txt
+    assert "{\\pos(540,1607)}LAGI NGEJAR" in tall_txt
 
 
 def test_ass_explicit_newline_and_single_word_overflow(tmp_path):
@@ -567,8 +567,8 @@ def test_ass_explicit_newline_and_single_word_overflow(tmp_path):
         ass_path=str(ass_exp),
     )
     exp_txt = ass_exp.read_text(encoding="utf-8")
-    assert "{\\pos(540,1529.6)\\blur2}SATU DUA" in exp_txt
-    assert "{\\pos(540,1594.4)\\blur2}TIGA EMPAT" in exp_txt
+    assert "{\\pos(540,1526)}SATU DUA" in exp_txt
+    assert "{\\pos(540,1598)}TIGA EMPAT" in exp_txt
 
     # Single oversized token without spaces breaks safely inside max_width_px
     broken = wrap_subtitle_lines("A" * 40, measure_fn, 920.0)
@@ -840,7 +840,7 @@ def test_fused_filter_graph_and_video_encode_args(tmp_path):
     assert build_video_encode_args("libx264") == [
         "-c:v", "libx264",
         "-preset", "veryfast",
-        "-crf", "18",
+        "-crf", "16",
         "-pix_fmt", "yuv420p",
     ]
 
@@ -1130,3 +1130,14 @@ def test_render_candidate_hook_segment_prepended_real_render(tmp_path):
 
     assert mean_volume(0.0, 1.4) < -60.0
     assert mean_volume(2.0, 2.0) > -40.0
+
+
+def test_encoder_default_matches_18_20mbps_expectation():
+    from scripts.render_orchestrator import DEFAULT_QUALITY_MODE
+
+    assert DEFAULT_QUALITY_MODE == "vbr18m"
+    args = build_video_encode_args("h264_qsv")
+    assert args[args.index("-b:v") + 1] == "18M"
+    assert args[args.index("-maxrate") + 1] == "20M"
+    # ICQ remains selectable, not the production default path.
+    assert "-global_quality" in build_video_encode_args("h264_qsv", "icq")

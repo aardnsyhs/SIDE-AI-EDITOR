@@ -292,15 +292,15 @@ def test_pixel_single_line_multiline_and_negative_subtitle_cases():
     assert res_single["measurements"]["subtitle"]["configured_stroke_px"] == 0
     assert res_single["checks"]["subtitle_exterior_stroke_valid"] is True
 
-    # Valid 2-line multiline centered around Y=1562 with ~65px line pitch
+    # Valid 2-line multiline centered around Y=1562 with 72px line pitch (60px font)
     w, h, multi_rows = _make_synthetic_frame(
-        subtitle_lines=[(120, 1510, 960, 1548), (420, 1575, 660, 1613)],
+        subtitle_lines=[(120, 1507, 960, 1545), (420, 1579, 660, 1617)],
         stroke_px=0,
     )
     res_multi = qa.analyze_frame_pixels(multi_rows, w, h, expected_subtitle_present=True)
     assert res_multi["passed"] is True
     assert res_multi["measurements"]["subtitle"]["line_count"] == 2
-    assert res_multi["measurements"]["subtitle"]["line_pitches_px"] == [65.0]
+    assert res_multi["measurements"]["subtitle"]["line_pitches_px"] == [72.0]
 
     # Negative: expected present, no glyphs drawn -> FAIL
     w, h, empty_rows = _make_synthetic_frame(subtitle_lines=[])
@@ -710,13 +710,12 @@ def test_gate6_real_bungee_54px_ass_punctuation_and_descenders_pass(tmp_path, su
 
 
 def test_gate6_real_ass_oversized_undersized_wrong_font_and_geometry_fail(tmp_path):
-    # Oversized Bungee (64px and 72px) must still fail Gate 6
-    res_64 = _render_ass_frame_through_libass(tmp_path, "HALO DUNIA", subtitle_font_size_px=64.0)
+    # Oversized Bungee (72px and 84px vs 60px spec) must fail Gate 6
+    res_64 = _render_ass_frame_through_libass(tmp_path, "HALO DUNIA", subtitle_font_size_px=72.0)
     assert res_64["passed"] is False
-    # Height overlaps settled emphasis; width-vs-advance-metrics catches 64px.
     assert res_64["checks"]["subtitle_text_width_valid"] is False
 
-    res_72 = _render_ass_frame_through_libass(tmp_path, "JANGAN GITU, BRO", subtitle_font_size_px=72.0)
+    res_72 = _render_ass_frame_through_libass(tmp_path, "JANGAN GITU, BRO", subtitle_font_size_px=84.0)
     assert res_72["passed"] is False
     assert res_72["checks"]["subtitle_line_height_valid"] is False
 
@@ -736,8 +735,8 @@ def test_gate6_real_ass_oversized_undersized_wrong_font_and_geometry_fail(tmp_pa
     assert res_bad_pos["checks"]["subtitle_center_y_valid"] is False
     assert res_bad_pos["checks"]["subtitle_vertical_safe_zone"] is False
 
-    # Dense oversized uniform block (48px core) fails core cap-body bound
-    w, h, tall_rows = _make_synthetic_frame(subtitle_lines=[(245, 1538, 835, 1586)], stroke_px=0)
+    # Dense oversized uniform block (56px core vs 60px spec) fails core cap
+    w, h, tall_rows = _make_synthetic_frame(subtitle_lines=[(245, 1534, 835, 1590)], stroke_px=0)
     res_tall_block = qa.analyze_frame_pixels(tall_rows, w, h, expected_subtitle_present=True)
     assert res_tall_block["passed"] is False
     assert res_tall_block["checks"]["subtitle_line_height_valid"] is False
@@ -967,3 +966,16 @@ def test_configuration_compliance_no_outline_spec():
     assert config_res["passed"] is True
     assert config_res["checks"]["subtitle_stroke_width_0_no_outline"] is True
     assert config_res["checks"]["subtitle_shadow_soft_directional"] is True
+
+
+def test_subtitle_line_box_judges_core_not_shadow_tail():
+    from scripts.qa_pixel_analysis import _is_valid_subtitle_line_box
+
+    # 2026-12-11 frame 11.95: total 54, core 34, correct render.
+    assert _is_valid_subtitle_line_box(
+        {"height_px": 54, "core_height_px": 34, "peak_fill_px": 300}, 1.0
+    )
+    # Oversized font still fails on core height.
+    assert not _is_valid_subtitle_line_box(
+        {"height_px": 52, "core_height_px": 48, "peak_fill_px": 300}, 1.0
+    )

@@ -300,7 +300,11 @@ def test_placeholder_honesty_no_invented_measurements() -> None:
     assert "visual_component" not in breakdown
     assert "concordance_bonus" not in breakdown
     assert breakdown["qwen_max_score_10"] == 8.0
-    assert breakdown["final_score"] == cand["ranking_score"] == 0.8
+    # Ranking is the raw label discounted by measured signals (this
+    # fixture has sparse words and no validated attention beat); the
+    # raw label above stays untouched and penalties are recorded.
+    assert breakdown["final_score"] == cand["ranking_score"] < 0.8
+    assert breakdown["ranking_penalties"]
 
 
 def test_short_input_candidate_stays_bounded() -> None:
@@ -652,7 +656,7 @@ def test_run_pipeline_411s_slices_once_loaded_models(tmp_path, colab_fakes_411) 
     out = tmp_path / "output"
     assert calls["whisper_load"] == 1
     assert calls["qwen_load"] == 1
-    assert [repo_id for repo_id, _patterns in calls["model_downloads"]] == [        "openai/whisper-large-v3-turbo",
+    assert [repo_id for repo_id, _patterns in calls["model_downloads"]] == [        "openai/whisper-large-v3",
         "unsloth/Qwen3-VL-8B-Instruct-bnb-4bit",
     ]
     assert calls["frames"] == 15  # 5 frames x 3 slices, extracted once each
@@ -926,6 +930,15 @@ def test_slice_done_progress_reports_slices_completed(
         assert write["slice_timings"]["prompt_tokens"] == 10
         assert write["slice_timings"]["generated_tokens"] == 25
         assert write["slice_timings"]["qwen_retry_count"] == 0
+    # The next slice's "generating" announce must still carry the last
+    # completed slice's timings: live job mxj5f6s3 lost every
+    # colab_cli_slice_timing log line because the announce overwrote
+    # progress.json seconds after slice-done, before the runner poll.
+    assert generating[1]["slice_timings"] is not None
+    assert generating[1]["slice_timings"]["generated_tokens"] == 25
+    # And the final done write retains them too.
+    final = [s for s in seen if s["stage"] == "done"]
+    assert final and final[-1]["slice_timings"]["generated_tokens"] == 25
 
 
 # ---------------------------------------------------------------------------
@@ -1119,12 +1132,18 @@ def test_notebook_mirrors_taxonomy_slicing_and_honesty() -> None:
         "_qwen_placement_evidence",
         "_OPENCV_UNDECODABLE_VIDEO_PATHS",
         "_build_qwen_json_retry_messages",
+        "CORE_TARGET_MIN_SEC = 25.0",
+        "_expand_core_to_complete_beat",
+        "_ranking_score_with_honesty_penalties",
+        "Kebanyakan slice yang wajar berada di 3-6",
+        "target 25-45 detik",
     ):
         assert token in source, token
     assert "max_new_tokens=1200" not in source
     assert "repetition_penalty=" not in source
     assert 'device_map="auto"' not in source
     assert "frames[nearest]" not in source
+    assert "TERPENDEK" not in source
     assert '"suggested_crop_offset_x": 0.50' not in source
     assert '"audio_coverage_pct": 1.0' not in source
 
@@ -1272,3 +1291,161 @@ def test_invalid_attention_line_falls_back_safely() -> None:
         "attention_line Qwen tidak terverifikasi" in note
         for note in candidates[0]["limitations"]
     )
+
+
+# ---------------------------------------------------------------------------
+# Complete-beat floor + ranking honesty (live defect mxj5f6s3, Qwen3):
+# two candidates at exactly 15.0s, one at 21.4s, scores 8-9/10, editor
+# called all three bad and far too short.
+# ---------------------------------------------------------------------------
+
+from worker.colab_pipeline import (  # noqa: E402
+    CORE_TARGET_MIN_SEC,
+    _ranking_score_with_honesty_penalties,
+)
+
+
+def test_short_qwen_moment_expands_to_complete_beat_not_15s_floor() -> None:
+    # Qwen moment 50-62s (12s) inside conversational segments every
+    # 10s. Old behavior: clamp to exactly 15.0s. New: snap end to the
+    # segment end (68s), include the next segment (70-78s, gap 2s),
+    # landing a 28s core at segment boundaries.
+    parsed = make_parsed("grup", 9.0, moment=(50.0, 62.0))
+    core_start, core_end, source = refine_core_bounds(
+        0.0, 180.0, parsed, make_segments(180.0), 180.0
+    )
+    assert source == "qwen_moment"
+    assert core_end - core_start >= CORE_TARGET_MIN_SEC
+    assert core_start == pytest.approx(50.0)
+    assert core_end == pytest.approx(78.0)
+
+
+def test_attention_reanchor_near_payoff_expands_forward_not_floor() -> None:
+    # Beat at 100s, Qwen payoff end 112s: re-anchor opens at 98s and
+    # the remaining 14s used to clamp to exactly 15.0s. Expansion must
+    # grow the payoff end through following segments to the target.
+    parsed = make_parsed("konfrontasi", 9.0, moment=(20.0, 112.0))
+    parsed["attention_line"] = "kamu berani menantang aku sekarang"
+    parsed["attention_start_detik"] = 100.0
+    segments = _attention_segments()
+    core_start, core_end, _source = refine_core_bounds(
+        0.0, 180.0, parsed, segments, 180.0
+    )
+    assert core_start == pytest.approx(98.0)
+    assert core_end - core_start >= CORE_TARGET_MIN_SEC
+    assert core_end > 112.0
+
+
+def test_ranking_score_discounts_short_thin_unvalidated_candidate() -> None:
+    # The mxj5f6s3 shape: raw 9/10, 15s core, thin coverage, sparse
+    # words, no validated beat. Ranking must not present it as 9/10.
+    ranking, penalties = _ranking_score_with_honesty_penalties(
+        9.0,
+        core_len_sec=15.0,
+        speech_coverage=0.10,
+        words_per_minute=30.0,
+        has_attention_beat=False,
+        has_speech=True,
+    )
+    assert ranking < 0.60
+    signals = {p["signal"] for p in penalties}
+    assert signals == {
+        "core_below_target_min",
+        "speech_coverage_very_low",
+        "words_per_minute_low",
+        "no_validated_attention_beat",
+    }
+    # A complete, dense, validated candidate keeps its label.
+    ranking, penalties = _ranking_score_with_honesty_penalties(
+        8.0,
+        core_len_sec=35.0,
+        speech_coverage=0.60,
+        words_per_minute=120.0,
+        has_attention_beat=True,
+        has_speech=True,
+    )
+    assert ranking == pytest.approx(0.80)
+    assert penalties == []
+
+
+def test_candidate_breakdown_records_penalties_and_core_duration() -> None:
+    # Sparse speech at the slice edge: expansion cannot reach the
+    # target, so the candidate must carry the quality signal instead
+    # of silently presenting a floor core at full score.
+    parsed = make_parsed("grup", 9.0, moment=(170.0, 180.0))
+    segments = [
+        {"start_sec": 170.0, "end_sec": 176.0, "text": "halo", "words": []},
+    ]
+    candidates = build_candidates_from_slices(
+        [slice_result(0, 0, 180, parsed)], segments, 180.0, JOB_ID,
+        {"worker_commit": "abc"},
+    )
+    cand = candidates[0]
+    assert cand["score_breakdown"]["qwen_max_score_10"] == 9.0
+    assert cand["ranking_score"] < 0.90
+    assert cand["score_breakdown"]["ranking_penalties"]
+    assert "core_duration_sec" in cand["score_breakdown"]
+
+
+def test_prompt_rubric_anchors_and_complete_beat_duration() -> None:
+    prompt = build_qwen_user_prompt(0.0, 180.0, 411.3, [18.0, 54.0], "[0.0-8.0] halo")
+    # Anchored calibration + explicit penalties, not "10 = very strong".
+    assert "Kebanyakan slice yang wajar berada di 3-6" in prompt
+    assert "Penalti wajib" in prompt
+    assert "ngobrol ke viewer/chat" in prompt
+    # Complete beat, no shortest-moment instruction collapsing to floor.
+    assert "target 25-45 detik" in prompt
+    assert "TERPENDEK" not in prompt
+    assert "setup, eskalasi, dan payoff" in prompt
+
+
+def test_heat_override_surfaces_heated_dialogue_qwen_missed() -> None:
+    # Ordinary conversation at 10-40s (Qwen moment, score 9), genuinely
+    # heated dialogue at 100-135s the model did not capture
+    # (2026-12-11 selection defect). Heat signals must surface it.
+    segments = []
+    t = 0.0
+    while t < 180:
+        heated = 100 <= t < 135
+        text = (
+            "anjing bangsat kau tolol sekali ini urusannya"
+            if heated
+            else "kita jalan dulu ke sana pelan pelan saja"
+        )
+        words = [
+            {"word": w, "start_sec": t + i * 0.5, "end_sec": t + i * 0.5 + 0.4}
+            for i, w in enumerate(text.split())
+        ]
+        segments.append(
+            {"start_sec": t, "end_sec": t + 4.0, "text": text, "words": words}
+        )
+        t += 5.0
+    parsed = make_parsed("grup", 9.0, moment=(10.0, 40.0))
+    start, end, source = refine_core_bounds(0.0, 180.0, parsed, segments, 180.0)
+    assert source == "heat_signal_override"
+    assert start >= 90.0 and end <= 150.0
+    assert end - start >= 25.0
+
+
+def test_heat_signals_and_whisper_allowlist() -> None:
+    segments = [
+        {"start_sec": 0.0, "end_sec": 4.0, "text": "anjing! bangsat wkwk", "words": []},
+        {"start_sec": 3.0, "end_sec": 7.0, "text": "tolol kau", "words": []},
+    ]
+    heat = pipeline_mod._heat_signals(segments, 0.0, 10.0)
+    assert heat["profanity_count"] == 3
+    assert heat["exclamation_count"] == 1
+    assert heat["laughter_count"] == 1
+    assert heat["overlap_count"] == 1
+    assert heat["heat_score"] >= 6.0
+    # Whisper large-v3 full default, turbo selectable, fail closed.
+    assert pipeline_mod.resolve_whisper_model()["model_id"] == "openai/whisper-large-v3"
+    assert (
+        pipeline_mod.resolve_whisper_model("large-v3-turbo")["model_id"]
+        == "openai/whisper-large-v3-turbo"
+    )
+    with pytest.raises(ValueError):
+        pipeline_mod.resolve_whisper_model("openai/whisper-medium")
+    notebook = NOTEBOOK_PATH.read_text(encoding="utf-8")
+    assert "WHISPER_MODEL_KEY" in notebook and "large-v3" in notebook
+    assert "_heat_signals" in notebook

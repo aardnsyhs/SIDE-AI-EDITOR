@@ -112,6 +112,12 @@ CARD_END_HOLD_SEC = 0.25
 MAX_WORD_DISPLAY_SEC = PAUSE_ABSORBED_WORD_SEC
 WORDLESS_MAX_SEC_PER_WORD = 1.0
 WORDLESS_MIN_DISPLAY_SEC = 2.5
+# Whisper DTW word-timestamp bias correction, mirroring
+# shared/subtitleUtils.js: FA-Bench (arXiv 2609.32396) measured
+# Whisper word boundaries about 150ms early at both ends, so AI card
+# and word times shift +150ms at display normalization. Manual cards
+# exempt. Keep in sync with the JS constant.
+WHISPER_TIMESTAMP_BIAS_SEC = 0.15
 
 _JOB_DIR_NAME_RE = re.compile(r"^job_(.+)_([0-9a-f]{8})$")
 
@@ -419,8 +425,32 @@ def normalize_subtitle_cards_for_display(
     """
     if not cards:
         return []
+    shifted_cards = []
+    for c in cards:
+        if c.get("source") == "manual":
+            shifted_cards.append(c)
+            continue
+        shifted = {
+            **c,
+            "start_sec": _round_sec(float(c["start_sec"]) + WHISPER_TIMESTAMP_BIAS_SEC),
+            "end_sec": _round_sec(float(c["end_sec"]) + WHISPER_TIMESTAMP_BIAS_SEC),
+        }
+        if isinstance(c.get("words"), list):
+            shifted["words"] = [
+                {
+                    **w,
+                    "start_sec": _round_sec(
+                        float(w["start_sec"]) + WHISPER_TIMESTAMP_BIAS_SEC
+                    ),
+                    "end_sec": _round_sec(
+                        float(w["end_sec"]) + WHISPER_TIMESTAMP_BIAS_SEC
+                    ),
+                }
+                for w in c["words"]
+            ]
+        shifted_cards.append(shifted)
     ordered = sorted(
-        (c for c in cards if str(c.get("text", "")).strip()),
+        (c for c in shifted_cards if str(c.get("text", "")).strip()),
         key=lambda c: float(c["start_sec"]),
     )
     used_ids = {c.get("id") for c in ordered}

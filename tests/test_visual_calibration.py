@@ -57,7 +57,7 @@ class TestVisualCalibration(unittest.TestCase):
     def test_authoritative_subtitle_configuration(self):
         sub = self.typo.get("subtitles", {})
         self.assertEqual(sub.get("font_family"), "Bungee Regular")
-        self.assertEqual(sub.get("font_size_px"), 54)
+        self.assertEqual(sub.get("font_size_px"), 60)
         self.assertEqual(sub.get("stroke_width_px"), 0)
         self.assertEqual(sub.get("anchor_y"), 1562)
         
@@ -66,8 +66,8 @@ class TestVisualCalibration(unittest.TestCase):
         self.assertTrue(shadow.get("enabled", False), "Subtitle directional shadow should be enabled")
         self.assertEqual(shadow.get("offset_x_px"), 2)
         self.assertEqual(shadow.get("offset_y_px"), 2)
-        self.assertEqual(shadow.get("blur_px"), 2)
-        self.assertEqual(shadow.get("color"), "rgba(0, 0, 0, 0.45)")
+        self.assertEqual(shadow.get("blur_px"), 0)
+        self.assertEqual(shadow.get("color"), "rgba(0, 0, 0, 0.60)")
 
     def test_subtitle_paint_order_enforced(self):
         with open(BASE_DIR / "src/components/Subtitle.tsx", "r", encoding="utf-8") as f:

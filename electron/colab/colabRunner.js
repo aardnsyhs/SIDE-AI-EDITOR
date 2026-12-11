@@ -15,6 +15,7 @@ const { updateSessionRecord, readSessionRecord } = require("./sessionRecord");
 const { buildAlreadyRunningError } = require("./analysisOwner");
 const { provisionDriveToken, DRIVE_TOKEN_REMOTE_PATH } = require("./driveProvision");
 const { resolveVlmModel } = require("./vlmModel");
+const { resolveWhisperModel } = require("./whisperModel");
 
 // In-app Colab analysis targets short or pre-sliced VODs (e.g. 180s slices).
 const MAX_COLAB_SLICE_DURATION_SEC = 600;
@@ -447,6 +448,16 @@ function createColabAnalysisRunner(opts) {
     return resolveVlmModel(configured);
   }
 
+  function resolveJobWhisperModel(explicit) {
+    const configured =
+      explicit !== undefined && explicit !== null && explicit !== ""
+        ? explicit
+        : typeof opts.getWhisperModel === "function"
+          ? opts.getWhisperModel()
+          : undefined;
+    return resolveWhisperModel(configured);
+  }
+
   // Live heartbeat trackers, one per polling attempt. Power-resume
   // (main.js) resets all of them so a sleep gap does not false-positive
   // PIPELINE_TIMEOUT (spec Section 3.9).
@@ -598,6 +609,7 @@ function createColabAnalysisRunner(opts) {
     forceNewRuntime,
     cancelState,
     vlmModel,
+    whisperModel,
     // Phase 2 re-attach: { runtimeName, sessionName, runtimeId } from a
     // probe-confirmed session record. Skips provisioning, upload,
     // install, and launch and resumes polling the same session.
@@ -610,6 +622,7 @@ function createColabAnalysisRunner(opts) {
     const importScriptPath = path.join(repoRoot, "worker", "import_colab_transcript.py");
     const notebookCommit = resolveNotebookCommit(repoRoot, opts.notebookCommit);
     const vlm = resolveJobVlmModel(vlmModel);
+    const whisper = resolveJobWhisperModel(whisperModel);
     // Phase 3: Drive backup settings from the OAuth manager. A missing
     // provider or a read failure disables Drive backup for the attempt.
     let driveSettings = { enabled: false, folderId: null };
@@ -827,6 +840,7 @@ function createColabAnalysisRunner(opts) {
           `  '--job-id', ${JSON.stringify(jobId)},`,
           `  '--notebook-commit', ${JSON.stringify(notebookCommit)},`,
           `  '--vlm-model', ${JSON.stringify(vlm.key)},`,
+          `  '--whisper-model', ${JSON.stringify(whisper.key)},`,
           "  '--install-deps',",
           ...(driveProvisioned
             ? [
@@ -1198,11 +1212,12 @@ function createColabAnalysisRunner(opts) {
     });
   }
 
-  async function startColabJob({ vodId, vodPath, durationSec, vlmModel }) {
+  async function startColabJob({ vodId, vodPath, durationSec, vlmModel, whisperModel }) {
     if (!vodId || !vodPath) {
       throw new Error("vodId and vodPath are required for Colab analysis.");
     }
     const vlm = resolveJobVlmModel(vlmModel);
+    const whisper = resolveJobWhisperModel(whisperModel);
     if (!fsApi.existsSync(vodPath)) {
       throw new Error(`VOD file not found: ${vodPath}`);
     }
@@ -1259,6 +1274,7 @@ function createColabAnalysisRunner(opts) {
             forceNewRuntime: false,
             cancelState,
             vlmModel: vlm.key,
+            whisperModel: whisper.key,
           });
         } catch (err) {
           const classified =
@@ -1272,6 +1288,7 @@ function createColabAnalysisRunner(opts) {
               forceNewRuntime: true,
               cancelState,
               vlmModel: vlm.key,
+            whisperModel: whisper.key,
             });
           } else {
             throw classified;

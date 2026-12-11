@@ -111,10 +111,15 @@ export default function MasterPlayer({
   }, [sortedSubtitleCards, currentTime]);
 
   // Reset player position and playing state when the VOD source changes.
+  // Band guides also reset: the Ruler opt-in is a per-VOD calibration
+  // aid, and carrying it silently across jobs is how the labels ended
+  // up over a fresh review screenshot (2026-12-11) despite the
+  // default-off decision.
   useEffect(() => {
     lastSyncTimeRef.current = 0;
     setIsPlaying(false);
     setCurrentTime(0);
+    setShowGuides(false);
   }, [src]);
 
   // Sync external seek targets even when seeking repeatedly to the same second.

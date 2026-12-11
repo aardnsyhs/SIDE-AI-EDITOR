@@ -209,7 +209,8 @@ def test_legacy_card_caps_at_last_word_plus_hold():
     legacy = _legacy_stuck_card()
     assert importer.card_display_end_sec(legacy) == 111.65
     display = importer.normalize_subtitle_cards_for_display([legacy])
-    assert display[0]["end_sec"] == 111.65
+    # Display end carries the +0.15s Whisper bias correction.
+    assert display[0]["end_sec"] == 111.8
     assert display[0]["text"] == "ITU BERAPA YA TERIMA KASIH"
 
 
@@ -232,8 +233,9 @@ def test_legacy_card_spanning_internal_pause_splits():
     assert [
         (c["id"], c["start_sec"], c["end_sec"], c["text"]) for c in display
     ] == [
-        ("sub-1", 10.0, 10.95, "BANG TUNGGU DULU"),
-        ("sub-1-p2", 30.0, 30.75, "ITU MOBIL"),
+        # +0.15s Whisper bias correction on the display sequence.
+        ("sub-1", 10.15, 11.1, "BANG TUNGGU DULU"),
+        ("sub-1-p2", 30.15, 30.9, "ITU MOBIL"),
     ]
 
 
@@ -333,20 +335,25 @@ def test_ass_events_match_display_sequence_and_hook_shift(tmp_path):
     )
     events = _ass_subtitle_events(ass_path.read_text(encoding="utf-8"))
     assert events, "expected subtitle events"
-    # Every event text is one of the preview cards, verbatim.
-    assert {text for _, _, text in events} == {c["text"] for c in preview}
+    # Every event text is a preview card verbatim or one wrapped line
+    # of it (60px caption wraps long cards; preview wraps identically
+    # at the same max width).
+    preview_texts = {c["text"] for c in preview}
+    for _, _, text in events:
+        assert any(text == t or text in t for t in preview_texts), text
     # Card 1 spans exactly its capped window (frame-quantized); the
     # silence between its end and card 2 has no subtitle event.
-    card1 = [e for e in events if e[2] == preview[0]["text"]]
-    assert min(e[0] for e in card1) == 0.0
+    card1 = [e for e in events if e[0] < clip_cards[1]["start_sec"] - 0.02]
+    # Card 1 stored start was clip 0; display adds the +0.15s bias.
+    assert min(e[0] for e in card1) == 0.15
     assert abs(max(e[1] for e in card1) - clip_cards[0]["end_sec"]) <= 0.02
     assert not any(
         clip_cards[0]["end_sec"] + 0.02 < start < clip_cards[1]["start_sec"] - 0.02
         for start, _, _ in events
     )
 
-    # Hook prepend: shift by 1.5s; the card that started at clip 0
-    # (inside the old hook window) survives at 1.5s, unsuppressed.
+    # Hook prepend: shift by 1.5s; the card that started near clip 0
+    # (inside the old hook window) survives at 1.65s, unsuppressed.
     shifted = importer.shift_subtitle_cards(clip_cards, 1.5)
     resolved_shifted = typography_utils.resolve_subtitle_cards(
         {"subtitle_cards": shifted}, 110.0, 126.5
@@ -362,7 +369,39 @@ def test_ass_events_match_display_sequence_and_hook_shift(tmp_path):
     shifted_events = _ass_subtitle_events(
         ass_shifted.read_text(encoding="utf-8")
     )
-    assert {text for _, _, text in shifted_events} == {
-        c["text"] for c in preview
-    }
-    assert min(start for start, _, _ in shifted_events) == 1.5
+    for _, _, text in shifted_events:
+        assert any(text == t or text in t for t in preview_texts), text
+    assert min(start for start, _, _ in shifted_events) == 1.65
+
+
+def test_ai_cards_shift_by_whisper_bias_manual_untouched() -> None:
+    # Mirror of the JS bias correction: FA-Bench measured Whisper
+    # boundaries ~150ms early, so AI display cards/words shift +0.15s;
+    # manual timing is authoritative and never shifts.
+    importer = _load_importer()
+    display = importer.normalize_subtitle_cards_for_display(
+        [
+            {
+                "id": "sub-1",
+                "start_sec": 10.0,
+                "end_sec": 11.0,
+                "text": "halo dunia",
+                "source": "ai",
+                "words": [
+                    {"word": "halo", "start_sec": 10.0, "end_sec": 10.4},
+                    {"word": "dunia", "start_sec": 10.4, "end_sec": 10.9},
+                ],
+            },
+            {
+                "id": "sub-2",
+                "start_sec": 12.0,
+                "end_sec": 13.0,
+                "text": "manual edit",
+                "source": "manual",
+            },
+        ]
+    )
+    assert display[0]["start_sec"] == 10.15
+    assert display[0]["words"][0]["start_sec"] == 10.15
+    assert display[0]["words"][1]["start_sec"] == 10.55
+    assert display[1]["start_sec"] == 12.0

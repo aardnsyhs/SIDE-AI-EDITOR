@@ -205,7 +205,7 @@ test('legacy card ending far past its last word caps at last word + hold', () =>
   ];
   assert.equal(cardDisplayEndSec(legacy[0]), 11.65);
   const display = normalizeSubtitleCardsForDisplay(legacy);
-  assert.equal(display[0].end_sec, 11.65);
+  assert.equal(display[0].end_sec, 11.8); // +0.15s Whisper bias
   assert.equal(display[0].text, 'ITU BERAPA YA TERIMA KASIH');
   assert.equal(findActiveSubtitleSync(legacy, 11.64).activeCardId, 'sub-1');
   assert.equal(findActiveSubtitleSync(legacy, 12.0).activeCardId, null);
@@ -233,8 +233,8 @@ test('legacy card spanning an internal pause splits in display sequence', () => 
   assert.deepEqual(
     display.map((c) => [c.id, c.start_sec, c.end_sec, c.text]),
     [
-      ['sub-1', 10.0, 10.95, 'BANG TUNGGU DULU'],
-      ['sub-1-p2', 30.0, 30.75, 'ITU MOBIL'],
+      ['sub-1', 10.15, 11.1, 'BANG TUNGGU DULU'], // +0.15s bias
+      ['sub-1-p2', 30.15, 30.9, 'ITU MOBIL'],
     ]
   );
   assert.equal(findActiveSubtitleSync(display, 20.0).activeCardId, null);
@@ -342,10 +342,10 @@ test('active word holds through inter-word gap, matching ASS karaoke', () => {
       ],
     },
   ]);
-  assert.equal(findActiveSubtitleSync(cards, 10.1).activeWordIndex, 0);
-  // In the 10.25-10.60 gap the ASS event still colors "gas".
-  assert.equal(findActiveSubtitleSync(cards, 10.4).activeWordIndex, 0);
-  assert.equal(findActiveSubtitleSync(cards, 10.7).activeWordIndex, 1);
+  assert.equal(findActiveSubtitleSync(cards, 10.25).activeWordIndex, 0); // +0.15s bias
+  // In the shifted 10.40-10.75 gap the ASS event still colors "gas".
+  assert.equal(findActiveSubtitleSync(cards, 10.55).activeWordIndex, 0);
+  assert.equal(findActiveSubtitleSync(cards, 10.85).activeWordIndex, 1);
 });
 
 test('hook prepend is a pure shift, no card suppressed', () => {
@@ -368,14 +368,45 @@ test('hook prepend is a pure shift, no card suppressed', () => {
     115.0,
     60
   );
-  // Card starts at clip 0, inside the old 0-1.5s hook window: it must
-  // survive and land at hookDuration, not be suppressed.
-  assert.equal(handoff[0].start_sec, 0);
+  // Card starts at clip 0.15 (stored 0 + Whisper bias), inside the
+  // old 0-1.5s hook window: it must survive the hook shift.
+  assert.equal(handoff[0].start_sec, 0.15);
   const shifted = shiftSubtitleCards(handoff, 1.5, 60);
   assert.equal(shifted.length, 1);
-  assert.equal(shifted[0].start_sec, 1.5);
+  assert.equal(shifted[0].start_sec, 1.65);
   assert.equal(shifted[0].end_sec, handoff[0].end_sec + 1.5);
-  assert.equal(shifted[0].startFrame, 90);
-  assert.equal(shifted[0].words[0].start_sec, 1.5);
-  assert.equal(shifted[0].words[0].startFrame, 90);
+  assert.equal(shifted[0].startFrame, 99);
+  assert.equal(shifted[0].words[0].start_sec, 1.65);
+  assert.equal(shifted[0].words[0].startFrame, 99);
+});
+
+test('AI cards shift by the measured Whisper early-boundary bias, manual cards do not', () => {
+  // FA-Bench measured Whisper word boundaries ~150ms early; Mazino
+  // still saw subtitles before the voice after pause grouping. The
+  // display sequence (preview + export) shifts AI cards/words +0.15s.
+  const display = normalizeSubtitleCardsForDisplay([
+    {
+      id: 'sub-1',
+      start_sec: 10.0,
+      end_sec: 11.0,
+      text: 'halo dunia',
+      source: 'ai',
+      words: [
+        { word: 'halo', start_sec: 10.0, end_sec: 10.4 },
+        { word: 'dunia', start_sec: 10.4, end_sec: 10.9 },
+      ],
+    },
+    {
+      id: 'sub-2',
+      start_sec: 12.0,
+      end_sec: 13.0,
+      text: 'manual edit',
+      source: 'manual',
+    },
+  ]);
+  assert.equal(display[0].start_sec, 10.15);
+  assert.equal(display[0].words[0].start_sec, 10.15);
+  assert.equal(display[0].words[1].start_sec, 10.55);
+  assert.equal(display[1].start_sec, 12.0);
+  // Stored cards are untouched; only the display sequence shifts.
 });

@@ -26,7 +26,7 @@ export default function CropGuide916({
   activeWordIndex = -1,
 }) {
   const cropWindowRef = useRef(null);
-  const [cropHeightPx, setCropHeightPx] = useState(0);
+  const [, setCropHeightPx] = useState(0);
   const [cropWidthPx, setCropWidthPx] = useState(0);
   // Crop drag state (2026-12-07): dragging the 9:16 window moves Crop X
   // directly. dragRef tracks the in-progress drag; justDraggedRef tells
@@ -64,8 +64,15 @@ export default function CropGuide916({
   const subCfg = typographyConfig.subtitles;
   const wmCfg = typographyConfig.watermark;
 
-  // Portrait width inside a 16:9 viewport: (9/16) / (16/9) = 81 / 256 = 31.640625%.
-  const PORTRAIT_WIDTH_PCT = ((canvas.width / canvas.height) / (16 / 9)) * 100;
+  // Export framing truth (2026-12-11): the sharp band is NOT a 9:16
+  // source crop. render_orchestrator scales the source to the 1000px
+  // band height and crops 1080px wide, so the exported sharp region is
+  // source_width_ratio (60.75%) of the source width at full source
+  // height. The old guide drew a true 9:16 crop (31.64%), half the
+  // exported width, so preview framing never matched export.
+  const PORTRAIT_WIDTH_PCT =
+    (bands.center_sharp.source_width_ratio ||
+      (bands.center_sharp.width / bands.center_sharp.height) / (16 / 9)) * 100;
   const maxLeftPct = 100 - PORTRAIT_WIDTH_PCT;
   // A null/NaN crop from the pipeline must not poison the geometry
   // (NaN% left/width); fall back to the centred default.
@@ -75,9 +82,11 @@ export default function CropGuide916({
       : 0.5;
   const leftPct = safeCropOffsetX * maxLeftPct;
 
-  const topBandPct = (bands.top_blur.height / canvas.height) * 100;
-  const centerBandPct = (bands.center_sharp.height / canvas.height) * 100;
-  const bottomBandPct = (bands.bottom_blur.height / canvas.height) * 100;
+  // Band heights relative to the sharp band (= source height in the
+  // preview): blur bands live OUTSIDE the source frame in the exported
+  // canvas, above and below the sharp region.
+  const topBandPct = (bands.top_blur.height / bands.center_sharp.height) * 100;
+  const bottomBandPct = (bands.bottom_blur.height / bands.center_sharp.height) * 100;
 
   // Fallback scale ~0.16 handles pre-layout / SSR frames before ResizeObserver measures height.
   // The scale fits the 1080x1920 stage inside the crop window on BOTH axes.
@@ -86,10 +95,15 @@ export default function CropGuide916({
   // the crop is squeezed and a height-only scale left the stage narrower than
   // the crop. The stage is centred horizontally below, so the centred
   // subtitle and watermark no longer shift left by (cropWidth - stageWidth) / 2.
-  const previewScale =
-    cropWidthPx > 0 && cropHeightPx > 0
-      ? Math.min(cropWidthPx / canvas.width, cropHeightPx / canvas.height)
-      : 0.16;
+  // Stage scale from crop WIDTH: the crop box width maps 1:1 to the
+  // exported canvas width, so subtitle/watermark font size and max
+  // width match export relative to frame width. The stage top is
+  // offset by the top blur band so the sharp band aligns with the
+  // source frame; watermark (top blur) and subtitle (bottom blur)
+  // land at their exported positions relative to the gameplay,
+  // outside the source frame, exactly as in the render.
+  const previewScale = cropWidthPx > 0 ? cropWidthPx / canvas.width : 0.16;
+  const stageTopPx = -bands.center_sharp.y_start * previewScale;
 
   const subtitleText =
     activeSubtitleCard && typeof activeSubtitleCard.text === 'string'
@@ -239,15 +253,33 @@ export default function CropGuide916({
       >
         {showGuides && (
           <div style={styles.guidesWrapper} aria-hidden="true">
-            <div style={{ ...styles.topBandGuide, height: `${topBandPct}%` }}>
+            <div
+              style={{
+                ...styles.topBandGuide,
+                position: 'absolute',
+                left: 0,
+                right: 0,
+                bottom: '100%',
+                height: `${topBandPct}%`,
+              }}
+            >
               <span style={styles.bandLabel}>TOP BLUR ({bands.top_blur.height}px)</span>
             </div>
 
-            <div style={{ ...styles.centerBandGuide, height: `${centerBandPct}%` }}>
+            <div style={{ ...styles.centerBandGuide, height: '100%' }}>
               <span style={styles.centerLabel}>CENTER SHARP ({bands.center_sharp.height}px)</span>
             </div>
 
-            <div style={{ ...styles.bottomBandGuide, height: `${bottomBandPct}%` }}>
+            <div
+              style={{
+                ...styles.bottomBandGuide,
+                position: 'absolute',
+                left: 0,
+                right: 0,
+                top: '100%',
+                height: `${bottomBandPct}%`,
+              }}
+            >
               <span style={styles.bandLabel}>BOTTOM BLUR ({bands.bottom_blur.height}px)</span>
             </div>
           </div>
@@ -258,8 +290,8 @@ export default function CropGuide916({
           data-testid="preview-stage-1080x1920"
           style={{
             position: 'absolute',
-            top: 0,
-            left: Math.max(0, (cropWidthPx - canvas.width * previewScale) / 2),
+            top: stageTopPx,
+            left: 0,
             width: canvas.width,
             height: canvas.height,
             transform: `scale(${previewScale})`,
@@ -330,12 +362,13 @@ export default function CropGuide916({
                             : undefined
                         }
                         style={{
+                          // ASS parity: active word amber, every other
+                          // word white. The old sky-blue/dimmed preview
+                          // states do not exist in the export.
                           color:
                             tokenIndex === activeWordIndex
-                              ? colors.skyText
-                              : tokenIndex < activeWordIndex
-                                ? subCfg.text_color
-                                : 'rgba(255, 255, 255, 0.45)',
+                              ? typographyConfig.mode1_bumbu.active_word_color
+                              : subCfg.text_color,
                         }}
                       >
                         {token}
@@ -373,7 +406,7 @@ const styles = {
     right: 0,
     bottom: 0,
     pointerEvents: 'none',
-    overflow: 'hidden',
+    overflow: 'visible',
   },
   shade: {
     position: 'absolute',
@@ -391,7 +424,7 @@ const styles = {
     borderLeft: `1px solid ${colors.skyBorder}`,
     borderRight: `1px solid ${colors.skyBorder}`,
     boxShadow: '0 0 20px rgba(0, 0, 0, 0.8)',
-    overflow: 'hidden',
+    overflow: 'visible',
   },
   guidesWrapper: {
     position: 'absolute',
@@ -401,7 +434,7 @@ const styles = {
     bottom: 0,
     display: 'flex',
     flexDirection: 'column',
-    overflow: 'hidden',
+    overflow: 'visible',
   },
   topBandGuide: {
     borderBottom: '1px dashed rgba(255, 255, 255, 0.35)',

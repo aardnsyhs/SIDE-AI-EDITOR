@@ -14,6 +14,8 @@ import {
   setColabBackend,
   getColabVlmModel,
   setColabVlmModel,
+  getColabWhisperModel,
+  setColabWhisperModel,
   getColabCliStatus,
   logoutColabCli,
 } from '../utils/electronClient';
@@ -26,6 +28,7 @@ export default function Settings() {
   const [error, setError] = useState(null);
   const [colabBackend, setColabBackendState] = useState('mcp');
   const [colabVlmModel, setColabVlmModelState] = useState('qwen3-vl-8b-bnb-4bit');
+  const [colabWhisperModel, setColabWhisperModelState] = useState('large-v3');
   const [cliStatus, setCliStatus] = useState(null);
   const [colabStatus, setColabStatus] = useState(null);
   const [driveStatus, setDriveStatus] = useState(null);
@@ -64,6 +67,11 @@ export default function Settings() {
     getColabVlmModel()
       .then((res) => {
         if (active && res?.vlmModel) setColabVlmModelState(res.vlmModel);
+      })
+      .catch(() => {});
+    getColabWhisperModel()
+      .then((res) => {
+        if (active && res?.whisperModel) setColabWhisperModelState(res.whisperModel);
       })
       .catch(() => {});
     getColabCliStatus()
@@ -228,6 +236,24 @@ export default function Settings() {
     }
   };
 
+  const handleWhisperModelChange = async (nextModel) => {
+    setColabBusy(true);
+    setColabMsg(null);
+    try {
+      const res = await setColabWhisperModel(nextModel);
+      setColabWhisperModelState(res.whisperModel);
+      setColabMsg(
+        res.whisperModel === 'large-v3-turbo'
+          ? 'Whisper set to large-v3-turbo fallback for new jobs.'
+          : 'Whisper set to large-v3 full for new jobs.',
+      );
+    } catch (err) {
+      setColabMsg(err.message);
+    } finally {
+      setColabBusy(false);
+    }
+  };
+
   const handleRefreshCliStatus = async () => {
     setColabBusy(true);
     setColabMsg(null);
@@ -342,6 +368,22 @@ export default function Settings() {
             >
               <option value="qwen3-vl-8b-bnb-4bit">Qwen3-VL-8B bnb-4bit (default)</option>
               <option value="qwen2.5-vl-7b">Qwen2.5-VL-7B (fallback)</option>
+            </select>
+          </div>
+
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
+            <label style={styles.rowLabel} htmlFor="colab-whisper-model-select">
+              Transcription Model
+            </label>
+            <select
+              id="colab-whisper-model-select"
+              value={colabWhisperModel}
+              disabled={colabBusy}
+              onChange={(e) => handleWhisperModelChange(e.target.value)}
+              style={styles.input}
+            >
+              <option value="large-v3">Whisper large-v3 full (default)</option>
+              <option value="large-v3-turbo">Whisper large-v3-turbo (fallback)</option>
             </select>
           </div>
 

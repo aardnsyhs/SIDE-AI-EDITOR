@@ -1542,6 +1542,26 @@ function createElectronClient(options = {}) {
         },
       }),
 
+    getColabWhisperModel: () =>
+      invokeValidated("getColabWhisperModel", [], {
+        allowMissing: true,
+        fallback: () => ({ whisperModel: "large-v3" }),
+        validate: (res) => {
+          if (!isPlainObject(res) || !isNonEmptyString(res.whisperModel))
+            failMalformed("getColabWhisperModel", "expected { whisperModel }");
+          return res;
+        },
+      }),
+
+    setColabWhisperModel: (whisperModel) =>
+      invokeValidated("setColabWhisperModel", [whisperModel], {
+        validate: (res) => {
+          if (!isPlainObject(res) || !isNonEmptyString(res.whisperModel))
+            failMalformed("setColabWhisperModel", "expected { whisperModel }");
+          return res;
+        },
+      }),
+
     getColabCliStatus: () =>
       invokeValidated("getColabCliStatus", [], {
         allowMissing: true,

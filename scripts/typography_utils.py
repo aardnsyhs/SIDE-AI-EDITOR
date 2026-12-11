@@ -776,6 +776,11 @@ def plan_mode1_bumbu(
     return {
         "emphasis": emphasis,
         "emphasis_times_sec": [round(t, 3) for t in emphasis_times],
+        # Explicit metadata emphasis is an editorial beat; auto-selected
+        # longest-held words are visual only and must not trigger SFX
+        # (2026-12-11: a pop fired mid ordinary conversation).
+        "emphasis_explicit": bool(explicit),
+        "explicit_emphasis_times_sec": [round(t, 3) for _, _, t in chosen] if explicit else [],
         "reframe_times_sec": [round(t, 3) for t in sorted(set(reframe_times))],
         "per_card_tokens": per_card_tokens,
     }
@@ -1084,9 +1089,11 @@ def _render_ass_document(
     # CSS paint-order: stroke fill renders half of stroke_width_px exterior; ASS Outline is full exterior.
     # Configured stroke is 0 (no black outline); outline color is fully
     # transparent at width 0 so no outline can render. Legibility support
-    # is the soft drop shadow: ASS Shadow depth from config offsets,
-    # BackColour from config shadow color/alpha, plus a \blur tag from
-    # config blur_px on subtitle/hook events.
+    # is the drop shadow: ASS Shadow depth from config offsets and
+    # BackColour from config shadow color/alpha. No \blur tag is ever
+    # emitted: in libass \blur softens the glyph fill itself, not only
+    # the shadow (2026-12-11 export: text sharp before animation, soft
+    # during; edge gradient p99 100 -> 43).
     sub_outline_width = round(sub_cfg["stroke_width_px"] * LIBASS_EXTERIOR_STROKE_SCALE, 2)
     sub_outline_color = (
         "&HFF000000" if sub_outline_width == 0 else to_ass(sub_cfg["stroke_color"])
@@ -1095,11 +1102,7 @@ def _render_ass_document(
     if sub_shadow_cfg["enabled"]:
         sub_back_color = to_ass(sub_shadow_cfg["color"])
         sub_shadow_dist = max(sub_shadow_cfg["offset_x_px"], sub_shadow_cfg["offset_y_px"])
-        sub_blur_tag = (
-            f"\\blur{float(sub_shadow_cfg['blur_px']):g}"
-            if float(sub_shadow_cfg["blur_px"]) > 0
-            else ""
-        )
+        sub_blur_tag = ""  # see above: \blur would soften the fill
     else:
         sub_back_color = "&HFF000000"
         sub_shadow_dist = 0.0
@@ -1171,10 +1174,8 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     if hook_offset_sec > 0:
         active_hook_window = hook_offset_sec
         hk_end_str = _ass_time(active_hook_window)
-        # Reserve width for the 112% settle-zoom start so the hook never
-        # crosses the safe margins during its entrance.
         hook_lines = wrap_lines(
-            clean_hook, hook_measure_width, sub_effective_max_width / 1.12
+            clean_hook, hook_measure_width, sub_effective_max_width
         )[:TECH_01_HOOK_MAX_LINES]
         hook_line_count = len(hook_lines)
         hook_fad = (
@@ -1189,8 +1190,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             )
             lines.append(
                 f"Dialogue: 2,0:00:00.00,{hk_end_str},Hook,,0,0,0,,"
-                f"{{\\pos({center_x},{line_y:g}){sub_blur_tag}{hook_fad}"
-                f"\\fscx112\\fscy112\\t(0,240,\\fscx100\\fscy100)}}"
+                f"{{\\pos({center_x},{line_y:g}){sub_blur_tag}{hook_fad}}}"
                 f"{_escape_ass_text(line_text)}\n"
             )
 
@@ -1223,18 +1223,15 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         # stays inside the safe margins while it is enlarged.
         reserve = 0.0
         for word_idx, tok in enumerate(tokens):
-            # Reserve for the active-word pop on any word, and for the
-            # keyword peak on emphasis words, so scaled words stay inside
-            # the safe margins.
-            reserve = max(
-                reserve,
-                sub_measure_width(tok["word"]) * (active_pop_scale / 100.0 - 1.0),
-            )
+            # Reserve for the static emphasis scale so enlarged words stay
+            # inside the safe margins. The active karaoke word is color
+            # only: scale transforms resample glyphs and read as blur
+            # during animation (2026-12-11 export evidence).
             if (card_idx, word_idx) in emphasis_set:
                 reserve = max(
                     reserve,
                     sub_measure_width(tok["word"])
-                    * (float(bumbu["emphasis_overshoot_pct"]) / 100.0 - 1.0),
+                    * (emphasis_scale / 100.0 - 1.0),
                 )
         token_lines = (
             _wrap_token_lines(
@@ -1298,13 +1295,9 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                     word_text = _escape_ass_text(tokens[word_idx]["word"])
                     is_emphasis = (card_idx, word_idx) in emphasis_set
                     if is_emphasis and word_idx == active_idx:
-                        overshoot = float(bumbu["emphasis_overshoot_pct"])
                         parts.append(
                             f"{{{active_color_tag}"
-                            f"\\fscx{emphasis_scale:g}\\fscy{emphasis_scale:g}"
-                            f"\\t(0,{emphasis_pop_ms},\\fscx{overshoot:g}\\fscy{overshoot:g})"
-                            f"\\t({emphasis_pop_ms},{emphasis_pop_ms * 2},"
-                            f"\\fscx{emphasis_scale:g}\\fscy{emphasis_scale:g})}}"
+                            f"\\fscx{emphasis_scale:g}\\fscy{emphasis_scale:g}}}"
                             f"{word_text}{{\\r}}"
                         )
                     elif is_emphasis:
@@ -1313,16 +1306,11 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                             f"{word_text}{{\\r}}"
                         )
                     elif word_idx == active_idx:
-                        # Active karaoke word: amber plus a small pop that
-                        # settles back to 100% (micro-interrupt, not a
-                        # second keyword system).
+                        # Active karaoke word: amber color only. A scale
+                        # pop resamples the glyphs every frame and reads
+                        # as blur while it runs.
                         parts.append(
-                            f"{{{active_color_tag}"
-                            f"\\fscx100\\fscy100"
-                            f"\\t(0,{active_pop_ms},"
-                            f"\\fscx{active_pop_scale:g}\\fscy{active_pop_scale:g})"
-                            f"\\t({active_pop_ms},{active_pop_ms * 2},"
-                            f"\\fscx100\\fscy100)}}"
+                            f"{{{active_color_tag}}}"
                             f"{word_text}{{\\r}}"
                         )
                     else:

@@ -2873,10 +2873,11 @@ test("phase 4c.1: trim intersection, VOD-to-clip conversion, 60fps frames, and h
   assert.strictEqual(projected[0].words[1].endFrame, 108);
 
   assert.strictEqual(projected[1].id, "c_inside");
-  assert.strictEqual(projected[1].start_sec, 2.5);
-  assert.strictEqual(projected[1].end_sec, 5.0);
-  assert.strictEqual(projected[1].startFrame, 150);
-  assert.strictEqual(projected[1].endFrame, 300);
+  // AI card carries the +0.15s Whisper bias correction into handoff.
+  assert.strictEqual(projected[1].start_sec, 2.65);
+  assert.strictEqual(projected[1].end_sec, 5.15);
+  assert.strictEqual(projected[1].startFrame, 159);
+  assert.strictEqual(projected[1].endFrame, 309);
   assert.strictEqual(projected[1].text, "GASPOLL TERUS");
 
   assert.strictEqual(projected[2].id, "c_right_partial");
@@ -3947,7 +3948,8 @@ test("phase 4c.3: MasterPlayer syncs active subtitle card at initial playback, s
     "../../src/app/components/review/MasterPlayer.jsx",
   );
 
-  // Card covering t=0 displays immediately at initial playhead without word-level timing
+  // Manual card covering t=0 displays immediately at initial playhead
+  // (AI cards shift +0.15s for the Whisper bias, covered elsewhere)
   const withCardAtZero = renderToStaticMarkup(
     React.createElement(MasterPlayer, {
       src: "vod-media://vod/vod_test",
@@ -3960,7 +3962,7 @@ test("phase 4c.3: MasterPlayer syncs active subtitle card at initial playback, s
           start_sec: 0.0,
           end_sec: 3.0,
           text: "kalimat pembuka rp",
-          source: "ai",
+          source: "manual",
         },
       ],
     }),
@@ -4761,8 +4763,8 @@ test("Block 4E-4: main.js exports compatibility, 26-channel 1:1 IPC mapping, and
     ].map((m) => m[1]);
     assert.strictEqual(
       invokeMatches.length,
-      50,
-      `Expected 50 preload channels, got ${invokeMatches.length}`,
+      52,
+      `Expected 52 preload channels, got ${invokeMatches.length}`,
     );
     assert.deepStrictEqual(duplicateChannels, []);
     for (const ch of invokeMatches) {
@@ -5421,7 +5423,7 @@ test("Block 4E-4: direct analysisIpc and renderIpc handlers enforce compatibilit
   }
 });
 
-test("Block 4E-5: shared/subtitleUtils preserves 33 exports, shim identity, extractAcousticEvents, and Node/DOM independence", () => {
+test("Block 4E-5: shared/subtitleUtils preserves 34 exports, shim identity, extractAcousticEvents, and Node/DOM independence", () => {
   const repoRoot = path.resolve(__dirname, "..", "..");
   const sharedPath = path.join(repoRoot, "shared", "subtitleUtils.js");
   const shimPath = path.join(
@@ -5464,6 +5466,7 @@ test("Block 4E-5: shared/subtitleUtils preserves 33 exports, shim identity, extr
     "MAX_WORD_DISPLAY_SEC",
     "WORDLESS_MAX_SEC_PER_WORD",
     "WORDLESS_MIN_DISPLAY_SEC",
+    "WHISPER_TIMESTAMP_BIAS_SEC",
     "effectiveWordEndSec",
     "cardDisplayEndSec",
     "wordsAlignWithText",
@@ -5471,7 +5474,7 @@ test("Block 4E-5: shared/subtitleUtils preserves 33 exports, shim identity, extr
     "shiftSubtitleCards",
   ];
 
-  assert.strictEqual(Object.keys(sharedMod).length, 33);
+  assert.strictEqual(Object.keys(sharedMod).length, 34);
   assert.deepStrictEqual(
     Object.keys(sharedMod).sort(),
     [...expectedExports].sort(),
@@ -5494,7 +5497,7 @@ test("Block 4E-5: shared/subtitleUtils preserves 33 exports, shim identity, extr
   const sharedSrc = fs.readFileSync(sharedPath, "utf8");
   const sandbox = { module: { exports: {} }, exports: {} };
   vm.runInNewContext(sharedSrc, sandbox);
-  assert.strictEqual(Object.keys(sandbox.module.exports).length, 33);
+  assert.strictEqual(Object.keys(sandbox.module.exports).length, 34);
 
   // Direct extractAcousticEvents coverage (top-level, nested intervals, combined, empty/invalid inputs)
   assert.deepStrictEqual(sharedMod.extractAcousticEvents(null), []);
@@ -5542,7 +5545,7 @@ test("Block 4E-5: shared/subtitleUtils preserves 33 exports, shim identity, extr
 
 // ---- Block 4E-6: Type-Safe Electron IPC Client & Runtime Contract Validation ----
 
-test("Block 4E-6: electron-api.d.ts, preload.js, and electronClient cover all 54 properties with zero raw UI calls", () => {
+test("Block 4E-6: electron-api.d.ts, preload.js, and electronClient cover all 56 properties with zero raw UI calls", () => {
   const repoRoot = path.resolve(__dirname, "..", "..");
   const preloadSrc = fs.readFileSync(
     path.join(repoRoot, "electron", "preload.js"),
@@ -5605,6 +5608,8 @@ test("Block 4E-6: electron-api.d.ts, preload.js, and electronClient cover all 54
     "setColabBackend",
     "getColabVlmModel",
     "setColabVlmModel",
+    "getColabWhisperModel",
+    "setColabWhisperModel",
     "getColabCliStatus",
     "logoutColabCli",
     "reconcileColabJob",
@@ -5612,7 +5617,7 @@ test("Block 4E-6: electron-api.d.ts, preload.js, and electronClient cover all 54
     "stopOrphanedRuntime",
     "getStartupReconciliation",
   ];
-  assert.strictEqual(expectedPreloadProps.length, 54);
+  assert.strictEqual(expectedPreloadProps.length, 56);
 
   // Extract exposed keys from contextBridge.exposeInMainWorld('electronAPI', { ... })
   const bridgeBlockMatch = preloadSrc.match(
@@ -13404,6 +13409,109 @@ test("local recovery imports a recent FAILED job whose pipeline finished (mxj2sr
     );
     assert.strictEqual(checkpoint.status, "COMPLETED");
     assert.ok(events.some((e) => e.event === "complete"));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("local recovery matches re-imported source file under a new vodId (mxj5f6s3)", async () => {
+  const { createColabCliRunner } = require("../../electron/colab/cliRunner");
+  const { EventEmitter } = require("events");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-colab-reimport-"));
+  const vodPath = path.join(tmpDir, "slice.mp4");
+  fs.writeFileSync(vodPath, Buffer.from("mp4-content"));
+  const oldJobId = "job_vod_old_mxj2srbr";
+  const jobDir = path.join(tmpDir, oldJobId);
+  const outputDir = path.join(jobDir, "colab_jobs", oldJobId, "output");
+  fs.mkdirSync(outputDir, { recursive: true });
+  // Legacy checkpoint: previous vodId, no recorded file identity.
+  fs.writeFileSync(
+    path.join(jobDir, "checkpoint.json"),
+    JSON.stringify({
+      job_id: oldJobId,
+      vod_id: "vod_old_import",
+      vod_path: vodPath,
+      status: "FAILED",
+      source: "colab",
+      backend: "cli-wsl",
+      created_at: new Date().toISOString(),
+    }),
+  );
+  for (const fileName of ["candidates.json", "whisper.json", ".done", "progress.json"]) {
+    writeValidColabArtifact(path.join(outputDir, fileName), fileName, tmpDir);
+  }
+  for (const fileName of ["candidates.json", ".done"]) {
+    const filePath = path.join(outputDir, fileName);
+    const data = JSON.parse(fs.readFileSync(filePath, "utf8"));
+    data.job_id = oldJobId;
+    if (fileName === "candidates.json") {
+      data.vod_id = oldJobId;
+      data.total_duration_sec = 411.3;
+      data.candidates[0].candidate_id = `colab-${oldJobId}-001`;
+    }
+    fs.writeFileSync(filePath, JSON.stringify(data));
+  }
+  let newSessions = 0;
+  const logLines = [];
+  const runner = createColabCliRunner({
+    cli: {
+      checkWslAvailable: async () => ({ available: true }),
+      checkCliVersion: async () => ({ installed: true, version: "0.8.1" }),
+      sessions: async () => ({ stdout: "" }),
+      newSession: async () => { newSessions += 1; },
+      upload: async () => {},
+      uploadChunked: async () => {},
+      install: async () => {},
+      execCode: async () => ({}),
+      download: async () => {},
+      stop: async () => {},
+    },
+    paths: {
+      ANALYSIS_CACHE_DIR: tmpDir,
+      REPO_ROOT: path.resolve(__dirname, "../.."),
+      VENV_INTEL_PYTHON: process.execPath,
+    },
+    sendToRenderer: () => {},
+    log: {
+      info: (event, fields) => logLines.push({ event, fields }),
+      warn: () => {},
+      error: () => {},
+    },
+    sleepFn: async () => {},
+    pollIntervalMs: 1,
+    spawn: (_exe, _args) => {
+      const proc = new EventEmitter();
+      proc.stdout = new EventEmitter();
+      proc.stderr = new EventEmitter();
+      proc.kill = () => {};
+      setImmediate(() => proc.emit("close", 0));
+      return proc;
+    },
+  });
+  try {
+    // Re-import minted a new vodId for the same source file.
+    const started = await runner.startColabJob({
+      vodId: "vod_new_import",
+      vodPath,
+      durationSec: 411.3,
+    });
+    assert.strictEqual(started.recovered, true, "recovery matches by source path");
+    assert.strictEqual(started.jobId, oldJobId);
+    assert.strictEqual(newSessions, 0, "no fresh Colab session paid");
+    const recovered = logLines.find(
+      (l) => l.event === "colab_cli_local_recovery_completed",
+    );
+    assert.strictEqual(recovered.fields.matchedBy, "source_path");
+    const checkpoint = JSON.parse(
+      fs.readFileSync(path.join(jobDir, "checkpoint.json"), "utf8"),
+    );
+    assert.strictEqual(checkpoint.status, "COMPLETED");
+    assert.strictEqual(checkpoint.vod_id, "vod_new_import");
+    assert.strictEqual(
+      checkpoint.vod_file_size,
+      Buffer.from("mp4-content").length,
+      "source identity recorded for future matches",
+    );
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
