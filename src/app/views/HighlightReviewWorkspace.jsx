@@ -1792,7 +1792,7 @@ export default function HighlightReviewWorkspace() {
                       className="gap-2"
                       onSelect={() => handleStartColabAnalysis()}
                       disabled={!selectedVod}
-                      title="Run Whisper large-v3-turbo + selected Qwen VLM on Google Colab T4"
+                      title="Run selected Whisper + selected Qwen VLM on Google Colab T4"
                     >
                       <Sparkles size={15} aria-hidden="true" />
                       <span>Analisis di Colab</span>
@@ -1804,7 +1804,7 @@ export default function HighlightReviewWorkspace() {
                     >
                       <Sparkles size={15} aria-hidden="true" />
                       <span>
-                        {candidates.length > 0 ? "Re-analyze VOD" : "Analyze VOD"}
+                        {candidates.length > 0 ? "Analisis Lokal (Re-analyze)" : "Analisis Lokal"}
                       </span>
                     </DropdownMenuItem>
                   </>

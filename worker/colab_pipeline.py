@@ -36,6 +36,14 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+# Must be set before torch is first imported (torch loads inside
+# run_pipeline): expandable segments reduce allocator fragmentation
+# when Whisper large-v3's peak is freed and Qwen3 loads into the same
+# process. Live job mxj7wt88 OOM'd at 14.56 GiB total with 463 MiB
+# reserved-but-unallocated; the budget is designed against 14.56 GiB,
+# not the 15.0 GiB some Colab allocations report.
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
 if TYPE_CHECKING:
     from PIL import Image
 
@@ -850,6 +858,26 @@ def gpu_memory_evidence(torch_module) -> dict:
         ),
         "gpu_max_reserved_mb": read_mb("max_memory_reserved", "memory_reserved"),
     }
+
+
+def release_cuda_memory(torch_module) -> dict:
+    """Free cached CUDA blocks after a model unload; return evidence.
+
+    Stages are sequential: Whisper must not stay resident while Qwen
+    loads. Callers delete model references first, then this collects
+    Python cycles, returns cached blocks to the driver, and records
+    allocated/reserved MB after the release so the transition is
+    diagnosable from model_timings instead of guessed.
+    """
+    gc.collect()
+    cuda = getattr(torch_module, "cuda", None)
+    for name in ("empty_cache", "ipc_collect"):
+        fn = getattr(cuda, name, None)
+        if callable(fn):
+            with contextlib.suppress(Exception):
+                fn()
+    gc.collect()
+    return gpu_memory_evidence(torch_module)
 
 
 def apply_proper_nouns(text: str) -> str:
@@ -2967,9 +2995,21 @@ def run_pipeline(args: argparse.Namespace) -> int:
             )
             maybe_backup_drive("whisper.json", output_dir / "whisper.json")
 
-            del pipe, stt_model, stt_processor
-            gc.collect()
-            torch.cuda.empty_cache()
+            # Sequential residency: Whisper large-v3 fp16 (~3.1 GB
+            # weights) must be fully out before Qwen3 4-bit loads.
+            # Budget vs 14.56 GiB worst case: Qwen weights ~5-6 GB
+            # plus vision tower, KV cache ~1 GB at ~7k tokens,
+            # prefill activations and logits several GB transient.
+            # There is no room for a second resident model.
+            if model_timings["whisper"] is not None:
+                model_timings["whisper"]["gpu_before_unload"] = (
+                    gpu_memory_evidence(torch)
+                )
+            del pipe, stt_model, stt_processor, result
+            released = release_cuda_memory(torch)
+            if model_timings["whisper"] is not None:
+                model_timings["whisper"]["gpu_after_unload"] = released
+            print(f"[memory] whisper unloaded, gpu after release: {released}")
             try:
                 ctypes.CDLL("libc.so.6").malloc_trim(0)
             except Exception as exc:
@@ -3054,6 +3094,12 @@ def run_pipeline(args: argparse.Namespace) -> int:
                 qwen_model_id, timings, "qwen_download_sec"
             )
             wp("analyzing", 55, "Qwen snapshot ready, loading model...")
+            # Fresh peak counters so Qwen evidence is not polluted by
+            # the Whisper peak; also release any cached blocks the
+            # transcribe stage left behind (resume path included).
+            release_cuda_memory(torch)
+            with contextlib.suppress(Exception):
+                torch.cuda.reset_peak_memory_stats()
             try:
                 with timings.measure("qwen_load_sec"):
                     # Pin dtype, device, and attention: T4 (sm75) has
@@ -3115,7 +3161,8 @@ def run_pipeline(args: argparse.Namespace) -> int:
                 with contextlib.suppress(Exception):
                     prompt_tokens = int(inp.input_ids.shape[1])
                 gen_started = time.monotonic()
-                gen_ids = vlm_model.generate(**inp, **generate_kwargs)
+                with torch.inference_mode():
+                    gen_ids = vlm_model.generate(**inp, **generate_kwargs)
                 gen_seconds = time.monotonic() - gen_started
                 out_ids = gen_ids[0, inp.input_ids.shape[1] :]
                 generated_tokens = None
@@ -3137,7 +3184,13 @@ def run_pipeline(args: argparse.Namespace) -> int:
                     # per-slice qwen_raw checkpoint carries the real
                     # 5-frame + 5-HUD-crop VRAM footprint.
                     model_timings["qwen"].update(gpu_memory_evidence(torch))
-                return vlm_processor.decode(out_ids, skip_special_tokens=True).strip()
+                text_out = vlm_processor.decode(
+                    out_ids, skip_special_tokens=True
+                ).strip()
+                # Input pixel tensors + KV-bearing outputs must not
+                # linger into the next slice's prefill.
+                del inp, gen_ids, out_ids
+                return text_out
 
             for plan in slices:
                 index = plan["slice_index"]

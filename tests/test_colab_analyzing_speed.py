@@ -385,3 +385,44 @@ def test_notebook_retry_mirror() -> None:
     # The old always-full-image retry text is gone from both surfaces.
     assert "kurang koma antar field" not in cell6
     assert "kurang koma antar field" not in PIPELINE.read_text(encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# OOM fix (live job mxj7wt88): sequential residency + fragmentation
+# ---------------------------------------------------------------------------
+
+
+def test_expandable_segments_set_before_torch_import() -> None:
+    source = PIPELINE.read_text(encoding="utf-8")
+    assert 'os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")' in source
+    assert source.index("PYTORCH_CUDA_ALLOC_CONF") < source.index("import torch")
+    assert "PYTORCH_CUDA_ALLOC_CONF" in _notebook_cell(3)
+
+
+def test_whisper_unloaded_before_qwen_load_with_evidence() -> None:
+    source = PIPELINE.read_text(encoding="utf-8")
+    unload = source.index("del pipe, stt_model, stt_processor, result")
+    release = source.index("released = release_cuda_memory(torch)")
+    qwen_load = source.index("vlm_model = loader_cls.from_pretrained")
+    assert unload < release < qwen_load
+    assert "gpu_before_unload" in source
+    assert "gpu_after_unload" in source
+    assert "reset_peak_memory_stats" in source
+    assert "torch.inference_mode()" in source
+    assert "del inp, gen_ids, out_ids" in source
+
+
+def test_release_cuda_memory_calls_empty_and_ipc() -> None:
+    calls = []
+    cuda = SimpleNamespace(
+        empty_cache=lambda: calls.append("empty"),
+        ipc_collect=lambda: calls.append("ipc"),
+        memory_allocated=lambda: 10_000_000,
+        memory_reserved=lambda: 20_000_000,
+        max_memory_allocated=lambda: 30_000_000,
+        max_memory_reserved=lambda: 40_000_000,
+    )
+    evidence = pipeline_mod.release_cuda_memory(SimpleNamespace(cuda=cuda))
+    assert calls == ["empty", "ipc"]
+    assert evidence["gpu_allocated_mb"] == 10.0
+    assert evidence["gpu_reserved_mb"] == 20.0

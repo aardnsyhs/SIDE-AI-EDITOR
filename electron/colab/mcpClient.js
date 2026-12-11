@@ -59,6 +59,8 @@ function plainColabErrorMessage(code, { backend = null } = {}) {
       return cli
         ? "DNS gagal di WSL, periksa koneksi atau jalankan ulang."
         : "DNS gagal, periksa koneksi atau jalankan ulang.";
+    case "GPU_OOM":
+      return "Memori GPU Colab habis saat analisis, coba lagi atau pilih Whisper large-v3-turbo di Settings lalu jalankan ulang.";
     case "FAILED_PRECONDITION":
       return "Kapasitas GPU Colab tidak tersedia, coba lagi nanti.";
     case "RESOURCE_EXHAUSTED":
@@ -219,6 +221,17 @@ function classifyColabError(errOrText) {
     upper.includes("COULD NOT DETERMINE VOD DURATION")
   ) {
     return classified("VOD_TOO_LONG");
+  }
+  // CUDA OOM before the capacity rule: the PyTorch OOM text contains
+  // "total capacity of 14.56 GiB", which the CAPACITY rule below used
+  // to claim as FAILED_PRECONDITION (live job mxj7wt88), telling the
+  // user GPU capacity was unavailable when memory was exhausted.
+  if (
+    upper.includes("CUDA OUT OF MEMORY") ||
+    upper.includes("OUTOFMEMORYERROR") ||
+    upper.includes("CUDA ERROR: OUT OF MEMORY")
+  ) {
+    return classified("GPU_OOM");
   }
   if (
     upper.includes("FAILED_PRECONDITION") ||

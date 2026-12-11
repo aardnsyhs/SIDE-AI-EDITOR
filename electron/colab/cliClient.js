@@ -630,6 +630,7 @@ function createColabCliClient(opts = {}) {
     "DISK_FULL",
     "PERMISSION_DENIED",
     "FAILED_PRECONDITION",
+    "GPU_OOM",
     "VOD_TOO_LONG",
     "ALREADY_RUNNING",
     "DISALLOWED_TOOL",

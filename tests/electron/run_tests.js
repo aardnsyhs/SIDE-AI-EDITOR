@@ -10204,6 +10204,24 @@ test("Colab m7 error classification: narrow KERNEL pattern plus HTTP 403/500/502
   assert.strictEqual(classifyColabError("no kernel available").code, "RUNTIME_CRASH");
   assert.strictEqual(classifyColabError("kernel connection lost").code, "RUNTIME_CRASH");
   assert.strictEqual(classifyColabError("out of memory").code, "RUNTIME_CRASH");
+  // Live job mxj7wt88: CUDA OOM text contains "total capacity", which
+  // must not classify as FAILED_PRECONDITION (GPU capacity).
+  const oom = classifyColabError(
+    "CUDA out of memory. Tried to allocate 128.00 MiB. GPU 0 has a total capacity of 14.56 GiB of which 13.81 MiB is free.",
+  );
+  assert.strictEqual(oom.code, "GPU_OOM");
+  assert.match(oom.message, /Memori GPU Colab habis/);
+  assert.match(oom.message, /large-v3-turbo/);
+  const { plainColabErrorMessage } = require("../../electron/colab/mcpClient");
+  assert.match(plainColabErrorMessage("GPU_OOM"), /Memori GPU/);
+  // Menu labels name the path; tooltip must not claim turbo default.
+  const workspaceSrc = fs.readFileSync(
+    path.join(__dirname, "../../src/app/views/HighlightReviewWorkspace.jsx"),
+    "utf8",
+  );
+  assert.match(workspaceSrc, /Analisis Lokal \(Re-analyze\)/);
+  assert.match(workspaceSrc, /Analisis di Colab/);
+  assert.doesNotMatch(workspaceSrc, /Whisper large-v3-turbo \+ selected Qwen/);
 
   // Incidental KERNEL mentions must NOT classify as a kernel error.
   assert.strictEqual(
