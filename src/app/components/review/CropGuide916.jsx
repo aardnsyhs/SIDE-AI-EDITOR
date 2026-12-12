@@ -22,6 +22,7 @@ export default function CropGuide916({
   // overlay is independent of both.
   showGuides = false,
   showWatermark = true,
+  isContextSegment = false,
   activeSubtitleCard = null,
   activeWordIndex = -1,
 }) {
@@ -64,46 +65,27 @@ export default function CropGuide916({
   const subCfg = typographyConfig.subtitles;
   const wmCfg = typographyConfig.watermark;
 
-  // Export framing truth (2026-12-11): the sharp band is NOT a 9:16
-  // source crop. render_orchestrator scales the source to the 1000px
-  // band height and crops 1080px wide, so the exported sharp region is
-  // source_width_ratio (60.75%) of the source width at full source
-  // height. The old guide drew a true 9:16 crop (31.64%), half the
-  // exported width, so preview framing never matched export.
-  const PORTRAIT_WIDTH_PCT =
-    (bands.center_sharp.source_width_ratio ||
-      (bands.center_sharp.width / bands.center_sharp.height) / (16 / 9)) * 100;
-  const maxLeftPct = 100 - PORTRAIT_WIDTH_PCT;
-  // A null/NaN crop from the pipeline must not poison the geometry
-  // (NaN% left/width); fall back to the centred default.
+  // Full 9:16 WYSIWYG composition: the preview viewport renders the entire
+  // 1080x1920 composition (top blur 460px, center sharp 1000px, bottom blur 460px),
+  // so stageTopPx is 0 and watermark (y=428) + subtitle (y=1562) project directly
+  // inside the visible 9:16 viewport at their exact export coordinates.
+  const sourceWidthRatio =
+    bands.center_sharp.source_width_ratio ||
+    (bands.center_sharp.width / bands.center_sharp.height) / (16 / 9);
+  const maxPanRatio = Math.max(0.01, 1 / sourceWidthRatio - 1);
   const safeCropOffsetX =
     typeof cropOffsetX === 'number' && Number.isFinite(cropOffsetX)
       ? Math.max(0, Math.min(1, cropOffsetX))
       : 0.5;
-  const leftPct = safeCropOffsetX * maxLeftPct;
 
-  // Band heights relative to the sharp band (= source height in the
-  // preview): blur bands live OUTSIDE the source frame in the exported
-  // canvas, above and below the sharp region.
-  const topBandPct = (bands.top_blur.height / bands.center_sharp.height) * 100;
-  const bottomBandPct = (bands.bottom_blur.height / bands.center_sharp.height) * 100;
+  const topBandPct = (bands.top_blur.height / canvas.height) * 100;
+  const centerBandTopPct = (bands.center_sharp.y_start / canvas.height) * 100;
+  const centerBandPct = (bands.center_sharp.height / canvas.height) * 100;
+  const bottomBandTopPct = (bands.bottom_blur.y_start / canvas.height) * 100;
+  const bottomBandPct = (bands.bottom_blur.height / canvas.height) * 100;
 
-  // Fallback scale ~0.16 handles pre-layout / SSR frames before ResizeObserver measures height.
-  // The scale fits the 1080x1920 stage inside the crop window on BOTH axes.
-  // Sizing from height alone assumed the crop is always exactly 9:16, but the
-  // upper zone can flex-shrink the viewport in height (width stays 16:9), so
-  // the crop is squeezed and a height-only scale left the stage narrower than
-  // the crop. The stage is centred horizontally below, so the centred
-  // subtitle and watermark no longer shift left by (cropWidth - stageWidth) / 2.
-  // Stage scale from crop WIDTH: the crop box width maps 1:1 to the
-  // exported canvas width, so subtitle/watermark font size and max
-  // width match export relative to frame width. The stage top is
-  // offset by the top blur band so the sharp band aligns with the
-  // source frame; watermark (top blur) and subtitle (bottom blur)
-  // land at their exported positions relative to the gameplay,
-  // outside the source frame, exactly as in the render.
   const previewScale = cropWidthPx > 0 ? cropWidthPx / canvas.width : 0.16;
-  const stageTopPx = -bands.center_sharp.y_start * previewScale;
+  const stageTopPx = 0;
 
   const subtitleText =
     activeSubtitleCard && typeof activeSubtitleCard.text === 'string'
@@ -158,7 +140,7 @@ export default function CropGuide916({
     if (!onChangeCropOffsetX) return;
     if (e.button !== undefined && e.button !== 0) return;
     const viewportWidth =
-      cropWindowRef.current?.parentElement?.getBoundingClientRect().width || 0;
+      cropWindowRef.current?.getBoundingClientRect().width || 0;
     if (viewportWidth <= 0) return;
     dragRef.current = {
       startX: e.clientX,
@@ -175,9 +157,8 @@ export default function CropGuide916({
     const dx = e.clientX - drag.startX;
     if (Math.abs(dx) > 4) drag.moved = true;
     if (!drag.moved) return;
-    const next =
-      drag.startOffset +
-      ((dx / drag.viewportWidth) * 100) / maxLeftPct;
+    const panWidthPx = drag.viewportWidth * maxPanRatio;
+    const next = drag.startOffset + dx / panWidthPx;
     onChangeCropOffsetX(Math.max(0, Math.min(1, next)));
   };
 
@@ -217,10 +198,7 @@ export default function CropGuide916({
         `}
       </style>
 
-      {/* Left shaded letterbox */}
-      <div style={{ ...styles.shade, left: 0, width: `${leftPct}%` }} aria-hidden="true" />
-
-      {/* 9:16 Crop Window (draggable: horizontal drag moves Crop X) */}
+      {/* 9:16 Composition Window (draggable horizontally to pan Crop X) */}
       <div
         ref={cropWindowRef}
         data-testid="crop-window-916"
@@ -232,18 +210,11 @@ export default function CropGuide916({
         onPointerCancel={endCropDrag}
         onLostPointerCapture={endCropDrag}
         onClick={handleCropClick}
-        // The window contains text labels (band markers, subtitle,
-        // watermark). Without this, the first drag selects that text, and
-        // the next drag starting on the selection fires a native text
-        // dragstart, which cancels the pointer stream mid-drag (verified
-        // in Playwright: drag 2 died after one step with pointercancel).
-        // userSelect none stops the selection from forming; onDragStart is
-        // a second line of defence.
         onDragStart={(e) => e.preventDefault()}
         style={{
           ...styles.cropWindow,
-          left: `${leftPct}%`,
-          width: `${PORTRAIT_WIDTH_PCT}%`,
+          left: 0,
+          width: '100%',
           pointerEvents: 'auto',
           cursor: 'ew-resize',
           touchAction: 'none',
@@ -259,14 +230,23 @@ export default function CropGuide916({
                 position: 'absolute',
                 left: 0,
                 right: 0,
-                bottom: '100%',
+                top: 0,
                 height: `${topBandPct}%`,
               }}
             >
               <span style={styles.bandLabel}>TOP BLUR ({bands.top_blur.height}px)</span>
             </div>
 
-            <div style={{ ...styles.centerBandGuide, height: '100%' }}>
+            <div
+              style={{
+                ...styles.centerBandGuide,
+                position: 'absolute',
+                left: 0,
+                right: 0,
+                top: `${centerBandTopPct}%`,
+                height: `${centerBandPct}%`,
+              }}
+            >
               <span style={styles.centerLabel}>CENTER SHARP ({bands.center_sharp.height}px)</span>
             </div>
 
@@ -276,7 +256,7 @@ export default function CropGuide916({
                 position: 'absolute',
                 left: 0,
                 right: 0,
-                top: '100%',
+                top: `${bottomBandTopPct}%`,
                 height: `${bottomBandPct}%`,
               }}
             >
@@ -300,6 +280,29 @@ export default function CropGuide916({
             zIndex: 3,
           }}
         >
+          {isContextSegment && (
+            <div
+              data-testid="preview-context-badge"
+              aria-label="Context lead-in segment"
+              style={{
+                position: 'absolute',
+                top: 32,
+                left: 32,
+                padding: '10px 22px',
+                borderRadius: 12,
+                background: 'rgba(245, 158, 11, 0.92)',
+                color: '#09090b',
+                fontFamily: `'${wmCfg.font_family}', sans-serif`,
+                fontWeight: 700,
+                fontSize: 28,
+                letterSpacing: '0.08em',
+                userSelect: 'none',
+              }}
+            >
+              KONTEKS
+            </div>
+          )}
+
           {showWatermark && (
             <div
               data-testid="live-watermark-overlay"
@@ -383,17 +386,6 @@ export default function CropGuide916({
           )}
         </div>
       </div>
-
-      {/* Right shaded letterbox */}
-      <div
-        aria-hidden="true"
-        style={{
-          ...styles.shade,
-          left: `${leftPct + PORTRAIT_WIDTH_PCT}%`,
-          right: 0,
-          width: 'auto',
-        }}
-      />
     </div>
   );
 }

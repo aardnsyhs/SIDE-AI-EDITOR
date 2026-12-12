@@ -55,6 +55,8 @@ export default function TrimTimeline({
   originalEndSec = 30,
   trimStartSec = 0,
   trimEndSec = 30,
+  coreStartSec = null,
+  contextMissing = false,
   onTrimChange,
   onSeek,
   onResetTrim,
@@ -111,6 +113,13 @@ export default function TrimTimeline({
   const origEndPct = getPct(originalEndSec);
   const trimStartPct = getPct(trimStartSec);
   const trimEndPct = getPct(trimEndSec);
+  const hasContextLead =
+    !contextMissing &&
+    typeof coreStartSec === "number" &&
+    Number.isFinite(coreStartSec) &&
+    coreStartSec > trimStartSec + 0.1 &&
+    coreStartSec <= trimEndSec;
+  const contextEndPct = hasContextLead ? getPct(Math.min(coreStartSec, trimEndSec)) : trimStartPct;
   const playheadPct = getPct(currentSec);
 
   // Illustrative waveform bars, deterministic per clip (see waveformBars).
@@ -385,6 +394,40 @@ export default function TrimTimeline({
             width: `${Math.max(0, trimEndPct - trimStartPct)}%`,
           }}
         />
+
+        {hasContextLead && (
+          <div
+            data-testid="timeline-context-segment"
+            style={{
+              position: "absolute",
+              top: 0,
+              bottom: 0,
+              left: `${trimStartPct}%`,
+              width: `${Math.max(0, contextEndPct - trimStartPct)}%`,
+              background: "rgba(251, 191, 36, 0.18)",
+              borderRight: `2px dashed ${colors.warning}`,
+              pointerEvents: "none",
+              display: "flex",
+              alignItems: "flex-start",
+              justifyContent: "center",
+              paddingTop: 2,
+              zIndex: 2,
+            }}
+            title={`KONTEKS: ${fmtTime(trimStartSec)} - ${fmtTime(coreStartSec)}`}
+          >
+            <span
+              style={{
+                fontSize: 9,
+                fontFamily: "monospace",
+                fontWeight: 700,
+                color: colors.warning,
+                letterSpacing: "0.06em",
+              }}
+            >
+              KONTEKS
+            </span>
+          </div>
+        )}
 
         {/* Illustrative waveform in the Context Zoom Window strip.
             Deterministic pattern, not measured audio peaks. */}

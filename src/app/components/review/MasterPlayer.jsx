@@ -13,6 +13,7 @@ import {
   Ruler,
 } from 'lucide-react';
 import CropGuide916 from './CropGuide916';
+import layoutConfig from '../../../../config/layout.json';
 import {
   findActiveSubtitleSync,
   normalizeSubtitleCardsForDisplay,
@@ -30,6 +31,8 @@ export default function MasterPlayer({
   src,
   trimStartSec = 0,
   trimEndSec = 30,
+  coreStartSec = null,
+  contextMissing = false,
   cropOffsetX = 0.5,
   subtitleCards = [],
   onChangeCropOffsetX,
@@ -109,6 +112,14 @@ export default function MasterPlayer({
         typeof sync.activeWordIndex === 'number' ? sync.activeWordIndex : -1,
     };
   }, [sortedSubtitleCards, currentTime]);
+
+  const isContextSegment =
+    !contextMissing &&
+    typeof coreStartSec === 'number' &&
+    Number.isFinite(coreStartSec) &&
+    coreStartSec > safeTrimStartSec + 0.1 &&
+    currentTime >= safeTrimStartSec &&
+    currentTime < coreStartSec;
 
   // Reset player position and playing state when the VOD source changes.
   // Band guides also reset: the Ruler opt-in is a per-VOD calibration
@@ -294,40 +305,79 @@ export default function MasterPlayer({
   return (
     <TooltipProvider>
       <div style={styles.playerContainer}>
-      {/* Video Viewport Area with 9:16 Crop Overlay */}
+      {/* Full 9:16 Composition Preview (Top Blur + Center Sharp + Bottom Blur) */}
       <div
+        data-testid="preview-viewport-916"
         style={styles.viewport}
         onClick={handleViewportClick}
         onDoubleClick={handleViewportDoubleClick}
         title="Click to play or pause, double-click for Focus Preview"
         aria-label="Video preview: click to play or pause, double-click for Focus Preview"
       >
-        {src ? (
-          <video
-            ref={videoRef}
-            src={src}
-            style={styles.videoElement}
-            onTimeUpdate={handleTimeUpdate}
-            onSeeked={handleTimeUpdate}
-            onPlay={() => setIsPlaying(true)}
-            onPause={() => setIsPlaying(false)}
-            onEnded={() => setIsPlaying(false)}
-            onLoadedMetadata={() => {
-              if (videoRef.current) {
-                setDuration(videoRef.current.duration || 0);
-                setVideoError(null);
-              }
-            }}
-            onError={() => {
-              setVideoError('Unable to load video source for playback');
-            }}
-            playsInline
-          />
-        ) : (
-          <div style={styles.noSource}>
-            <p>No video source loaded</p>
-          </div>
-        )}
+        <div
+          style={{
+            ...styles.blurBand,
+            top: 0,
+            height: `${(layoutConfig.bands.top_blur.height / layoutConfig.canvas.height) * 100}%`,
+            borderBottom: '1px solid rgba(255, 255, 255, 0.06)',
+          }}
+          aria-hidden="true"
+        />
+        <div
+          data-testid="preview-sharp-band"
+          style={{
+            position: 'absolute',
+            top: `${(layoutConfig.bands.center_sharp.y_start / layoutConfig.canvas.height) * 100}%`,
+            height: `${(layoutConfig.bands.center_sharp.height / layoutConfig.canvas.height) * 100}%`,
+            left: 0,
+            right: 0,
+            overflow: 'hidden',
+            background: colors.black,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+          }}
+        >
+          {src ? (
+            <video
+              ref={videoRef}
+              src={src}
+              style={{
+                ...styles.videoElement,
+                objectFit: 'cover',
+                objectPosition: `${safeCropOffsetX * 100}% 50%`,
+              }}
+              onTimeUpdate={handleTimeUpdate}
+              onSeeked={handleTimeUpdate}
+              onPlay={() => setIsPlaying(true)}
+              onPause={() => setIsPlaying(false)}
+              onEnded={() => setIsPlaying(false)}
+              onLoadedMetadata={() => {
+                if (videoRef.current) {
+                  setDuration(videoRef.current.duration || 0);
+                  setVideoError(null);
+                }
+              }}
+              onError={() => {
+                setVideoError('Unable to load video source for playback');
+              }}
+              playsInline
+            />
+          ) : (
+            <div style={styles.noSource}>
+              <p>No video source loaded</p>
+            </div>
+          )}
+        </div>
+        <div
+          style={{
+            ...styles.blurBand,
+            top: `${(layoutConfig.bands.bottom_blur.y_start / layoutConfig.canvas.height) * 100}%`,
+            height: `${(layoutConfig.bands.bottom_blur.height / layoutConfig.canvas.height) * 100}%`,
+            borderTop: '1px solid rgba(255, 255, 255, 0.06)',
+          }}
+          aria-hidden="true"
+        />
 
         {videoError && (
           <div style={styles.errorOverlay}>
@@ -342,6 +392,7 @@ export default function MasterPlayer({
           showOverlay={showCropGuide}
           showGuides={showGuides && hasVideoSource}
           showWatermark={hasVideoSource}
+          isContextSegment={isContextSegment}
           activeSubtitleCard={activeSubtitleCard}
           activeWordIndex={activeWordIndex}
         />
@@ -560,8 +611,8 @@ const styles = {
   },
   viewport: {
     position: 'relative',
-    width: 'min(100%, calc((100cqh - 49px) * 16 / 9))',
-    aspectRatio: '16 / 9',
+    width: 'min(100%, calc((100cqh - 49px) * 9 / 16))',
+    aspectRatio: '9 / 16',
     flexShrink: 0,
     background: colors.black,
     border: `1px solid ${colors.border}`,
@@ -572,6 +623,13 @@ const styles = {
     justifyContent: 'center',
     overflow: 'hidden',
     cursor: 'pointer',
+  },
+  blurBand: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    background: 'rgba(14, 14, 18, 0.92)',
+    pointerEvents: 'none',
   },
   videoElement: {
     width: '100%',

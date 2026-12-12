@@ -255,6 +255,8 @@ export default function CandidateQueue({
             const confidence = finiteOrNull(cand.confidence);
             const rankingScore = finiteOrNull(cand.ranking_score);
             const attentionLine = textOrNull(cand.attention_line);
+            const contextSummary = textOrNull(cand.context_summary);
+            const secondarySignals = Array.isArray(cand.secondary_signals) ? cand.secondary_signals : [];
             const concordanceLabel = textOrNull(cand.concordance);
             const speechText = Array.isArray(cand.speech_segments)
               ? cand.speech_segments
@@ -340,6 +342,16 @@ export default function CandidateQueue({
                   </p>
                 )}
 
+                {contextSummary && (
+                  <p
+                    data-testid="candidate-context-summary"
+                    style={styles.speechSnippet}
+                    title={contextSummary}
+                  >
+                    KONTEKS: {contextSummary}
+                  </p>
+                )}
+
                 {attentionLine && (
                   <p
                     style={styles.speechSnippet}
@@ -356,6 +368,7 @@ export default function CandidateQueue({
                     title={concordanceLabel || 'No concordance evidence'}
                   >
                     {concordanceLabel || '--'}
+                    {secondarySignals.length > 0 ? ` · ${secondarySignals.join(', ')}` : ''}
                   </span>
 
                   <div style={styles.actionsGroup}>

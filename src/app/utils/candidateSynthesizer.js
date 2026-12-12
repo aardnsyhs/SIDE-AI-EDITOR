@@ -128,6 +128,13 @@ function synthesizeCandidates(
         status: userReview.status || c.status || 'PENDING',
         notes: userReview.notes || c.notes || '',
         hook_text: typeof userReview.hook_text === 'string' ? userReview.hook_text : (c.hook_text || ''),
+        context_start_sec: userReview.context_start_sec ?? c.context_start_sec ?? null,
+        context_end_sec: userReview.context_end_sec ?? c.context_end_sec ?? null,
+        context_missing: Boolean(userReview.context_missing ?? c.context_missing),
+        context_summary: typeof userReview.context_summary === 'string' ? userReview.context_summary : (c.context_summary || ''),
+        secondary_signals: Array.isArray(userReview.secondary_signals)
+          ? userReview.secondary_signals
+          : (Array.isArray(c.secondary_signals) ? c.secondary_signals : []),
         attention_line: c.attention_line || userReview.attention_line || null,
         attention_start_sec: c.attention_start_sec ?? userReview.attention_start_sec ?? null,
         attention_offset_sec: c.attention_offset_sec ?? userReview.attention_offset_sec ?? null,

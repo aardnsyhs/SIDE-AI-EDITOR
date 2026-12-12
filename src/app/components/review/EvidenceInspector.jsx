@@ -34,6 +34,7 @@ export default function EvidenceInspector({
   onSeek,
   onUpdateNotes,
   onUpdateHookText,
+  onUpdateContextSummary,
   onUpdateSubtitleCards,
   subtitleSaveState = { status: 'IDLE', error: null },
   registerDraftFlush,
@@ -298,6 +299,23 @@ export default function EvidenceInspector({
               placeholder="e.g. UDAH SAMA-SAMA SUKA TAPI NGGAK ADA KEPASTIAN?"
               rows={2}
             />
+            <label htmlFor="context-summary-input" style={styles.notesLabel}>
+              Context Summary (KONTEKS{candidate.context_missing ? ' - context_missing' : ''}):
+            </label>
+            <textarea
+              id="context-summary-input"
+              data-testid="context-summary-input"
+              style={{ ...styles.notesArea, marginBottom: 12 }}
+              value={candidate.context_summary || ''}
+              onChange={(e) => onUpdateContextSummary && onUpdateContextSummary(e.target.value)}
+              placeholder="Ringkasan 1 baris konteks sebelum momen inti..."
+              rows={2}
+            />
+            {Array.isArray(candidate.secondary_signals) && candidate.secondary_signals.length > 0 && (
+              <p style={{ ...styles.provText, marginBottom: 8 }}>
+                Secondary signal: {candidate.secondary_signals.join(', ')}
+              </p>
+            )}
             <label htmlFor="editor-notes-input" style={styles.notesLabel}>
               Clip Annotations & Production Notes:
             </label>

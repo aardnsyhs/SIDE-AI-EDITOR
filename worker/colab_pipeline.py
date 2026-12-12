@@ -2141,6 +2141,143 @@ def _ranking_score_with_honesty_penalties(
     return ranking, penalties
 
 
+CONTEXT_MIN_SEC = 5.0
+CONTEXT_MAX_SEC = 15.0
+HOOK_RESERVE_SEC = 1.5
+_LAUGHTER_RE = re.compile(
+    r"\b(?:haha+|wkwk+|hehe+|hihi+|ngakak|ketawa|tertawa)\b",
+    re.IGNORECASE,
+)
+
+
+def select_context_lead_in(
+    speech_segments: list[dict],
+    core_start: float,
+    core_end: float,
+    slice_start: float,
+    *,
+    min_sec: float = CONTEXT_MIN_SEC,
+    target_max_sec: float = CONTEXT_MAX_SEC,
+    max_total_sec: float = CANDIDATE_MAX_SEC - HOOK_RESERVE_SEC,
+) -> dict:
+    """Pick a 5-15s natural dialogue lead-in before core_start, never mid-sentence."""
+    core_len = max(0.0, float(core_end) - float(core_start))
+    budget = max(0.0, min(float(target_max_sec), float(max_total_sec) - core_len))
+    earliest = max(0.0, float(core_start) - budget)
+    if budget < 1.5 or float(core_start) <= 0.5:
+        return {
+            "context_start_sec": round(float(core_start), 3),
+            "context_end_sec": round(float(core_start), 3),
+            "context_missing": True,
+            "context_reason": "context_missing",
+        }
+
+    pre_segs = [
+        s
+        for s in speech_segments
+        if float(s.get("end_sec", 0.0)) > earliest
+        and float(s.get("start_sec", 0.0)) < float(core_start) - 0.25
+    ]
+    if not pre_segs:
+        return {
+            "context_start_sec": round(float(core_start), 3),
+            "context_end_sec": round(float(core_start), 3),
+            "context_missing": True,
+            "context_reason": "context_missing",
+        }
+
+    # Walk backwards over segment boundaries (and word pauses >= 0.4s inside long segments)
+    chosen_start = None
+    for seg in reversed(pre_segs):
+        seg_start = max(earliest, float(seg["start_sec"]))
+        if seg_start >= earliest and (float(core_start) - seg_start) >= min_sec:
+            chosen_start = seg_start
+            break
+        words = seg.get("words") or []
+        for idx in range(len(words) - 1, 0, -1):
+            gap = float(words[idx]["start_sec"]) - float(words[idx - 1]["end_sec"])
+            w_start = float(words[idx]["start_sec"])
+            if gap >= 0.4 and w_start >= earliest and (float(core_start) - w_start) >= min_sec:
+                chosen_start = w_start
+                break
+        if chosen_start is not None:
+            break
+
+    if chosen_start is None:
+        chosen_start = max(earliest, float(pre_segs[0]["start_sec"]))
+
+    lead_len = float(core_start) - chosen_start
+    if lead_len < 1.5:
+        return {
+            "context_start_sec": round(float(core_start), 3),
+            "context_end_sec": round(float(core_start), 3),
+            "context_missing": True,
+            "context_reason": "context_missing",
+        }
+
+    reason = (
+        "dialogue_boundary_pre_core"
+        if lead_len >= min_sec
+        else "short_dialogue_pre_core"
+    )
+    return {
+        "context_start_sec": round(chosen_start, 3),
+        "context_end_sec": round(float(core_start), 3),
+        "context_missing": False,
+        "context_reason": reason,
+    }
+
+
+def build_context_summary(
+    context_segments: list[dict],
+    core_segments: list[dict],
+    *,
+    context_missing: bool = False,
+    max_words: int = 24,
+) -> tuple[str, str]:
+    """Build a grounded one-line Indonesian context summary strictly from transcript text."""
+    if context_missing or not context_segments:
+        return (
+            "Konteks awal tidak tersedia sebelum momen inti.",
+            "missing_context_fallback",
+        )
+    ctx_text = " ".join(
+        apply_proper_nouns(str(s.get("text") or "").strip())
+        for s in context_segments
+        if str(s.get("text") or "").strip()
+    ).strip()
+    core_text = " ".join(
+        apply_proper_nouns(str(s.get("text") or "").strip())
+        for s in core_segments
+        if str(s.get("text") or "").strip()
+    ).strip()
+    ctx_words = ctx_text.split()[: max(6, max_words // 2)]
+    core_words = core_text.split()[: max(6, max_words // 2)]
+    if not ctx_words:
+        return (
+            "Konteks awal tidak tersedia sebelum momen inti.",
+            "missing_context_fallback",
+        )
+    ctx_snip = " ".join(ctx_words)
+    if core_words:
+        return (
+            f'Konteks: "{ctx_snip}" -> Inti: "{" ".join(core_words)}"',
+            "transcript_grounded",
+        )
+    return (f'Konteks: "{ctx_snip}"', "transcript_grounded")
+
+
+def detect_core_secondary_signals(
+    core_segments: list[dict], kategori_utama: str
+) -> list[str]:
+    """Detect audible/lexical secondary signals (e.g., laughter during confrontation)."""
+    core_text = " ".join(str(s.get("text") or "") for s in core_segments)
+    signals: list[str] = []
+    if _LAUGHTER_RE.search(core_text):
+        signals.append("tawa terdeteksi")
+    return signals
+
+
 def build_candidates_from_slices(
     slice_results: list[dict],
     speech_segments: list[dict],
@@ -2166,16 +2303,31 @@ def build_candidates_from_slices(
         core_start, core_end, core_source = refine_core_bounds(
             slice_start, slice_end, parsed, speech_segments, duration
         )
+        ctx_info = select_context_lead_in(
+            speech_segments, core_start, core_end, slice_start
+        )
         core_len = core_end - core_start
-        extra = max(0.0, min(5.0, CANDIDATE_MAX_SEC - core_len))
-        pre = min(3.0, extra, core_start)
-        post = min(2.0, extra - pre, duration - core_end)
-        leftover = extra - pre - post
-        add_pre = min(leftover, core_start - pre)
-        pre += add_pre
-        post += min(leftover - add_pre, duration - core_end - post)
-        window_start = round(core_start - pre, 3)
-        window_end = round(core_end + post, 3)
+        context_start = ctx_info["context_start_sec"]
+        context_end = ctx_info["context_end_sec"]
+        context_missing = bool(ctx_info["context_missing"])
+        if not context_missing:
+            pre = round(core_start - context_start, 3)
+            max_post = max(
+                0.0, min(2.0, (CANDIDATE_MAX_SEC - HOOK_RESERVE_SEC) - (core_end - context_start), duration - core_end)
+            )
+            post = round(max_post, 3)
+            window_start = context_start
+            window_end = round(core_end + post, 3)
+        else:
+            extra = max(0.0, min(5.0, (CANDIDATE_MAX_SEC - HOOK_RESERVE_SEC) - core_len))
+            pre = min(3.0, extra, core_start)
+            post = min(2.0, extra - pre, duration - core_end)
+            leftover = extra - pre - post
+            add_pre = min(leftover, core_start - pre)
+            pre += add_pre
+            post += min(leftover - add_pre, duration - core_end - post)
+            window_start = round(core_start - pre, 3)
+            window_end = round(core_end + post, 3)
         if window_end - window_start < min(CANDIDATE_MIN_SEC, duration):
             need = min(CANDIDATE_MIN_SEC, duration) - (window_end - window_start)
             grow_pre = min(need / 2.0, window_start)
@@ -2184,6 +2336,20 @@ def build_candidates_from_slices(
             window_start = round(max(0.0, window_end - min(CANDIDATE_MIN_SEC, duration)), 3)
         pre = round(core_start - window_start, 3)
         post = round(window_end - core_end, 3)
+        context_segments = (
+            []
+            if context_missing
+            else segments_in_range(speech_segments, context_start, context_end)
+        )
+        core_segments = segments_in_range(speech_segments, core_start, core_end)
+        context_summary, context_summary_source = build_context_summary(
+            context_segments,
+            core_segments,
+            context_missing=context_missing,
+        )
+        secondary_signals = detect_core_secondary_signals(
+            core_segments, parsed["kategori_utama"]
+        )
 
         window_segments = []
         for seg in segments_in_range(speech_segments, window_start, window_end):
@@ -2268,10 +2434,20 @@ def build_candidates_from_slices(
                 "attention_line Qwen tidak terverifikasi di transkrip core, "
                 "tidak dipakai untuk batas window/hook."
             )
+        if secondary_signals and parsed["kategori_utama"] == "konfrontasi":
+            limitations.append(
+                f"Sinyal sekunder di core: {', '.join(secondary_signals)} "
+                "(label slice Qwen='konfrontasi' mungkin bercampur candaan)."
+            )
         built.append(
             {
                 "candidate_id": "",  # assigned after dedupe, in time order
                 "hook_text": hook_text,
+                "context_start_sec": context_start,
+                "context_end_sec": context_end,
+                "context_missing": context_missing,
+                "context_summary": context_summary,
+                "secondary_signals": secondary_signals,
                 **attention_fields,
                 "scenario": scenario_for_qwen(parsed),
                 "layak_render": bool(parsed["layak_render"]),
@@ -2290,8 +2466,8 @@ def build_candidates_from_slices(
                 "window_start_sec": window_start,
                 "window_end_sec": window_end,
                 "window_duration_sec": round(window_end - window_start, 3),
-                "suggested_trim_in_sec": core_start,
-                "suggested_trim_out_sec": core_end,
+                "suggested_trim_in_sec": window_start,
+                "suggested_trim_out_sec": core_end if (core_end - window_start) >= min(CANDIDATE_MIN_SEC, duration) else window_end,
                 "trigger_reason": (
                     f"Qwen kategori={parsed['kategori_utama']} skor_tertinggi={max_score:.1f}/10; "
                     f"HUD={parsed['hud_events'] or 'tidak ada bukti HUD'}"
@@ -2300,6 +2476,7 @@ def build_candidates_from_slices(
                     f"qwen:{parsed['kategori_utama']}",
                     f"hud:{','.join(parsed['hud_events']) or 'none'}",
                     f"core:{core_source}",
+                    *(["signal:tawa_terdeteksi"] if secondary_signals else []),
                 ],
                 "limitations": limitations,
                 "speech_summary": parsed["ringkasan_visual"],
@@ -2348,6 +2525,10 @@ def build_candidates_from_slices(
                     "slice_start_sec": slice_start,
                     "slice_end_sec": slice_end,
                     "core_source": core_source,
+                    "context_bounds": {"start_sec": context_start, "end_sec": context_end},
+                    "context_reason": ctx_info["context_reason"],
+                    "context_missing": context_missing,
+                    "context_summary_source": context_summary_source,
                     "frame_times_sec": result.get("frame_times_sec") or [],
                     **(
                         {"visual_config": result["visual_config"]}

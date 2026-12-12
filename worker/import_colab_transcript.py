@@ -829,6 +829,20 @@ def build_review_state(
         provenance = _transcript_provenance(cand, merged, imported_at)
         raw_hook = cand.get("hook_text")
         hook_text = str(raw_hook).strip() if isinstance(raw_hook, str) else ""
+        raw_ctx_summary = cand.get("context_summary")
+        context_summary = str(raw_ctx_summary).strip() if isinstance(raw_ctx_summary, str) else ""
+        context_fields = {
+            f: cand[f]
+            for f in (
+                "context_start_sec",
+                "context_end_sec",
+                "context_missing",
+                "secondary_signals",
+            )
+            if cand.get(f) is not None
+        }
+        if context_summary:
+            context_fields["context_summary"] = context_summary
         if candidate_id in entries:
             entry = dict(entries[candidate_id])
             entry["subtitle_cards"] = cards
@@ -836,7 +850,9 @@ def build_review_state(
             entry["provenance"] = provenance
             if not entry.get("hook_text"):
                 entry["hook_text"] = hook_text
-            for _f in ("attention_line", "attention_start_sec", "attention_offset_sec"):
+            if not entry.get("context_summary") and context_summary:
+                entry["context_summary"] = context_summary
+            for _f in ("attention_line", "attention_start_sec", "attention_offset_sec", "context_start_sec", "context_end_sec", "context_missing", "secondary_signals"):
                 if cand.get(_f) is not None:
                     entry[_f] = cand[_f]
             updated += 1
@@ -853,6 +869,7 @@ def build_review_state(
                 "crop_offset_x": float(crop) if crop is not None else 0.5,
                 "notes": str(cand.get("notes") or ""),
                 "hook_text": hook_text,
+                **context_fields,
                 **{f: cand[f] for f in ("attention_line", "attention_start_sec", "attention_offset_sec") if cand.get(f) is not None},
                 "subtitle_cards": cards,
                 "transcript_source": TRANSCRIPT_SOURCE,

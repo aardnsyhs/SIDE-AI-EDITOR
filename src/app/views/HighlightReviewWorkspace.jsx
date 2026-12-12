@@ -954,6 +954,18 @@ export default function HighlightReviewWorkspace() {
     );
   };
 
+  // Update grounded 1-line context summary
+  const handleUpdateContextSummary = (context_summary) => {
+    if (!selectedCandidateId) return;
+    applyCandidatesUpdate(
+      (prev) =>
+        prev.map((c) =>
+          c.id === selectedCandidateId ? { ...c, context_summary } : c,
+        ),
+      selectedCandidateId,
+    );
+  };
+
   // Update editable subtitle cards for a candidate without touching immutable speech_segments
   const handleUpdateSubtitleCards = useCallback(
     (candidateId, nextCards, hasCustomSubtitles = true) => {
@@ -1225,6 +1237,11 @@ export default function HighlightReviewWorkspace() {
         acoustic_events: c.acoustic_events || [],
         notes: c.notes || "",
         hook_text: c.hook_text || "",
+        context_summary: c.context_summary || "",
+        context_start_sec: c.context_start_sec ?? null,
+        context_end_sec: c.context_end_sec ?? null,
+        core_start_sec: c.core_start_sec ?? null,
+        core_end_sec: c.core_end_sec ?? null,
         beat_times_sec: Array.isArray(c.beat_times_sec) ? c.beat_times_sec : [],
         emphasis_words: Array.isArray(c.emphasis_words) ? c.emphasis_words : [],
       })),
@@ -2325,6 +2342,8 @@ export default function HighlightReviewWorkspace() {
               selectedVod?.meta?.duration ||
               30
             }
+            coreStartSec={selectedCandidate?.core_start_sec ?? null}
+            contextMissing={Boolean(selectedCandidate?.context_missing)}
             cropOffsetX={selectedCandidate?.crop_offset_x ?? 0.5}
             subtitleCards={selectedCandidate?.subtitle_cards || []}
             onChangeCropOffsetX={handleChangeCropOffsetX}
@@ -2412,6 +2431,7 @@ export default function HighlightReviewWorkspace() {
               onSeek={handleSeek}
               onUpdateNotes={handleUpdateNotes}
               onUpdateHookText={handleUpdateHookText}
+              onUpdateContextSummary={handleUpdateContextSummary}
               onUpdateSubtitleCards={handleUpdateSubtitleCards}
               subtitleSaveState={subtitleSaveState}
               registerDraftFlush={registerDraftFlush}
@@ -2478,6 +2498,8 @@ export default function HighlightReviewWorkspace() {
           originalEndSec={selectedCandidate?.original_end_sec || 30}
           trimStartSec={selectedCandidate?.trim_start_sec || 0}
           trimEndSec={selectedCandidate?.trim_end_sec || 30}
+          coreStartSec={selectedCandidate?.core_start_sec ?? null}
+          contextMissing={Boolean(selectedCandidate?.context_missing)}
           onTrimChange={handleTrimChange}
           onSeek={handleSeek}
           onResetTrim={handleResetTrim}

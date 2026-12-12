@@ -1637,6 +1637,103 @@ def run_qa_check(
         if ephemeral_dir_obj is not None:
             ephemeral_dir_obj.cleanup()
 
+def normalize_render_segments(
+    candidate: dict, trim_start: float, trim_end: float
+) -> list[dict[str, float]]:
+    """Return ordered source segments; defaults to one contiguous [trim_start, trim_end] range."""
+    raw = candidate.get("render_segments")
+    if isinstance(raw, list) and raw:
+        segs = []
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            s = float(item.get("start_sec", 0.0))
+            e = float(item.get("end_sec", 0.0))
+            if e > s:
+                segs.append({"start_sec": round(s, 3), "end_sec": round(e, 3)})
+        if segs:
+            return segs
+    return [{"start_sec": round(float(trim_start), 3), "end_sec": round(float(trim_end), 3)}]
+
+
+def is_non_contiguous_segments(segments: list[dict[str, float]]) -> bool:
+    return len(segments) >= 2 and any(
+        abs(segments[i]["start_sec"] - segments[i - 1]["end_sec"]) > 0.05
+        for i in range(1, len(segments))
+    )
+
+
+def retime_subtitles_for_segments(
+    cards: list[dict],
+    segments: list[dict[str, float]],
+    *,
+    fade_sec: float = 0.15,
+    fps: int = 60,
+) -> tuple[list[dict], float]:
+    """Project VOD-absolute subtitle cards onto concatenated render segments."""
+    out: list[dict] = []
+    cursor = 0.0
+    for idx, seg in enumerate(segments):
+        seg_start = float(seg["start_sec"])
+        seg_end = float(seg["end_sec"])
+        seg_dur = max(0.0, seg_end - seg_start)
+        overlap_shift = fade_sec if idx > 0 else 0.0
+        seg_offset = max(0.0, cursor - overlap_shift)
+        for card in cards:
+            c_start = float(card.get("start_sec", 0.0))
+            c_end = float(card.get("end_sec", 0.0))
+            if c_end <= seg_start or c_start >= seg_end:
+                continue
+            rel_start = round(seg_offset + max(0.0, c_start - seg_start), 3)
+            rel_end = round(seg_offset + min(seg_dur, c_end - seg_start), 3)
+            if rel_end <= rel_start:
+                continue
+            projected = dict(card)
+            projected["start_sec"] = rel_start
+            projected["end_sec"] = rel_end
+            projected["startFrame"] = int(round(rel_start * fps))
+            projected["endFrame"] = max(projected["startFrame"] + 1, int(round(rel_end * fps)))
+            out.append(projected)
+        cursor = seg_offset + seg_dur
+    return out, round(cursor, 3)
+
+
+def build_concat_segments_filter(
+    segments: list[dict[str, float]],
+    fade_sec: float = 0.15,
+) -> tuple[str, str, float]:
+    """Build FFmpeg trim/concat video filter and acrossfade audio filter for non-contiguous segments."""
+    if not segments:
+        raise ValueError("segments must be non-empty")
+    v_parts = []
+    a_parts = []
+    v_labels = []
+    total_dur = 0.0
+    for i, seg in enumerate(segments):
+        s = float(seg["start_sec"])
+        e = float(seg["end_sec"])
+        dur = max(0.0, e - s)
+        v_lbl = f"[vseg{i}]"
+        a_lbl = f"[aseg{i}]"
+        v_parts.append(f"[0:v]trim=start={s:.3f}:end={e:.3f},setpts=PTS-STARTPTS{v_lbl}")
+        a_parts.append(f"[0:a]atrim=start={s:.3f}:end={e:.3f},asetpts=PTS-STARTPTS{a_lbl}")
+        v_labels.append(v_lbl)
+        total_dur += dur if i == 0 else max(0.0, dur - fade_sec)
+
+    v_filter = ";".join(v_parts) + f";{''.join(v_labels)}concat=n={len(segments)}:v=1:a=0[vcat]"
+    if len(segments) == 1:
+        a_filter = a_parts[0].replace("[aseg0]", "[acat]")
+    else:
+        af_chain = []
+        prev = "[aseg0]"
+        for i in range(1, len(segments)):
+            out_lbl = "[acat]" if i == len(segments) - 1 else f"[af{i}]"
+            af_chain.append(f"{prev}[aseg{i}]acrossfade=d={fade_sec:.3f}:c1=tri:c2=tri{out_lbl}")
+            prev = out_lbl
+        a_filter = ";".join(a_parts + af_chain)
+    return v_filter, a_filter, round(total_dur, 3)
+
+
 def render_candidate(
     candidate: dict,
     source_path: str,

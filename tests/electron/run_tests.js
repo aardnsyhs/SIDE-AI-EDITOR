@@ -13702,6 +13702,135 @@ test("integration: taxonomy checkpoint validation and metadata pass-through", ()
   assert.deepStrictEqual(projected[0].emphasis_words, ["KABUR"]);
 });
 
+test("Workstream 1: WYSIWYG 9:16 preview projects watermark (y=428) and subtitle (y=1562) inside viewport at 1280x720", () => {
+  const layoutConfig = require(path.join(__dirname, "../../config/layout.json"));
+  const typoConfig = require(path.join(__dirname, "../../config/typography.json"));
+  const CropGuide916 = loadJsxComponentForTest("../../src/app/components/review/CropGuide916.jsx");
+  const MasterPlayer = loadJsxComponentForTest("../../src/app/components/review/MasterPlayer.jsx");
+
+  const cropHtml = renderToStaticMarkup(
+    React.createElement(CropGuide916, {
+      cropOffsetX: 0.25,
+      showOverlay: true,
+      showWatermark: true,
+      activeSubtitleCard: { id: "sub-w1", start_sec: 1, end_sec: 3, text: "halo warga", source: "ai" },
+    }),
+  );
+  // Stage top must be 0px (not -460*scale), so watermark y=428 and subtitle y=1562 stay inside 9:16 viewport
+  assert.ok(cropHtml.includes("top:0px") || cropHtml.includes("top:0;"));
+  assert.ok(!cropHtml.includes("top:-"));
+
+  // Geometric projection check at 1280x720 CSS (upper zone ~360px -> viewport H=311px, W=174.9px)
+  const viewportHeight = 311;
+  const viewportWidth = viewportHeight * (9 / 16);
+  const scale = viewportWidth / layoutConfig.canvas.width;
+  const wmY = typoConfig.watermark.anchor_y * scale;
+  const subY = typoConfig.subtitles.anchor_y * scale;
+  assert.ok(wmY > 0 && wmY < viewportHeight, `Watermark Y=${wmY} must be inside [0, ${viewportHeight}]`);
+  assert.ok(subY > 0 && subY < viewportHeight, `Subtitle Y=${subY} must be inside [0, ${viewportHeight}]`);
+
+  // MasterPlayer renders 9:16 composition viewport with sharp band and objectPosition mapped to cropOffsetX
+  const playerHtml = renderToStaticMarkup(
+    React.createElement(MasterPlayer, {
+      src: "file:///tmp/test.mp4",
+      cropOffsetX: 0.25,
+      subtitleCards: [{ id: "sub-w1", start_sec: 1, end_sec: 3, text: "halo warga", source: "ai" }],
+    }),
+  );
+  assert.ok(playerHtml.includes("aspect-ratio:9 / 16"));
+  assert.ok(playerHtml.includes('data-testid="preview-sharp-band"'));
+  assert.ok(playerHtml.includes("object-position:25% 50%"));
+});
+
+test("Workstream 2: context lead-in, summary, secondary signal, and KONTEKS preview/timeline rendering", () => {
+  const { synthesizeCandidates } = require("../../src/app/utils/candidateSynthesizer");
+  const CandidateQueue = loadJsxComponentForTest("../../src/app/components/review/CandidateQueue.jsx");
+  const TrimTimeline = loadJsxComponentForTest("../../src/app/components/review/TrimTimeline.jsx");
+  const EvidenceInspector = loadJsxComponentForTest("../../src/app/components/review/EvidenceInspector.jsx");
+  const CropGuide916 = loadJsxComponentForTest("../../src/app/components/review/CropGuide916.jsx");
+
+  const synthesized = synthesizeCandidates(
+    null,
+    null,
+    null,
+    { candidates: { "ctx-cand-1": { context_summary: 'Konteks: "Bonar tanya sewa (edited)"' } } },
+    {
+      candidates: [
+        {
+          candidate_id: "ctx-cand-1",
+          window_start_sec: 40,
+          window_end_sec: 65,
+          core_start_sec: 50,
+          core_end_sec: 65,
+          suggested_trim_in_sec: 40,
+          suggested_trim_out_sec: 65,
+          context_start_sec: 40,
+          context_end_sec: 50,
+          context_missing: false,
+          context_summary: 'Konteks: "Bonar tanya uang sewa"',
+          secondary_signals: ["tawa terdeteksi"],
+          scenario: "CONFRONTATION",
+          ranking_score: 0.85,
+          speech_segments: [{ start_sec: 40, end_sec: 65, text: "bonar tanya uang sewa" }],
+        },
+      ],
+    },
+  );
+  assert.strictEqual(synthesized.length, 1);
+  assert.strictEqual(synthesized[0].trim_start_sec, 40);
+  assert.strictEqual(synthesized[0].context_start_sec, 40);
+  assert.strictEqual(synthesized[0].context_end_sec, 50);
+  assert.strictEqual(synthesized[0].context_summary, 'Konteks: "Bonar tanya sewa (edited)"');
+  assert.deepStrictEqual(synthesized[0].secondary_signals, ["tawa terdeteksi"]);
+
+  const queueHtml = renderToStaticMarkup(
+    React.createElement(CandidateQueue, {
+      candidates: synthesized,
+      selectedCandidateId: "ctx-cand-1",
+      onSelectCandidate: () => {},
+      onStatusChange: () => {},
+    }),
+  );
+  assert.ok(queueHtml.includes('data-testid="candidate-context-summary"'));
+  assert.ok(queueHtml.includes("KONTEKS:"));
+  assert.ok(queueHtml.includes("tawa terdeteksi"));
+
+  const timelineHtml = renderToStaticMarkup(
+    React.createElement(TrimTimeline, {
+      currentSec: 44,
+      totalDurationSec: 100,
+      originalStartSec: 40,
+      originalEndSec: 65,
+      trimStartSec: 40,
+      trimEndSec: 65,
+      coreStartSec: 50,
+      contextMissing: false,
+      onTrimChange: () => {},
+      onSeek: () => {},
+    }),
+  );
+  assert.ok(timelineHtml.includes('data-testid="timeline-context-segment"'));
+  assert.ok(timelineHtml.includes("KONTEKS"));
+
+  const cropCtxHtml = renderToStaticMarkup(
+    React.createElement(CropGuide916, {
+      cropOffsetX: 0.5,
+      showOverlay: true,
+      isContextSegment: true,
+    }),
+  );
+  assert.ok(cropCtxHtml.includes('data-testid="preview-context-badge"'));
+
+  const inspHtml = renderToStaticMarkup(
+    React.createElement(EvidenceInspector, {
+      candidate: synthesized[0],
+      activeTab: "NOTES",
+    }),
+  );
+  assert.ok(inspHtml.includes('data-testid="context-summary-input"'));
+  assert.ok(inspHtml.includes("tawa terdeteksi"));
+});
+
 // Summary runner
 (async () => {
   let passed = 0;
