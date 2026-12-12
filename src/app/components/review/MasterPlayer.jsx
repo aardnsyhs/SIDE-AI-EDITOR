@@ -70,12 +70,10 @@ export default function MasterPlayer({
   const [previewMode, setPreviewMode] = useState(() => {
     try {
       if (typeof sessionStorage !== 'undefined') {
-        const saved = sessionStorage.getItem('side_preview_mode');
+        const saved = sessionStorage.getItem('side_preview_mode_v2');
         if (saved === 'footage' || saved === 'composition') return saved;
       }
-    } catch {
-      // ignore storage errors
-    }
+    } catch {}
     return 'footage';
   });
   const [videoError, setVideoError] = useState(null);
@@ -85,7 +83,7 @@ export default function MasterPlayer({
     setPreviewMode(next);
     try {
       if (typeof sessionStorage !== 'undefined') {
-        sessionStorage.setItem('side_preview_mode', next);
+        sessionStorage.setItem('side_preview_mode_v2', next);
       }
     } catch {
       // ignore storage errors

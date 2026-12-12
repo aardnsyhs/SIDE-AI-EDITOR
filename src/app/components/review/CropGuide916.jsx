@@ -263,7 +263,7 @@ export default function CropGuide916({
                 height: `${topBandPct}%`,
               }}
             >
-              <span style={styles.bandLabel}>TOP BLUR ({bands.top_blur.height}px)</span>
+              <span style={styles.bandLabel}>TOP MATTE ({bands.top_blur.height}px)</span>
             </div>
 
             <div
@@ -289,7 +289,7 @@ export default function CropGuide916({
                 height: `${bottomBandPct}%`,
               }}
             >
-              <span style={styles.bandLabel}>BOTTOM BLUR ({bands.bottom_blur.height}px)</span>
+              <span style={styles.bandLabel}>BOTTOM MATTE ({bands.bottom_blur.height}px)</span>
             </div>
           </div>
         )}

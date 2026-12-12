@@ -13231,7 +13231,7 @@ test("integration: crop guides default off, word sync and null candidate fields 
       activeWordIndex: 1,
     }),
   );
-  assert.ok(!defaultHtml.includes("TOP BLUR"));
+  assert.ok(!defaultHtml.includes("TOP MATTE"));
   assert.ok(!defaultHtml.includes("CENTER SHARP"));
   assert.ok(!defaultHtml.includes("NaN%"));
   assert.ok(defaultHtml.includes('data-testid="live-subtitle-active-word"'));
@@ -13247,7 +13247,7 @@ test("integration: crop guides default off, word sync and null candidate fields 
       activeWordIndex: 1,
     }),
   );
-  assert.ok(guidedHtml.includes("TOP BLUR"));
+  assert.ok(guidedHtml.includes("TOP MATTE"));
   assert.ok(guidedHtml.includes("CENTER SHARP"));
   assert.ok(!guidedHtml.includes('data-testid="live-subtitle-active-word"'));
   assert.ok(!guidedHtml.includes("NaN%"));
@@ -13264,7 +13264,7 @@ test("integration: crop guides default off, word sync and null candidate fields 
       subtitleCards: [card],
     }),
   );
-  assert.ok(!playerHtml.includes("TOP BLUR"));
+  assert.ok(!playerHtml.includes("TOP MATTE"));
   assert.ok(playerHtml.includes('aria-pressed="false"'));
 
   const CandidateQueue = loadJsxComponentForTest(
@@ -13731,7 +13731,7 @@ test("Workstream 1: WYSIWYG 9:16 preview projects watermark (y=428) and subtitle
 
   // MasterPlayer renders 9:16 composition viewport when Komposisi mode is active
   const prevSess = global.sessionStorage;
-  global.sessionStorage = { getItem: (k) => (k === "side_preview_mode" ? "composition" : null), setItem: () => {} };
+  global.sessionStorage = { getItem: (k) => (k === "side_preview_mode_v2" ? "composition" : null), setItem: () => {} };
   try {
     const playerHtml = renderToStaticMarkup(
       React.createElement(MasterPlayer, {
@@ -13977,7 +13977,7 @@ test("Workstream 4: Komposisi solid matte bands (no CSS blur), Komposisi/Footage
     assert.ok(footHtml.includes("Footage"));
 
     // 2. Komposisi mode persisted renders solid matte bands, no CSS blur video
-    store.side_preview_mode = "composition";
+    store.side_preview_mode_v2 = "composition";
     const compHtml = renderToStaticMarkup(
       React.createElement(MasterPlayer, {
         src: "file:///tmp/test.mp4",
