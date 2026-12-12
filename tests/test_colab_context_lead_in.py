@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from scripts.render_orchestrator import (
@@ -159,3 +161,54 @@ def test_non_contiguous_render_concat_and_subtitle_retiming() -> None:
     assert retimed[0]["start_sec"] == pytest.approx(2.0, abs=0.01)
     assert retimed[1]["start_sec"] == pytest.approx(9.85, abs=0.01)
     assert retimed[1]["startFrame"] == 591
+
+
+def test_render_candidate_wires_non_contiguous_render_segments(tmp_path, monkeypatch) -> None:
+    import scripts.render_orchestrator as ro
+
+    cand = {
+        "candidate_id": "cand_nc_1",
+        "trim_start_sec": 10.0,
+        "trim_end_sec": 45.0,
+        "render_segments": [
+            {"start_sec": 10.0, "end_sec": 18.0},
+            {"start_sec": 30.0, "end_sec": 45.0},
+        ],
+        "hook_text": "KENAPA KABUR?",
+        "subtitle_cards": [
+            {"id": "c1", "start_sec": 12.0, "end_sec": 15.0, "text": "konteks"},
+            {"id": "c2", "start_sec": 32.0, "end_sec": 36.0, "text": "inti"},
+        ],
+    }
+
+    captured: dict = {}
+
+    def fake_materialize(src, segs, out_p, *, fade_sec=0.15):
+        captured["segs"] = segs
+        return 22.85
+
+    def fake_master(src, t_start, dur, out_audio, **_kw):
+        captured["audio_dur"] = dur
+        return True
+
+    def fake_fused(src, t_start, dur, x_off, ass_p, aud_p, out_mp4, **kw):
+        captured["fused_dur"] = dur
+        captured["hook_dur"] = kw.get("hook_duration_sec")
+        Path(out_mp4).write_bytes(b"mp4")
+        return True, "h264_qsv"
+
+    monkeypatch.setattr(ro, "materialize_non_contiguous_source", fake_materialize)
+    monkeypatch.setattr(ro, "master_candidate_audio", fake_master)
+    monkeypatch.setattr(ro, "probe_hardware_encoder", lambda **_kw: "h264_qsv")
+    monkeypatch.setattr(ro, "render_fused_qsv_ass", fake_fused)
+    monkeypatch.setattr(ro, "create_ass_subtitle_file", lambda *a, **k: None)
+
+    res = ro.render_candidate(cand, "vod.mp4", tmp_path, "job_nc_1", engine="ffmpeg")
+    assert res["status"] == "SUCCESS"
+    assert len(captured["segs"]) == 2
+    assert captured["audio_dur"] == pytest.approx(22.85, abs=0.01)
+    assert captured["fused_dur"] == pytest.approx(22.85, abs=0.01)
+    assert captured["hook_dur"] == pytest.approx(1.5, abs=0.01)
+    assert res["duration_sec"] == pytest.approx(24.35, abs=0.01)
+    assert res["clip_duration_sec"] == pytest.approx(22.85, abs=0.01)
+    assert res["hook_duration_sec"] == pytest.approx(1.5, abs=0.01)

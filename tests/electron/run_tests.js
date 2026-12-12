@@ -13831,6 +13831,119 @@ test("Workstream 2: context lead-in, summary, secondary signal, and KONTEKS prev
   assert.ok(inspHtml.includes("tawa terdeteksi"));
 });
 
+test("Workstream 3: editedTimeline SSOT (HOOK + KONTEKS + CORE + dead-air trim), monotonic retimed subtitles, and UI rendering", () => {
+  const {
+    buildEditedTimeline,
+    editedTimeToSourceTime,
+    sourceTimeToEditedTime,
+  } = require("../../shared/editedTimeline");
+  const TrimTimeline = loadJsxComponentForTest("../../src/app/components/review/TrimTimeline.jsx");
+  const CropGuide916 = loadJsxComponentForTest("../../src/app/components/review/CropGuide916.jsx");
+  const MasterPlayer = loadJsxComponentForTest("../../src/app/components/review/MasterPlayer.jsx");
+
+  // Source [40..65] (25s raw): gap between word1 end 44.0 and word2 start 49.0 is 5.0s (> 1.2s dead air)
+  const cards = [
+    {
+      id: "c-ctx",
+      start_sec: 40.5,
+      end_sec: 44.0,
+      text: "bonar datang",
+      words: [
+        { word: "bonar", start_sec: 40.5, end_sec: 42.0 },
+        { word: "datang", start_sec: 42.1, end_sec: 44.0 },
+      ],
+    },
+    {
+      id: "c-core",
+      start_sec: 49.0,
+      end_sec: 64.5,
+      text: "bayar sekarang",
+      words: [
+        { word: "bayar", start_sec: 49.0, end_sec: 55.0 },
+        { word: "sekarang", start_sec: 55.1, end_sec: 64.5 },
+      ],
+    },
+  ];
+
+  const tl = buildEditedTimeline({
+    trimStartSec: 40,
+    trimEndSec: 65,
+    coreStartSec: 49,
+    contextMissing: false,
+    hookText: "KENAPA MARAH?",
+    subtitleCards: cards,
+  });
+
+  // 1.5s HOOK + 2 non-contiguous source segments (dead air 44.2..48.8 trimmed out, 0.2s padding preserved)
+  assert.strictEqual(tl.hookDurationSec, 1.5);
+  assert.strictEqual(tl.isNonContiguous, true);
+  assert.strictEqual(tl.render_segments.length, 2);
+  assert.strictEqual(tl.render_segments[0].start_sec, 40);
+  assert.strictEqual(tl.render_segments[0].end_sec, 44.2);
+  assert.strictEqual(tl.render_segments[1].start_sec, 48.8);
+  assert.strictEqual(tl.render_segments[1].end_sec, 65);
+  assert.ok(tl.trimmedDeadAirSec > 4.0);
+
+  // Edited duration = 1.5 + 4.2 + 16.2 - 0.15 seam fade = 21.75s
+  assert.strictEqual(tl.totalEditedSec, 21.75);
+
+  // Subtitle cards shifted past 1.5s hook and monotonic
+  assert.strictEqual(tl.editedSubtitleCards.length, 2);
+  assert.ok(tl.editedSubtitleCards[0].start_sec >= 1.5);
+  assert.ok(tl.editedSubtitleCards[1].start_sec > tl.editedSubtitleCards[0].end_sec);
+
+  // Round-trip mapping across HOOK / KONTEKS / CORE
+  assert.strictEqual(editedTimeToSourceTime(tl, 0.5).isHook, true);
+  assert.strictEqual(editedTimeToSourceTime(tl, 2.0).isContext, true);
+  assert.strictEqual(editedTimeToSourceTime(tl, 10.0).isContext, false);
+  assert.strictEqual(sourceTimeToEditedTime(tl, 40.5), 2.0);
+
+  // UI: TrimTimeline shows HOOK / KONTEKS / CORE segments and edited readout
+  const tlHtml = renderToStaticMarkup(
+    React.createElement(TrimTimeline, {
+      currentSec: 42,
+      totalDurationSec: 100,
+      originalStartSec: 40,
+      originalEndSec: 65,
+      trimStartSec: 40,
+      trimEndSec: 65,
+      coreStartSec: 49,
+      contextMissing: false,
+      editedTimeline: tl,
+      editedTimeSec: 2.0,
+      onTrimChange: () => {},
+      onSeek: () => {},
+    }),
+  );
+  assert.ok(tlHtml.includes('data-testid="edited-timeline-track"'));
+  assert.ok(tlHtml.includes('data-testid="timeline-hook-segment"'));
+  assert.ok(tlHtml.includes('data-testid="timeline-context-segment"'));
+  assert.ok(tlHtml.includes('data-testid="timeline-core-segment"'));
+  assert.ok(tlHtml.includes('data-testid="edited-time-readout"'));
+
+  // UI: CropGuide916 renders HOOK overlay and suppresses subtitles during hook beat
+  const hookCropHtml = renderToStaticMarkup(
+    React.createElement(CropGuide916, {
+      cropOffsetX: 0.5,
+      showOverlay: true,
+      isHookSegment: true,
+      hookText: "KENAPA MARAH?",
+      activeSubtitleCard: tl.editedSubtitleCards[0],
+    }),
+  );
+  assert.ok(hookCropHtml.includes('data-testid="preview-hook-overlay"'));
+  assert.ok(!hookCropHtml.includes('data-testid="live-subtitle-overlay"'));
+
+  // UI: MasterPlayer shows honest bumbu preview status
+  const mpHtml = renderToStaticMarkup(
+    React.createElement(MasterPlayer, {
+      src: "file:///tmp/test.mp4",
+      editedTimeline: tl,
+    }),
+  );
+  assert.ok(mpHtml.includes('data-testid="bumbu-preview-note"'));
+});
+
 // Summary runner
 (async () => {
   let passed = 0;

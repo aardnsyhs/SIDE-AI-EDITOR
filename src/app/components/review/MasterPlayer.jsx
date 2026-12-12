@@ -18,6 +18,10 @@ import {
   findActiveSubtitleSync,
   normalizeSubtitleCardsForDisplay,
 } from '../../utils/subtitleUtils';
+import {
+  editedTimeToSourceTime,
+  sourceTimeToEditedTime,
+} from '../../../../shared/editedTimeline';
 import { colors } from '../../theme';
 import { Slider } from '../ui/slider';
 import {
@@ -33,10 +37,12 @@ export default function MasterPlayer({
   trimEndSec = 30,
   coreStartSec = null,
   contextMissing = false,
+  editedTimeline = null,
   cropOffsetX = 0.5,
   subtitleCards = [],
   onChangeCropOffsetX,
   onTimeUpdate,
+  onEditedTimeUpdate,
   seekTargetSec = null,
   onToggleFocusPreview,
 }) {
@@ -50,6 +56,7 @@ export default function MasterPlayer({
   const clickTimerRef = useRef(null);
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
+  const [editedTime, setEditedTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [isMuted, setIsMuted] = useState(false);
   const [playbackRate, setPlaybackRate] = useState(1.0);
@@ -91,15 +98,31 @@ export default function MasterPlayer({
   // the handoff projection sends to the ASS renderer, in VOD-absolute
   // seconds. No preview-only grouping or timing, so what is previewed
   // is what exports (export only clips to trim and shifts time).
+  const hasEditedTimeline = Boolean(
+    editedTimeline &&
+    Array.isArray(editedTimeline.segments) &&
+    editedTimeline.segments.length > 0,
+  );
+  const effectiveCards = hasEditedTimeline
+    ? editedTimeline.editedSubtitleCards
+    : subtitleCards;
+
   const sortedSubtitleCards = useMemo(() => {
-    if (!Array.isArray(subtitleCards) || subtitleCards.length === 0) return [];
+    if (!Array.isArray(effectiveCards) || effectiveCards.length === 0) return [];
     return normalizeSubtitleCardsForDisplay(
-      subtitleCards.filter((card) => card && typeof card === 'object'),
+      effectiveCards.filter((card) => card && typeof card === 'object'),
     );
-  }, [subtitleCards]);
+  }, [effectiveCards]);
+
+  const activeTimeForSubtitles = hasEditedTimeline ? editedTime : currentTime;
+  const isHookSegment =
+    hasEditedTimeline && editedTime < (editedTimeline.hookDurationSec || 0);
 
   const { activeSubtitleCard, activeWordIndex } = useMemo(() => {
-    const sync = findActiveSubtitleSync(sortedSubtitleCards, currentTime);
+    if (isHookSegment) {
+      return { activeSubtitleCard: null, activeWordIndex: -1 };
+    }
+    const sync = findActiveSubtitleSync(sortedSubtitleCards, activeTimeForSubtitles);
     return {
       activeSubtitleCard:
         sync.activeCardIndex >= 0
@@ -111,15 +134,16 @@ export default function MasterPlayer({
       activeWordIndex:
         typeof sync.activeWordIndex === 'number' ? sync.activeWordIndex : -1,
     };
-  }, [sortedSubtitleCards, currentTime]);
+  }, [isHookSegment, sortedSubtitleCards, activeTimeForSubtitles]);
 
-  const isContextSegment =
-    !contextMissing &&
-    typeof coreStartSec === 'number' &&
-    Number.isFinite(coreStartSec) &&
-    coreStartSec > safeTrimStartSec + 0.1 &&
-    currentTime >= safeTrimStartSec &&
-    currentTime < coreStartSec;
+  const isContextSegment = hasEditedTimeline
+    ? !isHookSegment && editedTimeToSourceTime(editedTimeline, editedTime).isContext
+    : (!contextMissing &&
+      typeof coreStartSec === 'number' &&
+      Number.isFinite(coreStartSec) &&
+      coreStartSec > safeTrimStartSec + 0.1 &&
+      currentTime >= safeTrimStartSec &&
+      currentTime < coreStartSec);
 
   // Reset player position and playing state when the VOD source changes.
   // Band guides also reset: the Ruler opt-in is a per-VOD calibration
@@ -135,6 +159,25 @@ export default function MasterPlayer({
 
   // Sync external seek targets even when seeking repeatedly to the same second.
   useEffect(() => {
+    if (
+      hasEditedTimeline &&
+      seekTargetSec &&
+      typeof seekTargetSec === 'object' &&
+      typeof seekTargetSec.editedSec === 'number' &&
+      Number.isFinite(seekTargetSec.editedSec)
+    ) {
+      const clamped = Math.max(0, Math.min(editedTimeline.totalEditedSec || 0, seekTargetSec.editedSec));
+      const mapped = editedTimeToSourceTime(editedTimeline, clamped);
+      setEditedTime(clamped);
+      if (onEditedTimeUpdate) onEditedTimeUpdate(clamped);
+      if (videoRef.current) {
+        videoRef.current.currentTime = mapped.sourceSec;
+      }
+      lastSyncTimeRef.current = mapped.sourceSec;
+      setCurrentTime(mapped.sourceSec);
+      if (onTimeUpdate) onTimeUpdate(mapped.sourceSec);
+      return;
+    }
     const resolvedSec = seekTargetSec && typeof seekTargetSec === 'object'
       ? seekTargetSec.sec
       : seekTargetSec;
@@ -143,10 +186,15 @@ export default function MasterPlayer({
       lastSyncTimeRef.current = resolvedSec;
       setCurrentTime(resolvedSec);
       if (onTimeUpdate) onTimeUpdate(resolvedSec);
+      if (hasEditedTimeline) {
+        const mappedEdited = sourceTimeToEditedTime(editedTimeline, resolvedSec);
+        setEditedTime(mappedEdited);
+        if (onEditedTimeUpdate) onEditedTimeUpdate(mappedEdited);
+      }
     }
-  }, [seekTargetSec, onTimeUpdate]);
+  }, [seekTargetSec, hasEditedTimeline, editedTimeline, onTimeUpdate, onEditedTimeUpdate]);
 
-  // Handle video element time updates
+  // Handle video element time updates + dead-air jump across edited render_segments
   const handleTimeUpdate = useCallback(() => {
     if (!videoRef.current) return;
     const t = videoRef.current.currentTime;
@@ -154,13 +202,98 @@ export default function MasterPlayer({
     setCurrentTime(t);
     if (onTimeUpdate) onTimeUpdate(t);
 
+    if (hasEditedTimeline) {
+      if (!isHookSegment) {
+        const mapped = sourceTimeToEditedTime(editedTimeline, t);
+        setEditedTime(mapped);
+        if (onEditedTimeUpdate) onEditedTimeUpdate(mapped);
+
+        const segs = editedTimeline.renderSegOffsets || [];
+        for (let i = 0; i < segs.length; i += 1) {
+          const seg = segs[i];
+          if (t >= seg.start_sec - 0.05 && t <= seg.end_sec + 0.05) {
+            if (t >= seg.end_sec - 0.03) {
+              if (i + 1 < segs.length) {
+                const nextStart = segs[i + 1].start_sec;
+                videoRef.current.currentTime = nextStart;
+                lastSyncTimeRef.current = nextStart;
+                return;
+              }
+              if (loopTrim) {
+                setEditedTime(0);
+                if (onEditedTimeUpdate) onEditedTimeUpdate(0);
+                if ((editedTimeline.hookDurationSec || 0) > 0) {
+                  videoRef.current.pause();
+                  videoRef.current.currentTime = safeTrimStartSec;
+                } else {
+                  videoRef.current.currentTime = segs[0].start_sec;
+                }
+                return;
+              }
+              videoRef.current.pause();
+              setIsPlaying(false);
+            }
+            break;
+          }
+        }
+      }
+      return;
+    }
+
     // Loop within trim bounds if enabled
     if (loopTrim && t >= safeTrimEndSec) {
       const next = Math.max(0, safeTrimStartSec);
       videoRef.current.currentTime = next;
       lastSyncTimeRef.current = next;
     }
-  }, [loopTrim, safeTrimStartSec, safeTrimEndSec, onTimeUpdate]);
+  }, [
+    hasEditedTimeline,
+    isHookSegment,
+    editedTimeline,
+    loopTrim,
+    safeTrimStartSec,
+    safeTrimEndSec,
+    onTimeUpdate,
+    onEditedTimeUpdate,
+  ]);
+
+  // Advance the 1.5s held HOOK beat in edited time before handing off to <video>
+  useEffect(() => {
+    if (!isPlaying || !hasEditedTimeline || !isHookSegment) return undefined;
+    let rafId = null;
+    let lastTs = performance.now();
+    const hookDur = editedTimeline.hookDurationSec || 0;
+    const tick = (now) => {
+      const dt = ((now - lastTs) / 1000) * playbackRate;
+      lastTs = now;
+      setEditedTime((prev) => {
+        const next = Math.min(hookDur, prev + dt);
+        if (onEditedTimeUpdate) onEditedTimeUpdate(next);
+        if (next >= hookDur && videoRef.current) {
+          const firstSeg = (editedTimeline.render_segments || [])[0];
+          const startAt = firstSeg ? firstSeg.start_sec : safeTrimStartSec;
+          videoRef.current.currentTime = Math.max(0, startAt);
+          videoRef.current.muted = isMuted;
+          videoRef.current.play().catch(() => {});
+        }
+        return next;
+      });
+      rafId = window.requestAnimationFrame(tick);
+    };
+    rafId = window.requestAnimationFrame(tick);
+    return () => {
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+    };
+  }, [
+    isPlaying,
+    hasEditedTimeline,
+    isHookSegment,
+    editedTimeline,
+    playbackRate,
+    isMuted,
+    safeTrimStartSec,
+    onEditedTimeUpdate,
+  ]);
 
   // Tighten active subtitle overlay timing (~30Hz) while video is actively playing.
   useEffect(() => {
@@ -189,8 +322,26 @@ export default function MasterPlayer({
 
   const togglePlay = useCallback(() => {
     if (!videoRef.current) return;
-    if (videoRef.current.paused) {
-      // If playhead is outside or at end of trim, jump to trimStart
+    if (!isPlaying) {
+      if (hasEditedTimeline) {
+        const hookDur = editedTimeline.hookDurationSec || 0;
+        const targetEdited = editedTime >= editedTimeline.totalEditedSec - 0.05 ? 0 : editedTime;
+        if (targetEdited !== editedTime) {
+          setEditedTime(targetEdited);
+          if (onEditedTimeUpdate) onEditedTimeUpdate(targetEdited);
+        }
+        if (targetEdited < hookDur) {
+          videoRef.current.pause();
+          videoRef.current.currentTime = Math.max(0, safeTrimStartSec);
+          setIsPlaying(true);
+          return;
+        }
+        const mapped = editedTimeToSourceTime(editedTimeline, targetEdited);
+        videoRef.current.currentTime = mapped.sourceSec;
+        videoRef.current.muted = isMuted;
+        videoRef.current.play().then(() => setIsPlaying(true)).catch(() => {});
+        return;
+      }
       if (videoRef.current.currentTime >= safeTrimEndSec || videoRef.current.currentTime < safeTrimStartSec) {
         videoRef.current.currentTime = Math.max(0, safeTrimStartSec);
       }
@@ -199,7 +350,16 @@ export default function MasterPlayer({
       videoRef.current.pause();
       setIsPlaying(false);
     }
-  }, [safeTrimStartSec, safeTrimEndSec]);
+  }, [
+    isPlaying,
+    hasEditedTimeline,
+    editedTimeline,
+    editedTime,
+    isMuted,
+    safeTrimStartSec,
+    safeTrimEndSec,
+    onEditedTimeUpdate,
+  ]);
 
   // Click on the video area toggles play/pause; double-click toggles
   // Focus Preview. The crop window's own drag handling stops the click
@@ -247,18 +407,40 @@ export default function MasterPlayer({
   }, [duration, onTimeUpdate]);
 
   const jumpToIn = useCallback(() => {
+    if (hasEditedTimeline) {
+      setEditedTime(0);
+      if (onEditedTimeUpdate) onEditedTimeUpdate(0);
+      if (videoRef.current) {
+        videoRef.current.currentTime = Math.max(0, safeTrimStartSec);
+      }
+      setCurrentTime(safeTrimStartSec);
+      if (onTimeUpdate) onTimeUpdate(safeTrimStartSec);
+      return;
+    }
     if (!videoRef.current) return;
     videoRef.current.currentTime = Math.max(0, safeTrimStartSec);
     setCurrentTime(safeTrimStartSec);
     if (onTimeUpdate) onTimeUpdate(safeTrimStartSec);
-  }, [safeTrimStartSec, onTimeUpdate]);
+  }, [hasEditedTimeline, safeTrimStartSec, onTimeUpdate, onEditedTimeUpdate]);
 
   const jumpToOut = useCallback(() => {
+    if (hasEditedTimeline) {
+      const endEd = editedTimeline.totalEditedSec || 0;
+      const mapped = editedTimeToSourceTime(editedTimeline, endEd);
+      setEditedTime(endEd);
+      if (onEditedTimeUpdate) onEditedTimeUpdate(endEd);
+      if (videoRef.current) {
+        videoRef.current.currentTime = mapped.sourceSec;
+      }
+      setCurrentTime(mapped.sourceSec);
+      if (onTimeUpdate) onTimeUpdate(mapped.sourceSec);
+      return;
+    }
     if (!videoRef.current) return;
     videoRef.current.currentTime = Math.min(duration, safeTrimEndSec);
     setCurrentTime(safeTrimEndSec);
     if (onTimeUpdate) onTimeUpdate(safeTrimEndSec);
-  }, [duration, safeTrimEndSec, onTimeUpdate]);
+  }, [hasEditedTimeline, editedTimeline, duration, safeTrimEndSec, onTimeUpdate, onEditedTimeUpdate]);
 
   const changeRate = (rate) => {
     if (!videoRef.current) return;
@@ -346,6 +528,7 @@ export default function MasterPlayer({
                 ...styles.videoElement,
                 objectFit: 'cover',
                 objectPosition: `${safeCropOffsetX * 100}% 50%`,
+                filter: 'contrast(1.04) saturate(1.06)',
               }}
               onTimeUpdate={handleTimeUpdate}
               onSeeked={handleTimeUpdate}
@@ -393,6 +576,8 @@ export default function MasterPlayer({
           showGuides={showGuides && hasVideoSource}
           showWatermark={hasVideoSource}
           isContextSegment={isContextSegment}
+          isHookSegment={isHookSegment}
+          hookText={editedTimeline?.hookText || ''}
           activeSubtitleCard={activeSubtitleCard}
           activeWordIndex={activeWordIndex}
         />
@@ -579,6 +764,17 @@ export default function MasterPlayer({
             <TooltipContent>{isMuted ? 'Unmute' : 'Mute'}</TooltipContent>
           </Tooltip>
         </div>
+      </div>
+      <div
+        data-testid="bumbu-preview-note"
+        style={{
+          fontSize: 10,
+          color: colors.textSubtle,
+          marginTop: 2,
+          textAlign: 'center',
+        }}
+      >
+        Preview: Grade + Reframe + Captions + Hook live &middot; SFX/BGM ducking rendered on export (not live-previewed)
       </div>
       </div>
     </TooltipProvider>

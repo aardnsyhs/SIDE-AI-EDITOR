@@ -23,6 +23,8 @@ export default function CropGuide916({
   showGuides = false,
   showWatermark = true,
   isContextSegment = false,
+  isHookSegment = false,
+  hookText = '',
   activeSubtitleCard = null,
   activeWordIndex = -1,
 }) {
@@ -303,6 +305,36 @@ export default function CropGuide916({
             </div>
           )}
 
+          {isHookSegment && typeof hookText === 'string' && hookText.trim().length > 0 && (
+            <div
+              data-testid="preview-hook-overlay"
+              role="region"
+              aria-label={`Hook preview: ${hookText.trim()}`}
+              style={{
+                position: 'absolute',
+                top: '50%',
+                left: '50%',
+                transform: 'translate(-50%, -50%)',
+                maxWidth: effectiveMaxWidth,
+                width: `${effectiveMaxWidth}px`,
+                textAlign: 'center',
+                fontFamily: `'${subCfg.font_family}', sans-serif`,
+                fontSize: 64,
+                lineHeight: 1.12,
+                color: '#FFFFFF',
+                WebkitTextStroke: '7px #000000',
+                paintOrder: 'stroke fill',
+                filter: subtitleShadowFilter,
+                textTransform: 'uppercase',
+                whiteSpace: 'pre-wrap',
+                wordBreak: 'break-word',
+                userSelect: 'none',
+              }}
+            >
+              {hookText.trim()}
+            </div>
+          )}
+
           {showWatermark && (
             <div
               data-testid="live-watermark-overlay"
@@ -326,7 +358,7 @@ export default function CropGuide916({
             </div>
           )}
 
-          {subtitleText.length > 0 && (
+          {!isHookSegment && subtitleText.length > 0 && (
             <div
               data-testid="live-subtitle-overlay"
               data-active-word-index={hasWordSync ? activeWordIndex : -1}

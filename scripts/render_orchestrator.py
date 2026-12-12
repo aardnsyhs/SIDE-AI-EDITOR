@@ -1734,6 +1734,46 @@ def build_concat_segments_filter(
     return v_filter, a_filter, round(total_dur, 3)
 
 
+def materialize_non_contiguous_source(
+    source_path: str,
+    segments: list[dict[str, float]],
+    out_path: str,
+    *,
+    fade_sec: float = 0.15,
+) -> float:
+    """Concatenate non-contiguous source segments into one continuous temp source MP4."""
+    v_filter, a_filter, total_dur = build_concat_segments_filter(segments, fade_sec=fade_sec)
+    filter_complex = f"{v_filter};{a_filter}"
+    cmd = [
+        "ffmpeg", "-y",
+        "-i", source_path,
+        "-filter_complex", filter_complex,
+        "-map", "[vcat]",
+        "-map", "[acat]",
+        "-r", "60",
+        "-c:v", "libx264",
+        "-preset", "ultrafast",
+        "-crf", "12",
+        "-pix_fmt", "yuv420p",
+        "-c:a", "aac",
+        "-b:a", "256k",
+        out_path,
+    ]
+    res = run_subprocess(
+        cmd,
+        timeout_sec=compute_media_timeout_sec(total_dur, multiplier=6.0, minimum=180.0),
+        text=False,
+        runner=subprocess.run,
+        logger=logger,
+        context="ffmpeg_concat_segments",
+    )
+    if res.returncode != 0 or not Path(out_path).exists():
+        raise RuntimeError(
+            f"Segment concat failed (rc={res.returncode}): {decode_stderr_excerpt(res.stderr, 300)}"
+        )
+    return total_dur
+
+
 def render_candidate(
     candidate: dict,
     source_path: str,
@@ -1795,7 +1835,43 @@ def render_candidate(
 
     try:
         t0 = time.perf_counter()
-        subtitle_cards = resolve_subtitle_cards(candidate, trim_start, trim_end)
+        render_segments = normalize_render_segments(candidate, trim_start, trim_end)
+        active_source_path = source_path
+        active_trim_start = trim_start
+        if is_non_contiguous_segments(render_segments):
+            concat_source_path = str(temp_dir / f"{cid}_concat_src.mp4")
+            duration = materialize_non_contiguous_source(
+                source_path,
+                render_segments,
+                concat_source_path,
+                fade_sec=0.15,
+            )
+            active_source_path = concat_source_path
+            active_trim_start = 0.0
+            raw_cards = candidate.get("subtitle_cards")
+            if isinstance(raw_cards, list) and raw_cards:
+                # Re-project VOD-absolute cards onto the concatenated [0, duration] clip
+                # (handoff projection already clips to [trim_start, trim_end]; detect clip-relative vs VOD-abs)
+                max_end = max(float(c.get("end_sec", 0.0)) for c in raw_cards if isinstance(c, dict))
+                if trim_start > 1.0 and max_end <= (trim_end - trim_start) + 1.0:
+                    abs_cards = [
+                        {
+                            **c,
+                            "start_sec": float(c.get("start_sec", 0.0)) + trim_start,
+                            "end_sec": float(c.get("end_sec", 0.0)) + trim_start,
+                        }
+                        for c in raw_cards
+                        if isinstance(c, dict)
+                    ]
+                else:
+                    abs_cards = [dict(c) for c in raw_cards if isinstance(c, dict)]
+                subtitle_cards, _ = retime_subtitles_for_segments(
+                    abs_cards, render_segments, fade_sec=0.15, fps=60
+                )
+            else:
+                subtitle_cards = resolve_subtitle_cards(candidate, trim_start, trim_end)
+        else:
+            subtitle_cards = resolve_subtitle_cards(candidate, trim_start, trim_end)
         hook_text = candidate.get("hook_text") or None
         # Hook is a prepended segment before the clip, not an overlay on its
         # first seconds: rendered duration is hook + clip, dialogue starts
@@ -1884,8 +1960,8 @@ def render_candidate(
         emit("AUDIO_MASTERING", 15)
         t0 = time.perf_counter()
         ok_audio = master_candidate_audio(
-            source_path,
-            trim_start,
+            active_source_path,
+            active_trim_start,
             duration,
             master_audio_path,
             bgm_path=resolved_bgm,
@@ -1913,8 +1989,8 @@ def render_candidate(
             emit("TYPOGRAPHY_COMPOSITING", 65)
             t0 = time.perf_counter()
             ok_fused, actual_encoder = render_fused_qsv_ass(
-                source_path,
-                trim_start,
+                active_source_path,
+                active_trim_start,
                 duration,
                 crop_offset_x,
                 ass_path,
@@ -1933,7 +2009,7 @@ def render_candidate(
             emit("BASE_VIDEO_RENDER", 35)
             t0 = time.perf_counter()
             ok_base, actual_encoder = render_qsv_base_video(
-                source_path, trim_start, duration, crop_offset_x, str(public_base_video_path),
+                active_source_path, active_trim_start, duration, crop_offset_x, str(public_base_video_path),
                 encoder=encoder, reframe_times_sec=reframe_times,
                 hook_duration_sec=hook_duration_sec,
             )

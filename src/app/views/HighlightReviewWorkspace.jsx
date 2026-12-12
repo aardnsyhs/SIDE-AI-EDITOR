@@ -70,6 +70,7 @@ import {
 } from "../components/ui/tooltip";
 import { synthesizeCandidates } from "../utils/candidateSynthesizer";
 import { projectSubtitleCardsForHandoff } from "../utils/subtitleUtils";
+import { buildEditedTimeline } from "../../../shared/editedTimeline";
 import {
   createReviewPersistenceController,
   mergeLoadedCandidatesWithLocalEdits,
@@ -221,6 +222,7 @@ export default function HighlightReviewWorkspace() {
 
   // Playhead and Seeking
   const [currentPlaySec, setCurrentPlaySec] = useState(0);
+  const [editedPlaySec, setEditedPlaySec] = useState(0);
   const [seekTargetSec, setSeekTargetSec] = useState(null);
 
   // Export Modal
@@ -810,6 +812,22 @@ export default function HighlightReviewWorkspace() {
     return candidates.find((c) => c.id === selectedCandidateId) || null;
   }, [candidates, selectedCandidateId]);
 
+  const editedTimeline = useMemo(() => {
+    if (!selectedCandidate) return null;
+    return buildEditedTimeline({
+      trimStartSec: selectedCandidate.trim_start_sec || 0,
+      trimEndSec:
+        selectedCandidate.trim_end_sec ||
+        selectedVod?.meta?.duration ||
+        30,
+      coreStartSec: selectedCandidate.core_start_sec ?? null,
+      contextMissing: Boolean(selectedCandidate.context_missing),
+      hookText: selectedCandidate.hook_text || "",
+      subtitleCards: selectedCandidate.subtitle_cards || [],
+      speechSegments: selectedCandidate.speech_segments || [],
+    });
+  }, [selectedCandidate, selectedVod]);
+
   // Apply candidate review updates synchronously to candidatesRef and queue serialized persistence
   const applyCandidatesUpdate = useCallback(
     (updater, editedCandidateId = null) => {
@@ -1204,7 +1222,17 @@ export default function HighlightReviewWorkspace() {
       source_path: selectedVod.storedPath || "",
       source_duration_sec: selectedVod.meta?.duration || 0,
       ...(selectedBgm ? { bgm_path: selectedBgm.filePath } : {}),
-      approved_candidates: approvedList.map((c) => ({
+      approved_candidates: approvedList.map((c) => {
+        const candTimeline = buildEditedTimeline({
+          trimStartSec: c.trim_start_sec,
+          trimEndSec: c.trim_end_sec,
+          coreStartSec: c.core_start_sec ?? null,
+          contextMissing: Boolean(c.context_missing),
+          hookText: c.hook_text || "",
+          subtitleCards: c.subtitle_cards || [],
+          speechSegments: c.speech_segments || [],
+        });
+        return {
         candidate_id: c.id,
         scenario: c.scenario,
         confidence: c.confidence,
@@ -1213,6 +1241,8 @@ export default function HighlightReviewWorkspace() {
         original_end_sec: c.original_end_sec,
         trim_start_sec: c.trim_start_sec,
         trim_end_sec: c.trim_end_sec,
+        render_segments: candTimeline.render_segments,
+        edited_duration_sec: candTimeline.totalEditedSec,
         crop_9_16: {
           x_offset_pct: c.crop_offset_x ?? 0.5,
           top_band_px: 460,
@@ -1244,7 +1274,8 @@ export default function HighlightReviewWorkspace() {
         core_end_sec: c.core_end_sec ?? null,
         beat_times_sec: Array.isArray(c.beat_times_sec) ? c.beat_times_sec : [],
         emphasis_words: Array.isArray(c.emphasis_words) ? c.emphasis_words : [],
-      })),
+      };
+      }),
     };
 
     return await exportRendererHandoff(targetJobId, handoffPayload);
@@ -2344,10 +2375,12 @@ export default function HighlightReviewWorkspace() {
             }
             coreStartSec={selectedCandidate?.core_start_sec ?? null}
             contextMissing={Boolean(selectedCandidate?.context_missing)}
+            editedTimeline={editedTimeline}
             cropOffsetX={selectedCandidate?.crop_offset_x ?? 0.5}
             subtitleCards={selectedCandidate?.subtitle_cards || []}
             onChangeCropOffsetX={handleChangeCropOffsetX}
             onTimeUpdate={setCurrentPlaySec}
+            onEditedTimeUpdate={setEditedPlaySec}
             seekTargetSec={seekTargetSec}
             onToggleFocusPreview={() => setFocusPreview((p) => !p)}
           />
@@ -2500,6 +2533,9 @@ export default function HighlightReviewWorkspace() {
           trimEndSec={selectedCandidate?.trim_end_sec || 30}
           coreStartSec={selectedCandidate?.core_start_sec ?? null}
           contextMissing={Boolean(selectedCandidate?.context_missing)}
+          editedTimeline={editedTimeline}
+          editedTimeSec={editedPlaySec}
+          onSeekEdited={(editedSec) => setSeekTargetSec({ editedSec, nonce: Date.now() })}
           onTrimChange={handleTrimChange}
           onSeek={handleSeek}
           onResetTrim={handleResetTrim}

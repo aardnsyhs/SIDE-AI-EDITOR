@@ -57,6 +57,9 @@ export default function TrimTimeline({
   trimEndSec = 30,
   coreStartSec = null,
   contextMissing = false,
+  editedTimeline = null,
+  editedTimeSec = 0,
+  onSeekEdited = null,
   onTrimChange,
   onSeek,
   onResetTrim,
@@ -300,16 +303,33 @@ export default function TrimTimeline({
     );
   };
 
+  const editedDuration = editedTimeline?.totalEditedSec ?? duration;
+  const editedSegments = Array.isArray(editedTimeline?.segments) ? editedTimeline.segments : [];
+  const hasEditedSegments = editedSegments.length > 0 && editedDuration > 0;
+  const displayDuration = hasEditedSegments ? editedDuration : duration;
+  const editedPlayheadPct =
+    displayDuration > 0
+      ? Math.max(0, Math.min(100, ((editedTimeSec || 0) / displayDuration) * 100))
+      : 0;
+
   return (
     <div style={styles.container}>
       <div style={styles.headerRow}>
         <div style={styles.timecodeGroup}>
-          <span style={styles.label}>In:</span>
-          <span style={styles.timecode}>{fmtTime(trimStartSec)}</span>
-          <span style={styles.label}>Out:</span>
-          <span style={styles.timecode}>{fmtTime(trimEndSec)}</span>
-          <span style={styles.label}>Playhead:</span>
-          <span style={styles.playheadTimecode}>{fmtTime(currentSec)}</span>
+          <span style={styles.label}>{hasEditedSegments ? "Edited:" : "In:"}</span>
+          <span style={styles.playheadTimecode} data-testid="edited-time-readout">
+            {hasEditedSegments ? `${fmtTime(editedTimeSec || 0)} / ${fmtTime(displayDuration)}` : fmtTime(trimStartSec)}
+          </span>
+          <span style={styles.label}>Source:</span>
+          <span style={styles.timecode}>
+            {fmtTime(trimStartSec)} - {fmtTime(trimEndSec)}
+          </span>
+          {!hasEditedSegments && (
+            <>
+              <span style={styles.label}>Playhead:</span>
+              <span style={styles.playheadTimecode}>{fmtTime(currentSec)}</span>
+            </>
+          )}
         </div>
 
         <div style={styles.durationBadgeGroup}>
@@ -354,6 +374,88 @@ export default function TrimTimeline({
           </button>
         </div>
       </div>
+
+      {hasEditedSegments && (
+        <div
+          data-testid="edited-timeline-track"
+          onClick={(e) => {
+            if (!onSeekEdited) return;
+            const rect = e.currentTarget.getBoundingClientRect();
+            if (!rect || rect.width <= 0) return;
+            const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+            onSeekEdited(ratio * displayDuration);
+          }}
+          style={{
+            position: "relative",
+            height: 24,
+            borderRadius: 6,
+            overflow: "hidden",
+            display: "flex",
+            background: "rgba(255,255,255,0.04)",
+            border: `1px solid ${colors.border}`,
+            marginBottom: 6,
+            cursor: onSeekEdited ? "pointer" : "default",
+          }}
+          title="Edited Timeline (click to seek across HOOK / KONTEKS / CORE)"
+        >
+          {editedSegments.map((seg) => {
+            const segDur = Math.max(0, seg.edited_end_sec - seg.edited_start_sec);
+            const widthPct = (segDur / displayDuration) * 100;
+            const testId =
+              seg.kind === "HOOK"
+                ? "timeline-hook-segment"
+                : seg.kind === "KONTEKS"
+                  ? "timeline-context-segment"
+                  : "timeline-core-segment";
+            const bg =
+              seg.kind === "HOOK"
+                ? "rgba(255, 255, 255, 0.16)"
+                : seg.kind === "KONTEKS"
+                  ? "rgba(251, 191, 36, 0.22)"
+                  : "rgba(56, 189, 248, 0.16)";
+            const textColor =
+              seg.kind === "HOOK"
+                ? colors.text
+                : seg.kind === "KONTEKS"
+                  ? colors.warning
+                  : colors.sky;
+            return (
+              <div
+                key={seg.id}
+                data-testid={testId}
+                style={{
+                  width: `${widthPct}%`,
+                  height: "100%",
+                  background: bg,
+                  borderRight: `1px solid ${colors.border}`,
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  fontSize: 9,
+                  fontFamily: "monospace",
+                  fontWeight: 700,
+                  color: textColor,
+                  overflow: "hidden",
+                  whiteSpace: "nowrap",
+                }}
+              >
+                {seg.label} ({segDur.toFixed(1)}s)
+              </div>
+            );
+          })}
+          <div
+            style={{
+              position: "absolute",
+              top: 0,
+              bottom: 0,
+              left: `${editedPlayheadPct}%`,
+              width: 2,
+              background: colors.text,
+              pointerEvents: "none",
+            }}
+          />
+        </div>
+      )}
 
       {/* Interactive Timeline Track */}
       <div
