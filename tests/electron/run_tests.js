@@ -13944,6 +13944,64 @@ test("Workstream 3: editedTimeline SSOT (HOOK + KONTEKS + CORE + dead-air trim),
   assert.ok(mpHtml.includes('data-testid="bumbu-preview-note"'));
 });
 
+test("Workstream 4: Komposisi blurred video bands, Komposisi/Footage mode toggle, and source_width_ratio crop box", () => {
+  const layoutConfig = require(path.join(__dirname, "../../config/layout.json"));
+  const CropGuide916 = loadJsxComponentForTest("../../src/app/components/review/CropGuide916.jsx");
+  const MasterPlayer = loadJsxComponentForTest("../../src/app/components/review/MasterPlayer.jsx");
+
+  // 1. Default Komposisi mode renders real blurred <video> behind 9:16 composition + toggle buttons
+  const prevStorage = global.sessionStorage;
+  const store = {};
+  global.sessionStorage = {
+    getItem: (k) => (Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null),
+    setItem: (k, v) => { store[k] = String(v); },
+  };
+  try {
+    const compHtml = renderToStaticMarkup(
+      React.createElement(MasterPlayer, {
+        src: "file:///tmp/test.mp4",
+        cropOffsetX: 0.5,
+      }),
+    );
+    assert.ok(compHtml.includes('data-testid="preview-viewport-916"'));
+    assert.ok(compHtml.includes('data-testid="preview-blur-video"'));
+    assert.ok(compHtml.includes("blur(12px)"));
+    assert.ok(compHtml.includes('data-testid="preview-mode-toggle"'));
+    assert.ok(compHtml.includes("Komposisi"));
+    assert.ok(compHtml.includes("Footage"));
+
+    // 2. Footage mode persisted in sessionStorage renders 16:9 viewport without blur bg video
+    store.side_preview_mode = "footage";
+    const footHtml = renderToStaticMarkup(
+      React.createElement(MasterPlayer, {
+        src: "file:///tmp/test.mp4",
+        cropOffsetX: 0.5,
+      }),
+    );
+    assert.ok(footHtml.includes('data-testid="preview-viewport-footage"'));
+    assert.ok(footHtml.includes("aspect-ratio:16 / 9"));
+    assert.ok(!footHtml.includes('data-testid="preview-blur-video"'));
+  } finally {
+    global.sessionStorage = prevStorage;
+  }
+
+  // 3. CropGuide916 in footage mode uses exact source_width_ratio (60.75%) and clamps subtitle inside crop box
+  const sharp = layoutConfig.bands.center_sharp;
+  const ratio = sharp.source_width_ratio || (sharp.width / sharp.height) / (16 / 9);
+  const ratioPct = (ratio * 100).toFixed(2);
+  const cgFootHtml = renderToStaticMarkup(
+    React.createElement(CropGuide916, {
+      cropOffsetX: 0.5,
+      showOverlay: true,
+      previewMode: "footage",
+      activeSubtitleCard: { id: "s1", start_sec: 1, end_sec: 3, text: "halo", source: "ai" },
+    }),
+  );
+  assert.ok(cgFootHtml.includes(`width:${ratioPct}`));
+  assert.ok(cgFootHtml.includes('data-preview-mode="footage"'));
+  assert.ok(cgFootHtml.includes('data-testid="live-subtitle-overlay"'));
+});
+
 // Summary runner
 (async () => {
   let passed = 0;

@@ -47,6 +47,7 @@ export default function MasterPlayer({
   onToggleFocusPreview,
 }) {
   const videoRef = useRef(null);
+  const bgVideoRef = useRef(null);
   const lastSyncTimeRef = useRef(0);
   // Delayed single-click timer (2026-12-07): a plain click on the video
   // toggles play/pause, a double-click toggles Focus Preview. The click
@@ -66,7 +67,30 @@ export default function MasterPlayer({
   // crop window, watermark and subtitle preview stay visible.
   const [showGuides, setShowGuides] = useState(false);
   const [showCropGuide, setShowCropGuide] = useState(true);
+  const [previewMode, setPreviewMode] = useState(() => {
+    try {
+      if (typeof sessionStorage !== 'undefined') {
+        const saved = sessionStorage.getItem('side_preview_mode');
+        if (saved === 'footage' || saved === 'composition') return saved;
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return 'composition';
+  });
   const [videoError, setVideoError] = useState(null);
+
+  const updatePreviewMode = useCallback((mode) => {
+    const next = mode === 'footage' ? 'footage' : 'composition';
+    setPreviewMode(next);
+    try {
+      if (typeof sessionStorage !== 'undefined') {
+        sessionStorage.setItem('side_preview_mode', next);
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
 
   // Defect fix (2026-12-07): the crop-guide band labels ("CENTER SHARP
   // (1000px)" etc.) are centred in the same stage as the empty-state
@@ -194,12 +218,27 @@ export default function MasterPlayer({
     }
   }, [seekTargetSec, hasEditedTimeline, editedTimeline, onTimeUpdate, onEditedTimeUpdate]);
 
+  const syncBgVideo = useCallback(() => {
+    const v = videoRef.current;
+    const bg = bgVideoRef.current;
+    if (!v || !bg) return;
+    if (Math.abs((bg.currentTime || 0) - (v.currentTime || 0)) > 0.08) {
+      bg.currentTime = v.currentTime || 0;
+    }
+    if (bg.playbackRate !== v.playbackRate) {
+      bg.playbackRate = v.playbackRate;
+    }
+    if (v.paused && !bg.paused) bg.pause();
+    else if (!v.paused && bg.paused) bg.play().catch(() => {});
+  }, []);
+
   // Handle video element time updates + dead-air jump across edited render_segments
   const handleTimeUpdate = useCallback(() => {
     if (!videoRef.current) return;
     const t = videoRef.current.currentTime;
     lastSyncTimeRef.current = t;
     setCurrentTime(t);
+    syncBgVideo();
     if (onTimeUpdate) onTimeUpdate(t);
 
     if (hasEditedTimeline) {
@@ -255,6 +294,7 @@ export default function MasterPlayer({
     safeTrimEndSec,
     onTimeUpdate,
     onEditedTimeUpdate,
+    syncBgVideo,
   ]);
 
   // Advance the 1.5s held HOOK beat in edited time before handing off to <video>
@@ -487,38 +527,69 @@ export default function MasterPlayer({
   return (
     <TooltipProvider>
       <div style={styles.playerContainer}>
-      {/* Full 9:16 Composition Preview (Top Blur + Center Sharp + Bottom Blur) */}
+      {/* Full 9:16 Composition Preview OR Large 16:9 Source Footage Preview */}
       <div
-        data-testid="preview-viewport-916"
-        style={styles.viewport}
+        data-testid={previewMode === 'footage' ? 'preview-viewport-footage' : 'preview-viewport-916'}
+        style={{
+          ...styles.viewport,
+          aspectRatio: previewMode === 'footage' ? '16 / 9' : '9 / 16',
+          width:
+            previewMode === 'footage'
+              ? 'min(100%, calc((100cqh - 58px) * 16 / 9))'
+              : 'min(100%, calc((100cqh - 58px) * 9 / 16))',
+        }}
         onClick={handleViewportClick}
         onDoubleClick={handleViewportDoubleClick}
         title="Click to play or pause, double-click for Focus Preview"
         aria-label="Video preview: click to play or pause, double-click for Focus Preview"
       >
-        <div
-          style={{
-            ...styles.blurBand,
-            top: 0,
-            height: `${(layoutConfig.bands.top_blur.height / layoutConfig.canvas.height) * 100}%`,
-            borderBottom: '1px solid rgba(255, 255, 255, 0.06)',
-          }}
-          aria-hidden="true"
-        />
+        {previewMode === 'composition' && src && (
+          <video
+            ref={bgVideoRef}
+            data-testid="preview-blur-video"
+            src={src}
+            muted
+            playsInline
+            aria-hidden="true"
+            style={{
+              position: 'absolute',
+              inset: 0,
+              width: '100%',
+              height: '100%',
+              objectFit: 'cover',
+              filter: 'blur(12px) brightness(0.88)',
+              transform: 'scale(1.06)',
+              pointerEvents: 'none',
+            }}
+          />
+        )}
         <div
           data-testid="preview-sharp-band"
-          style={{
-            position: 'absolute',
-            top: `${(layoutConfig.bands.center_sharp.y_start / layoutConfig.canvas.height) * 100}%`,
-            height: `${(layoutConfig.bands.center_sharp.height / layoutConfig.canvas.height) * 100}%`,
-            left: 0,
-            right: 0,
-            overflow: 'hidden',
-            background: colors.black,
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-          }}
+          style={
+            previewMode === 'footage'
+              ? {
+                  position: 'absolute',
+                  inset: 0,
+                  overflow: 'hidden',
+                  background: colors.black,
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                }
+              : {
+                  position: 'absolute',
+                  top: `${(layoutConfig.bands.center_sharp.y_start / layoutConfig.canvas.height) * 100}%`,
+                  height: `${(layoutConfig.bands.center_sharp.height / layoutConfig.canvas.height) * 100}%`,
+                  left: 0,
+                  right: 0,
+                  zIndex: 1,
+                  overflow: 'hidden',
+                  background: colors.black,
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                }
+          }
         >
           {src ? (
             <video
@@ -526,19 +597,29 @@ export default function MasterPlayer({
               src={src}
               style={{
                 ...styles.videoElement,
-                objectFit: 'cover',
-                objectPosition: `${safeCropOffsetX * 100}% 50%`,
+                objectFit: previewMode === 'footage' ? 'contain' : 'cover',
+                objectPosition: previewMode === 'footage' ? '50% 50%' : `${safeCropOffsetX * 100}% 50%`,
                 filter: 'contrast(1.04) saturate(1.06)',
               }}
               onTimeUpdate={handleTimeUpdate}
               onSeeked={handleTimeUpdate}
-              onPlay={() => setIsPlaying(true)}
-              onPause={() => setIsPlaying(false)}
-              onEnded={() => setIsPlaying(false)}
+              onPlay={() => {
+                setIsPlaying(true);
+                syncBgVideo();
+              }}
+              onPause={() => {
+                setIsPlaying(false);
+                syncBgVideo();
+              }}
+              onEnded={() => {
+                setIsPlaying(false);
+                syncBgVideo();
+              }}
               onLoadedMetadata={() => {
                 if (videoRef.current) {
                   setDuration(videoRef.current.duration || 0);
                   setVideoError(null);
+                  syncBgVideo();
                 }
               }}
               onError={() => {
@@ -552,15 +633,6 @@ export default function MasterPlayer({
             </div>
           )}
         </div>
-        <div
-          style={{
-            ...styles.blurBand,
-            top: `${(layoutConfig.bands.bottom_blur.y_start / layoutConfig.canvas.height) * 100}%`,
-            height: `${(layoutConfig.bands.bottom_blur.height / layoutConfig.canvas.height) * 100}%`,
-            borderTop: '1px solid rgba(255, 255, 255, 0.06)',
-          }}
-          aria-hidden="true"
-        />
 
         {videoError && (
           <div style={styles.errorOverlay}>
@@ -575,6 +647,7 @@ export default function MasterPlayer({
           showOverlay={showCropGuide}
           showGuides={showGuides && hasVideoSource}
           showWatermark={hasVideoSource}
+          previewMode={previewMode}
           isContextSegment={isContextSegment}
           isHookSegment={isHookSegment}
           hookText={editedTimeline?.hookText || ''}
@@ -704,6 +777,40 @@ export default function MasterPlayer({
 
         {/* View and Audio Controls */}
         <div style={styles.auxGroup}>
+          <div
+            data-testid="preview-mode-toggle"
+            role="group"
+            aria-label="Preview mode"
+            style={styles.rateGroup}
+          >
+            <button
+              type="button"
+              data-testid="preview-mode-composition"
+              aria-pressed={previewMode === 'composition'}
+              onClick={() => updatePreviewMode('composition')}
+              style={{
+                ...styles.rateBtn,
+                ...(previewMode === 'composition' ? styles.activeRateBtn : {}),
+              }}
+              title="9:16 Export Composition Preview"
+            >
+              Komposisi
+            </button>
+            <button
+              type="button"
+              data-testid="preview-mode-footage"
+              aria-pressed={previewMode === 'footage'}
+              onClick={() => updatePreviewMode('footage')}
+              style={{
+                ...styles.rateBtn,
+                ...(previewMode === 'footage' ? styles.activeRateBtn : {}),
+              }}
+              title="Full 16:9 Source Footage + Crop Box"
+            >
+              Footage
+            </button>
+          </div>
+
           <Tooltip>
             <TooltipTrigger asChild>
               <button

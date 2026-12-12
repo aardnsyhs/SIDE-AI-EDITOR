@@ -22,6 +22,7 @@ export default function CropGuide916({
   // overlay is independent of both.
   showGuides = false,
   showWatermark = true,
+  previewMode = 'composition',
   isContextSegment = false,
   isHookSegment = false,
   hookText = '',
@@ -74,11 +75,15 @@ export default function CropGuide916({
   const sourceWidthRatio =
     bands.center_sharp.source_width_ratio ||
     (bands.center_sharp.width / bands.center_sharp.height) / (16 / 9);
+  const portraitWidthPct = sourceWidthRatio * 100;
+  const maxLeftPct = Math.max(1, 100 - portraitWidthPct);
   const maxPanRatio = Math.max(0.01, 1 / sourceWidthRatio - 1);
   const safeCropOffsetX =
     typeof cropOffsetX === 'number' && Number.isFinite(cropOffsetX)
       ? Math.max(0, Math.min(1, cropOffsetX))
       : 0.5;
+  const isFootageMode = previewMode === 'footage';
+  const leftPct = isFootageMode ? safeCropOffsetX * maxLeftPct : 0;
 
   const topBandPct = (bands.top_blur.height / canvas.height) * 100;
   const centerBandTopPct = (bands.center_sharp.y_start / canvas.height) * 100;
@@ -87,7 +92,9 @@ export default function CropGuide916({
   const bottomBandPct = (bands.bottom_blur.height / canvas.height) * 100;
 
   const previewScale = cropWidthPx > 0 ? cropWidthPx / canvas.width : 0.16;
-  const stageTopPx = 0;
+  const stageTopPx = isFootageMode ? -bands.center_sharp.y_start * previewScale : 0;
+  const effectiveWatermarkTop = isFootageMode ? bands.center_sharp.y_start + 36 : wmCfg.anchor_y;
+  const effectiveSubtitleTop = isFootageMode ? bands.center_sharp.y_end - 110 : subCfg.anchor_y;
 
   const subtitleText =
     activeSubtitleCard && typeof activeSubtitleCard.text === 'string'
@@ -141,8 +148,9 @@ export default function CropGuide916({
   const handleCropPointerDown = (e) => {
     if (!onChangeCropOffsetX) return;
     if (e.button !== undefined && e.button !== 0) return;
-    const viewportWidth =
-      cropWindowRef.current?.getBoundingClientRect().width || 0;
+    const viewportWidth = isFootageMode
+      ? (cropWindowRef.current?.parentElement?.getBoundingClientRect().width || 0)
+      : (cropWindowRef.current?.getBoundingClientRect().width || 0);
     if (viewportWidth <= 0) return;
     dragRef.current = {
       startX: e.clientX,
@@ -159,8 +167,9 @@ export default function CropGuide916({
     const dx = e.clientX - drag.startX;
     if (Math.abs(dx) > 4) drag.moved = true;
     if (!drag.moved) return;
-    const panWidthPx = drag.viewportWidth * maxPanRatio;
-    const next = drag.startOffset + dx / panWidthPx;
+    const next = isFootageMode
+      ? drag.startOffset + ((dx / drag.viewportWidth) * 100) / maxLeftPct
+      : drag.startOffset + dx / (drag.viewportWidth * maxPanRatio);
     onChangeCropOffsetX(Math.max(0, Math.min(1, next)));
   };
 
@@ -200,11 +209,16 @@ export default function CropGuide916({
         `}
       </style>
 
-      {/* 9:16 Composition Window (draggable horizontally to pan Crop X) */}
+      {isFootageMode && (
+        <div style={{ ...styles.shade, left: 0, width: `${leftPct}%` }} aria-hidden="true" />
+      )}
+
+      {/* 9:16 Composition / Crop Window (draggable horizontally to pan Crop X) */}
       <div
         ref={cropWindowRef}
         data-testid="crop-window-916"
         data-crop-drag="true"
+        data-preview-mode={previewMode}
         title="Drag to move the 9:16 crop (or use the Crop X slider)"
         onPointerDown={handleCropPointerDown}
         onPointerMove={handleCropPointerMove}
@@ -215,8 +229,8 @@ export default function CropGuide916({
         onDragStart={(e) => e.preventDefault()}
         style={{
           ...styles.cropWindow,
-          left: 0,
-          width: '100%',
+          left: `${leftPct}%`,
+          width: isFootageMode ? `${portraitWidthPct}%` : '100%',
           pointerEvents: 'auto',
           cursor: 'ew-resize',
           touchAction: 'none',
@@ -341,7 +355,7 @@ export default function CropGuide916({
               aria-hidden="true"
               style={{
                 position: 'absolute',
-                top: wmCfg.anchor_y,
+                top: effectiveWatermarkTop,
                 left: '50%',
                 transform: 'translate(-50%, -50%)',
                 color: wmCfg.text_color,
@@ -366,7 +380,7 @@ export default function CropGuide916({
               aria-label={`Live 9:16 subtitle preview: ${subtitleText}`}
               style={{
                 position: 'absolute',
-                top: subCfg.anchor_y,
+                top: effectiveSubtitleTop,
                 left: '50%',
                 transform: 'translate(-50%, -50%)',
                 maxWidth: effectiveMaxWidth,
@@ -418,6 +432,17 @@ export default function CropGuide916({
           )}
         </div>
       </div>
+      {isFootageMode && (
+        <div
+          aria-hidden="true"
+          style={{
+            ...styles.shade,
+            left: `${leftPct + portraitWidthPct}%`,
+            right: 0,
+            width: 'auto',
+          }}
+        />
+      )}
     </div>
   );
 }
