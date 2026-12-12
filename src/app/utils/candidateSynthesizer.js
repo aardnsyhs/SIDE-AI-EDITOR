@@ -148,6 +148,13 @@ function synthesizeCandidates(
         acoustic_events: relatedAcoustics,
         subtitle_cards: subtitleState.subtitle_cards,
         has_custom_subtitles: subtitleState.has_custom_subtitles,
+        custom_render_segments: Array.isArray(userReview.custom_render_segments)
+          ? userReview.custom_render_segments
+          : (Array.isArray(c.custom_render_segments) ? c.custom_render_segments : null),
+        subtitle_style:
+          userReview.subtitle_style && typeof userReview.subtitle_style === 'object'
+            ? { ...userReview.subtitle_style }
+            : (c.subtitle_style && typeof c.subtitle_style === 'object' ? { ...c.subtitle_style } : null),
         provenance: c.provenance || { source: 'UNIFIED_CANDIDATE_SCORER_4A' },
       });
     }

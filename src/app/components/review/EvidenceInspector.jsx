@@ -36,6 +36,7 @@ export default function EvidenceInspector({
   onUpdateHookText,
   onUpdateContextSummary,
   onUpdateSubtitleCards,
+  onUpdateSubtitleStyle,
   subtitleSaveState = { status: 'IDLE', error: null },
   registerDraftFlush,
   activeTab: controlledTab = null,
@@ -139,6 +140,108 @@ export default function EvidenceInspector({
             <div style={{ padding: '12px 14px', width: '100%', maxWidth: '100%', minWidth: 0, boxSizing: 'border-box', overflowWrap: 'anywhere' }}>
         {/* Tab 0: Interactive Subtitle Editor (Slice 4C.2) */}
         <TabsContent value="SUBTITLES" className="mt-0">
+          {onUpdateSubtitleStyle && (
+            <div
+              data-testid="subtitle-style-controls"
+              style={{
+                marginBottom: 10,
+                padding: '8px 10px',
+                borderRadius: 6,
+                border: `1px solid ${colors.border}`,
+                background: 'rgba(255,255,255,0.03)',
+                display: 'flex',
+                flexWrap: 'wrap',
+                alignItems: 'center',
+                gap: 8,
+                fontSize: 11,
+              }}
+            >
+              <label style={{ display: 'flex', alignItems: 'center', gap: 4, color: colors.textMuted }}>
+                Size
+                <input
+                  type="range"
+                  min={40}
+                  max={72}
+                  step={2}
+                  value={candidate.subtitle_style?.fontSizePx ?? 54}
+                  onChange={(e) =>
+                    onUpdateSubtitleStyle({
+                      ...(candidate.subtitle_style || {}),
+                      fontSizePx: Number(e.target.value),
+                    })
+                  }
+                  aria-label="Subtitle font size"
+                  style={{ width: 64 }}
+                />
+                <span style={{ fontFamily: 'monospace', color: colors.text }}>
+                  {candidate.subtitle_style?.fontSizePx ?? 54}px
+                </span>
+              </label>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 4, color: colors.textMuted }}>
+                Y
+                <input
+                  type="range"
+                  min={1350}
+                  max={1700}
+                  step={10}
+                  value={candidate.subtitle_style?.anchorY ?? 1562}
+                  onChange={(e) =>
+                    onUpdateSubtitleStyle({
+                      ...(candidate.subtitle_style || {}),
+                      anchorY: Number(e.target.value),
+                    })
+                  }
+                  aria-label="Subtitle vertical anchor Y"
+                  style={{ width: 64 }}
+                />
+                <span style={{ fontFamily: 'monospace', color: colors.text }}>
+                  {candidate.subtitle_style?.anchorY ?? 1562}
+                </span>
+              </label>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                {['#FFFFFF', '#FACC15', '#38BDF8'].map((hex) => {
+                  const active = (candidate.subtitle_style?.textColor || '#FFFFFF').toUpperCase() === hex;
+                  return (
+                    <button
+                      key={hex}
+                      type="button"
+                      onClick={() =>
+                        onUpdateSubtitleStyle({
+                          ...(candidate.subtitle_style || {}),
+                          textColor: hex,
+                        })
+                      }
+                      aria-label={`Subtitle color ${hex}`}
+                      style={{
+                        width: 16,
+                        height: 16,
+                        borderRadius: 4,
+                        background: hex,
+                        border: active ? `2px solid ${colors.sky}` : `1px solid ${colors.border}`,
+                        cursor: 'pointer',
+                      }}
+                    />
+                  );
+                })}
+                <button
+                  type="button"
+                  onClick={() => onUpdateSubtitleStyle(null)}
+                  style={{
+                    marginLeft: 4,
+                    fontSize: 10,
+                    padding: '2px 6px',
+                    borderRadius: 4,
+                    border: `1px solid ${colors.border}`,
+                    background: 'transparent',
+                    color: colors.textMuted,
+                    cursor: 'pointer',
+                  }}
+                >
+                  Reset
+                </button>
+              </div>
+            </div>
+          )}
           <SubtitleEditorPanel
             candidate={candidate}
             currentPlaySec={currentPlaySec}

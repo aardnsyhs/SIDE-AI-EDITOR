@@ -111,6 +111,7 @@ function buildEditedTimeline({
   hookText = '',
   subtitleCards = [],
   speechSegments = [],
+  customRenderSegments = null,
   seamFadeSec = SEAM_FADE_SEC,
 }) {
   const safeTrimStart = Math.max(0, Number(trimStartSec) || 0);
@@ -118,12 +119,29 @@ function buildEditedTimeline({
   const cleanHook = typeof hookText === 'string' ? hookText.trim() : '';
   const hookDurationSec = cleanHook.length > 0 ? HOOK_DURATION_SEC : 0;
 
-  const renderSegments = computeDeadAirTrimmedSegments({
-    trimStartSec: safeTrimStart,
-    trimEndSec: safeTrimEnd,
-    subtitleCards,
-    speechSegments,
-  });
+  const validCustom =
+    Array.isArray(customRenderSegments) && customRenderSegments.length > 0
+      ? customRenderSegments
+          .filter(
+            (s) =>
+              s &&
+              typeof s === 'object' &&
+              typeof s.start_sec === 'number' &&
+              typeof s.end_sec === 'number' &&
+              s.end_sec > s.start_sec + 0.05,
+          )
+          .map((s) => ({ start_sec: round3(s.start_sec), end_sec: round3(s.end_sec) }))
+      : null;
+
+  const renderSegments =
+    validCustom && validCustom.length > 0
+      ? validCustom
+      : computeDeadAirTrimmedSegments({
+          trimStartSec: safeTrimStart,
+          trimEndSec: safeTrimEnd,
+          subtitleCards,
+          speechSegments,
+        });
   const isNonContiguous =
     renderSegments.length >= 2 &&
     renderSegments.some((s, i) => i > 0 && Math.abs(s.start_sec - renderSegments[i - 1].end_sec) > 0.05);
@@ -167,6 +185,7 @@ function buildEditedTimeline({
         id: `seg-ctx-${idx}`,
         kind: 'KONTEKS',
         label: 'KONTEKS',
+        render_index: idx,
         edited_start_sec: segEditedStart,
         edited_end_sec: ctxEditedEnd,
         source_start_sec: rs.start_sec,
@@ -177,6 +196,7 @@ function buildEditedTimeline({
         id: `seg-core-${idx}`,
         kind: 'CORE',
         label: 'CORE',
+        render_index: idx,
         edited_start_sec: ctxEditedEnd,
         edited_end_sec: segEditedEnd,
         source_start_sec: round3(coreStartSec),
@@ -189,6 +209,7 @@ function buildEditedTimeline({
         id: `seg-${isCtx ? 'ctx' : 'core'}-${idx}`,
         kind: isCtx ? 'KONTEKS' : 'CORE',
         label: isCtx ? 'KONTEKS' : 'CORE',
+        render_index: idx,
         edited_start_sec: segEditedStart,
         edited_end_sec: segEditedEnd,
         source_start_sec: rs.start_sec,
@@ -295,6 +316,31 @@ function sourceTimeToEditedTime(timeline, sourceSec) {
   return timeline.totalEditedSec;
 }
 
+function splitRenderSegmentAt(timeline, editedSec, minPartSec = 0.4) {
+  if (!timeline || !Array.isArray(timeline.renderSegOffsets)) return null;
+  const mapped = editedTimeToSourceTime(timeline, editedSec);
+  if (mapped.isHook) return null;
+  const srcT = mapped.sourceSec;
+  const next = [];
+  let didSplit = false;
+  for (const rs of timeline.render_segments) {
+    if (!didSplit && srcT > rs.start_sec + minPartSec && srcT < rs.end_sec - minPartSec) {
+      next.push({ start_sec: rs.start_sec, end_sec: round3(srcT) });
+      next.push({ start_sec: round3(srcT), end_sec: rs.end_sec });
+      didSplit = true;
+    } else {
+      next.push({ ...rs });
+    }
+  }
+  return didSplit ? next : null;
+}
+
+function deleteRenderSegmentAt(renderSegments, renderIndex) {
+  if (!Array.isArray(renderSegments) || renderSegments.length <= 1) return null;
+  if (renderIndex < 0 || renderIndex >= renderSegments.length) return null;
+  return renderSegments.filter((_, idx) => idx !== renderIndex).map((s) => ({ ...s }));
+}
+
 module.exports = {
   HOOK_DURATION_SEC,
   DEAD_AIR_THRESHOLD_SEC,
@@ -305,4 +351,6 @@ module.exports = {
   buildEditedTimeline,
   editedTimeToSourceTime,
   sourceTimeToEditedTime,
+  splitRenderSegmentAt,
+  deleteRenderSegmentAt,
 };

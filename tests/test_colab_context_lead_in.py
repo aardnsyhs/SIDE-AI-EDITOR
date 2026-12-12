@@ -212,3 +212,20 @@ def test_render_candidate_wires_non_contiguous_render_segments(tmp_path, monkeyp
     assert res["duration_sec"] == pytest.approx(24.35, abs=0.01)
     assert res["clip_duration_sec"] == pytest.approx(22.85, abs=0.01)
     assert res["hook_duration_sec"] == pytest.approx(1.5, abs=0.01)
+
+
+def test_create_ass_subtitle_file_applies_custom_subtitle_style(tmp_path: Path) -> None:
+    from scripts.render_orchestrator import create_ass_subtitle_file
+
+    ass_out = tmp_path / "styled.ass"
+    create_ass_subtitle_file(
+        [{"id": "c1", "startFrame": 30, "endFrame": 150, "start_sec": 0.5, "end_sec": 2.5, "text": "HALO WARGA"}],
+        "[ SIDE ] • oX",
+        4.0,
+        str(ass_out),
+        subtitle_style={"fontSizePx": 64, "textColor": "#FACC15", "anchorY": 1480},
+    )
+    text = ass_out.read_text(encoding="utf-8")
+    assert "Style: Subtitle," in text
+    assert "&H0015CCFA" in text
+    assert "\\pos(540,1480)" in text

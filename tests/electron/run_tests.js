@@ -14002,6 +14002,92 @@ test("Workstream 4: Komposisi blurred video bands, Komposisi/Footage mode toggle
   assert.ok(cgFootHtml.includes('data-testid="live-subtitle-overlay"'));
 });
 
+test("Workstream 5: interactive segment split/delete, subtitle track, zoom, and live subtitle style parity", () => {
+  const {
+    buildEditedTimeline,
+    splitRenderSegmentAt,
+    deleteRenderSegmentAt,
+  } = require("../../shared/editedTimeline");
+  const TrimTimeline = loadJsxComponentForTest("../../src/app/components/review/TrimTimeline.jsx");
+  const EvidenceInspector = loadJsxComponentForTest("../../src/app/components/review/EvidenceInspector.jsx");
+  const CropGuide916 = loadJsxComponentForTest("../../src/app/components/review/CropGuide916.jsx");
+
+  const baseTl = buildEditedTimeline({
+    trimStartSec: 10,
+    trimEndSec: 40,
+    coreStartSec: 20,
+    contextMissing: false,
+    hookText: "KENAPA?",
+    subtitleCards: [{ id: "sub-1", start_sec: 10, end_sec: 40, text: "halo warga" }],
+  });
+  const splitSegs = splitRenderSegmentAt(baseTl, 16.5);
+  assert.strictEqual(splitSegs.length, 2);
+  assert.strictEqual(splitSegs[0].end_sec, 25);
+  assert.strictEqual(splitSegs[1].start_sec, 25);
+
+  const afterDel = deleteRenderSegmentAt(splitSegs, 0);
+  assert.strictEqual(afterDel.length, 1);
+  assert.strictEqual(afterDel[0].start_sec, 25);
+  assert.strictEqual(deleteRenderSegmentAt(afterDel, 0), null);
+
+  const tlAfterEdit = buildEditedTimeline({
+    trimStartSec: 10,
+    trimEndSec: 40,
+    coreStartSec: 20,
+    contextMissing: false,
+    hookText: "KENAPA?",
+    subtitleCards: [{ id: "sub-1", start_sec: 26, end_sec: 30, text: "inti" }],
+    customRenderSegments: afterDel,
+  });
+  assert.strictEqual(tlAfterEdit.totalEditedSec, 16.5);
+
+  const tlHtml = renderToStaticMarkup(
+    React.createElement(TrimTimeline, {
+      currentSec: 26,
+      totalDurationSec: 100,
+      originalStartSec: 10,
+      originalEndSec: 40,
+      trimStartSec: 10,
+      trimEndSec: 40,
+      editedTimeline: tlAfterEdit,
+      editedTimeSec: 2.5,
+      onTrimChange: () => {},
+      onSeek: () => {},
+      onSplitSegment: () => {},
+      onDeleteSegment: () => {},
+      onRetimeSubtitleCard: () => {},
+    }),
+  );
+  assert.ok(tlHtml.includes('data-testid="timeline-subtitle-track"'));
+  assert.ok(tlHtml.includes('data-testid="timeline-subtitle-block"'));
+  assert.ok(tlHtml.includes('data-testid="timeline-split-btn"'));
+  assert.ok(tlHtml.includes('data-testid="timeline-delete-seg-btn"'));
+  assert.ok(tlHtml.includes('data-testid="timeline-zoom-in"'));
+
+  const style = { fontSizePx: 64, textColor: "#FACC15", anchorY: 1480 };
+  const inspHtml = renderToStaticMarkup(
+    React.createElement(EvidenceInspector, {
+      candidate: { id: "c1", subtitle_cards: [], speech_segments: [], subtitle_style: style },
+      activeTab: "SUBTITLES",
+      onUpdateSubtitleStyle: () => {},
+    }),
+  );
+  assert.ok(inspHtml.includes('data-testid="subtitle-style-controls"'));
+
+  const styledCropHtml = renderToStaticMarkup(
+    React.createElement(CropGuide916, {
+      cropOffsetX: 0.5,
+      showOverlay: true,
+      previewMode: "composition",
+      subtitleStyle: style,
+      activeSubtitleCard: { id: "s1", start_sec: 1, end_sec: 3, text: "halo", source: "ai" },
+    }),
+  );
+  assert.ok(styledCropHtml.includes("font-size:64px"));
+  assert.ok(styledCropHtml.includes("top:1480px"));
+  assert.ok(styledCropHtml.includes("#FACC15"));
+});
+
 // Summary runner
 (async () => {
   let passed = 0;

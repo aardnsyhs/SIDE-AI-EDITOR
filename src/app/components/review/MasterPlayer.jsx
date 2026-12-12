@@ -38,6 +38,7 @@ export default function MasterPlayer({
   coreStartSec = null,
   contextMissing = false,
   editedTimeline = null,
+  subtitleStyle = null,
   cropOffsetX = 0.5,
   subtitleCards = [],
   onChangeCropOffsetX,
@@ -651,6 +652,7 @@ export default function MasterPlayer({
           isContextSegment={isContextSegment}
           isHookSegment={isHookSegment}
           hookText={editedTimeline?.hookText || ''}
+          subtitleStyle={subtitleStyle}
           activeSubtitleCard={activeSubtitleCard}
           activeWordIndex={activeWordIndex}
         />

@@ -60,6 +60,9 @@ export default function TrimTimeline({
   editedTimeline = null,
   editedTimeSec = 0,
   onSeekEdited = null,
+  onSplitSegment = null,
+  onDeleteSegment = null,
+  onRetimeSubtitleCard = null,
   onTrimChange,
   onSeek,
   onResetTrim,
@@ -73,6 +76,11 @@ export default function TrimTimeline({
   // never intercept clicks or drags; it is hidden while a trim handle
   // is being dragged.
   const [hover, setHover] = useState(null);
+  const [timelineZoom, setTimelineZoom] = useState(1);
+  const [selectedSegIndex, setSelectedSegIndex] = useState(null);
+  const [selectedSubId, setSelectedSubId] = useState(null);
+  const subTrackRef = useRef(null);
+  const subDragRef = useRef(null);
   const duration = Math.max(0, trimEndSec - trimStartSec);
   const minDuration = Math.min(MIN_CLIP_SEC, Math.max(0, totalDurationSec));
   const maxDuration = Math.min(MAX_CLIP_SEC, Math.max(0, totalDurationSec));
@@ -372,9 +380,63 @@ export default function TrimTimeline({
             <RotateCcw size={16} aria-hidden="true" />
             Reset AI
           </button>
+          {hasEditedSegments && onSplitSegment && (
+            <button
+              type="button"
+              data-testid="timeline-split-btn"
+              style={styles.actionBtn}
+              onClick={() => onSplitSegment(editedTimeSec || 0)}
+              title="Split active segment at playhead (S)"
+            >
+              Split
+            </button>
+          )}
+          {hasEditedSegments && onDeleteSegment && (
+            <button
+              type="button"
+              data-testid="timeline-delete-seg-btn"
+              disabled={selectedSegIndex === null || (editedTimeline?.render_segments?.length || 0) <= 1}
+              style={{
+                ...styles.actionBtn,
+                opacity: selectedSegIndex === null || (editedTimeline?.render_segments?.length || 0) <= 1 ? 0.45 : 1,
+              }}
+              onClick={() => {
+                if (selectedSegIndex !== null) {
+                  onDeleteSegment(selectedSegIndex);
+                  setSelectedSegIndex(null);
+                }
+              }}
+              title="Delete selected segment and close gap (Del)"
+            >
+              Del Seg
+            </button>
+          )}
+          <button
+            type="button"
+            data-testid="timeline-zoom-out"
+            style={styles.actionBtn}
+            onClick={() => setTimelineZoom((z) => Math.max(1, Number((z - 0.5).toFixed(1))))}
+            title="Zoom out timeline"
+          >
+            -
+          </button>
+          <span style={{ fontSize: 10, fontFamily: 'monospace', color: colors.textMuted }}>
+            {timelineZoom}x
+          </span>
+          <button
+            type="button"
+            data-testid="timeline-zoom-in"
+            style={styles.actionBtn}
+            onClick={() => setTimelineZoom((z) => Math.min(4, Number((z + 0.5).toFixed(1))))}
+            title="Zoom in timeline"
+          >
+            +
+          </button>
         </div>
       </div>
 
+      <div style={{ overflowX: 'auto', width: '100%' }}>
+        <div style={{ width: `${timelineZoom * 100}%`, minWidth: '100%' }}>
       {hasEditedSegments && (
         <div
           data-testid="edited-timeline-track"
@@ -393,10 +455,10 @@ export default function TrimTimeline({
             display: "flex",
             background: "rgba(255,255,255,0.04)",
             border: `1px solid ${colors.border}`,
-            marginBottom: 6,
+            marginBottom: 4,
             cursor: onSeekEdited ? "pointer" : "default",
           }}
-          title="Edited Timeline (click to seek across HOOK / KONTEKS / CORE)"
+          title="Edited Timeline (click to seek or select segment)"
         >
           {editedSegments.map((seg) => {
             const segDur = Math.max(0, seg.edited_end_sec - seg.edited_start_sec);
@@ -419,15 +481,25 @@ export default function TrimTimeline({
                 : seg.kind === "KONTEKS"
                   ? colors.warning
                   : colors.sky;
+            const isSegSelected =
+              !seg.is_hook && typeof seg.render_index === "number" && seg.render_index === selectedSegIndex;
             return (
               <div
                 key={seg.id}
                 data-testid={testId}
+                onClick={(e) => {
+                  if (!seg.is_hook && typeof seg.render_index === "number") {
+                    e.stopPropagation();
+                    setSelectedSegIndex(seg.render_index);
+                    if (onSeekEdited) onSeekEdited(seg.edited_start_sec);
+                  }
+                }}
                 style={{
                   width: `${widthPct}%`,
                   height: "100%",
                   background: bg,
                   borderRight: `1px solid ${colors.border}`,
+                  outline: isSegSelected ? `2px solid ${colors.text}` : "none",
                   display: "flex",
                   alignItems: "center",
                   justifyContent: "center",
@@ -454,6 +526,126 @@ export default function TrimTimeline({
               pointerEvents: "none",
             }}
           />
+        </div>
+      )}
+
+      {hasEditedSegments && Array.isArray(editedTimeline?.editedSubtitleCards) && (
+        <div
+          ref={subTrackRef}
+          data-testid="timeline-subtitle-track"
+          onPointerMove={(e) => {
+            const drag = subDragRef.current;
+            if (!drag || !subTrackRef.current || !onRetimeSubtitleCard) return;
+            const rect = subTrackRef.current.getBoundingClientRect();
+            if (!rect || rect.width <= 0) return;
+            const dt = ((e.clientX - drag.startX) / rect.width) * displayDuration;
+            let nextStart = drag.origStart;
+            let nextEnd = drag.origEnd;
+            if (drag.edge === "start") {
+              nextStart = Math.max(drag.minStart, Math.min(drag.origEnd - 0.2, drag.origStart + dt));
+            } else {
+              nextEnd = Math.min(drag.maxEnd, Math.max(drag.origStart + 0.2, drag.origEnd + dt));
+            }
+            const deltaStart = nextStart - drag.origStart;
+            const deltaEnd = nextEnd - drag.origEnd;
+            onRetimeSubtitleCard(
+              drag.cardId,
+              Number((drag.absStart + deltaStart).toFixed(3)),
+              Number((drag.absEnd + deltaEnd).toFixed(3)),
+            );
+          }}
+          onPointerUp={() => { subDragRef.current = null; }}
+          onPointerCancel={() => { subDragRef.current = null; }}
+          style={{
+            position: "relative",
+            height: 20,
+            borderRadius: 4,
+            background: "rgba(255,255,255,0.02)",
+            border: `1px solid ${colors.border}`,
+            marginBottom: 6,
+            overflow: "hidden",
+          }}
+          title="Subtitle Track (click block to seek, drag edges to retime within neighbor bounds)"
+        >
+          {editedTimeline.editedSubtitleCards.map((card, idx, arr) => {
+            const leftPct = (card.start_sec / displayDuration) * 100;
+            const wPct = (Math.max(0.15, card.end_sec - card.start_sec) / displayDuration) * 100;
+            const prevEnd = idx > 0 ? arr[idx - 1].end_sec : (editedTimeline.hookDurationSec || 0);
+            const nextStart = idx + 1 < arr.length ? arr[idx + 1].start_sec : displayDuration;
+            const origAbsCard = editedTimeline._absCardMap?.[card.id];
+            const absStart = origAbsCard ? origAbsCard.start_sec : card.start_sec;
+            const absEnd = origAbsCard ? origAbsCard.end_sec : card.end_sec;
+            const isSel = selectedSubId === card.id;
+            return (
+              <div
+                key={card.id || idx}
+                data-testid="timeline-subtitle-block"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setSelectedSubId(card.id);
+                  if (onSeekEdited) onSeekEdited(card.start_sec);
+                }}
+                style={{
+                  position: "absolute",
+                  top: 2,
+                  bottom: 2,
+                  left: `${leftPct}%`,
+                  width: `${wPct}%`,
+                  background: isSel ? "rgba(250, 204, 21, 0.35)" : "rgba(250, 204, 21, 0.18)",
+                  border: `1px solid ${colors.warning}`,
+                  borderRadius: 3,
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  fontSize: 9,
+                  color: colors.text,
+                  padding: "0 3px",
+                  overflow: "hidden",
+                  whiteSpace: "nowrap",
+                  cursor: "pointer",
+                }}
+                title={`${card.text} (${card.start_sec.toFixed(1)}s-${card.end_sec.toFixed(1)}s)`}
+              >
+                <span
+                  onPointerDown={(e) => {
+                    e.stopPropagation();
+                    subDragRef.current = {
+                      cardId: card.id,
+                      edge: "start",
+                      startX: e.clientX,
+                      origStart: card.start_sec,
+                      origEnd: card.end_sec,
+                      absStart,
+                      absEnd,
+                      minStart: prevEnd,
+                      maxEnd: nextStart,
+                    };
+                    e.currentTarget.setPointerCapture?.(e.pointerId);
+                  }}
+                  style={{ width: 4, height: "100%", cursor: "ew-resize", flexShrink: 0 }}
+                />
+                <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{card.text}</span>
+                <span
+                  onPointerDown={(e) => {
+                    e.stopPropagation();
+                    subDragRef.current = {
+                      cardId: card.id,
+                      edge: "end",
+                      startX: e.clientX,
+                      origStart: card.start_sec,
+                      origEnd: card.end_sec,
+                      absStart,
+                      absEnd,
+                      minStart: prevEnd,
+                      maxEnd: nextStart,
+                    };
+                    e.currentTarget.setPointerCapture?.(e.pointerId);
+                  }}
+                  style={{ width: 4, height: "100%", cursor: "ew-resize", flexShrink: 0 }}
+                />
+              </div>
+            );
+          })}
         </div>
       )}
 
@@ -593,6 +785,8 @@ export default function TrimTimeline({
             {fmtTime(hover.sec)}
           </div>
         )}
+      </div>
+        </div>
       </div>
 
       <div style={styles.footerRow}>

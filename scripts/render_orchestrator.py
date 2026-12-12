@@ -1276,6 +1276,7 @@ def create_ass_subtitle_file(
     hook_text: str | None = None,
     hook_duration_sec: float = _typography_utils.TECH_01_HOOK_WINDOW_SEC,
     bumbu_plan: dict | None = None,
+    subtitle_style: dict | None = None,
 ) -> None:
     """
     Generates an Advanced SubStation Alpha (.ass) subtitle file derived directly
@@ -1286,6 +1287,18 @@ def create_ass_subtitle_file(
     """
     layout = get_layout_config()
     typo = resolve_typography_settings()
+    if isinstance(subtitle_style, dict) and subtitle_style:
+        sub_over = dict(typo.get("subtitles") or {})
+        raw_sz = subtitle_style.get("fontSizePx") or subtitle_style.get("font_size_px")
+        if isinstance(raw_sz, (int, float)) and 36 <= float(raw_sz) <= 96:
+            sub_over["font_size_px"] = float(raw_sz)
+        raw_col = subtitle_style.get("textColor") or subtitle_style.get("text_color")
+        if isinstance(raw_col, str) and raw_col.startswith("#") and len(raw_col) in (4, 7):
+            sub_over["text_color"] = raw_col
+        raw_ay = subtitle_style.get("anchorY") or subtitle_style.get("anchor_y")
+        if isinstance(raw_ay, (int, float)) and 1200 <= float(raw_ay) <= 1800:
+            sub_over["anchor_y"] = int(round(float(raw_ay)))
+        typo = {**typo, "subtitles": sub_over}
     _typography_utils._render_ass_document(
         subtitles,
         watermark_text,
@@ -1982,6 +1995,7 @@ def render_candidate(
             create_ass_subtitle_file(
                 subtitle_cards, watermark_text, duration, ass_path,
                 hook_text=hook_text, bumbu_plan=bumbu_plan,
+                subtitle_style=candidate.get("subtitle_style"),
             )
             t_ass_gen = time.perf_counter() - t0
 
@@ -2054,6 +2068,7 @@ def render_candidate(
                 create_ass_subtitle_file(
                     subtitle_cards, watermark_text, duration, ass_path,
                     hook_text=hook_text, bumbu_plan=bumbu_plan,
+                    subtitle_style=candidate.get("subtitle_style"),
                 )
                 t_ass_gen = time.perf_counter() - t_ass0
 

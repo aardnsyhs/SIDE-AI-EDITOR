@@ -70,7 +70,11 @@ import {
 } from "../components/ui/tooltip";
 import { synthesizeCandidates } from "../utils/candidateSynthesizer";
 import { projectSubtitleCardsForHandoff } from "../utils/subtitleUtils";
-import { buildEditedTimeline } from "../../../shared/editedTimeline";
+import {
+  buildEditedTimeline,
+  splitRenderSegmentAt,
+  deleteRenderSegmentAt,
+} from "../../../shared/editedTimeline";
 import {
   createReviewPersistenceController,
   mergeLoadedCandidatesWithLocalEdits,
@@ -387,6 +391,8 @@ export default function HighlightReviewWorkspace() {
           setReviewState(null);
           setRenderOutputs([]);
           candidatesRef.current = [];
+    undoStackRef.current = [];
+    redoStackRef.current = [];
           setCandidates([]);
           setSelectedCandidateId(null);
           setActiveJobId(null);
@@ -814,7 +820,7 @@ export default function HighlightReviewWorkspace() {
 
   const editedTimeline = useMemo(() => {
     if (!selectedCandidate) return null;
-    return buildEditedTimeline({
+    const tl = buildEditedTimeline({
       trimStartSec: selectedCandidate.trim_start_sec || 0,
       trimEndSec:
         selectedCandidate.trim_end_sec ||
@@ -825,14 +831,27 @@ export default function HighlightReviewWorkspace() {
       hookText: selectedCandidate.hook_text || "",
       subtitleCards: selectedCandidate.subtitle_cards || [],
       speechSegments: selectedCandidate.speech_segments || [],
+      customRenderSegments: selectedCandidate.custom_render_segments ?? null,
     });
+    const absMap = {};
+    for (const c of selectedCandidate.subtitle_cards || []) {
+      if (c && c.id) absMap[c.id] = { start_sec: c.start_sec, end_sec: c.end_sec };
+    }
+    return { ...tl, _absCardMap: absMap };
   }, [selectedCandidate, selectedVod]);
+
+  const undoStackRef = useRef([]);
+  const redoStackRef = useRef([]);
 
   // Apply candidate review updates synchronously to candidatesRef and queue serialized persistence
   const applyCandidatesUpdate = useCallback(
-    (updater, editedCandidateId = null) => {
+    (updater, editedCandidateId = null, recordHistory = true) => {
       const prev = candidatesRef.current;
       const next = typeof updater === "function" ? updater(prev) : updater;
+      if (recordHistory && prev !== next) {
+        undoStackRef.current = [...undoStackRef.current.slice(-49), prev];
+        redoStackRef.current = [];
+      }
       candidatesRef.current = next;
       setCandidates(next);
       const targetJobId = activeJobIdRef.current;
@@ -846,6 +865,22 @@ export default function HighlightReviewWorkspace() {
     },
     [],
   );
+
+  const handleUndo = useCallback(() => {
+    if (undoStackRef.current.length === 0) return;
+    const prevSnapshot = undoStackRef.current[undoStackRef.current.length - 1];
+    undoStackRef.current = undoStackRef.current.slice(0, -1);
+    redoStackRef.current = [...redoStackRef.current.slice(-49), candidatesRef.current];
+    applyCandidatesUpdate(prevSnapshot, selectedCandidateId, false);
+  }, [applyCandidatesUpdate, selectedCandidateId]);
+
+  const handleRedo = useCallback(() => {
+    if (redoStackRef.current.length === 0) return;
+    const nextSnapshot = redoStackRef.current[redoStackRef.current.length - 1];
+    redoStackRef.current = redoStackRef.current.slice(0, -1);
+    undoStackRef.current = [...undoStackRef.current.slice(-49), candidatesRef.current];
+    applyCandidatesUpdate(nextSnapshot, selectedCandidateId, false);
+  }, [applyCandidatesUpdate, selectedCandidateId]);
 
   // Commit any active inline draft and flush pending async saves before navigation/export
   const flushPendingEditsBeforeAction = useCallback(
@@ -984,6 +1019,64 @@ export default function HighlightReviewWorkspace() {
     );
   };
 
+  // Update subtitle style (fontSizePx, textColor, anchorY)
+  const handleUpdateSubtitleStyle = useCallback((subtitle_style) => {
+    if (!selectedCandidateId) return;
+    applyCandidatesUpdate(
+      (prev) =>
+        prev.map((c) =>
+          c.id === selectedCandidateId ? { ...c, subtitle_style } : c,
+        ),
+      selectedCandidateId,
+    );
+  }, [applyCandidatesUpdate, selectedCandidateId]);
+
+  // Split active edited segment at playhead
+  const handleSplitSegmentAtPlayhead = useCallback((atEditedSec) => {
+    if (!selectedCandidateId || !editedTimeline) return;
+    const nextSegs = splitRenderSegmentAt(editedTimeline, atEditedSec);
+    if (!nextSegs) return;
+    applyCandidatesUpdate(
+      (prev) =>
+        prev.map((c) =>
+          c.id === selectedCandidateId ? { ...c, custom_render_segments: nextSegs } : c,
+        ),
+      selectedCandidateId,
+    );
+  }, [applyCandidatesUpdate, selectedCandidateId, editedTimeline]);
+
+  // Delete selected segment and close gap
+  const handleDeleteSegmentAtIndex = useCallback((segIndex) => {
+    if (!selectedCandidateId || !editedTimeline) return;
+    const nextSegs = deleteRenderSegmentAt(editedTimeline.render_segments, segIndex);
+    if (!nextSegs) return;
+    applyCandidatesUpdate(
+      (prev) =>
+        prev.map((c) =>
+          c.id === selectedCandidateId ? { ...c, custom_render_segments: nextSegs } : c,
+        ),
+      selectedCandidateId,
+    );
+  }, [applyCandidatesUpdate, selectedCandidateId, editedTimeline]);
+
+  // Retime a subtitle card from the interactive timeline subtitle track
+  const handleRetimeSubtitleCard = useCallback((cardId, nextStartAbs, nextEndAbs) => {
+    if (!selectedCandidateId) return;
+    applyCandidatesUpdate(
+      (prev) =>
+        prev.map((c) => {
+          if (c.id !== selectedCandidateId) return c;
+          const cards = (c.subtitle_cards || []).map((card) =>
+            card && card.id === cardId
+              ? { ...card, start_sec: nextStartAbs, end_sec: nextEndAbs, source: 'manual' }
+              : card,
+          );
+          return { ...c, subtitle_cards: cards, has_custom_subtitles: true };
+        }),
+      selectedCandidateId,
+    );
+  }, [applyCandidatesUpdate, selectedCandidateId]);
+
   // Update editable subtitle cards for a candidate without touching immutable speech_segments
   const handleUpdateSubtitleCards = useCallback(
     (candidateId, nextCards, hasCustomSubtitles = true) => {
@@ -1051,19 +1144,45 @@ export default function HighlightReviewWorkspace() {
         '[data-radix-popper-content-wrapper], [role="dialog"], [role="menu"], [role="listbox"]',
       );
     const onKeyDown = (e) => {
-      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (isShortcutBlockedTarget(e.target) || isOverlayOpen()) return;
+      if (e.metaKey || e.ctrlKey) {
+        const lk = (e.key || "").toLowerCase();
+        if (lk === "z" && !e.shiftKey) {
+          e.preventDefault();
+          handleUndo();
+        } else if (lk === "y" || (lk === "z" && e.shiftKey)) {
+          e.preventDefault();
+          handleRedo();
+        }
+        return;
+      }
+      if (e.altKey) return;
       const key = e.key;
+      const lower = (key || "").toLowerCase();
+      if (lower === "s") {
+        e.preventDefault();
+        handleSplitSegmentAtPlayhead(editedPlaySec);
+        return;
+      }
+      if (lower === "i" || lower === "o") {
+        const cur = candidatesRef.current.find((c) => c.id === selectedCandidateIdRef.current);
+        if (cur) {
+          e.preventDefault();
+          handleTrimChange({
+            trimStartSec: lower === "i" ? Math.min(currentPlaySec, cur.trim_end_sec - 1.0) : cur.trim_start_sec,
+            trimEndSec: lower === "o" ? Math.max(currentPlaySec, cur.trim_start_sec + 1.0) : cur.trim_end_sec,
+          });
+        }
+        return;
+      }
       if (
         key !== "ArrowDown" &&
         key !== "ArrowUp" &&
-        key !== "a" &&
-        key !== "A" &&
-        key !== "r" &&
-        key !== "R"
+        lower !== "a" &&
+        lower !== "r"
       ) {
         return;
       }
-      if (isShortcutBlockedTarget(e.target) || isOverlayOpen()) return;
       const visibleIds = visibleCandidateIdsRef.current;
       if (!visibleIds || visibleIds.length === 0) return;
       const currentId = selectedCandidateIdRef.current;
@@ -1100,7 +1219,7 @@ export default function HighlightReviewWorkspace() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [handleSelectCandidate, handleUpdateStatus]);
+  }, [handleSelectCandidate, handleUpdateStatus, handleUndo, handleRedo, handleSplitSegmentAtPlayhead, editedPlaySec, currentPlaySec, handleTrimChange]);
 
   // Switch selected VOD safely after flushing pending edits on the previous job
   const handleSelectVod = async (nextVodId) => {
@@ -1118,6 +1237,8 @@ export default function HighlightReviewWorkspace() {
     setActiveJobId(null);
     activeJobIdRef.current = null;
     candidatesRef.current = [];
+    undoStackRef.current = [];
+    redoStackRef.current = [];
     setTriageLedger(null);
     setDetailedEvidence(null);
     setVisualEvidence(null);
@@ -1159,6 +1280,8 @@ export default function HighlightReviewWorkspace() {
     }
     loadSeqRef.current += 1;
     candidatesRef.current = [];
+    undoStackRef.current = [];
+    redoStackRef.current = [];
     setTriageLedger(null);
     setDetailedEvidence(null);
     setVisualEvidence(null);
@@ -1243,6 +1366,7 @@ export default function HighlightReviewWorkspace() {
         trim_end_sec: c.trim_end_sec,
         render_segments: candTimeline.render_segments,
         edited_duration_sec: candTimeline.totalEditedSec,
+        subtitle_style: c.subtitle_style || null,
         crop_9_16: {
           x_offset_pct: c.crop_offset_x ?? 0.5,
           top_band_px: 460,
@@ -1310,6 +1434,8 @@ export default function HighlightReviewWorkspace() {
       activeJobVodIdRef.current = selectedVod.id;
       setActiveJobId(res.jobId);
       candidatesRef.current = [];
+    undoStackRef.current = [];
+    redoStackRef.current = [];
       setCandidates([]);
       setSelectedCandidateId(null);
       setTriageLedger(null);
@@ -1478,6 +1604,8 @@ export default function HighlightReviewWorkspace() {
       // Clear the previous job's results, like the local start does, so old
       // candidates do not look like output of the job that just started.
       candidatesRef.current = [];
+    undoStackRef.current = [];
+    redoStackRef.current = [];
       setCandidates([]);
       setSelectedCandidateId(null);
       setTriageLedger(null);
@@ -2376,6 +2504,7 @@ export default function HighlightReviewWorkspace() {
             coreStartSec={selectedCandidate?.core_start_sec ?? null}
             contextMissing={Boolean(selectedCandidate?.context_missing)}
             editedTimeline={editedTimeline}
+            subtitleStyle={selectedCandidate?.subtitle_style || null}
             cropOffsetX={selectedCandidate?.crop_offset_x ?? 0.5}
             subtitleCards={selectedCandidate?.subtitle_cards || []}
             onChangeCropOffsetX={handleChangeCropOffsetX}
@@ -2466,6 +2595,7 @@ export default function HighlightReviewWorkspace() {
               onUpdateHookText={handleUpdateHookText}
               onUpdateContextSummary={handleUpdateContextSummary}
               onUpdateSubtitleCards={handleUpdateSubtitleCards}
+              onUpdateSubtitleStyle={handleUpdateSubtitleStyle}
               subtitleSaveState={subtitleSaveState}
               registerDraftFlush={registerDraftFlush}
               activeTab={activeInspectorTab}
@@ -2536,6 +2666,9 @@ export default function HighlightReviewWorkspace() {
           editedTimeline={editedTimeline}
           editedTimeSec={editedPlaySec}
           onSeekEdited={(editedSec) => setSeekTargetSec({ editedSec, nonce: Date.now() })}
+          onSplitSegment={handleSplitSegmentAtPlayhead}
+          onDeleteSegment={handleDeleteSegmentAtIndex}
+          onRetimeSubtitleCard={handleRetimeSubtitleCard}
           onTrimChange={handleTrimChange}
           onSeek={handleSeek}
           onResetTrim={handleResetTrim}

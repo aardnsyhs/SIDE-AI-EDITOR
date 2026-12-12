@@ -26,6 +26,7 @@ export default function CropGuide916({
   isContextSegment = false,
   isHookSegment = false,
   hookText = '',
+  subtitleStyle = null,
   activeSubtitleCard = null,
   activeWordIndex = -1,
 }) {
@@ -94,7 +95,19 @@ export default function CropGuide916({
   const previewScale = cropWidthPx > 0 ? cropWidthPx / canvas.width : 0.16;
   const stageTopPx = isFootageMode ? -bands.center_sharp.y_start * previewScale : 0;
   const effectiveWatermarkTop = isFootageMode ? bands.center_sharp.y_start + 36 : wmCfg.anchor_y;
-  const effectiveSubtitleTop = isFootageMode ? bands.center_sharp.y_end - 110 : subCfg.anchor_y;
+  const customFontSize =
+    subtitleStyle && typeof subtitleStyle.fontSizePx === 'number' && Number.isFinite(subtitleStyle.fontSizePx)
+      ? Math.max(36, Math.min(96, subtitleStyle.fontSizePx))
+      : subCfg.font_size_px;
+  const customTextColor =
+    subtitleStyle && typeof subtitleStyle.textColor === 'string' && subtitleStyle.textColor.startsWith('#')
+      ? subtitleStyle.textColor
+      : subCfg.text_color;
+  const customAnchorY =
+    subtitleStyle && typeof subtitleStyle.anchorY === 'number' && Number.isFinite(subtitleStyle.anchorY)
+      ? Math.max(1200, Math.min(1800, subtitleStyle.anchorY))
+      : subCfg.anchor_y;
+  const effectiveSubtitleTop = isFootageMode ? bands.center_sharp.y_end - 110 : customAnchorY;
 
   const subtitleText =
     activeSubtitleCard && typeof activeSubtitleCard.text === 'string'
@@ -387,9 +400,9 @@ export default function CropGuide916({
                 width: `${effectiveMaxWidth}px`,
                 textAlign: subCfg.alignment,
                 fontFamily: `'${subCfg.font_family}', sans-serif`,
-                fontSize: subCfg.font_size_px,
+                fontSize: customFontSize,
                 lineHeight: subCfg.line_height,
-                color: subCfg.text_color,
+                color: customTextColor,
                 WebkitTextStroke: `${subCfg.stroke_width_px}px ${subCfg.stroke_color}`,
                 paintOrder: 'stroke fill',
                 filter: subtitleShadowFilter,
@@ -417,7 +430,7 @@ export default function CropGuide916({
                           color:
                             tokenIndex === activeWordIndex
                               ? typographyConfig.mode1_bumbu.active_word_color
-                              : subCfg.text_color,
+                              : customTextColor,
                         }}
                       >
                         {token}
