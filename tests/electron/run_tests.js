@@ -9391,6 +9391,22 @@ test("Colab CLI poll hardening: corrupt progress.json fails after 3 strikes, emp
           if (kind === "empty") {
             return;
           }
+          if (kind === "stale-error") {
+            // Re-analysis on a reused runtime: first poll reads the
+            // previous job's legacy error progress (no job_id, OOM
+            // detail), then this job's own done progress. The stale
+            // error must never fail this job (live mxjwnkha).
+            if (dlPollCount === 1) {
+              fs.writeFileSync(dest, JSON.stringify({
+                stage: "error",
+                percent: 0,
+                error: "CUDA out of memory. 14.20 GiB allocated stale job",
+              }));
+              return;
+            }
+            fs.writeFileSync(dest, JSON.stringify({ stage: "done", percent: 100, message: "Done" }));
+            return;
+          }
           // monotonic: raw percents go 15 -> 55 -> 100 (first poll below launch 35)
           const stage = dlPollCount === 1
             ? { stage: "transcribing", percent: 15 }
@@ -9440,6 +9456,13 @@ test("Colab CLI poll hardening: corrupt progress.json fails after 3 strikes, emp
   assert.ok(emptyErr, "expected an error event for empty downloads");
   assert.strictEqual(emptyErr.data.error, "Analisis Colab gagal, periksa log lalu jalankan ulang.");
   assert.strictEqual(empty.dlPollCount, 3);
+
+  const stale = await runPollScenario("stale-error");
+  assert.ok(
+    stale.events.some((e) => e.event === "complete"),
+    "stale legacy error progress must not fail a re-analysis job",
+  );
+  assert.ok(!stale.events.some((e) => e.event === "error"));
 
   const mono = await runPollScenario("monotonic");
   assert.ok(mono.events.some((e) => e.event === "complete"));

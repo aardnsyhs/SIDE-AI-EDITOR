@@ -575,6 +575,13 @@ class ProgressHeartbeat:
                 return
             if not isinstance(current, dict):
                 return
+            # Never refresh a foreign payload: on a reused runtime
+            # the file may still hold a previous job's progress
+            # (including its error), and refreshing it would keep
+            # that stale error alive with a fresh heartbeat
+            # (live mxj9937j/mxjwnkha byte-identical OOM detail).
+            if current.get("job_id") != _PROGRESS_JOB_ID:
+                return
             current["heartbeat_at"] = _utc_now_iso()
             tmp = self._progress_path.with_suffix(".json.tmp")
             tmp.write_text(json.dumps(current, ensure_ascii=False), encoding="utf-8")
@@ -3954,6 +3961,11 @@ def main() -> int:
         help="Drive folder id for stage artifact backups. Also read from DRIVE_FOLDER_ID.",
     )
     args = ap.parse_args()
+    # Own the progress identity before any failure path, so even an
+    # early assert writes an error progress carrying this job_id
+    # instead of an unowned legacy payload the runner must refuse.
+    global _PROGRESS_JOB_ID
+    _PROGRESS_JOB_ID = args.job_id or Path(args.video_path).stem
     try:
         return run_pipeline(args)
     except Exception as exc:

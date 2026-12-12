@@ -233,6 +233,24 @@ def test_refresh_tolerates_old_progress_without_heartbeat(tmp_path: Path) -> Non
     _parse_iso(payload["heartbeat_at"])
 
 
+def test_refresh_refuses_foreign_job_progress(tmp_path: Path, monkeypatch) -> None:
+    """Reused runtime: heartbeat must not keep a previous job's
+    error progress alive with a fresh heartbeat (live mxjwnkha)."""
+    import worker.colab_pipeline as pipeline
+
+    monkeypatch.setattr(pipeline, "_PROGRESS_JOB_ID", "job_current")
+    progress = tmp_path / "progress.json"
+    stale = {
+        "stage": "error",
+        "percent": 0,
+        "error": "CUDA out of memory. 14.20 GiB allocated stale job",
+        "heartbeat_at": "2026-12-12T00:00:00Z",
+    }
+    progress.write_text(json.dumps(stale), encoding="utf-8")
+    ProgressHeartbeat(progress, interval_sec=0.05).refresh()
+    assert _read_progress(progress) == stale
+
+
 def test_refresh_tolerates_missing_progress_file(tmp_path: Path) -> None:
     ProgressHeartbeat(tmp_path / "progress.json", interval_sec=0.05).refresh()
 

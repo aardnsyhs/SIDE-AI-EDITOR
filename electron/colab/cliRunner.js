@@ -2124,8 +2124,25 @@ function createColabCliRunner(opts) {
             ]
           : [];
         const launchCode = [
-          "import base64, os, pathlib, subprocess",
+          "import base64, os, pathlib, signal, subprocess",
           "os.makedirs('/content/output', exist_ok=True)",
+          // Re-analysis on a reused runtime: a detached pipeline
+          // from a previous job (start_new_session survives session
+          // stop) can still write /content/output/progress.json and
+          // resurrect its error into this job (live mxj9937j,
+          // mxjwnkha byte-identical OOM detail). Kill stale pipeline
+          // processes and remove stale progress before launch.
+          "for _pid in pathlib.Path('/proc').glob('[0-9]*'):",
+          "    try:",
+          "        _cmd = (_pid / 'cmdline').read_bytes().replace(b'\\x00', b' ').decode('utf-8', 'ignore')",
+          "        if 'colab_pipeline.py' in _cmd and int(_pid.name) != os.getpid():",
+          "            os.kill(int(_pid.name), signal.SIGKILL)",
+          "    except Exception:",
+          "        pass",
+          "try:",
+          "    pathlib.Path('/content/output/progress.json').unlink()",
+          "except Exception:",
+          "    pass",
           `pathlib.Path('/content/colab_pipeline.py').write_bytes(base64.b64decode(${JSON.stringify(scriptB64)}))`,
           ...(driveBackupB64
             ? [
@@ -2321,10 +2338,17 @@ function createColabCliRunner(opts) {
           // Only a valid, readable progress.json resets the failure streak:
           // a file that downloads but does not parse is still a failure.
           // Foreign progress (previous job on a reused runtime)
-          // must never fail or advance this job: live mxj9937j
-          // surfaced the previous job's byte-identical OOM detail.
-          // Legacy progress without job_id is accepted.
-          if (prog.job_id && prog.job_id !== jobId) {
+          // must never fail or advance this job: live mxj9937j and
+          // mxjwnkha surfaced a previous job's byte-identical OOM
+          // detail. An error payload is only this job's failure
+          // when it carries this job_id; legacy error progress
+          // without job_id is unowned and must never resurrect
+          // another job's error. Non-error legacy progress is
+          // still accepted for stage display.
+          if (
+            (prog.job_id && prog.job_id !== jobId) ||
+            (prog.stage === "error" && prog.job_id !== jobId)
+          ) {
             consecutiveDlErrors += 1;
             if (poll >= 2 && consecutiveDlErrors >= maxConsecutiveDlErrors) {
               throw new ColabMcpError(
@@ -2818,6 +2842,21 @@ function createColabCliRunner(opts) {
           path.join(jobDir, "pipeline.log"),
           { timeoutMs: 20_000, maxAttempts: 1 },
         );
+        // Failure evidence: attach the runtime stderr tail so the
+        // next failure is diagnosable from the log alone, and so a
+        // stale progress detail can be checked against what this
+        // job's pipeline actually printed.
+        const tail = redactSensitiveText(
+          fsApi
+            .readFileSync(path.join(jobDir, "pipeline.log"), "utf8")
+            .slice(-4000),
+        );
+        if (tail.trim()) {
+          err.detail = `${err.detail || err.message || ""}\n--- pipeline.log tail ---\n${tail}`.trim();
+          if (log && typeof log.error === "function") {
+            log.error("colab_cli_pipeline_log_tail", { jobId, vodId, tail });
+          }
+        }
       } catch {
         // Best-effort log capture before session teardown
       }
