@@ -758,7 +758,7 @@ def build_speech_segments(seq):
     return segments
 
 
-WHISPER_WINDOW_SEC = 90.0
+WHISPER_WINDOW_SEC = 28.0
 WHISPER_WINDOW_OVERLAP_SEC = 2.0
 
 
@@ -771,11 +771,11 @@ def transcribe_audio_windowed(
     torch_module=None,
     on_window_done=None,
 ) -> dict:
-    """Transcribe a 16 kHz WAV in bounded windows so Whisper cross-attentions release per window."""
+    """Transcribe a 16 kHz WAV in <=30s single-segment windows (no internal long-form chunking)."""
     import numpy as np
 
-    if window_sec <= 0:
-        raise ValueError("window_sec must be positive")
+    if window_sec <= 0 or window_sec > 30.0:
+        raise ValueError("window_sec must be in (0, 30.0] to avoid internal long-form chunking")
     if overlap_sec < 0 or overlap_sec >= window_sec:
         raise ValueError("overlap_sec must be in [0, window_sec)")
 
@@ -795,6 +795,8 @@ def transcribe_audio_windowed(
         recent_timed: list[dict] = []
         text_parts: list[str] = []
         untimed_word_count = 0
+        max_window_peak_bytes = 0
+        cuda_ok = torch_module is not None and torch_module.cuda.is_available()
 
         start_frame = 0
         win_idx = 0
@@ -809,23 +811,40 @@ def transcribe_audio_windowed(
                 audio = audio.reshape(-1, n_channels).mean(axis=1)
 
             window_start_sec = start_frame / sample_rate
+            window_end_sec = end_frame / sample_rate
+            if cuda_ok and hasattr(torch_module.cuda, "reset_peak_memory_stats"):
+                torch_module.cuda.reset_peak_memory_stats()
+
             ctx = torch_module.inference_mode() if torch_module is not None else contextlib.nullcontext()
-            with ctx:
-                result = pipe(
-                    {"array": audio, "sampling_rate": sample_rate},
-                    return_timestamps="word",
-                    chunk_length_s=30,
-                    stride_length_s=2,
-                    ignore_warning=True,
-                    generate_kwargs={"language": "indonesian", "task": "transcribe"},
-                )
+            try:
+                with ctx:
+                    result = pipe(
+                        {"array": audio, "sampling_rate": sample_rate},
+                        return_timestamps="word",
+                        generate_kwargs={"language": "indonesian", "task": "transcribe"},
+                    )
+            except Exception as exc:
+                if cuda_ok:
+                    peak_mb = torch_module.cuda.max_memory_allocated() / (1024 * 1024)
+                    alloc_mb = torch_module.cuda.memory_allocated() / (1024 * 1024)
+                    print(
+                        f"[whisper] OOM/error at window {win_idx + 1}/{total_windows} "
+                        f"({window_start_sec:.1f}-{window_end_sec:.1f}s): "
+                        f"peak={peak_mb:.1f}MiB alloc={alloc_mb:.1f}MiB err={exc}"
+                    )
+                raise
+
+            win_peak_bytes = int(torch_module.cuda.max_memory_allocated()) if cuda_ok else 0
+            max_window_peak_bytes = max(max_window_peak_bytes, win_peak_bytes)
 
             win_text = (result.get("text") or "").strip()
             if win_text:
                 text_parts.append(win_text)
 
+            chunks = result.get("chunks") or []
             overlap_cutoff_sec = window_start_sec + overlap_sec
-            for chunk in result.get("chunks") or []:
+            win_words = 0
+            for chunk in chunks:
                 text = (chunk["text"] or "").strip()
                 if not text:
                     continue
@@ -854,12 +873,18 @@ def transcribe_audio_windowed(
                 entry = {"word": text, "start_sec": abs_start, "end_sec": abs_end}
                 word_items.append(entry)
                 recent_timed.append(entry)
+                win_words += 1
                 if len(recent_timed) > 50:
                     recent_timed = recent_timed[-50:]
 
+            print(
+                f"[whisper] win {win_idx + 1}/{total_windows} ({window_start_sec:.1f}-{window_end_sec:.1f}s) "
+                f"chunks={len(chunks)} words={win_words} peak={win_peak_bytes / (1024 * 1024):.1f}MiB"
+            )
+
             del result, audio, raw_bytes
             gc.collect()
-            if torch_module is not None and torch_module.cuda.is_available():
+            if cuda_ok:
                 torch_module.cuda.empty_cache()
 
             if on_window_done is not None:
@@ -874,6 +899,7 @@ def transcribe_audio_windowed(
         "word_items": word_items,
         "untimed_word_count": untimed_word_count,
         "windows": win_idx,
+        "max_window_peak_bytes": max_window_peak_bytes,
     }
 
 
@@ -3366,6 +3392,19 @@ def run_pipeline(args: argparse.Namespace) -> int:
                         device_map="cuda",
                         attn_implementation="sdpa",
                     )
+                    first_param = next(stt_model.parameters())
+                    if first_param.dtype != torch.float16:
+                        stt_model = stt_model.to(dtype=torch.float16)
+                        first_param = next(stt_model.parameters())
+                    param_bytes = sum(p.numel() * p.element_size() for p in stt_model.parameters())
+                    print(
+                        f"[whisper] loaded {model_id} dtype={first_param.dtype} "
+                        f"device={first_param.device} weights={param_bytes / (1024 * 1024):.1f}MiB"
+                    )
+                    if model_timings["whisper"] is not None:
+                        model_timings["whisper"]["model_dtype"] = str(first_param.dtype)
+                        model_timings["whisper"]["model_device"] = str(first_param.device)
+                        model_timings["whisper"]["model_param_bytes"] = int(param_bytes)
                     stt_processor = AutoProcessor.from_pretrained(model_id)
                     pipe = pipeline(
                         "automatic-speech-recognition",
@@ -3389,6 +3428,10 @@ def run_pipeline(args: argparse.Namespace) -> int:
                 model_timings["whisper"]["transcribe_sec"] = timings.get(
                     "whisper_transcribe_sec"
                 )
+                model_timings["whisper"]["windows_transcribed"] = transcribed["windows"]
+                model_timings["whisper"]["max_window_peak_bytes"] = transcribed[
+                    "max_window_peak_bytes"
+                ]
                 model_timings["whisper"]["gpu_peak_after_transcribe"] = (
                     gpu_memory_evidence(torch)
                 )
