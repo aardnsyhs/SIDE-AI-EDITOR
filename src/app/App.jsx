@@ -6,6 +6,7 @@ import Library from './views/Library';
 import ImportVod from './views/ImportVod';
 import Settings from './views/Settings';
 import HighlightReviewWorkspace from './views/HighlightReviewWorkspace';
+import ReviewErrorBoundary from './components/ReviewErrorBoundary';
 import { onMenuImportVod } from './utils/electronClient';
 import { colors } from './theme';
 
@@ -24,7 +25,14 @@ function AppShell() {
         <Routes>
           <Route path="/" element={<Dashboard />} />
           <Route path="/library" element={<Library />} />
-          <Route path="/review" element={<HighlightReviewWorkspace />} />
+          <Route
+            path="/review"
+            element={(
+              <ReviewErrorBoundary>
+                <HighlightReviewWorkspace />
+              </ReviewErrorBoundary>
+            )}
+          />
           <Route path="/import" element={<ImportVod />} />
           <Route path="/settings" element={<Settings />} />
         </Routes>

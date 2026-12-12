@@ -939,6 +939,13 @@ export default function HighlightReviewWorkspace() {
     }
   };
 
+  // Programmatic seek helper using a monotonic sequence so repeated seeks always apply
+  const handleSeek = useCallback((sec) => {
+    const nextSeq = ++seekSeqRef.current;
+    setSeekTargetSec({ sec, seq: nextSeq });
+    setCurrentPlaySec(sec);
+  }, []);
+
   // Update trim bounds
   const handleTrimChange = useCallback(({ trimStartSec, trimEndSec }) => {
     if (!selectedCandidateId) return;
@@ -1096,13 +1103,6 @@ export default function HighlightReviewWorkspace() {
     },
     [applyCandidatesUpdate],
   );
-
-  // Programmatic seek helper using a monotonic sequence so repeated seeks always apply
-  const handleSeek = useCallback((sec) => {
-    const nextSeq = ++seekSeqRef.current;
-    setSeekTargetSec({ sec, seq: nextSeq });
-    setCurrentPlaySec(sec);
-  }, []);
 
   // Candidate selection from queue (flushes active drafts and queued saves first)
   const handleSelectCandidate = async (cand) => {

@@ -14193,6 +14193,51 @@ test("Workstream 6: layout overflow fix, HOOK label, waveform honesty, summary d
   assert.ok(inspHtml.includes('data-testid="unspoken-word-select"'));
 });
 
+test("Hotfix: HighlightReviewWorkspace renders non-blank and ReviewErrorBoundary catches render errors", () => {
+  const { MemoryRouter } = require("react-router-dom");
+  const HighlightReviewWorkspace = loadJsxComponentForTest(
+    "../../src/app/views/HighlightReviewWorkspace.jsx",
+  );
+  const ReviewErrorBoundary = loadJsxComponentForTest(
+    "../../src/app/components/ReviewErrorBoundary.jsx",
+  );
+
+  // 1. Mounting HighlightReviewWorkspace must not throw TDZ ReferenceError (e.g. handleSeek)
+  const wsHtml = renderToStaticMarkup(
+    React.createElement(
+      MemoryRouter,
+      { initialEntries: ["/review?vodId=v1&jobId=j1"] },
+      React.createElement(
+        ReviewErrorBoundary,
+        null,
+        React.createElement(HighlightReviewWorkspace, null),
+      ),
+    ),
+  );
+  assert.ok(wsHtml.length > 0, "Workspace must render non-blank HTML");
+  assert.ok(
+    wsHtml.includes("Highlight Review Workspace") || wsHtml.includes("No Highlight Candidates"),
+    "Workspace must render review shell instead of blank screen",
+  );
+  assert.ok(!wsHtml.includes('data-testid="review-error-boundary"'));
+
+  // 2. Error boundary catches the exact crash case and renders a recoverable fallback
+  const derived = ReviewErrorBoundary.getDerivedStateFromError(
+    new ReferenceError("Cannot access 'handleSeek' before initialization"),
+  );
+  assert.ok(derived.error instanceof ReferenceError);
+  const fallbackEl = ReviewErrorBoundary.prototype.render.call({
+    state: derived,
+    props: { children: null },
+    setState: () => {},
+  });
+  const fallbackHtml = renderToStaticMarkup(fallbackEl);
+  assert.ok(fallbackHtml.includes('data-testid="review-error-boundary"'));
+  assert.ok(fallbackHtml.includes("Highlight Review failed to render"));
+  assert.ok(fallbackHtml.includes("Cannot access &#x27;handleSeek&#x27; before initialization") || fallbackHtml.includes("Cannot access 'handleSeek' before initialization"));
+  assert.ok(fallbackHtml.includes('data-testid="review-error-retry"'));
+});
+
 // Summary runner
 (async () => {
   let passed = 0;
