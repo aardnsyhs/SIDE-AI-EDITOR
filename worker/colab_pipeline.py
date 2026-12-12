@@ -34,6 +34,7 @@ import sys
 import tempfile
 import threading
 import time
+import wave
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -755,6 +756,125 @@ def build_speech_segments(seq):
             }
         )
     return segments
+
+
+WHISPER_WINDOW_SEC = 90.0
+WHISPER_WINDOW_OVERLAP_SEC = 2.0
+
+
+def transcribe_audio_windowed(
+    pipe,
+    audio_wav: str | Path,
+    *,
+    window_sec: float = WHISPER_WINDOW_SEC,
+    overlap_sec: float = WHISPER_WINDOW_OVERLAP_SEC,
+    torch_module=None,
+    on_window_done=None,
+) -> dict:
+    """Transcribe a 16 kHz WAV in bounded windows so Whisper cross-attentions release per window."""
+    import numpy as np
+
+    if window_sec <= 0:
+        raise ValueError("window_sec must be positive")
+    if overlap_sec < 0 or overlap_sec >= window_sec:
+        raise ValueError("overlap_sec must be in [0, window_sec)")
+
+    with wave.open(str(audio_wav), "rb") as wf:
+        sample_rate = wf.getframerate()
+        n_channels = wf.getnchannels()
+        sampwidth = wf.getsampwidth()
+        n_frames = wf.getnframes()
+        if sampwidth != 2:
+            raise ValueError(f"Unsupported WAV sample width: {sampwidth} bytes (expected 2)")
+
+        win_frames = max(1, int(round(window_sec * sample_rate)))
+        step_frames = max(1, int(round((window_sec - overlap_sec) * sample_rate)))
+        total_windows = 1 if n_frames <= win_frames else math.ceil((n_frames - win_frames) / step_frames) + 1
+
+        word_items: list[dict] = []
+        recent_timed: list[dict] = []
+        text_parts: list[str] = []
+        untimed_word_count = 0
+
+        start_frame = 0
+        win_idx = 0
+        while start_frame < n_frames:
+            end_frame = min(n_frames, start_frame + win_frames)
+            if start_frame > 0 and (end_frame - start_frame) < int(0.05 * sample_rate):
+                break
+            wf.setpos(start_frame)
+            raw_bytes = wf.readframes(end_frame - start_frame)
+            audio = np.frombuffer(raw_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+            if n_channels > 1:
+                audio = audio.reshape(-1, n_channels).mean(axis=1)
+
+            window_start_sec = start_frame / sample_rate
+            ctx = torch_module.inference_mode() if torch_module is not None else contextlib.nullcontext()
+            with ctx:
+                result = pipe(
+                    {"array": audio, "sampling_rate": sample_rate},
+                    return_timestamps="word",
+                    chunk_length_s=30,
+                    stride_length_s=2,
+                    ignore_warning=True,
+                    generate_kwargs={"language": "indonesian", "task": "transcribe"},
+                )
+
+            win_text = (result.get("text") or "").strip()
+            if win_text:
+                text_parts.append(win_text)
+
+            overlap_cutoff_sec = window_start_sec + overlap_sec
+            for chunk in result.get("chunks") or []:
+                text = (chunk["text"] or "").strip()
+                if not text:
+                    continue
+                ts = chunk.get("timestamp")
+                if ts is None or ts[0] is None or ts[1] is None:
+                    word_items.append({"word": text, "start_sec": None, "end_sec": None})
+                    untimed_word_count += 1
+                    continue
+
+                abs_start = round(window_start_sec + float(ts[0]), 3)
+                abs_end = round(window_start_sec + float(ts[1]), 3)
+                if start_frame > 0 and abs_start <= overlap_cutoff_sec:
+                    norm = text.lower()
+                    is_dup = False
+                    for prev in recent_timed[-25:]:
+                        if prev["word"].strip().lower() != norm:
+                            continue
+                        overlap = min(abs_end, prev["end_sec"]) - max(abs_start, prev["start_sec"])
+                        shorter = min(abs_end - abs_start, prev["end_sec"] - prev["start_sec"])
+                        if (shorter > 0 and overlap / shorter > 0.5) or abs(abs_start - prev["start_sec"]) <= 0.75:
+                            is_dup = True
+                            break
+                    if is_dup:
+                        continue
+
+                entry = {"word": text, "start_sec": abs_start, "end_sec": abs_end}
+                word_items.append(entry)
+                recent_timed.append(entry)
+                if len(recent_timed) > 50:
+                    recent_timed = recent_timed[-50:]
+
+            del result, audio, raw_bytes
+            gc.collect()
+            if torch_module is not None and torch_module.cuda.is_available():
+                torch_module.cuda.empty_cache()
+
+            if on_window_done is not None:
+                on_window_done(win_idx, total_windows)
+            win_idx += 1
+            if end_frame >= n_frames:
+                break
+            start_frame += step_frames
+
+    return {
+        "text": " ".join(text_parts).strip(),
+        "word_items": word_items,
+        "untimed_word_count": untimed_word_count,
+        "windows": win_idx,
+    }
 
 
 HOOK_MAX_WORDS = 10
@@ -3259,12 +3379,10 @@ def run_pipeline(args: argparse.Namespace) -> int:
                     model_timings["whisper"]["load_sec"] = timings.get("whisper_load_sec")
             wp("transcribing", 15, "Whisper loaded, transcribing...")
             with timings.measure("whisper_transcribe_sec"):
-                result = pipe(
+                transcribed = transcribe_audio_windowed(
+                    pipe,
                     audio_wav,
-                    return_timestamps="word",
-                    chunk_length_s=30,
-                    ignore_warning=True,
-                    generate_kwargs={"language": "indonesian", "task": "transcribe"},
+                    torch_module=torch,
                 )
 
             if model_timings["whisper"] is not None:
@@ -3274,24 +3392,8 @@ def run_pipeline(args: argparse.Namespace) -> int:
                 model_timings["whisper"]["gpu_peak_after_transcribe"] = (
                     gpu_memory_evidence(torch)
                 )
-            word_items = []
-            untimed_word_count = 0
-            for chunk in result["chunks"]:
-                text = (chunk["text"] or "").strip()
-                if not text:
-                    continue
-                ts = chunk["timestamp"]
-                if ts is None or ts[0] is None or ts[1] is None:
-                    word_items.append({"word": text, "start_sec": None, "end_sec": None})
-                    untimed_word_count += 1
-                    continue
-                word_items.append(
-                    {
-                        "word": text,
-                        "start_sec": round(float(ts[0]), 3),
-                        "end_sec": round(float(ts[1]), 3),
-                    }
-                )
+            word_items = transcribed["word_items"]
+            untimed_word_count = transcribed["untimed_word_count"]
 
             timed_indexed = [(i, w) for i, w in enumerate(word_items) if w["start_sec"] is not None]
             assert timed_indexed, "Whisper tidak menghasilkan kata ber-timestamp."
@@ -3309,7 +3411,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
 
             speech_segments = build_speech_segments(seq)
             assert speech_segments, "Whisper tidak menghasilkan segmen."
-            transkrip_penuh = result["text"].strip()
+            transkrip_penuh = transcribed["text"]
 
             (output_dir / "whisper.json").write_text(
                 json.dumps(
@@ -3336,7 +3438,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
                 model_timings["whisper"]["gpu_before_unload"] = (
                     gpu_memory_evidence(torch)
                 )
-            del pipe, stt_model, stt_processor, result
+            del pipe, stt_model, stt_processor, transcribed
             released = release_cuda_memory(torch)
             if model_timings["whisper"] is not None:
                 model_timings["whisper"]["gpu_after_unload"] = released
