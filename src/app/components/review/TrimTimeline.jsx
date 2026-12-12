@@ -76,7 +76,7 @@ export default function TrimTimeline({
   // never intercept clicks or drags; it is hidden while a trim handle
   // is being dragged.
   const [hover, setHover] = useState(null);
-  const [timelineZoom, setTimelineZoom] = useState(1);
+  const [timelineZoom, setTimelineZoom] = useState(1.5);
   const [selectedSegIndex, setSelectedSegIndex] = useState(null);
   const [selectedSubId, setSelectedSubId] = useState(null);
   const subTrackRef = useRef(null);
@@ -496,6 +496,9 @@ export default function TrimTimeline({
                 }}
                 style={{
                   width: `${widthPct}%`,
+                  minWidth: seg.kind === "HOOK" ? 64 : 44,
+                  flexShrink: seg.kind === "HOOK" ? 0 : 1,
+                  padding: "0 4px",
                   height: "100%",
                   background: bg,
                   borderRight: `1px solid ${colors.border}`,
@@ -511,7 +514,7 @@ export default function TrimTimeline({
                   whiteSpace: "nowrap",
                 }}
               >
-                {seg.label} ({segDur.toFixed(1)}s)
+                {seg.kind === "HOOK" ? `HOOK ${segDur.toFixed(1)}s` : `${seg.label} (${segDur.toFixed(1)}s)`}
               </div>
             );
           })}
@@ -730,6 +733,21 @@ export default function TrimTimeline({
           aria-hidden="true"
           title="Illustrative waveform pattern, not measured audio peaks"
         >
+          <span
+            data-testid="waveform-illustrative-label"
+            style={{
+              position: "absolute",
+              left: 6,
+              top: 2,
+              fontSize: 9,
+              fontFamily: "monospace",
+              color: colors.textSubtle,
+              pointerEvents: "none",
+              zIndex: 1,
+            }}
+          >
+            Illustrative waveform (not measured peaks)
+          </span>
           {zoomWave.map((h, i) => (
             <span
               key={i}

@@ -940,7 +940,7 @@ export default function HighlightReviewWorkspace() {
   };
 
   // Update trim bounds
-  const handleTrimChange = ({ trimStartSec, trimEndSec }) => {
+  const handleTrimChange = useCallback(({ trimStartSec, trimEndSec }) => {
     if (!selectedCandidateId) return;
     const range = clampTrimRange({
       trimStartSec,
@@ -962,7 +962,7 @@ export default function HighlightReviewWorkspace() {
     );
     if (currentPlaySec < range.trimStartSec) handleSeek(range.trimStartSec);
     else if (currentPlaySec > range.trimEndSec) handleSeek(range.trimEndSec);
-  };
+  }, [selectedCandidateId, selectedVod, applyCandidatesUpdate, currentPlaySec, handleSeek]);
 
   // Reset trim bounds to original AI detection interval
   const handleResetTrim = () => {

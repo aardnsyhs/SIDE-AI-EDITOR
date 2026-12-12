@@ -240,6 +240,32 @@ export default function EvidenceInspector({
                   Reset
                 </button>
               </div>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 4, color: colors.textMuted }}>
+                Unspoken
+                <select
+                  data-testid="unspoken-word-select"
+                  value={candidate.subtitle_style?.unspokenMode || 'dimmed'}
+                  onChange={(e) =>
+                    onUpdateSubtitleStyle({
+                      ...(candidate.subtitle_style || {}),
+                      unspokenMode: e.target.value,
+                    })
+                  }
+                  aria-label="Unspoken word treatment"
+                  style={{
+                    background: colors.bg,
+                    color: colors.text,
+                    border: `1px solid ${colors.border}`,
+                    borderRadius: 4,
+                    fontSize: 10,
+                    padding: '1px 4px',
+                  }}
+                >
+                  <option value="dimmed">Dimmed</option>
+                  <option value="reveal">Reveal</option>
+                  <option value="off">Full</option>
+                </select>
+              </label>
             </div>
           )}
           <SubtitleEditorPanel

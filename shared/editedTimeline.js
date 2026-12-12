@@ -4,7 +4,7 @@ const HOOK_DURATION_SEC = 1.5;
 const DEAD_AIR_THRESHOLD_SEC = 1.2;
 const DEAD_AIR_KEEP_SEC = 0.4;
 const WORD_PAD_SEC = 0.2;
-const SEAM_FADE_SEC = 0.15;
+const SEAM_FADE_SEC = 0.0;
 
 function round3(n) {
   return Math.round(n * 1000) / 1000;

@@ -414,29 +414,39 @@ export default function CropGuide916({
             >
               {hasWordSync ? (
                 <span aria-hidden="true">
-                  {subtitleTokens.map((token, tokenIndex) => (
-                    <React.Fragment key={`${tokenIndex}-${token}`}>
-                      {tokenIndex > 0 ? ' ' : ''}
-                      <span
-                        data-testid={
-                          tokenIndex === activeWordIndex
-                            ? 'live-subtitle-active-word'
-                            : undefined
-                        }
-                        style={{
-                          // ASS parity: active word amber, every other
-                          // word white. The old sky-blue/dimmed preview
-                          // states do not exist in the export.
-                          color:
+                  {subtitleTokens.map((token, tokenIndex) => {
+                    const unspokenMode = (subtitleStyle && subtitleStyle.unspokenMode) || 'dimmed';
+                    const isUnspoken = tokenIndex > activeWordIndex;
+                    const wordOpacity =
+                      isUnspoken && unspokenMode === 'reveal'
+                        ? 0
+                        : isUnspoken && unspokenMode === 'dimmed'
+                          ? 0.42
+                          : 1;
+                    const wordState = isUnspoken ? unspokenMode : tokenIndex === activeWordIndex ? 'active' : 'spoken';
+                    return (
+                      <React.Fragment key={`${tokenIndex}-${token}`}>
+                        {tokenIndex > 0 ? ' ' : ''}
+                        <span
+                          data-testid={
                             tokenIndex === activeWordIndex
-                              ? typographyConfig.mode1_bumbu.active_word_color
-                              : customTextColor,
-                        }}
-                      >
-                        {token}
-                      </span>
-                    </React.Fragment>
-                  ))}
+                              ? 'live-subtitle-active-word'
+                              : undefined
+                          }
+                          data-word-state={wordState}
+                          style={{
+                            color:
+                              tokenIndex === activeWordIndex
+                                ? typographyConfig.mode1_bumbu.active_word_color
+                                : customTextColor,
+                            opacity: wordOpacity,
+                          }}
+                        >
+                          {token}
+                        </span>
+                      </React.Fragment>
+                    );
+                  })}
                 </span>
               ) : (
                 subtitleText

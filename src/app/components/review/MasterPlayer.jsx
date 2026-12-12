@@ -527,7 +527,8 @@ export default function MasterPlayer({
 
   return (
     <TooltipProvider>
-      <div style={styles.playerContainer}>
+      <div data-testid="master-player-container" style={styles.playerContainer}>
+      <div data-testid="master-player-stage" style={styles.stageWrapper}>
       {/* Full 9:16 Composition Preview OR Large 16:9 Source Footage Preview */}
       <div
         data-testid={previewMode === 'footage' ? 'preview-viewport-footage' : 'preview-viewport-916'}
@@ -536,8 +537,12 @@ export default function MasterPlayer({
           aspectRatio: previewMode === 'footage' ? '16 / 9' : '9 / 16',
           width:
             previewMode === 'footage'
-              ? 'min(100%, calc((100cqh - 58px) * 16 / 9))'
-              : 'min(100%, calc((100cqh - 58px) * 9 / 16))',
+              ? 'min(100cqw, calc(100cqh * 16 / 9))'
+              : 'min(100cqw, calc(100cqh * 9 / 16))',
+          height:
+            previewMode === 'footage'
+              ? 'min(100cqh, calc(100cqw * 9 / 16))'
+              : 'min(100cqh, calc(100cqw * 16 / 9))',
         }}
         onClick={handleViewportClick}
         onDoubleClick={handleViewportDoubleClick}
@@ -657,13 +662,13 @@ export default function MasterPlayer({
           activeWordIndex={activeWordIndex}
         />
       </div>
+      </div>
 
       {/* Primary Transport Controls */}
       <div style={styles.controlsBar} className="master-player-controls">
         <style>
           {`
-            @container (max-width: 620px) {
-              .master-player-controls .mp-rate-group,
+            @container (max-width: 540px) {
               .master-player-controls .mp-crop-label {
                 display: none;
               }
@@ -908,11 +913,24 @@ const styles = {
     flexDirection: 'column',
     alignItems: 'center',
     width: '100%',
+    height: '100%',
     maxWidth: '100%',
     minWidth: 0,
     maxHeight: '100%',
     minHeight: 0,
+    overflow: 'hidden',
     background: 'transparent',
+  },
+  stageWrapper: {
+    flex: 1,
+    minHeight: 0,
+    minWidth: 0,
+    width: '100%',
+    containerType: 'size',
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    overflow: 'hidden',
   },
   viewport: {
     position: 'relative',
@@ -967,8 +985,12 @@ const styles = {
   },
   controlsBar: {
     display: 'flex',
+    flexWrap: 'wrap',
     alignItems: 'center',
     justifyContent: 'space-between',
+    gap: 6,
+    rowGap: 4,
+    flexShrink: 0,
     width: 'min(100%, 760px)',
     maxWidth: '100%',
     minWidth: 0,
@@ -978,9 +1000,6 @@ const styles = {
     background: colors.surface,
     border: `1px solid ${colors.border}`,
     borderRadius: 8,
-    flexWrap: 'wrap',
-    gap: 8,
-    flexShrink: 0,
     // Narrow centre columns hide the rate group + crop label (see
     // the container query above) so the bar stays one row tall and
     // the height-bound viewport math stays exact.

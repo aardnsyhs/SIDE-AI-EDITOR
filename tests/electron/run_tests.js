@@ -13884,8 +13884,8 @@ test("Workstream 3: editedTimeline SSOT (HOOK + KONTEKS + CORE + dead-air trim),
   assert.strictEqual(tl.render_segments[1].end_sec, 65);
   assert.ok(tl.trimmedDeadAirSec > 4.0);
 
-  // Edited duration = 1.5 + 4.2 + 16.2 - 0.15 seam fade = 21.75s
-  assert.strictEqual(tl.totalEditedSec, 21.75);
+  // Edited duration = 1.5 + 4.2 + 16.2 = 21.9s (zero A/V seam drift)
+  assert.strictEqual(tl.totalEditedSec, 21.9);
 
   // Subtitle cards shifted past 1.5s hook and monotonic
   assert.strictEqual(tl.editedSubtitleCards.length, 2);
@@ -14086,6 +14086,111 @@ test("Workstream 5: interactive segment split/delete, subtitle track, zoom, and 
   assert.ok(styledCropHtml.includes("font-size:64px"));
   assert.ok(styledCropHtml.includes("top:1480px"));
   assert.ok(styledCropHtml.includes("#FACC15"));
+});
+
+test("Workstream 6: layout overflow fix, HOOK label, waveform honesty, summary dedupe, and unspoken-word treatment", () => {
+  const MasterPlayer = loadJsxComponentForTest("../../src/app/components/review/MasterPlayer.jsx");
+  const TrimTimeline = loadJsxComponentForTest("../../src/app/components/review/TrimTimeline.jsx");
+  const CandidateQueue = loadJsxComponentForTest("../../src/app/components/review/CandidateQueue.jsx");
+  const CropGuide916 = loadJsxComponentForTest("../../src/app/components/review/CropGuide916.jsx");
+  const EvidenceInspector = loadJsxComponentForTest("../../src/app/components/review/EvidenceInspector.jsx");
+  const { buildEditedTimeline } = require("../../shared/editedTimeline");
+
+  // 1. MasterPlayer wraps stage in flex:1 container and keeps controlsBar flex-wrap without hiding toggle
+  const mpHtml = renderToStaticMarkup(
+    React.createElement(MasterPlayer, { src: "file:///tmp/test.mp4" }),
+  );
+  assert.ok(mpHtml.includes('data-testid="master-player-stage"'));
+  assert.ok(mpHtml.includes("flex-wrap:wrap"));
+  assert.ok(!mpHtml.includes(".mp-rate-group"));
+
+  // 2. TrimTimeline renders full HOOK 1.5s label (minWidth >= 64) and explicit illustrative waveform text
+  const tl = buildEditedTimeline({
+    trimStartSec: 10,
+    trimEndSec: 40,
+    hookText: "KENAPA?",
+    subtitleCards: [{ id: "s1", start_sec: 10, end_sec: 40, text: "halo" }],
+  });
+  const tlHtml = renderToStaticMarkup(
+    React.createElement(TrimTimeline, {
+      currentSec: 12,
+      totalDurationSec: 100,
+      originalStartSec: 10,
+      originalEndSec: 40,
+      trimStartSec: 10,
+      trimEndSec: 40,
+      editedTimeline: tl,
+      onTrimChange: () => {},
+      onSeek: () => {},
+    }),
+  );
+  assert.ok(tlHtml.includes("HOOK 1.5s"));
+  assert.ok(tlHtml.includes('data-testid="waveform-illustrative-label"'));
+
+  // 3. CandidateQueue does not duplicate speechText when context_summary is present
+  const qHtml = renderToStaticMarkup(
+    React.createElement(CandidateQueue, {
+      candidates: [
+        {
+          id: "c1",
+          scenario: "CONFRONTATION",
+          trim_start_sec: 10,
+          trim_end_sec: 30,
+          context_summary: 'Konteks: "Bonar tanya sewa"',
+          speech_segments: [{ start_sec: 10, end_sec: 20, text: "UNIQUE_SPEECH_DUPE_CHECK" }],
+          status: "PENDING",
+        },
+      ],
+      selectedCandidateId: "c1",
+      onSelectCandidate: () => {},
+      onStatusChange: () => {},
+    }),
+  );
+  assert.ok(qHtml.includes("KONTEKS: &quot;Bonar tanya sewa&quot;") || qHtml.includes('KONTEKS: "Bonar tanya sewa"'));
+  assert.ok(!qHtml.includes("UNIQUE_SPEECH_DUPE_CHECK"));
+
+  // 4. Unspoken word treatment: dimmed (0.42), reveal (0), off (1)
+  const wordCard = {
+    id: "w1",
+    start_sec: 1,
+    end_sec: 4,
+    text: "satu dua tiga",
+    words: [
+      { word: "satu", start_sec: 1, end_sec: 2 },
+      { word: "dua", start_sec: 2, end_sec: 3 },
+      { word: "tiga", start_sec: 3, end_sec: 4 },
+    ],
+  };
+  const dimHtml = renderToStaticMarkup(
+    React.createElement(CropGuide916, {
+      showOverlay: true,
+      activeSubtitleCard: wordCard,
+      activeWordIndex: 0,
+      subtitleStyle: { unspokenMode: "dimmed" },
+    }),
+  );
+  assert.ok(dimHtml.includes('data-word-state="dimmed"'));
+  assert.ok(dimHtml.includes("opacity:0.42"));
+
+  const revHtml = renderToStaticMarkup(
+    React.createElement(CropGuide916, {
+      showOverlay: true,
+      activeSubtitleCard: wordCard,
+      activeWordIndex: 0,
+      subtitleStyle: { unspokenMode: "reveal" },
+    }),
+  );
+  assert.ok(revHtml.includes('data-word-state="reveal"'));
+  assert.ok(revHtml.includes("opacity:0"));
+
+  const inspHtml = renderToStaticMarkup(
+    React.createElement(EvidenceInspector, {
+      candidate: { id: "c1", subtitle_cards: [], speech_segments: [] },
+      activeTab: "SUBTITLES",
+      onUpdateSubtitleStyle: () => {},
+    }),
+  );
+  assert.ok(inspHtml.includes('data-testid="unspoken-word-select"'));
 });
 
 // Summary runner

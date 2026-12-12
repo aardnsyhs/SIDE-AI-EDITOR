@@ -146,21 +146,35 @@ def test_non_contiguous_render_concat_and_subtitle_retiming() -> None:
         {"start_sec": 30.0, "end_sec": 45.0},
     ]
     assert is_non_contiguous_segments(segs) is True
-    vf, af, total = build_concat_segments_filter(segs, fade_sec=0.15)
+    vf, af, total = build_concat_segments_filter(segs, fade_sec=0.0)
     assert "concat=n=2:v=1:a=0[vcat]" in vf
-    assert "acrossfade=d=0.150" in af
-    assert total == pytest.approx(22.85, abs=0.01)
+    assert "concat=n=2:v=0:a=1[acat]" in af
+    assert "afade=t=in" in af
+    assert total == pytest.approx(23.0, abs=0.01)
 
     cards = [
-        {"id": "c1", "start_sec": 12.0, "end_sec": 15.0, "text": "konteks"},
-        {"id": "c2", "start_sec": 32.0, "end_sec": 36.0, "text": "inti"},
+        {
+            "id": "c1",
+            "start_sec": 12.0,
+            "end_sec": 15.0,
+            "text": "konteks",
+            "words": [{"word": "konteks", "start_sec": 12.0, "end_sec": 15.0}],
+        },
+        {
+            "id": "c2",
+            "start_sec": 32.0,
+            "end_sec": 36.0,
+            "text": "inti",
+            "words": [{"word": "inti", "start_sec": 32.0, "end_sec": 36.0}],
+        },
     ]
-    retimed, out_dur = retime_subtitles_for_segments(cards, segs, fade_sec=0.15, fps=60)
-    assert out_dur == pytest.approx(22.85, abs=0.01)
+    retimed, out_dur = retime_subtitles_for_segments(cards, segs, fade_sec=0.0, fps=60)
+    assert out_dur == pytest.approx(23.0, abs=0.01)
     assert len(retimed) == 2
     assert retimed[0]["start_sec"] == pytest.approx(2.0, abs=0.01)
-    assert retimed[1]["start_sec"] == pytest.approx(9.85, abs=0.01)
-    assert retimed[1]["startFrame"] == 591
+    assert retimed[1]["start_sec"] == pytest.approx(10.0, abs=0.01)
+    assert retimed[1]["startFrame"] == 600
+    assert retimed[1]["words"][0]["start_sec"] == pytest.approx(10.0, abs=0.01)
 
 
 def test_render_candidate_wires_non_contiguous_render_segments(tmp_path, monkeypatch) -> None:
@@ -183,9 +197,9 @@ def test_render_candidate_wires_non_contiguous_render_segments(tmp_path, monkeyp
 
     captured: dict = {}
 
-    def fake_materialize(src, segs, out_p, *, fade_sec=0.15):
+    def fake_materialize(src, segs, out_p, *, fade_sec=0.0):
         captured["segs"] = segs
-        return 22.85
+        return 23.0
 
     def fake_master(src, t_start, dur, out_audio, **_kw):
         captured["audio_dur"] = dur
@@ -206,11 +220,11 @@ def test_render_candidate_wires_non_contiguous_render_segments(tmp_path, monkeyp
     res = ro.render_candidate(cand, "vod.mp4", tmp_path, "job_nc_1", engine="ffmpeg")
     assert res["status"] == "SUCCESS"
     assert len(captured["segs"]) == 2
-    assert captured["audio_dur"] == pytest.approx(22.85, abs=0.01)
-    assert captured["fused_dur"] == pytest.approx(22.85, abs=0.01)
+    assert captured["audio_dur"] == pytest.approx(23.0, abs=0.01)
+    assert captured["fused_dur"] == pytest.approx(23.0, abs=0.01)
     assert captured["hook_dur"] == pytest.approx(1.5, abs=0.01)
-    assert res["duration_sec"] == pytest.approx(24.35, abs=0.01)
-    assert res["clip_duration_sec"] == pytest.approx(22.85, abs=0.01)
+    assert res["duration_sec"] == pytest.approx(24.5, abs=0.01)
+    assert res["clip_duration_sec"] == pytest.approx(23.0, abs=0.01)
     assert res["hook_duration_sec"] == pytest.approx(1.5, abs=0.01)
 
 
@@ -229,3 +243,37 @@ def test_create_ass_subtitle_file_applies_custom_subtitle_style(tmp_path: Path) 
     assert "Style: Subtitle," in text
     assert "&H0015CCFA" in text
     assert "\\pos(540,1480)" in text
+
+
+def test_measure_subtitle_onset_error_synthetic_audio(tmp_path: Path) -> None:
+    import math
+    import wave
+    import numpy as np
+    from scripts.render_orchestrator import measure_subtitle_onset_error
+
+    sr = 16000
+    dur = 5.0
+    n = int(sr * dur)
+    samples = np.zeros(n, dtype=np.float32)
+    # Speech bursts at 1.0..1.6s and 3.5..4.1s
+    for s_t, e_t in ((1.0, 1.6), (3.5, 4.1)):
+        i0, i1 = int(s_t * sr), int(e_t * sr)
+        t = np.arange(i1 - i0, dtype=np.float32) / sr
+        samples[i0:i1] = 0.25 * np.sin(2 * math.pi * 440.0 * t)
+    wav_p = tmp_path / "onset_syn.wav"
+    with wave.open(str(wav_p), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes((samples * 32767.0).astype(np.int16).tobytes())
+
+    res = measure_subtitle_onset_error(
+        str(wav_p),
+        [
+            {"word": "halo", "start_sec": 1.04, "end_sec": 1.5},
+            {"word": "warga", "start_sec": 3.52, "end_sec": 4.0},
+        ],
+    )
+    assert res["count"] == 2
+    assert res["median_sec"] == pytest.approx(0.03, abs=0.03)
+    assert len(res["iqr_sec"]) == 2

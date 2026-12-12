@@ -1680,10 +1680,10 @@ def retime_subtitles_for_segments(
     cards: list[dict],
     segments: list[dict[str, float]],
     *,
-    fade_sec: float = 0.15,
+    fade_sec: float = 0.0,
     fps: int = 60,
 ) -> tuple[list[dict], float]:
-    """Project VOD-absolute subtitle cards onto concatenated render segments."""
+    """Project VOD-absolute subtitle cards and word timings onto concatenated render segments."""
     out: list[dict] = []
     cursor = 0.0
     for idx, seg in enumerate(segments):
@@ -1706,6 +1706,22 @@ def retime_subtitles_for_segments(
             projected["end_sec"] = rel_end
             projected["startFrame"] = int(round(rel_start * fps))
             projected["endFrame"] = max(projected["startFrame"] + 1, int(round(rel_end * fps)))
+            if isinstance(card.get("words"), list):
+                retimed_words = []
+                for w in card["words"]:
+                    if not isinstance(w, dict):
+                        continue
+                    ws = w.get("start_sec")
+                    we = w.get("end_sec")
+                    if not isinstance(ws, (int, float)) or not isinstance(we, (int, float)):
+                        continue
+                    if float(we) <= seg_start or float(ws) >= seg_end:
+                        continue
+                    w_rs = round(seg_offset + max(0.0, float(ws) - seg_start), 3)
+                    w_re = round(seg_offset + min(seg_dur, float(we) - seg_start), 3)
+                    if w_re > w_rs:
+                        retimed_words.append({**w, "start_sec": w_rs, "end_sec": w_re})
+                projected["words"] = retimed_words
             out.append(projected)
         cursor = seg_offset + seg_dur
     return out, round(cursor, 3)
@@ -1713,14 +1729,15 @@ def retime_subtitles_for_segments(
 
 def build_concat_segments_filter(
     segments: list[dict[str, float]],
-    fade_sec: float = 0.15,
+    fade_sec: float = 0.0,
 ) -> tuple[str, str, float]:
-    """Build FFmpeg trim/concat video filter and acrossfade audio filter for non-contiguous segments."""
+    """Build FFmpeg trim/concat video+audio filters with 0.02s edge micro-fades (zero A/V seam drift)."""
     if not segments:
         raise ValueError("segments must be non-empty")
     v_parts = []
     a_parts = []
     v_labels = []
+    a_labels = []
     total_dur = 0.0
     for i, seg in enumerate(segments):
         s = float(seg["start_sec"])
@@ -1729,22 +1746,68 @@ def build_concat_segments_filter(
         v_lbl = f"[vseg{i}]"
         a_lbl = f"[aseg{i}]"
         v_parts.append(f"[0:v]trim=start={s:.3f}:end={e:.3f},setpts=PTS-STARTPTS{v_lbl}")
-        a_parts.append(f"[0:a]atrim=start={s:.3f}:end={e:.3f},asetpts=PTS-STARTPTS{a_lbl}")
+        micro = min(0.02, max(0.0, dur * 0.1))
+        if len(segments) > 1 and micro > 0.001:
+            fade_out_st = max(0.0, dur - micro)
+            a_parts.append(
+                f"[0:a]atrim=start={s:.3f}:end={e:.3f},asetpts=PTS-STARTPTS,"
+                f"afade=t=in:st=0:d={micro:.3f},afade=t=out:st={fade_out_st:.3f}:d={micro:.3f}{a_lbl}"
+            )
+        else:
+            a_parts.append(f"[0:a]atrim=start={s:.3f}:end={e:.3f},asetpts=PTS-STARTPTS{a_lbl}")
         v_labels.append(v_lbl)
-        total_dur += dur if i == 0 else max(0.0, dur - fade_sec)
+        a_labels.append(a_lbl)
+        total_dur += dur
 
     v_filter = ";".join(v_parts) + f";{''.join(v_labels)}concat=n={len(segments)}:v=1:a=0[vcat]"
-    if len(segments) == 1:
-        a_filter = a_parts[0].replace("[aseg0]", "[acat]")
-    else:
-        af_chain = []
-        prev = "[aseg0]"
-        for i in range(1, len(segments)):
-            out_lbl = "[acat]" if i == len(segments) - 1 else f"[af{i}]"
-            af_chain.append(f"{prev}[aseg{i}]acrossfade=d={fade_sec:.3f}:c1=tri:c2=tri{out_lbl}")
-            prev = out_lbl
-        a_filter = ";".join(a_parts + af_chain)
+    a_filter = ";".join(a_parts) + f";{''.join(a_labels)}concat=n={len(segments)}:v=0:a=1[acat]"
     return v_filter, a_filter, round(total_dur, 3)
+
+
+def measure_subtitle_onset_error(wav_path: str, words: list[dict], *, hop_sec: float = 0.02) -> dict:
+    """Measure median and IQR onset error (word.start_sec - audio_energy_onset_sec) for phrase starts."""
+    import math
+    import wave
+    import numpy as np
+
+    with wave.open(str(wav_path), "rb") as wf:
+        sr = wf.getframerate()
+        raw = wf.readframes(wf.getnframes())
+    samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+    hop = max(1, int(round(hop_sec * sr)))
+    rms = [
+        math.sqrt(float(np.mean(samples[i : i + hop] ** 2)))
+        for i in range(0, max(0, len(samples) - hop + 1), hop)
+    ]
+    if not rms:
+        return {"count": 0, "median_sec": None, "iqr_sec": None}
+    sorted_rms = sorted(rms)
+    noise_floor = sorted_rms[max(0, int(0.2 * len(sorted_rms)))]
+    thresh = max(noise_floor * 3.0, 0.015)
+
+    diffs: list[float] = []
+    prev_end = -10.0
+    for w in sorted((x for x in words if x.get("start_sec") is not None), key=lambda x: float(x["start_sec"])):
+        ws = float(w["start_sec"])
+        we = float(w.get("end_sec", ws + 0.1))
+        if ws - prev_end > 0.4:
+            idx0 = max(0, int((ws - 0.8) / hop_sec))
+            idx1 = min(len(rms), int((ws + 0.8) / hop_sec))
+            for k in range(idx0, idx1):
+                if rms[k] >= thresh:
+                    diffs.append(round(ws - (k * hop_sec), 3))
+                    break
+        prev_end = max(prev_end, we)
+
+    if not diffs:
+        return {"count": 0, "median_sec": None, "iqr_sec": None}
+    diffs.sort()
+    n = len(diffs)
+    return {
+        "count": n,
+        "median_sec": diffs[n // 2],
+        "iqr_sec": [diffs[n // 4], diffs[(3 * n) // 4]],
+    }
 
 
 def materialize_non_contiguous_source(
@@ -1752,7 +1815,7 @@ def materialize_non_contiguous_source(
     segments: list[dict[str, float]],
     out_path: str,
     *,
-    fade_sec: float = 0.15,
+    fade_sec: float = 0.0,
 ) -> float:
     """Concatenate non-contiguous source segments into one continuous temp source MP4."""
     v_filter, a_filter, total_dur = build_concat_segments_filter(segments, fade_sec=fade_sec)
@@ -1857,7 +1920,7 @@ def render_candidate(
                 source_path,
                 render_segments,
                 concat_source_path,
-                fade_sec=0.15,
+                fade_sec=0.0,
             )
             active_source_path = concat_source_path
             active_trim_start = 0.0
@@ -1879,7 +1942,7 @@ def render_candidate(
                 else:
                     abs_cards = [dict(c) for c in raw_cards if isinstance(c, dict)]
                 subtitle_cards, _ = retime_subtitles_for_segments(
-                    abs_cards, render_segments, fade_sec=0.15, fps=60
+                    abs_cards, render_segments, fade_sec=0.0, fps=60
                 )
             else:
                 subtitle_cards = resolve_subtitle_cards(candidate, trim_start, trim_end)

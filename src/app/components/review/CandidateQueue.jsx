@@ -335,8 +335,8 @@ export default function CandidateQueue({
                   </span>
                 </div>
 
-                {/* Speech text preview snippet if available */}
-                {speechText && (
+                {/* Show grounded context summary OR raw speech snippet, never both repeating */}
+                {!contextSummary && speechText && (
                   <p style={styles.speechSnippet} title={speechText}>
                     &ldquo;{speechText}&rdquo;
                   </p>
@@ -348,7 +348,7 @@ export default function CandidateQueue({
                     style={styles.speechSnippet}
                     title={contextSummary}
                   >
-                    KONTEKS: {contextSummary}
+                    KONTEKS: {contextSummary.replace(/^Konteks:\s*/i, '')}
                   </p>
                 )}
 
