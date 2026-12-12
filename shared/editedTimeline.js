@@ -1,8 +1,8 @@
 'use strict';
 
 const HOOK_DURATION_SEC = 1.5;
-const DEAD_AIR_THRESHOLD_SEC = 1.2;
-const DEAD_AIR_KEEP_SEC = 0.4;
+const DEAD_AIR_THRESHOLD_SEC = 0.6; // measured export: 7.88s silence/41.88s at 1.2s threshold
+const DEAD_AIR_KEEP_SEC = 0.3;
 const WORD_PAD_SEC = 0.2;
 const SEAM_FADE_SEC = 0.0;
 

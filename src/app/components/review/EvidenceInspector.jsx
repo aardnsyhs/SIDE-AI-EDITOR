@@ -266,6 +266,21 @@ export default function EvidenceInspector({
                   <option value="off">Full</option>
                 </select>
               </label>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 4, color: colors.textMuted }}>
+                <input
+                  type="checkbox"
+                  data-testid="sfx-enabled-toggle"
+                  checked={candidate.subtitle_style?.sfxEnabled !== false}
+                  onChange={(e) =>
+                    onUpdateSubtitleStyle({
+                      ...(candidate.subtitle_style || {}),
+                      sfxEnabled: e.target.checked,
+                    })
+                  }
+                  aria-label="Sound effects on edit events"
+                />
+                SFX
+              </label>
             </div>
           )}
           <SubtitleEditorPanel

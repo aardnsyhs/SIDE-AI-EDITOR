@@ -421,7 +421,7 @@ export default function CropGuide916({
                       isUnspoken && unspokenMode === 'reveal'
                         ? 0
                         : isUnspoken && unspokenMode === 'dimmed'
-                          ? 0.42
+                          ? 0.75
                           : 1;
                     const wordState = isUnspoken ? unspokenMode : tokenIndex === activeWordIndex ? 'active' : 'spoken';
                     return (
@@ -485,7 +485,6 @@ const styles = {
     top: 0,
     bottom: 0,
     background: 'rgba(0, 0, 0, 0.55)',
-    backdropFilter: 'blur(2px)',
   },
   cropWindow: {
     position: 'absolute',

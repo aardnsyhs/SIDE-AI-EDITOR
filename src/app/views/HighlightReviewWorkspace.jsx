@@ -2638,7 +2638,7 @@ export default function HighlightReviewWorkspace() {
         style={{
           ...styles.timelineDock,
           ...(dockHeight !== null
-            ? { height: dockHeight, overflow: "hidden" }
+            ? { height: dockHeight, overflowY: "auto", overflowX: "hidden" }
             : {
                 // Short viewports (1280x720 at 150% DPI): cap the
                 // natural ~330px dock at 42vh so the preview zone
@@ -2673,7 +2673,6 @@ export default function HighlightReviewWorkspace() {
           onSeek={handleSeek}
           onResetTrim={handleResetTrim}
           candidateLabel={selectedCandidate?.scenario || "Timeline"}
-          bgmApplied={Boolean(selectedBgm)}
         />
       </section>
 

@@ -277,3 +277,43 @@ def test_measure_subtitle_onset_error_synthetic_audio(tmp_path: Path) -> None:
     assert res["count"] == 2
     assert res["median_sec"] == pytest.approx(0.03, abs=0.03)
     assert len(res["iqr_sec"]) == 2
+
+
+def test_ass_unspoken_dimmed_parity(tmp_path: Path) -> None:
+    from scripts.render_orchestrator import create_ass_subtitle_file
+
+    card = {
+        "id": "c1", "startFrame": 30, "endFrame": 150, "start_sec": 0.5, "end_sec": 2.5, "text": "HALO WARGA SEMUA",
+        "words": [
+            {"word": "HALO", "start_sec": 0.5, "end_sec": 1.0},
+            {"word": "WARGA", "start_sec": 1.0, "end_sec": 1.6},
+            {"word": "SEMUA", "start_sec": 1.6, "end_sec": 2.2},
+        ],
+    }
+    ass_out = tmp_path / "dim.ass"
+    create_ass_subtitle_file([card], "[ SIDE ] • oX", 4.0, str(ass_out),
+                             subtitle_style={"unspokenMode": "dimmed"})
+    assert "\\1a&H40&" in ass_out.read_text(encoding="utf-8")
+    ass_full = tmp_path / "full.ass"
+    create_ass_subtitle_file([card], "[ SIDE ] • oX", 4.0, str(ass_full),
+                             subtitle_style={"unspokenMode": "off"})
+    assert "\\1a&H40&" not in ass_full.read_text(encoding="utf-8")
+
+
+def test_filter_hallucinated_words() -> None:
+    from scripts.render_orchestrator import filter_hallucinated_words
+
+    cards = [{
+        "id": "c1", "start_sec": 0.0, "end_sec": 3.0,
+        "text": "halo kaset kaset kaset warga",
+        "words": [
+            {"word": "halo", "start_sec": 0.0, "end_sec": 0.5, "confidence": 0.9},
+            {"word": "kaset", "start_sec": 0.5, "end_sec": 1.0, "confidence": 0.1},
+            {"word": "kaset", "start_sec": 1.0, "end_sec": 1.5},
+            {"word": "kaset", "start_sec": 1.5, "end_sec": 2.0},
+            {"word": "warga", "start_sec": None, "end_sec": None},
+        ],
+    }]
+    out, dropped = filter_hallucinated_words(cards)
+    assert dropped == 3
+    assert [w["word"] for w in out[0]["words"]] == ["halo", "kaset"]

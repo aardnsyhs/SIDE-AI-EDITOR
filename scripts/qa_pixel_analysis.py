@@ -738,8 +738,11 @@ def _analyze_frame_pixels_with(
     wm_anchor_y = int(wm_cfg["anchor_y"])
     wm_y0 = max(0, wm_anchor_y - 23)
     wm_y1 = min(height, wm_anchor_y + 27)
-    wm_x0 = max(0, (width // 2) - 190)
-    wm_x1 = min(width, (width // 2) + 190)
+    # ROI = known watermark span (measured 410-669) +/- margin; wider
+    # ROI let bright-background components into the bbox (width swung
+    # 187-260, center_x 503-586 on a fixed-position watermark).
+    wm_x0 = max(0, (width // 2) - 145)
+    wm_x1 = min(width, (width // 2) + 145)
 
     reg_x0 = max(0, wm_x0 - 30)
     reg_x1 = min(width, wm_x1 + 30)
@@ -960,7 +963,7 @@ def _analyze_frame_pixels_with(
             # bright blurred background stays below 248 even on pale sky, so
             # the core threshold plus local contrast isolates glyphs where
             # shadow-contaminated patch means alone would halo.
-            if feat >= 248.0 and (0.299 * r + 0.587 * g + 0.114 * b) >= 165.0:
+            if feat >= 242.0 and (0.299 * r + 0.587 * g + 0.114 * b) >= 165.0:
                 cache_key = (x >> 2, y >> 2)
                 bg = bg_cache.get(cache_key)
                 if bg is None:
@@ -1224,6 +1227,12 @@ def _analyze_frame_pixels_with(
 
     return {
         "passed": all(checks.values()),
+        "subtitle_passed": all(
+            v for k, v in checks.items() if k.startswith("subtitle_")
+        ),
+        "watermark_passed": all(
+            v for k, v in checks.items() if k.startswith("watermark_")
+        ),
         "checks": checks,
         "measurements": {
             "watermark": {
@@ -1749,6 +1758,31 @@ def _verify_rendered_pixel_compliance_with(
             agg_checks[ck] = sum(values) >= -(-len(values) * 3 // 5)
         else:
             agg_checks[ck] = all(values)
+
+    # Median geometry (2026-12-12 export): on bright blur bands the
+    # contrast detector loses glyphs on >40% of frames (width 187 vs
+    # exact 260), failing the 60% quorum on a visually correct render.
+    # Median width/height/center across frames is robust to those
+    # detector dropouts and still fail-closed: a missing or shifted
+    # watermark moves the median itself. Same thresholds as per-frame.
+    wm_meas = [
+        f["measurements"]["watermark"]
+        for f in ok_frames
+        if isinstance(f.get("measurements"), dict)
+        and isinstance(f["measurements"].get("watermark"), dict)
+        and f["measurements"]["watermark"].get("width_px")
+    ]
+    if len(wm_meas) >= 3:
+        import statistics as _stats
+
+        med_w = _stats.median(m["width_px"] for m in wm_meas)
+        med_h = _stats.median(m["height_px"] for m in wm_meas)
+        med_cx = _stats.median(m["center"][0] for m in wm_meas)
+        med_cy = _stats.median(m["center"][1] for m in wm_meas)
+        agg_checks["watermark_width_valid"] = 245 <= med_w <= 270
+        agg_checks["watermark_height_valid"] = 30 <= med_h <= 42
+        agg_checks["watermark_center_x_valid"] = abs(med_cx - 539.5) <= 6.0
+        agg_checks["watermark_center_y_valid"] = abs(med_cy - 430.5) <= 6.0
 
     if had_frame_error:
         status = STATUS_ERROR

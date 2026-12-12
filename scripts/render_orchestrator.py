@@ -1295,6 +1295,9 @@ def create_ass_subtitle_file(
         raw_col = subtitle_style.get("textColor") or subtitle_style.get("text_color")
         if isinstance(raw_col, str) and raw_col.startswith("#") and len(raw_col) in (4, 7):
             sub_over["text_color"] = raw_col
+        raw_um = subtitle_style.get("unspokenMode") or subtitle_style.get("unspoken_mode")
+        if isinstance(raw_um, str) and raw_um.lower() in ("dimmed", "reveal", "off", "full"):
+            sub_over["unspoken_mode"] = raw_um.lower()
         raw_ay = subtitle_style.get("anchorY") or subtitle_style.get("anchor_y")
         if isinstance(raw_ay, (int, float)) and 1200 <= float(raw_ay) <= 1800:
             sub_over["anchor_y"] = int(round(float(raw_ay)))
@@ -1850,6 +1853,54 @@ def materialize_non_contiguous_source(
     return total_dur
 
 
+def filter_hallucinated_words(cards: list) -> tuple[list, int]:
+    """Drop subtitle words nobody said (2026-12-12 export evidence).
+
+    Drops words with explicit low confidence/probability (<0.35),
+    untimed words inside timed cards, and hallucination loops (same
+    token 3+ times consecutively, keep first). Cards left empty are
+    removed; card text rebuilt from surviving words. Returns
+    (cards, dropped_count). Words without confidence metadata are
+    kept: absence of evidence is not evidence of hallucination.
+    """
+    out: list = []
+    dropped = 0
+    for card in cards or []:
+        if not isinstance(card, dict):
+            continue
+        words = card.get("words")
+        if not isinstance(words, list) or not words:
+            out.append(card)
+            continue
+        kept: list = []
+        run_token, run_len = None, 0
+        for w in words:
+            if not isinstance(w, dict) or not str(w.get("word") or "").strip():
+                dropped += 1
+                continue
+            token = str(w["word"]).strip().lower().strip(".,!?")
+            run_len = run_len + 1 if token == run_token else 1
+            run_token = token
+            conf = w.get("confidence", w.get("probability"))
+            if isinstance(conf, (int, float)) and float(conf) < 0.35:
+                dropped += 1
+                continue
+            if w.get("start_sec") is None or w.get("end_sec") is None:
+                dropped += 1
+                continue
+            if run_len >= 3:
+                dropped += 1
+                continue
+            kept.append(w)
+        if not kept:
+            continue
+        if len(kept) != len(words):
+            card = {**card, "words": kept,
+                    "text": " ".join(str(w["word"]).strip() for w in kept)}
+        out.append(card)
+    return out, dropped
+
+
 def render_candidate(
     candidate: dict,
     source_path: str,
@@ -1948,6 +1999,10 @@ def render_candidate(
                 subtitle_cards = resolve_subtitle_cards(candidate, trim_start, trim_end)
         else:
             subtitle_cards = resolve_subtitle_cards(candidate, trim_start, trim_end)
+        subtitle_cards, hallucinated_dropped = filter_hallucinated_words(subtitle_cards)
+        if hallucinated_dropped:
+            print(json.dumps({"event": "hallucinated_words_dropped",
+                              "count": hallucinated_dropped}), flush=True)
         hook_text = candidate.get("hook_text") or None
         # Hook is a prepended segment before the clip, not an overlay on its
         # first seconds: rendered duration is hook + clip, dialogue starts
@@ -1986,19 +2041,21 @@ def render_candidate(
         # With BGM attached the BGM entry is the hook accent instead.
         camera_events = select_camera_events(duration, reframe_times)
         sfx_events: list[dict] = []
-        if hook_duration_sec > 0 and not resolved_bgm:
+        _style = candidate.get("subtitle_style") if isinstance(candidate.get("subtitle_style"), dict) else {}
+        sfx_enabled = candidate.get("sfx_enabled", _style.get("sfxEnabled", True)) is not False
+        if sfx_enabled and hook_duration_sec > 0 and not resolved_bgm:
             sfx_events.append({
                 "time_sec": round(hook_duration_sec, 3),
                 "kind": "whoosh",
                 "reason": "hook_transition",
             })
-        for t in camera_events.get("reframe_times_sec") or []:
+        for t in (camera_events.get("reframe_times_sec") or []) if sfx_enabled else []:
             sfx_events.append({
                 "time_sec": round(float(t) + hook_duration_sec, 3),
                 "kind": "whoosh",
                 "reason": "camera_reframe",
             })
-        explicit_times = bumbu_plan.get("explicit_emphasis_times_sec") or []
+        explicit_times = (bumbu_plan.get("explicit_emphasis_times_sec") or []) if sfx_enabled else []
         for i, t in enumerate(explicit_times):
             sfx_events.append({
                 "time_sec": round(float(t) + hook_duration_sec, 3),
@@ -2224,6 +2281,10 @@ def render_candidate(
             },
             "bgm_applied": bool(resolved_bgm),
             "bgm_path": str(resolved_bgm) if resolved_bgm else None,
+            "bgm_ducking": "sidechaincompress threshold=0.05 ratio=4 attack=50ms release=450ms" if resolved_bgm else None,
+            "sfx_events": sfx_events,
+            "render_segments": render_segments,
+            "hallucinated_words_dropped": hallucinated_dropped,
             "qa_passed": qa_passed,
             "qa_result": qa_result,
             "stage_timings_sec": {

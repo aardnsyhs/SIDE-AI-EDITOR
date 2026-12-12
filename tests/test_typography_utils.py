@@ -121,7 +121,7 @@ def test_css_color_to_ass_conversions_and_validation() -> None:
 def test_resolve_typography_settings_normalizes_and_rejects_invalid() -> None:
     resolved = typography_utils.resolve_typography_settings()
     assert resolved["subtitles"]["font_family"] == "Bungee Regular"
-    assert resolved["subtitles"]["font_size_px"] == 60.0
+    assert resolved["subtitles"]["font_size_px"] == 54.0
     assert resolved["subtitles"]["stroke_width_px"] == 0.0
     assert resolved["subtitles"]["anchor_y"] == 1562.0
     assert resolved["watermark"]["text"] == "[ SIDE ] • oX"
@@ -452,7 +452,7 @@ def test_legacy_caller_helper_monkeypatch_dispatch_through_render_orchestrator(
         helpers_txt = ass_helpers.read_text(encoding="utf-8")
         assert "PlayResX: 720" in helpers_txt
         assert font_hits == ["Bungee Regular", "Montserrat"]
-        assert "Style: Subtitle,Bungee Regular,120," in helpers_txt
+        assert "Style: Subtitle,Bungee Regular,108," in helpers_txt
 
     with monkeypatch.context() as mp:
         color_hits: list[str] = []

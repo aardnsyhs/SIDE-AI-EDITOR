@@ -48,7 +48,6 @@ export default function MasterPlayer({
   onToggleFocusPreview,
 }) {
   const videoRef = useRef(null);
-  const bgVideoRef = useRef(null);
   const lastSyncTimeRef = useRef(0);
   // Delayed single-click timer (2026-12-07): a plain click on the video
   // toggles play/pause, a double-click toggles Focus Preview. The click
@@ -219,27 +218,12 @@ export default function MasterPlayer({
     }
   }, [seekTargetSec, hasEditedTimeline, editedTimeline, onTimeUpdate, onEditedTimeUpdate]);
 
-  const syncBgVideo = useCallback(() => {
-    const v = videoRef.current;
-    const bg = bgVideoRef.current;
-    if (!v || !bg) return;
-    if (Math.abs((bg.currentTime || 0) - (v.currentTime || 0)) > 0.08) {
-      bg.currentTime = v.currentTime || 0;
-    }
-    if (bg.playbackRate !== v.playbackRate) {
-      bg.playbackRate = v.playbackRate;
-    }
-    if (v.paused && !bg.paused) bg.pause();
-    else if (!v.paused && bg.paused) bg.play().catch(() => {});
-  }, []);
-
   // Handle video element time updates + dead-air jump across edited render_segments
   const handleTimeUpdate = useCallback(() => {
     if (!videoRef.current) return;
     const t = videoRef.current.currentTime;
     lastSyncTimeRef.current = t;
     setCurrentTime(t);
-    syncBgVideo();
     if (onTimeUpdate) onTimeUpdate(t);
 
     if (hasEditedTimeline) {
@@ -295,7 +279,6 @@ export default function MasterPlayer({
     safeTrimEndSec,
     onTimeUpdate,
     onEditedTimeUpdate,
-    syncBgVideo,
   ]);
 
   // Advance the 1.5s held HOOK beat in edited time before handing off to <video>
@@ -549,25 +532,11 @@ export default function MasterPlayer({
         title="Click to play or pause, double-click for Focus Preview"
         aria-label="Video preview: click to play or pause, double-click for Focus Preview"
       >
-        {previewMode === 'composition' && src && (
-          <video
-            ref={bgVideoRef}
-            data-testid="preview-blur-video"
-            src={src}
-            muted
-            playsInline
-            aria-hidden="true"
-            style={{
-              position: 'absolute',
-              inset: 0,
-              width: '100%',
-              height: '100%',
-              objectFit: 'cover',
-              filter: 'blur(12px) brightness(0.88)',
-              transform: 'scale(1.06)',
-              pointerEvents: 'none',
-            }}
-          />
+        {previewMode === 'composition' && (
+          <>
+            <div data-testid="preview-matte-top" style={{ ...styles.matteBand, top: 0, height: `${(layoutConfig.bands.top_blur.height / layoutConfig.canvas.height) * 100}%` }} />
+            <div data-testid="preview-matte-bottom" style={{ ...styles.matteBand, bottom: 0, height: `${(layoutConfig.bands.bottom_blur.height / layoutConfig.canvas.height) * 100}%` }} />
+          </>
         )}
         <div
           data-testid="preview-sharp-band"
@@ -611,22 +580,18 @@ export default function MasterPlayer({
               onSeeked={handleTimeUpdate}
               onPlay={() => {
                 setIsPlaying(true);
-                syncBgVideo();
-              }}
+                          }}
               onPause={() => {
                 setIsPlaying(false);
-                syncBgVideo();
-              }}
+                          }}
               onEnded={() => {
                 setIsPlaying(false);
-                syncBgVideo();
-              }}
+                          }}
               onLoadedMetadata={() => {
                 if (videoRef.current) {
                   setDuration(videoRef.current.duration || 0);
                   setVideoError(null);
-                  syncBgVideo();
-                }
+                              }
               }}
               onError={() => {
                 setVideoError('Unable to load video source for playback');
@@ -947,7 +912,7 @@ const styles = {
     overflow: 'hidden',
     cursor: 'pointer',
   },
-  blurBand: {
+  matteBand: {
     position: 'absolute',
     left: 0,
     right: 0,

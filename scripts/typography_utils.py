@@ -1074,6 +1074,14 @@ def _render_ass_document(
 
     sub_cfg = typo["subtitles"]
     wm_cfg = typo["watermark"]
+    # Preview/export parity: unspoken words dimmed (opacity 0.75, same
+    # as CropGuide916 preview) or hidden (reveal) until their turn.
+    unspoken_mode = str(sub_cfg.get("unspoken_mode") or "dimmed").lower()
+    unspoken_alpha_tag = (
+        "\\1a&H40&" if unspoken_mode == "dimmed"
+        else "\\1a&HFF&" if unspoken_mode == "reveal"
+        else ""
+    )
 
     sub_font_path = resolve_font(sub_cfg["font_family"], sub_cfg.get("font_file"))
     sub_scale = read_scale(sub_font_path)
@@ -1311,6 +1319,11 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                         # as blur while it runs.
                         parts.append(
                             f"{{{active_color_tag}}}"
+                            f"{word_text}{{\\r}}"
+                        )
+                    elif word_idx > active_idx and unspoken_alpha_tag:
+                        parts.append(
+                            f"{{{unspoken_alpha_tag}}}"
                             f"{word_text}{{\\r}}"
                         )
                     else:

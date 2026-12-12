@@ -292,15 +292,15 @@ def test_pixel_single_line_multiline_and_negative_subtitle_cases():
     assert res_single["measurements"]["subtitle"]["configured_stroke_px"] == 0
     assert res_single["checks"]["subtitle_exterior_stroke_valid"] is True
 
-    # Valid 2-line multiline centered around Y=1562 with 72px line pitch (60px font)
+    # Valid 2-line multiline centered around Y=1562 with 64.8px line pitch (54px font)
     w, h, multi_rows = _make_synthetic_frame(
-        subtitle_lines=[(120, 1507, 960, 1545), (420, 1579, 660, 1617)],
+        subtitle_lines=[(120, 1510, 960, 1548), (420, 1575, 660, 1613)],
         stroke_px=0,
     )
     res_multi = qa.analyze_frame_pixels(multi_rows, w, h, expected_subtitle_present=True)
     assert res_multi["passed"] is True
     assert res_multi["measurements"]["subtitle"]["line_count"] == 2
-    assert res_multi["measurements"]["subtitle"]["line_pitches_px"] == [72.0]
+    assert res_multi["measurements"]["subtitle"]["line_pitches_px"] == [65.0]
 
     # Negative: expected present, no glyphs drawn -> FAIL
     w, h, empty_rows = _make_synthetic_frame(subtitle_lines=[])

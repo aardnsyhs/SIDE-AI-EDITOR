@@ -67,7 +67,6 @@ export default function TrimTimeline({
   onSeek,
   onResetTrim,
   candidateLabel = "Timeline",
-  bgmApplied = false,
 }) {
   const trackRef = useRef(null);
   const dragRef = useRef(null);
@@ -142,14 +141,6 @@ export default function TrimTimeline({
         96,
       ),
     [candidateLabel, totalDurationSec, viewStart, viewEnd],
-  );
-  const audioWave = useMemo(
-    () =>
-      waveformBars(
-        `a1:${candidateLabel}:${trimStartSec.toFixed(2)}-${trimEndSec.toFixed(2)}`,
-        64,
-      ),
-    [candidateLabel, trimStartSec, trimEndSec],
   );
 
   const handleTrackClick = useCallback(
@@ -813,72 +804,6 @@ export default function TrimTimeline({
         <span style={styles.muted}>{fmtTime(viewEnd)}</span>
       </div>
 
-      {/* Timecode Ruler & Multi-Track Lanes (V1 / A1 / BGM) */}
-      <div style={styles.ruler} aria-hidden="true">
-        {[0, 0.25, 0.5, 0.75, 1].map((frac) => (
-          <span key={frac}>{fmtTime(viewStart + frac * (viewEnd - viewStart))}</span>
-        ))}
-      </div>
-      <div style={styles.trackRow}>
-        <div style={styles.trackLabel}>V1</div>
-        <div style={styles.trackLane}>
-          <div
-            style={{
-              ...styles.clipBlock,
-              ...styles.clipVideo,
-              left: `${trimStartPct}%`,
-              width: `${Math.max(2, trimEndPct - trimStartPct)}%`,
-            }}
-          >
-            {candidateLabel} &middot; 9:16 crop &middot; {fmtTime(trimStartSec)}-{fmtTime(trimEndSec)}
-          </div>
-        </div>
-      </div>
-      <div style={styles.trackRow}>
-        <div style={styles.trackLabel}>A1</div>
-        <div style={styles.trackLane}>
-          <div
-            style={{
-              ...styles.clipBlock,
-              ...styles.clipAudio,
-              left: `${trimStartPct}%`,
-              width: `${Math.max(2, trimEndPct - trimStartPct)}%`,
-            }}
-            title="Illustrative waveform pattern, not measured audio peaks"
-          >
-            <div
-              style={styles.waveformStripAudio}
-              aria-hidden="true"
-              title="Illustrative waveform pattern, not measured audio peaks"
-            >
-              {audioWave.map((h, i) => (
-                <span
-                  key={i}
-                  style={{ ...styles.waveformBarAudio, height: `${Math.round(h * 100)}%` }}
-                />
-              ))}
-            </div>
-            <span style={styles.clipLabel}>
-              Game audio &middot; dialogue + waveform
-            </span>
-          </div>
-        </div>
-      </div>
-      <div style={styles.trackRow}>
-        <div style={styles.trackLabel}>BGM</div>
-        <div style={styles.trackLane}>
-          <div
-            style={{
-              ...styles.clipBlock,
-              ...styles.clipBgm,
-              left: `${trimStartPct}%`,
-              width: `${Math.max(2, trimEndPct - trimStartPct)}%`,
-            }}
-          >
-            {bgmApplied ? "BGM ducked mix" : "Optional BGM track (none selected)"}
-          </div>
-        </div>
-      </div>
     </div>
   );
 }

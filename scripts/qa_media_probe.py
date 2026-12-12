@@ -818,7 +818,7 @@ def _verify_configuration_compliance_with(
         "watermark_shadow_disabled": wm.get("shadow", {}).get("enabled") is False,
         "watermark_anchor_y_428": wm.get("anchor_y") == 428,
         "subtitle_font_bungee": sub.get("font_family") == "Bungee Regular",
-        "subtitle_font_size_60": sub.get("font_size_px") == 60,
+        "subtitle_font_size_54": sub.get("font_size_px") == 54,
         "subtitle_stroke_width_0_no_outline": sub.get("stroke_width_px") == 0,
         "subtitle_paint_order_enforced": 'paintOrder: "stroke fill"' in sub_code,
         "subtitle_shadow_enabled": shadow.get("enabled") is True,

@@ -13950,7 +13950,7 @@ test("Workstream 3: editedTimeline SSOT (HOOK + KONTEKS + CORE + dead-air trim),
   assert.ok(mpHtml.includes('data-testid="bumbu-preview-note"'));
 });
 
-test("Workstream 4: Komposisi blurred video bands, Komposisi/Footage mode toggle, and source_width_ratio crop box", () => {
+test("Workstream 4: Komposisi solid matte bands (no CSS blur), Komposisi/Footage mode toggle, and source_width_ratio crop box", () => {
   const layoutConfig = require(path.join(__dirname, "../../config/layout.json"));
   const CropGuide916 = loadJsxComponentForTest("../../src/app/components/review/CropGuide916.jsx");
   const MasterPlayer = loadJsxComponentForTest("../../src/app/components/review/MasterPlayer.jsx");
@@ -13976,7 +13976,7 @@ test("Workstream 4: Komposisi blurred video bands, Komposisi/Footage mode toggle
     assert.ok(footHtml.includes("Komposisi"));
     assert.ok(footHtml.includes("Footage"));
 
-    // 2. Komposisi mode persisted in sessionStorage renders real blurred <video> behind 9:16 composition
+    // 2. Komposisi mode persisted renders solid matte bands, no CSS blur video
     store.side_preview_mode = "composition";
     const compHtml = renderToStaticMarkup(
       React.createElement(MasterPlayer, {
@@ -13985,8 +13985,10 @@ test("Workstream 4: Komposisi blurred video bands, Komposisi/Footage mode toggle
       }),
     );
     assert.ok(compHtml.includes('data-testid="preview-viewport-916"'));
-    assert.ok(compHtml.includes('data-testid="preview-blur-video"'));
-    assert.ok(compHtml.includes("blur(12px)"));
+    assert.ok(!compHtml.includes('data-testid="preview-blur-video"'));
+    assert.ok(compHtml.includes('data-testid="preview-matte-top"'));
+    assert.ok(compHtml.includes('data-testid="preview-matte-bottom"'));
+    assert.ok(!compHtml.includes("blur("));
   } finally {
     global.sessionStorage = prevStorage;
   }
@@ -14006,6 +14008,26 @@ test("Workstream 4: Komposisi blurred video bands, Komposisi/Footage mode toggle
   assert.ok(cgFootHtml.includes(`width:${ratioPct}`));
   assert.ok(cgFootHtml.includes('data-preview-mode="footage"'));
   assert.ok(cgFootHtml.includes('data-testid="live-subtitle-overlay"'));
+});
+
+test("Workstream 7: no CSS blur, timeline dock scrolls, no gimmick lanes, SFX toggle", () => {
+  const fs = require("fs");
+  const mp = fs.readFileSync(path.join(__dirname, "../../src/app/components/review/MasterPlayer.jsx"), "utf8");
+  const cg = fs.readFileSync(path.join(__dirname, "../../src/app/components/review/CropGuide916.jsx"), "utf8");
+  const ws = fs.readFileSync(path.join(__dirname, "../../src/app/views/HighlightReviewWorkspace.jsx"), "utf8");
+  assert.ok(!mp.includes("blur("), "MasterPlayer must not use CSS blur");
+  assert.ok(!cg.includes("backdropFilter"), "crop shade must be clean, no backdrop blur");
+  assert.ok(ws.includes('overflowY: "auto"'), "timeline dock must scroll vertically");
+  assert.ok(!ws.includes('height: dockHeight, overflow: "hidden"'), "explicit dock height must not cut off content");
+  const TrimTimeline = loadJsxComponentForTest("../../src/app/components/review/TrimTimeline.jsx");
+  const tlHtml = renderToStaticMarkup(React.createElement(TrimTimeline, {
+    currentSec: 15, totalDurationSec: 100, originalStartSec: 10, originalEndSec: 40,
+    trimStartSec: 10, trimEndSec: 40, onTrimChange: () => {}, onSeek: () => {}, onResetTrim: () => {},
+  }));
+  assert.ok(!tlHtml.includes(">V1<") && !tlHtml.includes(">A1<") && !tlHtml.includes(">BGM<"), "gimmick lanes removed");
+  const typo = require(path.join(__dirname, "../../config/typography.json"));
+  assert.strictEqual(typo.subtitles.font_size_px, 54, "PRD subtitle font size 54px");
+  assert.strictEqual(typo.subtitles.anchor_y, 1562);
 });
 
 test("Workstream 5: interactive segment split/delete, subtitle track, zoom, and live subtitle style parity", () => {
@@ -14155,7 +14177,7 @@ test("Workstream 6: layout overflow fix, HOOK label, waveform honesty, summary d
   assert.ok(qHtml.includes("KONTEKS: &quot;Bonar tanya sewa&quot;") || qHtml.includes('KONTEKS: "Bonar tanya sewa"'));
   assert.ok(!qHtml.includes("UNIQUE_SPEECH_DUPE_CHECK"));
 
-  // 4. Unspoken word treatment: dimmed (0.42), reveal (0), off (1)
+  // 4. Unspoken word treatment: dimmed (0.75), reveal (0), off (1)
   const wordCard = {
     id: "w1",
     start_sec: 1,
@@ -14176,7 +14198,7 @@ test("Workstream 6: layout overflow fix, HOOK label, waveform honesty, summary d
     }),
   );
   assert.ok(dimHtml.includes('data-word-state="dimmed"'));
-  assert.ok(dimHtml.includes("opacity:0.42"));
+  assert.ok(dimHtml.includes("opacity:0.75"));
 
   const revHtml = renderToStaticMarkup(
     React.createElement(CropGuide916, {
