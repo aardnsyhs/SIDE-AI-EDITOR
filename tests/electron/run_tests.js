@@ -13729,17 +13729,23 @@ test("Workstream 1: WYSIWYG 9:16 preview projects watermark (y=428) and subtitle
   assert.ok(wmY > 0 && wmY < viewportHeight, `Watermark Y=${wmY} must be inside [0, ${viewportHeight}]`);
   assert.ok(subY > 0 && subY < viewportHeight, `Subtitle Y=${subY} must be inside [0, ${viewportHeight}]`);
 
-  // MasterPlayer renders 9:16 composition viewport with sharp band and objectPosition mapped to cropOffsetX
-  const playerHtml = renderToStaticMarkup(
-    React.createElement(MasterPlayer, {
-      src: "file:///tmp/test.mp4",
-      cropOffsetX: 0.25,
-      subtitleCards: [{ id: "sub-w1", start_sec: 1, end_sec: 3, text: "halo warga", source: "ai" }],
-    }),
-  );
-  assert.ok(playerHtml.includes("aspect-ratio:9 / 16"));
-  assert.ok(playerHtml.includes('data-testid="preview-sharp-band"'));
-  assert.ok(playerHtml.includes("object-position:25% 50%"));
+  // MasterPlayer renders 9:16 composition viewport when Komposisi mode is active
+  const prevSess = global.sessionStorage;
+  global.sessionStorage = { getItem: (k) => (k === "side_preview_mode" ? "composition" : null), setItem: () => {} };
+  try {
+    const playerHtml = renderToStaticMarkup(
+      React.createElement(MasterPlayer, {
+        src: "file:///tmp/test.mp4",
+        cropOffsetX: 0.25,
+        subtitleCards: [{ id: "sub-w1", start_sec: 1, end_sec: 3, text: "halo warga", source: "ai" }],
+      }),
+    );
+    assert.ok(playerHtml.includes("aspect-ratio:9 / 16"));
+    assert.ok(playerHtml.includes('data-testid="preview-sharp-band"'));
+    assert.ok(playerHtml.includes("object-position:25% 50%"));
+  } finally {
+    global.sessionStorage = prevSess;
+  }
 });
 
 test("Workstream 2: context lead-in, summary, secondary signal, and KONTEKS preview/timeline rendering", () => {
@@ -13949,7 +13955,7 @@ test("Workstream 4: Komposisi blurred video bands, Komposisi/Footage mode toggle
   const CropGuide916 = loadJsxComponentForTest("../../src/app/components/review/CropGuide916.jsx");
   const MasterPlayer = loadJsxComponentForTest("../../src/app/components/review/MasterPlayer.jsx");
 
-  // 1. Default Komposisi mode renders real blurred <video> behind 9:16 composition + toggle buttons
+  // 1. Default Footage mode renders large 16:9 viewport without blur bg video + toggle buttons
   const prevStorage = global.sessionStorage;
   const store = {};
   global.sessionStorage = {
@@ -13957,21 +13963,6 @@ test("Workstream 4: Komposisi blurred video bands, Komposisi/Footage mode toggle
     setItem: (k, v) => { store[k] = String(v); },
   };
   try {
-    const compHtml = renderToStaticMarkup(
-      React.createElement(MasterPlayer, {
-        src: "file:///tmp/test.mp4",
-        cropOffsetX: 0.5,
-      }),
-    );
-    assert.ok(compHtml.includes('data-testid="preview-viewport-916"'));
-    assert.ok(compHtml.includes('data-testid="preview-blur-video"'));
-    assert.ok(compHtml.includes("blur(12px)"));
-    assert.ok(compHtml.includes('data-testid="preview-mode-toggle"'));
-    assert.ok(compHtml.includes("Komposisi"));
-    assert.ok(compHtml.includes("Footage"));
-
-    // 2. Footage mode persisted in sessionStorage renders 16:9 viewport without blur bg video
-    store.side_preview_mode = "footage";
     const footHtml = renderToStaticMarkup(
       React.createElement(MasterPlayer, {
         src: "file:///tmp/test.mp4",
@@ -13981,6 +13972,21 @@ test("Workstream 4: Komposisi blurred video bands, Komposisi/Footage mode toggle
     assert.ok(footHtml.includes('data-testid="preview-viewport-footage"'));
     assert.ok(footHtml.includes("aspect-ratio:16 / 9"));
     assert.ok(!footHtml.includes('data-testid="preview-blur-video"'));
+    assert.ok(footHtml.includes('data-testid="preview-mode-toggle"'));
+    assert.ok(footHtml.includes("Komposisi"));
+    assert.ok(footHtml.includes("Footage"));
+
+    // 2. Komposisi mode persisted in sessionStorage renders real blurred <video> behind 9:16 composition
+    store.side_preview_mode = "composition";
+    const compHtml = renderToStaticMarkup(
+      React.createElement(MasterPlayer, {
+        src: "file:///tmp/test.mp4",
+        cropOffsetX: 0.5,
+      }),
+    );
+    assert.ok(compHtml.includes('data-testid="preview-viewport-916"'));
+    assert.ok(compHtml.includes('data-testid="preview-blur-video"'));
+    assert.ok(compHtml.includes("blur(12px)"));
   } finally {
     global.sessionStorage = prevStorage;
   }

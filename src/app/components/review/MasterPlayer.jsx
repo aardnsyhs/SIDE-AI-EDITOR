@@ -77,7 +77,7 @@ export default function MasterPlayer({
     } catch {
       // ignore storage errors
     }
-    return 'composition';
+    return 'footage';
   });
   const [videoError, setVideoError] = useState(null);
 
