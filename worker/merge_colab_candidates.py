@@ -145,6 +145,73 @@ def discover_slices(jobs_dir: Path):
     return found
 
 
+def _span(cand, start_key, end_key):
+    s, e = cand.get(start_key), cand.get(end_key)
+    if isinstance(s, (int, float)) and isinstance(e, (int, float)) and e > s:
+        return float(s), float(e)
+    return None
+
+
+def resolve_window_overlaps(candidates):
+    """Dedupe same-moment overlaps, keep distinct overlapping windows.
+
+    Returns (kept_candidates, warnings). Core overlap >=50% of the
+    shorter core means both slices found the same moment: keep higher
+    ranking_score, record dropped id in survivor provenance. Window
+    overlap with distinct cores is legitimate (context lead-in across
+    slice boundary): keep both, warn in provenance + limitations.
+    """
+    warnings = []
+    ordered = sorted(candidates, key=lambda c: (
+        c.get("window_start_sec") if isinstance(c.get("window_start_sec"), (int, float)) else 0.0))
+    kept = []
+    for cand in ordered:
+        win = _span(cand, "window_start_sec", "window_end_sec")
+        core = _span(cand, "core_start_sec", "core_end_sec") or win
+        dropped = False
+        for prev in kept:
+            pwin = _span(prev, "window_start_sec", "window_end_sec")
+            if not win or not pwin:
+                continue
+            overlap = min(win[1], pwin[1]) - max(win[0], pwin[0])
+            if overlap <= 0.001:
+                continue
+            pcore = _span(prev, "core_start_sec", "core_end_sec") or pwin
+            core_overlap = min(core[1], pcore[1]) - max(core[0], pcore[0])
+            shorter_core = min(core[1] - core[0], pcore[1] - pcore[0])
+            same_moment = shorter_core > 0 and core_overlap / shorter_core >= 0.5
+            msg = (f"rebased windows overlap: {prev.get('candidate_id')} "
+                   f"{pwin[0]}-{pwin[1]} vs {cand.get('candidate_id')} "
+                   f"{win[0]}-{win[1]} (overlap {overlap:.2f}s)")
+            if same_moment:
+                cand_score = cand.get("ranking_score") or 0
+                prev_score = prev.get("ranking_score") or 0
+                loser, winner = (prev, cand) if cand_score > prev_score else (cand, prev)
+                warnings.append(msg + f"; same core moment, dropped {loser.get('candidate_id')}")
+                prov = winner.setdefault("provenance", {})
+                if isinstance(prov, dict):
+                    prov.setdefault("overlap_deduped_candidate_ids", []).append(
+                        loser.get("candidate_id"))
+                    prov["overlap_warning"] = msg
+                if loser is cand:
+                    dropped = True
+                else:
+                    kept.remove(prev)
+                break
+            warnings.append(msg + "; distinct cores, keeping both")
+            for c in (prev, cand):
+                prov = c.setdefault("provenance", {})
+                if isinstance(prov, dict):
+                    prov["overlap_warning"] = msg
+                lims = c.setdefault("limitations", [])
+                if isinstance(lims, list) and msg not in lims:
+                    lims.append("Window overlaps neighbouring candidate "
+                                "(slice overlap / context lead-in); cores are distinct.")
+        if not dropped:
+            kept.append(cand)
+    return kept, warnings
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("jobs_dir", type=Path,
@@ -225,18 +292,16 @@ def main() -> int:
         offset += p["duration"]
         total_duration += p["duration"]
 
-    # Sanity: rebased windows must not overlap (each slice is disjoint).
-    windows = sorted(
-        (c["window_start_sec"], c["window_end_sec"], c["candidate_id"])
-        for c in merged_candidates
-        if isinstance(c.get("window_start_sec"), (int, float))
-    )
-    for (s1, e1, id1), (s2, e2, _id2) in zip(windows, windows[1:]):
-        if s2 < e1 - 0.001:
-            print(f"ERROR: rebased windows overlap: {id1} {s1}-{e1} vs "
-                  f"{s2}-{e2}. Offsets are wrong — check slice durations.",
-                  file=sys.stderr)
-            return 2
+    # Overlapping rebased windows are expected, not an offset error:
+    # pipeline slices are 180s with 30s overlap, and context lead-in /
+    # core expansion can push a candidate window across a slice boundary
+    # (live 2026-12-14: 268.96-332.0 vs 300.7-381.1). Never fail the
+    # whole job for overlap. Dedupe only when cores overlap >=50% of
+    # the shorter core (same moment seen by two slices), keeping the
+    # higher ranking_score; otherwise keep both and record provenance.
+    merged_candidates, overlap_warnings = resolve_window_overlaps(merged_candidates)
+    for w in overlap_warnings:
+        print(f"WARNING: {w}", file=sys.stderr)
 
     merged_candidates.sort(key=lambda c: c.get("window_start_sec", 0.0))
     by_status: dict = {}
