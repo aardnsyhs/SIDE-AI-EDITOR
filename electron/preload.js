@@ -84,4 +84,15 @@ contextBridge.exposeInMainWorld('electronAPI', {
   setColabWhisperModel: (whisperModel) => ipcRenderer.invoke('colab:set-whisper-model', { whisperModel }),
   getColabCliStatus: () => ipcRenderer.invoke('colab:get-cli-status'),
   logoutColabCli: () => ipcRenderer.invoke('colab:cli-logout'),
+
+  // Reference-video style presets
+  importReference: () => ipcRenderer.invoke('reference:import'),
+  listReferencePresets: () => ipcRenderer.invoke('reference:list-presets'),
+  saveReferencePreset: (preset) => ipcRenderer.invoke('reference:save-preset', { preset }),
+  analyzeReference: (path) => ipcRenderer.invoke('reference:analyze', { path }),
+  onReferenceEvent: (cb) => {
+    const handler = (_e, msg) => cb(msg);
+    ipcRenderer.on('reference:event', handler);
+    return () => ipcRenderer.removeListener('reference:event', handler);
+  },
 });

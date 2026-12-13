@@ -1,0 +1,88 @@
+{
+  "schema_version": 1,
+  "preset_id": "funny-kuclip",
+  "name": "Funny (kuclip style)",
+  "style_label": "funny",
+  "elements": {
+    "hook": {
+      "enabled": true,
+      "duration_sec": 1.5,
+      "style": "pre-clip-beat"
+    },
+    "cut": {
+      "enabled": true,
+      "median_shot_sec": 2.3,
+      "min_shot_sec": 0.5,
+      "rapid_burst": true
+    },
+    "zoom": {
+      "enabled": true,
+      "punch_scale": 1.15,
+      "punch_hold_sec": 0.6,
+      "slow_push_total": 0.06
+    },
+    "flash": {
+      "enabled": true,
+      "duration_sec": 0.12,
+      "color": "#ffffff",
+      "opacity": 0.5,
+      "every_nth_cut": 3
+    },
+    "tint": {
+      "enabled": true,
+      "color": "#7dff8a",
+      "opacity": 0.28,
+      "duration_sec": 0.35,
+      "mode": "punch"
+    },
+    "sticker": {
+      "enabled": false,
+      "kind": "emoji-text",
+      "scale": 1,
+      "position": "top-right"
+    },
+    "onomatopoeia": {
+      "enabled": true,
+      "words": [
+        "bhaaap",
+        "zhaaang",
+        "duk",
+        "wush"
+      ],
+      "rotation_deg": -8,
+      "duration_sec": 0.7,
+      "every_nth_cut": 2
+    },
+    "replay": {
+      "enabled": true,
+      "tail_sec": 2.5,
+      "speed": 0.5
+    },
+    "sfx": {
+      "enabled": true,
+      "kinds": [
+        "pop",
+        "whoosh"
+      ],
+      "gain_db": -14,
+      "duck_bgm": true
+    },
+    "subtitle": {
+      "enabled": true,
+      "word_pop_scale": 1.08,
+      "keyword_color": "#ffb020",
+      "max_words_per_card": 4
+    }
+  },
+  "identity_lock": {
+    "watermark_text": "[ SIDE ] • oX",
+    "subtitle_font": "Bungee",
+    "subtitle_anchor_y": 1562,
+    "grade_id": "side-ox"
+  },
+  "provenance": {
+    "backend": "builtin",
+    "measured_from": "kuclip0 reference (32.27s, 14 cuts)"
+  },
+  "notes": "Measured locally with ffprobe/scene-detect/loudnorm; no model call."
+}

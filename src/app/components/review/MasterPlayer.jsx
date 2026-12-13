@@ -46,6 +46,7 @@ export default function MasterPlayer({
   onEditedTimeUpdate,
   seekTargetSec = null,
   onToggleFocusPreview,
+  referenceEvents = [],
 }) {
   const videoRef = useRef(null);
   const lastSyncTimeRef = useRef(0);
@@ -608,6 +609,24 @@ export default function MasterPlayer({
             <p style={styles.errorText}>{videoError}</p>
           </div>
         )}
+
+        {/* Reference-preset effects: same deriveEffectEvents() output
+            the export filter graph consumes (preview/export parity).
+            Rendered under CropGuide916 so watermark/subtitles stay on top. */}
+        {(referenceEvents || [])
+          .filter((ev) => editedTime >= ev.at_sec && editedTime < ev.at_sec + (ev.duration_sec || 0))
+          .map((ev, i) => {
+            if (ev.kind === 'flash' || ev.kind === 'tint') {
+              return <div key={i} aria-hidden="true" style={{ position: 'absolute', inset: 0, background: ev.color, opacity: ev.opacity, pointerEvents: 'none' }} />;
+            }
+            if (ev.kind === 'onomatopoeia') {
+              return <div key={i} aria-hidden="true" style={{ position: 'absolute', left: 0, right: 0, top: '62%', textAlign: 'center', fontFamily: 'Bungee, sans-serif', fontSize: 44, color: '#fff', WebkitTextStroke: '2px #000', transform: `rotate(${ev.rotation_deg || 0}deg)`, pointerEvents: 'none' }}>{ev.text}</div>;
+            }
+            if (ev.kind === 'sticker') {
+              return <div key={i} aria-hidden="true" style={{ position: 'absolute', right: 24, top: '27%', fontSize: 56, color: '#ffb020', pointerEvents: 'none' }}>★</div>;
+            }
+            return null;
+          })}
 
         {/* 9:16 Portrait Framing Guide & Live Subtitle Overlay */}
         <CropGuide916

@@ -41,6 +41,8 @@ import MasterPlayer from "../components/review/MasterPlayer";
 import TrimTimeline from "../components/review/TrimTimeline";
 import CandidateQueue from "../components/review/CandidateQueue";
 import EvidenceInspector from "../components/review/EvidenceInspector";
+import ReferencePresetPanel from "../components/review/ReferencePresetPanel";
+import { applyElementToggles, deriveEffectEvents } from "../../../shared/referencePreset";
 import ExportHandoffModal from "../components/review/ExportHandoffModal";
 import { Button } from "../components/ui/button";
 import { Badge } from "../components/ui/badge";
@@ -840,6 +842,18 @@ export default function HighlightReviewWorkspace() {
     return { ...tl, _absCardMap: absMap };
   }, [selectedCandidate, selectedVod]);
 
+  // Reference-preset events for preview: identical derivation the
+  // handoff/export uses, from edited-timeline segment starts.
+  const referenceEventsFor = useCallback((candidate, timeline) => {
+    if (!candidate?.reference_preset || !timeline) return [];
+    const preset = applyElementToggles(candidate.reference_preset, candidate.reference_toggles || {});
+    const editPoints = (timeline.renderSegOffsets || []).map((seg) => seg.edited_start_sec);
+    return deriveEffectEvents(preset, { durationSec: timeline.totalEditedSec, editPointsSec: editPoints });
+  }, []);
+  const previewReferenceEvents = useMemo(
+    () => referenceEventsFor(selectedCandidate, editedTimeline),
+    [referenceEventsFor, selectedCandidate, editedTimeline],
+  );
   const undoStackRef = useRef([]);
   const redoStackRef = useRef([]);
 
@@ -865,6 +879,15 @@ export default function HighlightReviewWorkspace() {
     },
     [],
   );
+
+  const handleReferencePresetChange = useCallback((preset, toggles) => {
+    if (!selectedCandidateId) return;
+    applyCandidatesUpdate((prev) => prev.map((c) => (
+      c.id === selectedCandidateId
+        ? { ...c, reference_preset: preset, reference_toggles: toggles }
+        : c
+    )), selectedCandidateId);
+  }, [applyCandidatesUpdate, selectedCandidateId]);
 
   const handleUndo = useCallback(() => {
     if (undoStackRef.current.length === 0) return;
@@ -1398,6 +1421,10 @@ export default function HighlightReviewWorkspace() {
         core_end_sec: c.core_end_sec ?? null,
         beat_times_sec: Array.isArray(c.beat_times_sec) ? c.beat_times_sec : [],
         emphasis_words: Array.isArray(c.emphasis_words) ? c.emphasis_words : [],
+        reference_preset: c.reference_preset
+          ? applyElementToggles(c.reference_preset, c.reference_toggles || {})
+          : null,
+        reference_events: referenceEventsFor(c, candTimeline),
       };
       }),
     };
@@ -2512,7 +2539,9 @@ export default function HighlightReviewWorkspace() {
             onEditedTimeUpdate={setEditedPlaySec}
             seekTargetSec={seekTargetSec}
             onToggleFocusPreview={() => setFocusPreview((p) => !p)}
+            referenceEvents={previewReferenceEvents}
           />
+          <ReferencePresetPanel candidate={selectedCandidate} onChange={handleReferencePresetChange} />
         </section>
 
         {/* Right 54px Icon Rail (Inspector drawer is CLOSED by default) */}

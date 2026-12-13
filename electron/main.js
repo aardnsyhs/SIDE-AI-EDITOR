@@ -33,6 +33,7 @@ const { registerAnalysisIpc } = require('./ipc/analysisIpc');
 const { registerReviewIpc } = require('./ipc/reviewIpc');
 const { registerRenderIpc } = require('./ipc/renderIpc');
 const { registerColabIpc } = require('./ipc/colabIpc');
+const { registerReferenceIpc } = require('./ipc/referenceIpc');
 
 let colabRuntimeCleanup = null;
 
@@ -498,6 +499,7 @@ if (app && typeof app.whenReady === 'function') {
     registerReviewIpc(ctx);
     registerRenderIpc(ctx);
     const colabCtrl = registerColabIpc(ctx);
+    registerReferenceIpc(ctx);
     // Stale RUNNING reconciliation: list-vods reads live state from the
     // local worker registry and both Colab runners, so a RUNNING
     // checkpoint with no live job reads as UNKNOWN after an app restart

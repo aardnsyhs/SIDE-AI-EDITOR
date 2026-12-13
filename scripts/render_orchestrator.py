@@ -55,6 +55,7 @@ from scripts.runtime_safety import (  # noqa: E402 - repo-root sys.path bootstra
 
 _config_loader: Any = importlib.import_module("scripts.config_loader")
 _typography_utils: Any = importlib.import_module("scripts.typography_utils")
+_reference_preset: Any = importlib.import_module("scripts.reference_preset")
 
 logger = configure_logging("side.render_orchestrator")
 
@@ -950,6 +951,7 @@ def build_base_filter_graph(
     reframe_times_sec: list = None,
     hook_duration_sec: float = 0.0,
     layout: dict = None,
+    reference_events: list = None,
 ) -> str:
     """
     Builds the 1080x1920 3-band layout FFmpeg filter_complex graph from config/layout.json.
@@ -1019,7 +1021,13 @@ def build_base_filter_graph(
             f"tpad=start_mode=clone:start_duration={float(hook_duration_sec):g},"
             "setpts=PTS-STARTPTS"
         )
-    overlay_tail = f"{hook_pad},{build_ass_filter_arg(ass_path)}" if ass_path else hook_pad
+    # Reference-preset effects (flash/tint/onomatopoeia/sticker) ride
+    # after overlay, before ASS, so watermark/subtitles stay on top and
+    # ungraded. Events are the exact deriveEffectEvents() output the
+    # preview consumed (preview/export parity).
+    ref_fragments = _reference_preset.build_reference_filter_fragments(reference_events)
+    ref_tail = ("," + ",".join(ref_fragments)) if ref_fragments else ""
+    overlay_tail = f"{hook_pad}{ref_tail},{build_ass_filter_arg(ass_path)}" if ass_path else f"{hook_pad}{ref_tail}"
 
     return (
         f"[0:v]split=2[raw_main][raw_bg];"
@@ -1139,6 +1147,7 @@ def render_qsv_base_video(
     fallback_allowed: bool = True,
     reframe_times_sec: list = None,
     hook_duration_sec: float = 0.0,
+    reference_events: list = None,
 ) -> tuple[bool, str]:
     """
     Renders the 1080x1920 60fps 3-band layout using hardware acceleration:
@@ -1156,6 +1165,7 @@ def render_qsv_base_video(
         duration_sec=duration,
         reframe_times_sec=reframe_times_sec,
         hook_duration_sec=hook_duration_sec,
+        reference_events=reference_events,
     )
 
     def build_cmd(active_encoder: str) -> list:
@@ -1383,6 +1393,7 @@ def render_fused_qsv_ass(
     fallback_allowed: bool = True,
     reframe_times_sec: list = None,
     hook_duration_sec: float = 0.0,
+    reference_events: list = None,
 ) -> tuple[bool, str]:
     """
     Single-pass FFmpeg fused pipeline: 3-band layout + libass subtitles + hardware QSV
@@ -1398,6 +1409,7 @@ def render_fused_qsv_ass(
         duration_sec=duration,
         reframe_times_sec=reframe_times_sec,
         hook_duration_sec=hook_duration_sec,
+        reference_events=reference_events,
     )
     final_path = Path(final_out_path)
     tmp_out_path = str(final_path.with_name(f".{final_path.stem}.{uuid.uuid4().hex[:8]}.tmp.mp4"))
@@ -2014,6 +2026,17 @@ def render_candidate(
             else 0.0
         )
         render_duration_sec = duration + hook_duration_sec
+        # Reference preset (optional): re-validate at render boundary;
+        # invalid preset fails closed rather than rendering unstyled.
+        reference_events = candidate.get("reference_events") or []
+        _ref_preset = candidate.get("reference_preset")
+        if _ref_preset is not None:
+            _ref_errors = _reference_preset.validate_reference_preset(_ref_preset)
+            if _ref_errors:
+                raise RuntimeError(
+                    f"Invalid reference preset for candidate {cid}: {'; '.join(_ref_errors)}")
+            if not isinstance(reference_events, list):
+                raise RuntimeError(f"reference_events must be a list for candidate {cid}")
         bumbu_cfg = resolve_typography_settings().get("mode1_bumbu") or {}
         bumbu_plan = _typography_utils.plan_mode1_bumbu(
             subtitle_cards,
@@ -2055,6 +2078,15 @@ def render_candidate(
                 "kind": "whoosh",
                 "reason": "camera_reframe",
             })
+        # Reference-preset SFX cues (edited-timeline seconds, hook incl.)
+        if sfx_enabled:
+            for _ev in reference_events:
+                if isinstance(_ev, dict) and _ev.get("kind") == "sfx":
+                    sfx_events.append({
+                        "time_sec": round(float(_ev.get("at_sec", 0)), 3),
+                        "kind": str(_ev.get("sfx_kind", "pop")),
+                        "reason": "reference_preset",
+                    })
         explicit_times = (bumbu_plan.get("explicit_emphasis_times_sec") or []) if sfx_enabled else []
         for i, t in enumerate(explicit_times):
             sfx_events.append({
@@ -2133,6 +2165,7 @@ def render_candidate(
                 encoder=encoder,
                 reframe_times_sec=reframe_times,
                 hook_duration_sec=hook_duration_sec,
+                reference_events=reference_events,
             )
             t_fused = time.perf_counter() - t0
             if not ok_fused:
