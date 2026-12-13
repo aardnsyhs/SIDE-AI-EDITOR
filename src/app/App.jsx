@@ -6,6 +6,7 @@ import Library from './views/Library';
 import ImportVod from './views/ImportVod';
 import Settings from './views/Settings';
 import HighlightReviewWorkspace from './views/HighlightReviewWorkspace';
+import StyleReference from './views/StyleReference';
 import ReviewErrorBoundary from './components/ReviewErrorBoundary';
 import { onMenuImportVod } from './utils/electronClient';
 import { colors } from './theme';
@@ -33,6 +34,7 @@ function AppShell() {
               </ReviewErrorBoundary>
             )}
           />
+          <Route path="/style-reference" element={<StyleReference />} />
           <Route path="/import" element={<ImportVod />} />
           <Route path="/settings" element={<Settings />} />
         </Routes>

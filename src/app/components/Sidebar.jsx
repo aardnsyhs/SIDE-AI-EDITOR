@@ -6,6 +6,7 @@ import {
   Upload,
   Settings,
   Film,
+  Sparkles,
   ChevronsLeft,
   ChevronsRight,
 } from 'lucide-react';
@@ -15,6 +16,7 @@ const NAV_ITEMS = [
   { to: '/', icon: LayoutDashboard, label: 'Dashboard', end: true },
   { to: '/library', icon: Library, label: 'VOD Library' },
   { to: '/review', icon: Film, label: 'Highlight Review' },
+  { to: '/style-reference', icon: Sparkles, label: 'Style Referensi' },
   { to: '/import', icon: Upload, label: 'Import VOD' },
   { to: '/settings', icon: Settings, label: 'Settings' },
 ];

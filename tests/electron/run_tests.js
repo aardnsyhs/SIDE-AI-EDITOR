@@ -5423,7 +5423,7 @@ test("Block 4E-4: direct analysisIpc and renderIpc handlers enforce compatibilit
   }
 });
 
-test("Block 4E-5: shared/subtitleUtils preserves 34 exports, shim identity, extractAcousticEvents, and Node/DOM independence", () => {
+test("Block 4E-5: shared/subtitleUtils preserves 38 exports, shim identity, extractAcousticEvents, and Node/DOM independence", () => {
   const repoRoot = path.resolve(__dirname, "..", "..");
   const sharedPath = path.join(repoRoot, "shared", "subtitleUtils.js");
   const shimPath = path.join(
@@ -5467,6 +5467,10 @@ test("Block 4E-5: shared/subtitleUtils preserves 34 exports, shim identity, extr
     "WORDLESS_MAX_SEC_PER_WORD",
     "WORDLESS_MIN_DISPLAY_SEC",
     "WHISPER_TIMESTAMP_BIAS_SEC",
+    "MIN_WORD_DURATION_SEC",
+    "sanitizeTimedWords",
+    "wordTimingShiftSec",
+    "cardTimingCorrected",
     "effectiveWordEndSec",
     "cardDisplayEndSec",
     "wordsAlignWithText",
@@ -5474,7 +5478,7 @@ test("Block 4E-5: shared/subtitleUtils preserves 34 exports, shim identity, extr
     "shiftSubtitleCards",
   ];
 
-  assert.strictEqual(Object.keys(sharedMod).length, 34);
+  assert.strictEqual(Object.keys(sharedMod).length, 38);
   assert.deepStrictEqual(
     Object.keys(sharedMod).sort(),
     [...expectedExports].sort(),
@@ -5497,7 +5501,7 @@ test("Block 4E-5: shared/subtitleUtils preserves 34 exports, shim identity, extr
   const sharedSrc = fs.readFileSync(sharedPath, "utf8");
   const sandbox = { module: { exports: {} }, exports: {} };
   vm.runInNewContext(sharedSrc, sandbox);
-  assert.strictEqual(Object.keys(sandbox.module.exports).length, 34);
+  assert.strictEqual(Object.keys(sandbox.module.exports).length, 38);
 
   // Direct extractAcousticEvents coverage (top-level, nested intervals, combined, empty/invalid inputs)
   assert.deepStrictEqual(sharedMod.extractAcousticEvents(null), []);
@@ -14264,6 +14268,102 @@ test("Hotfix: HighlightReviewWorkspace renders non-blank and ReviewErrorBoundary
   assert.ok(fallbackHtml.includes("Highlight Review failed to render"));
   assert.ok(fallbackHtml.includes("Cannot access &#x27;handleSeek&#x27; before initialization") || fallbackHtml.includes("Cannot access 'handleSeek' before initialization"));
   assert.ok(fallbackHtml.includes('data-testid="review-error-retry"'));
+});
+
+// ---- Style Referensi page (moved out of Highlight Review) ----
+
+test("style-reference: page mounts at its route with import, Omni analysis, preset list, identity lock", () => {
+  const { MemoryRouter, Routes, Route } = require("react-router-dom");
+  const StyleReference = loadJsxComponentForTest(
+    "../../src/app/views/StyleReference.jsx",
+  );
+  const html = renderToStaticMarkup(
+    React.createElement(
+      MemoryRouter,
+      { initialEntries: ["/style-reference"] },
+      React.createElement(
+        Routes,
+        null,
+        React.createElement(Route, {
+          path: "/style-reference",
+          element: React.createElement(StyleReference),
+        }),
+      ),
+    ),
+  );
+  assert.ok(html.includes("Style Referensi"));
+  assert.ok(html.includes("Import video referensi"));
+  assert.ok(html.includes("Analisis di Colab (Omni)"));
+  assert.ok(html.includes("Funny (kuclip style)")); // built-in preset listed
+  assert.ok(html.includes("Identity Lock"));
+  assert.ok(html.includes("[ SIDE ]")); // identity lock note
+  assert.ok(html.includes('href="/review"')); // link back to Highlight Review
+  // 1280x720 no-stacking layout: fixed two-column grid, page clips overflow
+  assert.ok(html.includes("grid-template-columns:360px minmax(0, 1fr)"));
+  assert.ok(html.includes("overflow:hidden"));
+});
+
+test("style-reference: sidebar links to the page and App registers the route", () => {
+  const { MemoryRouter } = require("react-router-dom");
+  const Sidebar = loadJsxComponentForTest("../../src/app/components/Sidebar.jsx");
+  const html = renderToStaticMarkup(
+    React.createElement(
+      MemoryRouter,
+      { initialEntries: ["/style-reference"] },
+      React.createElement(Sidebar),
+    ),
+  );
+  assert.ok(html.includes('href="/style-reference"'));
+  assert.ok(html.includes("Style Referensi"));
+  const appSrc = fs.readFileSync(
+    path.join(__dirname, "../../src/app/App.jsx"), "utf8",
+  );
+  assert.ok(appSrc.includes('path="/style-reference"'));
+  assert.ok(appSrc.includes("StyleReference"));
+});
+
+test("style-reference: Highlight Review keeps only the compact picker bar", () => {
+  const { MemoryRouter } = require("react-router-dom");
+  const ReferencePresetPanel = loadJsxComponentForTest(
+    "../../src/app/components/review/ReferencePresetPanel.jsx",
+  );
+  const { BUILTIN_FUNNY_PRESET } = require(
+    path.join(__dirname, "../../shared/referencePreset"),
+  );
+  const html = renderToStaticMarkup(
+    React.createElement(
+      MemoryRouter,
+      { initialEntries: ["/review"] },
+      React.createElement(ReferencePresetPanel, {
+        candidate: {
+          id: "cand-1",
+          reference_preset: BUILTIN_FUNNY_PRESET,
+          reference_toggles: { flash: false },
+        },
+        onChange: () => {},
+      }),
+    ),
+  );
+  assert.ok(html.includes("Pilih preset style referensi"));
+  assert.ok(html.includes("Funny (kuclip style)"));
+  assert.ok(html.includes("Elemen (")); // toggles popover summary
+  assert.ok(html.includes('href="/style-reference"')); // manage link
+  assert.ok(html.includes("height:36px")); // fixed-height bar, no stacking
+  // Heavy workflow moved out: no import / analysis controls in Review
+  assert.ok(!html.includes("Import video referensi"));
+  assert.ok(!html.includes("Analisis di Colab"));
+  // No candidate, no bar (player keeps the full column)
+  const empty = renderToStaticMarkup(
+    React.createElement(
+      MemoryRouter,
+      { initialEntries: ["/review"] },
+      React.createElement(ReferencePresetPanel, {
+        candidate: null,
+        onChange: () => {},
+      }),
+    ),
+  );
+  assert.strictEqual(empty, "");
 });
 
 // Summary runner

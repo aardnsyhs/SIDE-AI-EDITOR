@@ -27,6 +27,7 @@ const {
   projectSubtitleCardsForHandoff,
   shiftSubtitleCards,
   cardDisplayEndSec,
+  sanitizeTimedWords,
 } = require('../../shared/subtitleUtils');
 
 // Fast RP dialogue with a 0.75s pause after "dulu" (10.70 -> 11.45).
@@ -409,4 +410,68 @@ test('AI cards shift by the measured Whisper early-boundary bias, manual cards d
   assert.equal(display[0].words[1].start_sec, 10.55);
   assert.equal(display[1].start_sec, 12.0);
   // Stored cards are untouched; only the display sequence shifts.
+});
+
+test('measured-alignment cards are not re-shifted by the legacy bias', () => {
+  const display = normalizeSubtitleCardsForDisplay([
+    {
+      id: 'sub-1',
+      start_sec: 10.0,
+      end_sec: 11.0,
+      text: 'halo dunia',
+      source: 'ai',
+      timing_corrected: true,
+      subtitle_timing: {
+        method: 'energy_onset_refinement',
+        timing_corrected: true,
+        measured_offset_sec: 0.15,
+        correction_applied_sec: 0.15,
+      },
+      words: [
+        {
+          word: 'halo', start_sec: 10.0, end_sec: 10.4,
+          alignment_status: 'ALIGNED', timing_source: 'energy_onset',
+          confidence: 0.8,
+        },
+        {
+          word: 'dunia', start_sec: 10.5, end_sec: 11.0,
+          timing_source: 'measured_offset',
+        },
+      ],
+    },
+  ]);
+  assert.equal(display[0].start_sec, 10.0);
+  assert.equal(display[0].words[0].start_sec, 10.0);
+  assert.equal(display[0].words[0].confidence, 0.8);
+  assert.equal(display[0].words[1].start_sec, 10.5);
+});
+
+test('sanitizeTimedWords drops degenerate/duplicate and splits overlaps', () => {
+  const words = sanitizeTimedWords([
+    { word: 'Hai', start_sec: 1.0, end_sec: 1.01 },
+    { word: 'bang', start_sec: 1.0, end_sec: 1.6, confidence: 0.9 },
+    { word: 'tunggu', start_sec: 1.4, end_sec: 2.0 },
+    { word: 'ceng', start_sec: 1.45, end_sec: 1.55 },
+  ]);
+  assert.deepEqual(words.map((w) => w.word), ['bang', 'tunggu']);
+  assert.equal(words[0].end_sec, 1.5);
+  assert.equal(words[1].start_sec, 1.5);
+  assert.equal(words[0].confidence, 0.9);
+});
+
+test('buildSubtitleCardsFromSpeech sanitizes legacy overlapping words', () => {
+  const cards = buildSubtitleCardsFromSpeech([
+    {
+      start_sec: 1.0,
+      end_sec: 2.0,
+      text: 'Hai bang tunggu',
+      words: [
+        { word: 'Hai', start_sec: 1.0, end_sec: 1.01 },
+        { word: 'bang', start_sec: 1.0, end_sec: 1.6 },
+        { word: 'tunggu', start_sec: 1.4, end_sec: 2.0 },
+      ],
+    },
+  ]);
+  assert.equal(cards[0].text, 'bang tunggu');
+  assert.ok(cards[0].words[1].start_sec >= cards[0].words[0].end_sec - 0.001);
 });

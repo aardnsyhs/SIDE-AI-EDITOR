@@ -43,20 +43,119 @@ const MAX_WORD_DISPLAY_SEC = PAUSE_ABSORBED_WORD_SEC;
 // time so short hand-checked cards are not cut early.
 const WORDLESS_MAX_SEC_PER_WORD = 1.0;
 const WORDLESS_MIN_DISPLAY_SEC = 2.5;
-// Whisper DTW word-timestamp bias correction (live defect: subtitles
-// still appear before the voice after pause-aware grouping removed
-// every negative constant from this chain; card start was exactly the
-// Whisper word start). FA-Bench (arXiv 2609.32396) measured Whisper
-// word boundaries about 150ms early at both start and end against
-// human-annotated boundaries, durations right to within 16ms, so the
-// correction is a pure +150ms shift of AI cards and their words at
-// display normalization, the one sequence preview and export share.
-// Manual cards are exempt: their timing is the user's explicit edit.
-// Stored cards keep raw Whisper times; recalibrate by comparing card
-// starts against forced alignment or known onsets on a real clip and
-// adjusting this single constant (mirrored in
-// worker/import_colab_transcript.py; keep both in sync).
+// Legacy Whisper DTW bias shift. The worker now sanitizes word times
+// and runs energy-onset forced alignment after Whisper unload, storing
+// the measured onset offset as subtitle_timing provenance; words/cards
+// carrying that measured correction (timing_source energy_onset or
+// measured_offset, alignment_status ALIGNED, or card timing_corrected)
+// must NOT be shifted again. This blind +150ms shift remains only as
+// the fallback for legacy cards with no measured provenance. Manual
+// cards are exempt: their timing is the user's explicit edit.
+// Mirrored in worker/import_colab_transcript.py; keep both in sync.
 const WHISPER_TIMESTAMP_BIAS_SEC = 0.15;
+const MIN_WORD_DURATION_SEC = 0.02;
+
+function wordConfidence(w) {
+  if (!w || typeof w !== 'object') return null;
+  for (const key of ['confidence', 'token_probability']) {
+    const v = Number(w[key]);
+    if (w[key] !== undefined && Number.isFinite(v) && v >= 0 && v <= 1) return v;
+  }
+  return null;
+}
+
+function cardTimingCorrected(card) {
+  if (!card || typeof card !== 'object') return false;
+  if (card.timing_corrected === true) return true;
+  const prov = card.subtitle_timing;
+  return Boolean(prov && typeof prov === 'object' && prov.timing_corrected === true);
+}
+
+// Display shift for one AI word/card: 0 when measured alignment already
+// corrected it, the legacy bias otherwise.
+function wordTimingShiftSec(card, word) {
+  if (cardTimingCorrected(card)) return 0;
+  if (word && (word.timing_source === 'energy_onset' || word.timing_source === 'measured_offset')) return 0;
+  if (word && word.alignment_status === 'ALIGNED') return 0;
+  return WHISPER_TIMESTAMP_BIAS_SEC;
+}
+
+// Sanitize timed words to monotonic, non-overlapping timing, mirroring
+// worker/colab_pipeline.py sanitize_timed_words: drop invalid and
+// degenerate (<20ms) words, duplicate starts, and same-text overlap
+// duplicates (keeping higher confidence/longer); split remaining
+// different-word overlaps at the midpoint, dropping a contained word
+// that cannot keep the minimum duration.
+function sanitizeTimedWords(words) {
+  if (!Array.isArray(words)) return [];
+  const candidates = [];
+  words.forEach((raw, index) => {
+    if (!raw || typeof raw.word !== 'string' || !raw.word.trim()) return;
+    const start = roundSec(Number(raw.start_sec));
+    const end = roundSec(Number(raw.end_sec));
+    if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0) return;
+    if (end - start < MIN_WORD_DURATION_SEC - WORD_EPSILON) return;
+    candidates.push({ index, word: { ...raw, word: raw.word.trim(), start_sec: start, end_sec: end } });
+  });
+  candidates.sort((a, b) => a.word.start_sec - b.word.start_sec || a.word.end_sec - b.word.end_sec || a.index - b.index);
+  const rank = (item) => {
+    const conf = wordConfidence(item.word);
+    return [conf === null ? -1 : conf, item.word.end_sec - item.word.start_sec, -item.index];
+  };
+  const outranks = (a, b) => {
+    const ra = rank(a); const rb = rank(b);
+    return ra[0] !== rb[0] ? ra[0] > rb[0] : ra[1] !== rb[1] ? ra[1] > rb[1] : ra[2] > rb[2];
+  };
+  const deduped = [];
+  for (const item of candidates) {
+    const prev = deduped[deduped.length - 1];
+    if (prev && Math.abs(item.word.start_sec - prev.word.start_sec) <= WORD_EPSILON) {
+      if (outranks(item, prev)) deduped[deduped.length - 1] = item;
+      continue;
+    }
+    deduped.push(item);
+  }
+  const out = [];
+  for (const item of deduped) {
+    const word = item.word;
+    const prevItem = out[out.length - 1];
+    if (prevItem) {
+      const prev = prevItem.word;
+      const overlap = Math.min(word.end_sec, prev.end_sec) - Math.max(word.start_sec, prev.start_sec);
+      if (overlap > WORD_EPSILON) {
+        const shorter = Math.min(word.end_sec - word.start_sec, prev.end_sec - prev.start_sec);
+        const sameText = wordCore(word.word) === wordCore(prev.word);
+        if (sameText && shorter > 0 && overlap / shorter > 0.5) {
+          if (outranks(item, prevItem)) out[out.length - 1] = item;
+          continue;
+        }
+        const boundary = roundSec((word.start_sec + prev.end_sec) / 2);
+        const prevOk = boundary - prev.start_sec >= MIN_WORD_DURATION_SEC - WORD_EPSILON;
+        const wordOk = word.end_sec - boundary >= MIN_WORD_DURATION_SEC - WORD_EPSILON;
+        if (prevOk && wordOk) {
+          prev.end_sec = boundary;
+          word.start_sec = boundary;
+        } else if (wordOk && !prevOk) {
+          if (outranks(item, prevItem) || rank(item)[0] === rank(prevItem)[0]) out[out.length - 1] = item;
+          continue;
+        } else {
+          if (!prevOk && outranks(item, prevItem)) out[out.length - 1] = item;
+          continue;
+        }
+      }
+    }
+    out.push(item);
+  }
+  const final = [];
+  for (const item of out) {
+    const word = item.word;
+    const prev = final[final.length - 1];
+    if (prev && word.start_sec < prev.word.end_sec) word.start_sec = prev.word.end_sec;
+    if (word.end_sec - word.start_sec < MIN_WORD_DURATION_SEC - WORD_EPSILON) continue;
+    final.push(word);
+  }
+  return final;
+}
 
 function roundSec(value) {
   return Math.round(value * 1000) / 1000;
@@ -121,7 +220,10 @@ function cloneWord(w) {
     end_sec: Number(w.end_sec),
   };
   if (w.token_probability !== undefined) copy.token_probability = w.token_probability;
+  if (w.confidence !== undefined) copy.confidence = w.confidence;
   if (w.alignment_status !== undefined) copy.alignment_status = w.alignment_status;
+  if (w.timing_source !== undefined) copy.timing_source = w.timing_source;
+  if (w.onset_delta_sec !== undefined) copy.onset_delta_sec = w.onset_delta_sec;
   if (w.emphasis !== undefined) copy.emphasis = Boolean(w.emphasis);
   return copy;
 }
@@ -141,6 +243,10 @@ function cloneSubtitleCards(cards) {
     }
     if (Array.isArray(card.emphasis_words)) {
       copy.emphasis_words = card.emphasis_words.slice();
+    }
+    if (card.timing_corrected !== undefined) copy.timing_corrected = Boolean(card.timing_corrected);
+    if (card.subtitle_timing && typeof card.subtitle_timing === 'object') {
+      copy.subtitle_timing = { ...card.subtitle_timing };
     }
     return copy;
   });
@@ -215,8 +321,8 @@ function cardDisplayEndSec(card, nextStartSec = null) {
 //
 // Normalization, AI cards only (manual cards pass through untouched
 // apart from text casing, which export already applied):
-// - AI card and word times shift by WHISPER_TIMESTAMP_BIAS_SEC, the
-//   measured Whisper early-boundary bias correction;
+// - AI words with measured alignment provenance keep their times;
+//   legacy words without it shift by WHISPER_TIMESTAMP_BIAS_SEC;
 // - text is uppercased, matching the exported ASS text literally;
 // - a card whose aligned words span a speech pause is split at the
 //   pause, so legacy persisted cards cannot span silence either;
@@ -231,17 +337,27 @@ function normalizeSubtitleCardsForDisplay(cards) {
     .filter((c) => c && typeof c.text === 'string' && c.text.trim().length > 0)
     .map((c) => {
       if (c.source === 'manual') return c;
+      const words = Array.isArray(c.words) ? c.words : null;
+      const startShift = words && words.length > 0
+        ? wordTimingShiftSec(c, words[0])
+        : wordTimingShiftSec(c, null);
+      const endShift = words && words.length > 0
+        ? wordTimingShiftSec(c, words[words.length - 1])
+        : wordTimingShiftSec(c, null);
       const shifted = {
         ...c,
-        start_sec: roundSec(Number(c.start_sec) + WHISPER_TIMESTAMP_BIAS_SEC),
-        end_sec: roundSec(Number(c.end_sec) + WHISPER_TIMESTAMP_BIAS_SEC),
+        start_sec: roundSec(Number(c.start_sec) + startShift),
+        end_sec: roundSec(Number(c.end_sec) + endShift),
       };
-      if (Array.isArray(c.words)) {
-        shifted.words = c.words.map((w) => ({
-          ...w,
-          start_sec: roundSec(Number(w.start_sec) + WHISPER_TIMESTAMP_BIAS_SEC),
-          end_sec: roundSec(Number(w.end_sec) + WHISPER_TIMESTAMP_BIAS_SEC),
-        }));
+      if (words) {
+        shifted.words = words.map((w) => {
+          const shift = wordTimingShiftSec(c, w);
+          return {
+            ...w,
+            start_sec: roundSec(Number(w.start_sec) + shift),
+            end_sec: roundSec(Number(w.end_sec) + shift),
+          };
+        });
       }
       return shifted;
     })
@@ -258,7 +374,16 @@ function normalizeSubtitleCardsForDisplay(cards) {
       continue;
     }
     const tokens = text.split(/\s+/).filter(Boolean);
-    const words = card.words.map((w, i) => ({ ...cloneWord(w), word: tokens[i] }));
+    const sanitized = sanitizeTimedWords(
+      card.words.map((w, i) => ({ ...cloneWord(w), word: tokens[i] }))
+    );
+    if (sanitized.length !== tokens.length) {
+      const copy = { ...card, text };
+      delete copy.words;
+      parts.push(copy);
+      continue;
+    }
+    const words = sanitized;
     // Split at the same pause breaks the builder uses.
     const groups = [];
     let group = [];
@@ -421,25 +546,30 @@ function buildSubtitleCardsFromSpeech(speechSegments) {
 
   for (const seg of sortedSegments) {
     const validWords = Array.isArray(seg.words)
-      ? seg.words
-          .filter(
-            (w) =>
-              w &&
-              typeof w === 'object' &&
-              typeof w.word === 'string' &&
-              w.word.trim().length > 0 &&
-              Number.isFinite(Number(w.start_sec)) &&
-              Number.isFinite(Number(w.end_sec)) &&
-              Number(w.start_sec) >= 0 &&
-              Number(w.end_sec) >= Number(w.start_sec)
-          )
-          .map((w) => ({
-            ...w,
-            word: w.word.trim(),
-            start_sec: Number(w.start_sec),
-            end_sec: Number(w.end_sec),
-          }))
+      ? sanitizeTimedWords(
+          seg.words
+            .filter(
+              (w) =>
+                w &&
+                typeof w === 'object' &&
+                typeof w.word === 'string' &&
+                w.word.trim().length > 0 &&
+                Number.isFinite(Number(w.start_sec)) &&
+                Number.isFinite(Number(w.end_sec)) &&
+                Number(w.start_sec) >= 0 &&
+                Number(w.end_sec) >= Number(w.start_sec)
+            )
+            .map((w) => ({
+              ...w,
+              word: w.word.trim(),
+              start_sec: Number(w.start_sec),
+              end_sec: Number(w.end_sec),
+            }))
+        )
       : [];
+    const segTimingCorrected =
+      seg.timing_corrected === true ||
+      Boolean(seg.subtitle_timing && seg.subtitle_timing.timing_corrected === true);
 
     if (validWords.length > 0) {
       const wordGroups = groupTimedWordsIntoCards(validWords);
@@ -459,7 +589,10 @@ function buildSubtitleCardsFromSpeech(speechSegments) {
           wordFloor = wStart;
           const out = { word: w.word, start_sec: wStart, end_sec: wEnd };
           if (w.token_probability !== undefined) out.token_probability = w.token_probability;
+          if (w.confidence !== undefined) out.confidence = w.confidence;
           if (w.alignment_status !== undefined) out.alignment_status = w.alignment_status;
+          if (w.timing_source !== undefined) out.timing_source = w.timing_source;
+          if (w.onset_delta_sec !== undefined) out.onset_delta_sec = w.onset_delta_sec;
           return out;
         });
 
@@ -470,6 +603,8 @@ function buildSubtitleCardsFromSpeech(speechSegments) {
           text: group.map((w) => w.word).join(' '),
           words: clampedWords,
           source: 'ai',
+          ...(segTimingCorrected ? { timing_corrected: true } : {}),
+          ...(seg.subtitle_timing ? { subtitle_timing: { ...seg.subtitle_timing } } : {}),
         });
         prevEndSec = cEnd;
       }
@@ -1058,6 +1193,10 @@ module.exports = {
   WORDLESS_MAX_SEC_PER_WORD,
   WORDLESS_MIN_DISPLAY_SEC,
   WHISPER_TIMESTAMP_BIAS_SEC,
+  MIN_WORD_DURATION_SEC,
+  sanitizeTimedWords,
+  wordTimingShiftSec,
+  cardTimingCorrected,
   effectiveWordEndSec,
   cardDisplayEndSec,
   wordsAlignWithText,

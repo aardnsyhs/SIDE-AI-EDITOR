@@ -112,12 +112,16 @@ CARD_END_HOLD_SEC = 0.25
 MAX_WORD_DISPLAY_SEC = PAUSE_ABSORBED_WORD_SEC
 WORDLESS_MAX_SEC_PER_WORD = 1.0
 WORDLESS_MIN_DISPLAY_SEC = 2.5
-# Whisper DTW word-timestamp bias correction, mirroring
-# shared/subtitleUtils.js: FA-Bench (arXiv 2609.32396) measured
-# Whisper word boundaries about 150ms early at both ends, so AI card
-# and word times shift +150ms at display normalization. Manual cards
-# exempt. Keep in sync with the JS constant.
+# Legacy Whisper DTW bias shift, mirroring shared/subtitleUtils.js.
+# The worker now sanitizes word times and runs energy-onset forced
+# alignment, storing the measured onset offset as subtitle_timing
+# provenance; words/cards carrying that measured correction
+# (timing_source energy_onset/measured_offset, alignment_status
+# ALIGNED, or card timing_corrected) are not shifted again. The blind
+# +150ms shift remains only for legacy cards with no measured
+# provenance. Manual cards exempt. Keep in sync with the JS constant.
 WHISPER_TIMESTAMP_BIAS_SEC = 0.15
+MIN_WORD_DURATION_SEC = 0.02
 
 _JOB_DIR_NAME_RE = re.compile(r"^job_(.+)_([0-9a-f]{8})$")
 
@@ -161,6 +165,14 @@ def _validate_word(word: Any, seg: dict[str, Any], index: int) -> None:
         raise ImportFailure(f"{label} has invalid time bounds")
     if start < seg["start_sec"] - WORD_EPSILON or end > seg["end_sec"] + WORD_EPSILON:
         raise ImportFailure(f"{label} falls outside its segment")
+    for field in ("confidence", "token_probability"):
+        value = word.get(field)
+        if value is not None and (not _is_number(value) or not 0.0 <= value <= 1.0):
+            raise ImportFailure(f"{label} has invalid {field}")
+    for field in ("alignment_status", "timing_source"):
+        value = word.get(field)
+        if value is not None and not isinstance(value, str):
+            raise ImportFailure(f"{label} has invalid {field}")
 
 
 def _validate_segment(seg: Any, prev_end: float | None) -> float:
@@ -298,6 +310,125 @@ def _split_tokens_into_groups(tokens: list) -> list[list]:
     return groups
 
 
+def _word_confidence(word: dict[str, Any]) -> float | None:
+    for field in ("confidence", "token_probability"):
+        value = word.get(field)
+        if _is_number(value) and 0.0 <= float(value) <= 1.0:
+            return round(float(value), 4)
+    return None
+
+
+def _card_timing_corrected(card: dict[str, Any]) -> bool:
+    if card.get("timing_corrected") is True:
+        return True
+    prov = card.get("subtitle_timing")
+    return isinstance(prov, dict) and prov.get("timing_corrected") is True
+
+
+def _word_timing_shift_sec(
+    card: dict[str, Any], word: dict[str, Any] | None
+) -> float:
+    """0 for measured-alignment words/cards, legacy bias otherwise."""
+    if _card_timing_corrected(card):
+        return 0.0
+    if word is not None and (
+        word.get("timing_source") in ("energy_onset", "measured_offset")
+        or word.get("alignment_status") == "ALIGNED"
+    ):
+        return 0.0
+    return WHISPER_TIMESTAMP_BIAS_SEC
+
+
+def _sanitize_timed_words(words: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Monotonic non-overlapping words, mirroring the worker sanitizer.
+
+    Defense in depth for legacy ledgers: drop degenerate (<20ms),
+    duplicate-start and same-text overlap-duplicate words (keeping the
+    higher-confidence/longer copy); split remaining different-word
+    overlaps at the midpoint, dropping a contained word that cannot
+    keep the minimum duration.
+    """
+    candidates: list[tuple[int, dict[str, Any]]] = []
+    for index, raw in enumerate(words):
+        if not isinstance(raw, dict):
+            continue
+        text = str(raw.get("word") or "").strip()
+        if not text or not _is_number(raw.get("start_sec")) or not _is_number(
+            raw.get("end_sec")
+        ):
+            continue
+        start = _round_sec(float(raw["start_sec"]))
+        end = _round_sec(float(raw["end_sec"]))
+        if start < 0 or end - start < MIN_WORD_DURATION_SEC - WORD_EPSILON:
+            continue
+        word = dict(raw)
+        word["word"] = text
+        word["start_sec"] = start
+        word["end_sec"] = end
+        candidates.append((index, word))
+    candidates.sort(key=lambda p: (p[1]["start_sec"], p[1]["end_sec"], p[0]))
+
+    def rank(item: tuple[int, dict[str, Any]]):
+        confidence = _word_confidence(item[1])
+        return (
+            confidence if confidence is not None else -1.0,
+            item[1]["end_sec"] - item[1]["start_sec"],
+            -item[0],
+        )
+
+    deduped: list[tuple[int, dict[str, Any]]] = []
+    for item in candidates:
+        if deduped and abs(item[1]["start_sec"] - deduped[-1][1]["start_sec"]) <= WORD_EPSILON:
+            if rank(item) > rank(deduped[-1]):
+                deduped[-1] = item
+            continue
+        deduped.append(item)
+
+    out: list[tuple[int, dict[str, Any]]] = []
+    for item in deduped:
+        word = item[1]
+        if out:
+            prev = out[-1][1]
+            overlap = min(word["end_sec"], prev["end_sec"]) - max(
+                word["start_sec"], prev["start_sec"]
+            )
+            if overlap > WORD_EPSILON:
+                shorter = min(
+                    word["end_sec"] - word["start_sec"],
+                    prev["end_sec"] - prev["start_sec"],
+                )
+                if _word_core(word["word"]) == _word_core(prev["word"]) and (
+                    shorter > 0 and overlap / shorter > 0.5
+                ):
+                    if rank(item) > rank(out[-1]):
+                        out[-1] = item
+                    continue
+                boundary = _round_sec((word["start_sec"] + prev["end_sec"]) / 2)
+                prev_ok = boundary - prev["start_sec"] >= MIN_WORD_DURATION_SEC - WORD_EPSILON
+                word_ok = word["end_sec"] - boundary >= MIN_WORD_DURATION_SEC - WORD_EPSILON
+                if prev_ok and word_ok:
+                    prev["end_sec"] = boundary
+                    word["start_sec"] = boundary
+                elif word_ok and not prev_ok:
+                    if rank(item) >= rank(out[-1]):
+                        out[-1] = item
+                    continue
+                else:
+                    if not prev_ok and rank(item) > rank(out[-1]):
+                        out[-1] = item
+                    continue
+        out.append(item)
+
+    final: list[dict[str, Any]] = []
+    for _index, word in out:
+        if final and word["start_sec"] < final[-1]["end_sec"]:
+            word["start_sec"] = final[-1]["end_sec"]
+        if word["end_sec"] - word["start_sec"] < MIN_WORD_DURATION_SEC - WORD_EPSILON:
+            continue
+        final.append(word)
+    return final
+
+
 def _group_timed_words_into_cards(words: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
     """Group timed words into cards without spanning a speech pause.
 
@@ -430,23 +561,30 @@ def normalize_subtitle_cards_for_display(
         if c.get("source") == "manual":
             shifted_cards.append(c)
             continue
+        card_words = c.get("words") if isinstance(c.get("words"), list) else None
+        start_shift = _word_timing_shift_sec(
+            c, card_words[0] if card_words else None
+        )
+        end_shift = _word_timing_shift_sec(
+            c, card_words[-1] if card_words else None
+        )
         shifted = {
             **c,
-            "start_sec": _round_sec(float(c["start_sec"]) + WHISPER_TIMESTAMP_BIAS_SEC),
-            "end_sec": _round_sec(float(c["end_sec"]) + WHISPER_TIMESTAMP_BIAS_SEC),
+            "start_sec": _round_sec(float(c["start_sec"]) + start_shift),
+            "end_sec": _round_sec(float(c["end_sec"]) + end_shift),
         }
-        if isinstance(c.get("words"), list):
+        if card_words is not None:
             shifted["words"] = [
                 {
                     **w,
                     "start_sec": _round_sec(
-                        float(w["start_sec"]) + WHISPER_TIMESTAMP_BIAS_SEC
+                        float(w["start_sec"]) + _word_timing_shift_sec(c, w)
                     ),
                     "end_sec": _round_sec(
-                        float(w["end_sec"]) + WHISPER_TIMESTAMP_BIAS_SEC
+                        float(w["end_sec"]) + _word_timing_shift_sec(c, w)
                     ),
                 }
-                for w in c["words"]
+                for w in card_words
             ]
         shifted_cards.append(shifted)
     ordered = sorted(
@@ -465,9 +603,15 @@ def normalize_subtitle_cards_for_display(
             parts.append(copy)
             continue
         tokens = text.split()
-        words = [
-            {**w, "word": tokens[i]} for i, w in enumerate(card["words"])
-        ]
+        words = _sanitize_timed_words(
+            [{**w, "word": tokens[i]} for i, w in enumerate(card["words"])]
+        )
+        if len(words) != len(tokens):
+            copy = dict(card)
+            copy["text"] = text
+            copy.pop("words", None)
+            parts.append(copy)
+            continue
         groups: list[list[dict[str, Any]]] = []
         group: list[dict[str, Any]] = []
         for i, word in enumerate(words):
@@ -570,7 +714,10 @@ def shift_subtitle_cards(
     return shifted
 
 
-def build_subtitle_cards(segments: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def build_subtitle_cards(
+    segments: list[dict[str, Any]],
+    subtitle_timing: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
     """Build review-state subtitle cards from validated speech segments.
 
     Mirrors ``buildSubtitleCardsFromSpeech`` in ``shared/subtitleUtils.js``.
@@ -585,15 +732,41 @@ def build_subtitle_cards(segments: list[dict[str, Any]]) -> list[dict[str, Any]]
     for seg in ordered:
         display_text = seg.get("text_clean") or seg["text"]
         raw_words = seg.get("words") or []
-        words: list[dict[str, Any]] = [
-            {
-                "word": str(w["word"]).strip(),
-                "start_sec": float(w["start_sec"]),
-                "end_sec": float(w["end_sec"]),
-                "alignment_status": "UNCERTAIN",
-            }
-            for w in raw_words
-        ]
+        seg_timing = (
+            seg.get("subtitle_timing")
+            if isinstance(seg.get("subtitle_timing"), dict)
+            else subtitle_timing
+        )
+        seg_timing_corrected = bool(
+            seg.get("timing_corrected") is True
+            or (isinstance(seg_timing, dict) and seg_timing.get("timing_corrected") is True)
+        )
+        words = _sanitize_timed_words(
+            [
+                {
+                    "word": str(w["word"]).strip(),
+                    "start_sec": float(w["start_sec"]),
+                    "end_sec": float(w["end_sec"]),
+                    "alignment_status": w.get("alignment_status") or "UNCERTAIN",
+                    **(
+                        {"timing_source": w["timing_source"]}
+                        if w.get("timing_source")
+                        else {}
+                    ),
+                    **(
+                        {"confidence": _word_confidence(w)}
+                        if _word_confidence(w) is not None
+                        else {}
+                    ),
+                    **(
+                        {"onset_delta_sec": w["onset_delta_sec"]}
+                        if _is_number(w.get("onset_delta_sec"))
+                        else {}
+                    ),
+                }
+                for w in raw_words
+            ]
+        )
         if words:
             groups = _group_timed_words_into_cards(words)
             for group in groups:
@@ -610,24 +783,34 @@ def build_subtitle_cards(segments: list[dict[str, Any]]) -> list[dict[str, Any]]
                     w_start = _round_sec(max(word_floor, min(c_end, w["start_sec"])))
                     w_end = _round_sec(max(w_start, min(c_end, w["end_sec"])))
                     word_floor = w_start
-                    clamped.append(
-                        {
-                            "word": w["word"],
-                            "start_sec": w_start,
-                            "end_sec": w_end,
-                            "alignment_status": "UNCERTAIN",
-                        }
-                    )
-                cards.append(
-                    {
-                        "id": f"sub-{next_card_num}",
-                        "start_sec": c_start,
-                        "end_sec": c_end,
-                        "text": " ".join(w["word"] for w in group),
-                        "words": clamped,
-                        "source": "ai",
+                    clamped_word: dict[str, Any] = {
+                        "word": w["word"],
+                        "start_sec": w_start,
+                        "end_sec": w_end,
+                        "alignment_status": w.get("alignment_status") or "UNCERTAIN",
                     }
-                )
+                    if w.get("timing_source"):
+                        clamped_word["timing_source"] = w["timing_source"]
+                    confidence = _word_confidence(w)
+                    if confidence is not None:
+                        clamped_word["confidence"] = confidence
+                        clamped_word["token_probability"] = confidence
+                    if _is_number(w.get("onset_delta_sec")):
+                        clamped_word["onset_delta_sec"] = w["onset_delta_sec"]
+                    clamped.append(clamped_word)
+                card: dict[str, Any] = {
+                    "id": f"sub-{next_card_num}",
+                    "start_sec": c_start,
+                    "end_sec": c_end,
+                    "text": " ".join(w["word"] for w in group),
+                    "words": clamped,
+                    "source": "ai",
+                }
+                if seg_timing_corrected:
+                    card["timing_corrected"] = True
+                if isinstance(seg_timing, dict):
+                    card["subtitle_timing"] = dict(seg_timing)
+                cards.append(card)
                 next_card_num += 1
                 prev_end_sec = c_end
         else:
@@ -757,6 +940,7 @@ def _transcript_provenance(
             "notebook_commit": provenance.get("notebook_commit") or provenance.get("worker_commit"),
             "snapshot_commit": snapshot_commit,
             "commit_provenance": commit_provenance,
+            "subtitle_timing": provenance.get("subtitle_timing"),
             "slice_job_id": provenance.get("slice_job_id"),
             "slice_offset_sec": provenance.get("slice_offset_sec"),
             "merged_job_id": merged.get("job_id"),
@@ -996,7 +1180,11 @@ def main(argv: list[str] | None = None) -> int:
             segments = cand.get("speech_segments") or []
             total_segments += len(segments)
             total_words += sum(len(s.get("words") or []) for s in segments)
-            cards = build_subtitle_cards(segments)
+            cand_timing = (cand.get("provenance") or {}).get("subtitle_timing")
+            cards = build_subtitle_cards(
+                segments,
+                subtitle_timing=cand_timing if isinstance(cand_timing, dict) else None,
+            )
             cards_by_id[str(cand["candidate_id"])] = cards
             total_cards += len(cards)
         highlights = build_highlights(candidates, merged, job_id, vod_id, imported_at)

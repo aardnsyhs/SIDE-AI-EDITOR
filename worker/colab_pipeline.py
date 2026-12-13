@@ -6,13 +6,19 @@ Runs on a Google Colab T4 GPU runtime without Drive mount:
 2. Extracts 16 kHz mono WAV and runs Whisper large-v3 (full, default) once over the
    whole input (30s chunking + normalization), while CPU frame extraction
    for the first slice overlaps on a prefetch thread.
-3. Unloads Whisper, loads the selected Qwen VLM 4-bit once, and scores
+3. Sanitizes Whisper word timestamps (monotonic, non-overlapping,
+   degenerate/duplicate words dropped, confidence kept when provided),
+   unloads Whisper, then runs a CPU-only energy-onset forced-alignment
+   stage that measures the Whisper onset offset and records it as
+   subtitle_timing provenance (replacing the blind +150ms display shift
+   for corrected words) before Qwen loads.
+4. Loads the selected Qwen VLM 4-bit once, and scores
    each 180s slice (30s overlap) from 5 compact frames + shrunk top
    HUD crops plus
    that slice's timestamped transcript only. qwen_raw.json is checkpointed
    after every slice (complete=false) so an interrupted analyze resumes
    per slice instead of re-running finished slices.
-4. Refines each slice into a bounded 15-88.5s candidate (+1.5s hook = 90s total), deduplicates
+5. Refines each slice into a bounded 15-88.5s candidate (+1.5s hook = 90s total), deduplicates
    overlap duplicates, writes candidates.json, runs fail-closed
    validation, and writes .done. Per-stage timings ride in progress.json.
 """
@@ -703,24 +709,488 @@ def install_dependencies() -> None:
     )
 
 
-def clean_timed_words(indexed):
-    ws = sorted(indexed, key=lambda p: (p[1]["start_sec"], p[1]["end_sec"], p[1]["word"]))
+# ---------------------------------------------------------------------------
+# Subtitle timing: Whisper word sanitization + energy-onset forced alignment
+# ---------------------------------------------------------------------------
+# Live evidence (whisper.json candidate): overlapping words, a manufactured
+# 0.01s "Hai", duplicate starts, and hallucinated words (ceng/kodanya/kaset).
+# The old clean_timed_words only forced start >= previous start + 1ms and
+# end >= start + 0.01s, so overlaps survived and degenerate durations were
+# invented instead of dropped. The contract now:
+#   * monotonic, non-overlapping words (start >= previous end);
+#   * zero/degenerate-duration (< one 20ms Whisper frame) words dropped,
+#     never padded;
+#   * duplicate starts and same-text overlap duplicates dropped, keeping
+#     the higher-confidence / longer copy;
+#   * remaining different-word overlaps split at the overlap midpoint,
+#     dropping a word that cannot keep the minimum duration (the
+#     contained-hallucination shape);
+#   * word confidence stored when the decoder provides it (transformers
+#     ASR chunks usually do not; absence stays absence, never invented).
+# After Whisper is unloaded, an energy-onset forced-alignment stage refines
+# phrase-initial word starts against the actual audio (CPU-only, no extra
+# model download or VRAM, language-agnostic so Indonesian needs no acoustic
+# model), measures the Whisper onset offset (median/MAD over accepted
+# onsets), applies that measured correction to words it could not align
+# directly, and drops words with no acoustic energy above the noise floor.
+# The measured correction + provenance replace the blind +150ms display
+# shift for corrected words; the legacy shift remains only for words/cards
+# with no measured provenance (see shared/subtitleUtils.js).
+MIN_WORD_DURATION_SEC = 0.02
+WORD_TIME_EPSILON_SEC = 0.001
+ALIGNMENT_FRAME_SEC = 0.01
+ALIGNMENT_SEARCH_WINDOW_SEC = 0.35
+ALIGNMENT_MIN_ONSET_SAMPLES = 3
+ALIGNMENT_MAX_OFFSET_MAD_SEC = 0.12
+ALIGNMENT_CORRECTION_CLIP_SEC = (-0.2, 0.4)
+
+
+def _word_confidence(word) -> float | None:
+    """Decoder confidence for a word dict, or None when not provided."""
+    if not isinstance(word, dict):
+        return None
+    for key in ("confidence", "token_probability", "score"):
+        value = word.get(key)
+        if (
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and math.isfinite(value)
+            and 0.0 <= value <= 1.0
+        ):
+            return round(float(value), 4)
+    return None
+
+
+def _normalize_word_key(text) -> str:
+    return re.sub(r"[^0-9a-zà-ÿ-]", "", str(text or "").strip().lower())
+
+
+def _word_rank(indexed_word):
+    """Best-copy ranking for duplicates: confidence, duration, earliest."""
+    index, word = indexed_word
+    confidence = _word_confidence(word)
+    return (
+        confidence if confidence is not None else -1.0,
+        float(word["end_sec"]) - float(word["start_sec"]),
+        -index,
+    )
+
+
+def sanitize_timed_words(indexed):
+    """Sanitize indexed Whisper words to monotonic, non-overlapping timing.
+
+    Input/output are ``[(original_index, word_dict), ...]`` so callers can
+    re-interleave untimed words. Returns ``(kept, report)`` where report
+    counts every drop/trim by reason for provenance. Input dicts are not
+    mutated.
+    """
+    report = {
+        "input_words": len(indexed),
+        "kept_words": 0,
+        "dropped_invalid": 0,
+        "dropped_degenerate_duration": 0,
+        "dropped_duplicate_start": 0,
+        "dropped_duplicate_word": 0,
+        "dropped_contained_overlap": 0,
+        "trimmed_overlaps": 0,
+    }
+    candidates = []
+    for index, raw in indexed:
+        if not isinstance(raw, dict):
+            report["dropped_invalid"] += 1
+            continue
+        text = str(raw.get("word") or "").strip()
+        start, end = raw.get("start_sec"), raw.get("end_sec")
+        if (
+            not text
+            or not _is_finite_number(start)
+            or not _is_finite_number(end)
+            or float(start) < 0
+        ):
+            report["dropped_invalid"] += 1
+            continue
+        start, end = round(float(start), 3), round(float(end), 3)
+        if end - start < MIN_WORD_DURATION_SEC - WORD_TIME_EPSILON_SEC:
+            # Zero-duration and sub-frame words (the 0.01s "Hai") are DTW
+            # degeneracies, not speech. Drop; never pad to a fake duration.
+            report["dropped_degenerate_duration"] += 1
+            continue
+        word = dict(raw)
+        word["word"] = text
+        word["start_sec"] = start
+        word["end_sec"] = end
+        confidence = _word_confidence(raw)
+        if confidence is not None:
+            word["confidence"] = confidence
+        else:
+            word.pop("confidence", None)
+        candidates.append((index, word))
+
+    candidates.sort(
+        key=lambda p: (p[1]["start_sec"], p[1]["end_sec"], p[0])
+    )
+
+    # Duplicate starts: two words cannot begin in the same millisecond.
+    deduped = []
+    for item in candidates:
+        if (
+            deduped
+            and abs(item[1]["start_sec"] - deduped[-1][1]["start_sec"])
+            <= WORD_TIME_EPSILON_SEC
+        ):
+            report["dropped_duplicate_start"] += 1
+            if _word_rank(item) > _word_rank(deduped[-1]):
+                deduped[-1] = item
+            continue
+        deduped.append(item)
+
     out = []
-    for p in ws:
+    for item in deduped:
+        word = item[1]
         if out:
-            pw = out[-1][1]
-            w = p[1]
-            if w["word"].strip().lower() == pw["word"].strip().lower():
-                overlap = min(w["end_sec"], pw["end_sec"]) - max(w["start_sec"], pw["start_sec"])
-                shorter = min(w["end_sec"] - w["start_sec"], pw["end_sec"] - pw["start_sec"])
-                if shorter > 0 and overlap / shorter > 0.5:
+            prev_index, prev = out[-1]
+            overlap = min(word["end_sec"], prev["end_sec"]) - max(
+                word["start_sec"], prev["start_sec"]
+            )
+            if overlap > WORD_TIME_EPSILON_SEC:
+                shorter = min(
+                    word["end_sec"] - word["start_sec"],
+                    prev["end_sec"] - prev["start_sec"],
+                )
+                same_text = _normalize_word_key(word["word"]) == _normalize_word_key(
+                    prev["word"]
+                )
+                if same_text and shorter > 0 and overlap / shorter > 0.5:
+                    report["dropped_duplicate_word"] += 1
+                    if _word_rank(item) > _word_rank(out[-1]):
+                        out[-1] = item
                     continue
-        out.append((p[0], dict(p[1])))
-    for i, (_, w) in enumerate(out):
-        if i > 0:
-            w["start_sec"] = max(w["start_sec"], out[i - 1][1]["start_sec"] + 0.001)
-        w["end_sec"] = max(w["end_sec"], w["start_sec"] + 0.01)
+                # Different words overlapping: split the overlap at its
+                # midpoint so both keep a share of the contested span.
+                boundary = round((word["start_sec"] + prev["end_sec"]) / 2, 3)
+                prev_ok = boundary - prev["start_sec"] >= MIN_WORD_DURATION_SEC - WORD_TIME_EPSILON_SEC
+                word_ok = word["end_sec"] - boundary >= MIN_WORD_DURATION_SEC - WORD_TIME_EPSILON_SEC
+                if prev_ok and word_ok:
+                    prev["end_sec"] = boundary
+                    word["start_sec"] = boundary
+                    report["trimmed_overlaps"] += 1
+                elif word_ok and not prev_ok:
+                    # Previous word is contained in this one; keep the
+                    # better-ranked copy, drop the other.
+                    report["dropped_contained_overlap"] += 1
+                    if _word_rank(item) >= _word_rank(out[-1]):
+                        out[-1] = item
+                    continue
+                else:
+                    # This word is contained in the previous one (the
+                    # inserted-hallucination shape) or neither survives
+                    # the split: drop it unless it clearly outranks prev.
+                    report["dropped_contained_overlap"] += 1
+                    if not prev_ok and _word_rank(item) > _word_rank(out[-1]):
+                        out[-1] = item
+                    continue
+        out.append(item)
+
+    # Rounding/splitting must never reintroduce overlap or degeneracy.
+    final = []
+    for item in out:
+        word = item[1]
+        word["start_sec"] = round(float(word["start_sec"]), 3)
+        word["end_sec"] = round(float(word["end_sec"]), 3)
+        if final and word["start_sec"] < final[-1][1]["end_sec"]:
+            word["start_sec"] = final[-1][1]["end_sec"]
+        if word["end_sec"] - word["start_sec"] < MIN_WORD_DURATION_SEC - WORD_TIME_EPSILON_SEC:
+            report["dropped_degenerate_duration"] += 1
+            continue
+        final.append(item)
+    report["kept_words"] = len(final)
+    return final, report
+
+
+def clean_timed_words(indexed):
+    """Backward-compatible wrapper: sanitized indexed words only."""
+    kept, _report = sanitize_timed_words(indexed)
+    return kept
+
+
+def sanitize_speech_segments(segments):
+    """Sanitize words across restored segments; returns (segments, report).
+
+    Legacy whisper.json checkpoints carry the old overlapping timings.
+    Words are sanitized globally (cross-segment overlaps included) and
+    regrouped; a segment whose words changed gets its text rebuilt from
+    the kept words so card text and word timings stay 1:1. Wordless
+    segments pass through untouched.
+    """
+    indexed = []
+    owners = []
+    for seg_index, seg in enumerate(segments):
+        for word in seg.get("words") or []:
+            indexed.append((len(indexed), word))
+            owners.append(seg_index)
+    kept, report = sanitize_timed_words(indexed)
+    kept_by_segment: dict[int, list[dict]] = {}
+    for original_index, word in kept:
+        kept_by_segment.setdefault(owners[original_index], []).append(word)
+    out = []
+    for seg_index, seg in enumerate(segments):
+        if not seg.get("words"):
+            out.append(dict(seg))
+            continue
+        words = kept_by_segment.get(seg_index) or []
+        if not words:
+            continue
+        clean = dict(seg)
+        clean["words"] = words
+        clean["start_sec"] = words[0]["start_sec"]
+        clean["end_sec"] = max(w["end_sec"] for w in words)
+        if len(words) != len(seg.get("words") or []):
+            clean["text"] = " ".join(w["word"] for w in words)
+            clean.pop("text_clean", None)
+        out.append(clean)
+    out.sort(key=lambda s: s["start_sec"])
+    return out, report
+
+
+def _percentile(sorted_values, pct: float) -> float:
+    if not sorted_values:
+        return 0.0
+    if len(sorted_values) == 1:
+        return float(sorted_values[0])
+    rank = (len(sorted_values) - 1) * pct
+    low = math.floor(rank)
+    high = math.ceil(rank)
+    if low == high:
+        return float(sorted_values[int(rank)])
+    frac = rank - low
+    return float(sorted_values[low]) * (1 - frac) + float(sorted_values[high]) * frac
+
+
+def _median(values) -> float:
+    return _percentile(sorted(values), 0.5)
+
+
+def compute_energy_envelope(samples, sample_rate: int, frame_sec: float = ALIGNMENT_FRAME_SEC):
+    """RMS energy per frame (default 10ms) for a mono float sample sequence."""
+    frame_len = max(1, int(round(sample_rate * frame_sec)))
+    try:
+        import numpy as np
+
+        arr = np.asarray(samples, dtype=np.float32).reshape(-1)
+        usable = (len(arr) // frame_len) * frame_len
+        if usable == 0:
+            return []
+        frames = arr[:usable].reshape(-1, frame_len)
+        return [float(v) for v in np.sqrt(np.mean(frames * frames, axis=1))]
+    except ImportError:
+        envelope = []
+        values = [float(v) for v in samples]
+        for i in range(0, len(values) - frame_len + 1, frame_len):
+            chunk = values[i : i + frame_len]
+            envelope.append(math.sqrt(sum(v * v for v in chunk) / frame_len))
+        return envelope
+
+
+def load_wav_envelope(audio_wav, frame_sec: float = ALIGNMENT_FRAME_SEC):
+    """Stream a 16-bit PCM WAV into an RMS envelope without loading it whole.
+
+    A 4h VOD is ~460MB of 16kHz PCM; chunked reads keep the alignment
+    stage's RAM footprint to the envelope itself (~1.44M floats at 10ms).
+    """
+    envelope: list[float] = []
+    with wave.open(str(audio_wav), "rb") as wf:
+        sample_rate = wf.getframerate()
+        n_channels = wf.getnchannels()
+        if wf.getsampwidth() != 2:
+            raise ValueError(f"Unsupported WAV sample width: {wf.getsampwidth()} bytes (expected 2)")
+        frame_len = max(1, int(round(sample_rate * frame_sec)))
+        carry: list[float] = []
+        while True:
+            raw = wf.readframes(sample_rate)  # ~1s per read
+            if not raw:
+                break
+            try:
+                import numpy as np
+
+                audio = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+                if n_channels > 1:
+                    audio = audio.reshape(-1, n_channels).mean(axis=1)
+                values = [float(v) for v in audio]
+            except ImportError:
+                import array
+
+                ints = array.array("h")
+                ints.frombytes(raw[: len(raw) - (len(raw) % 2)])
+                values = [v / 32768.0 for v in ints]
+                if n_channels > 1:
+                    values = [
+                        sum(values[i : i + n_channels]) / n_channels
+                        for i in range(0, len(values) - n_channels + 1, n_channels)
+                    ]
+            carry.extend(values)
+            usable = (len(carry) // frame_len) * frame_len
+            if usable:
+                envelope.extend(
+                    compute_energy_envelope(carry[:usable], sample_rate, frame_sec)
+                )
+                carry = carry[usable:]
+    return envelope
+
+
+def refine_word_onsets(indexed, envelope, *, frame_sec: float = ALIGNMENT_FRAME_SEC):
+    """Energy-onset forced alignment over sanitized indexed words.
+
+    For each word, look for a sustained energy rise near the Whisper start
+    (bounded search, quiet pre-onset required so continuous speech is not
+    fake-aligned). Accepted onsets move the word start to the measured
+    onset. The median accepted delta is the measured Whisper onset offset;
+    when it is reliable (>=3 samples, MAD <= 0.12s) it is applied, clipped,
+    to words that could not be aligned directly. Words with no energy
+    above the noise floor while the recording clearly contains speech are
+    dropped as low-energy hallucinations. Returns ``(kept, provenance)``;
+    provenance is the auditable record that replaces the blind +150ms
+    display shift for corrected words.
+    """
+    provenance = {
+        "method": "none",
+        "language": "indonesian",
+        "frame_sec": frame_sec,
+        "search_window_sec": ALIGNMENT_SEARCH_WINDOW_SEC,
+        "onset_samples": 0,
+        "measured_offset_sec": None,
+        "measured_offset_mad_sec": None,
+        "correction_applied_sec": 0.0,
+        "correction_reliable": False,
+        "aligned_words": 0,
+        "measured_offset_words": 0,
+        "dropped_low_energy_words": 0,
+        "timing_corrected": False,
+    }
+    if not indexed or not envelope:
+        return list(indexed), provenance
+
+    sorted_env = sorted(float(v) for v in envelope)
+    noise_floor = _percentile(sorted_env, 0.20)
+    speech_ref = _percentile(sorted_env, 0.90)
+
+    def frame_at(sec: float) -> int:
+        return max(0, min(len(envelope), int(math.floor(sec / frame_sec))))
+
+    def peak_between(start_sec: float, end_sec: float) -> float:
+        lo, hi = frame_at(start_sec), frame_at(end_sec)
+        if hi <= lo:
+            hi = min(len(envelope), lo + 1)
+        return max((float(v) for v in envelope[lo:hi]), default=0.0)
+
+    kept = []
+    deltas = []
+    prev_end = 0.0
+    for index, raw in indexed:
+        word = dict(raw)
+        start, end = float(word["start_sec"]), float(word["end_sec"])
+        peak = peak_between(start, min(end, start + 1.0))
+        confidence = _word_confidence(word)
+        if (
+            peak <= max(noise_floor * 1.15, 0.002)
+            and speech_ref >= max(4.0 * peak, noise_floor * 4.0, 0.02)
+            and (confidence is None or confidence < 0.5)
+        ):
+            provenance["dropped_low_energy_words"] += 1
+            continue
+
+        lo_sec = max(0.0, prev_end, start - ALIGNMENT_SEARCH_WINDOW_SEC)
+        hi_sec = min(end - MIN_WORD_DURATION_SEC, start + ALIGNMENT_SEARCH_WINDOW_SEC)
+        onset_sec = None
+        if hi_sec > lo_sec and peak > noise_floor:
+            threshold = max(
+                noise_floor * 1.8,
+                noise_floor + 0.3 * (peak - noise_floor),
+            )
+            for frame in range(frame_at(lo_sec), frame_at(hi_sec) + 1):
+                if frame >= len(envelope):
+                    break
+                sustained = envelope[frame : frame + 3]
+                if not sustained or float(envelope[frame]) < threshold:
+                    continue
+                if sum(float(v) for v in sustained) / len(sustained) < threshold:
+                    continue
+                pre = envelope[max(0, frame - 5) : frame]
+                pre_mean = (
+                    sum(float(v) for v in pre) / len(pre) if pre else 0.0
+                )
+                if pre_mean >= threshold * 0.7:
+                    # Energy was already up: continuous speech or game
+                    # audio, no separable onset. Do not fake alignment.
+                    break
+                onset_sec = round(frame * frame_sec, 3)
+                break
+        if onset_sec is not None and abs(onset_sec - start) <= ALIGNMENT_SEARCH_WINDOW_SEC:
+            delta = round(onset_sec - start, 3)
+            word["start_sec"] = onset_sec
+            if word["end_sec"] - word["start_sec"] < MIN_WORD_DURATION_SEC:
+                word["end_sec"] = round(word["start_sec"] + MIN_WORD_DURATION_SEC, 3)
+            word["alignment_status"] = "ALIGNED"
+            word["timing_source"] = "energy_onset"
+            word["onset_delta_sec"] = delta
+            deltas.append(delta)
+            provenance["aligned_words"] += 1
+        else:
+            word.setdefault("alignment_status", "UNCERTAIN")
+            word.setdefault("timing_source", "whisper_dtw")
+        kept.append((index, word))
+        prev_end = max(prev_end, float(word["end_sec"]))
+
+    provenance["onset_samples"] = len(deltas)
+    if deltas:
+        measured = _median(deltas)
+        mad = _median([abs(d - measured) for d in deltas])
+        provenance["method"] = "energy_onset_refinement"
+        provenance["measured_offset_sec"] = round(measured, 3)
+        provenance["measured_offset_mad_sec"] = round(mad, 3)
+        reliable = (
+            len(deltas) >= ALIGNMENT_MIN_ONSET_SAMPLES
+            and mad <= ALIGNMENT_MAX_OFFSET_MAD_SEC
+        )
+        provenance["correction_reliable"] = reliable
+        if reliable:
+            clip_lo, clip_hi = ALIGNMENT_CORRECTION_CLIP_SEC
+            correction = round(max(clip_lo, min(clip_hi, measured)), 3)
+            provenance["correction_applied_sec"] = correction
+            if correction != 0.0:
+                for _index, word in kept:
+                    if word.get("timing_source") == "energy_onset":
+                        continue
+                    word["start_sec"] = round(float(word["start_sec"]) + correction, 3)
+                    word["end_sec"] = round(float(word["end_sec"]) + correction, 3)
+                    word["timing_source"] = "measured_offset"
+                    provenance["measured_offset_words"] += 1
+        provenance["timing_corrected"] = bool(
+            reliable or provenance["aligned_words"] == len(kept)
+        )
+
+    # Shifting unaligned words by the measured correction can create
+    # overlaps against aligned neighbours; re-sanitize to restore the
+    # monotonic non-overlapping contract before anything consumes this.
+    kept, sanitize_report = sanitize_timed_words(kept)
+    provenance["post_alignment_sanitize"] = sanitize_report
+    return kept, provenance
+
+
+def _segment_word(word):
+    """Word dict for speech_segments: timing + confidence/alignment fields."""
+    out = {
+        "word": word["word"],
+        "start_sec": word["start_sec"],
+        "end_sec": word["end_sec"],
+    }
+    confidence = _word_confidence(word)
+    if confidence is not None:
+        out["confidence"] = confidence
+    for key in ("alignment_status", "timing_source", "onset_delta_sec"):
+        if word.get(key) is not None:
+            out[key] = word[key]
     return out
+
 
 
 def build_speech_segments(seq):
@@ -749,10 +1219,7 @@ def build_speech_segments(seq):
                 "start_sec": timed[0]["start_sec"],
                 "end_sec": max(w["end_sec"] for w in timed),
                 "text": " ".join(w["word"] for w in group),
-                "words": [
-                    {"word": w["word"], "start_sec": w["start_sec"], "end_sec": w["end_sec"]}
-                    for w in timed
-                ],
+                "words": [_segment_word(w) for w in timed],
             }
         )
     return segments
@@ -849,8 +1316,16 @@ def transcribe_audio_windowed(
                 if not text:
                     continue
                 ts = chunk.get("timestamp")
+                # Store decoder confidence when the pipeline provides it
+                # (score/confidence/token_probability); transformers ASR
+                # word chunks usually carry none, and absence must stay
+                # absence rather than an invented number.
+                chunk_confidence = _word_confidence(chunk)
                 if ts is None or ts[0] is None or ts[1] is None:
-                    word_items.append({"word": text, "start_sec": None, "end_sec": None})
+                    untimed_entry = {"word": text, "start_sec": None, "end_sec": None}
+                    if chunk_confidence is not None:
+                        untimed_entry["confidence"] = chunk_confidence
+                    word_items.append(untimed_entry)
                     untimed_word_count += 1
                     continue
 
@@ -871,6 +1346,8 @@ def transcribe_audio_windowed(
                         continue
 
                 entry = {"word": text, "start_sec": abs_start, "end_sec": abs_end}
+                if chunk_confidence is not None:
+                    entry["confidence"] = chunk_confidence
                 word_items.append(entry)
                 recent_timed.append(entry)
                 win_words += 1
@@ -2641,10 +3118,20 @@ def validate_outputs(output_dir: Path, untimed_word_count: int) -> None:
                     and w["word"].strip() != ""
                     and _is_finite_number(w.get("start_sec"))
                     and _is_finite_number(w.get("end_sec"))
-                    and w["start_sec"] <= w["end_sec"]
+                    # Sanitized contract: positive duration, monotonic,
+                    # non-overlapping (start >= previous end).
+                    and w["end_sec"] - w["start_sec"]
+                    >= MIN_WORD_DURATION_SEC - WORD_TIME_EPSILON_SEC
                     and s["start_sec"] - 0.001 <= w["start_sec"]
                     and w["end_sec"] <= s["end_sec"] + 0.001
-                    and (i == 0 or w["start_sec"] >= seg_words[i - 1]["start_sec"])
+                    and (i == 0 or w["start_sec"] >= seg_words[i - 1]["end_sec"] - 0.001)
+                    and (
+                        w.get("confidence") is None
+                        or (
+                            _is_finite_number(w.get("confidence"))
+                            and 0.0 <= w["confidence"] <= 1.0
+                        )
+                    )
                 )
                 if not ok:
                     word_checks_ok = False
@@ -3293,6 +3780,20 @@ def run_pipeline(args: argparse.Namespace) -> int:
     )
 
     model_timings: dict[str, dict | None] = {"whisper": None, "qwen": None}
+    # Measured subtitle-timing provenance (sanitize + forced alignment).
+    # method "none" means no measured correction exists for this run and
+    # display falls back to the legacy Whisper bias shift; anything else
+    # carries the measured offset that replaced it.
+    subtitle_timing: dict = {
+        "method": "none",
+        "language": "indonesian",
+        "timing_corrected": False,
+        "correction_applied_sec": 0.0,
+    }
+    forced_alignment_enabled = (
+        getattr(args, "forced_alignment", True)
+        and os.environ.get("SIDE_FORCED_ALIGNMENT", "1") != "0"
+    )
 
     # Last completed slice's timings, carried on every progress write.
     # Live defect mxj5f6s3: slice_timings rode only the slice-done
@@ -3528,7 +4029,16 @@ def run_pipeline(args: argparse.Namespace) -> int:
 
         if restored_whisper is not None:
             transkrip_penuh = restored_whisper["text"]
-            speech_segments = restored_whisper["segments"]
+            # Legacy checkpoints carry overlapping/degenerate word times;
+            # sanitize on restore so resume cannot resurrect them.
+            speech_segments, restore_sanitize = sanitize_speech_segments(
+                restored_whisper["segments"]
+            )
+            assert speech_segments, "Restored whisper.json tidak punya segmen valid."
+            restored_timing = restored_whisper.get("subtitle_timing")
+            if isinstance(restored_timing, dict) and restored_timing.get("method"):
+                subtitle_timing = dict(restored_timing)
+            subtitle_timing["restore_sanitize"] = restore_sanitize
             untimed_word_count = 0
             wp("transcribing", 15, "Restored whisper.json from checkpoint, skipping Whisper.")
         else:
@@ -3621,36 +4131,54 @@ def run_pipeline(args: argparse.Namespace) -> int:
 
             timed_indexed = [(i, w) for i, w in enumerate(word_items) if w["start_sec"] is not None]
             assert timed_indexed, "Whisper tidak menghasilkan kata ber-timestamp."
-            timed_clean = clean_timed_words(timed_indexed)
+            timed_clean, sanitize_report = sanitize_timed_words(timed_indexed)
+            assert timed_clean, "Whisper tidak menghasilkan kata valid setelah sanitasi timestamp."
+            print(f"[subtitle-timing] sanitize: {sanitize_report}")
 
             untimed = [(i, w) for i, w in enumerate(word_items) if w["start_sec"] is None]
-            seq = []
-            ui = 0
-            for oi, w in timed_clean:
-                while ui < len(untimed) and untimed[ui][0] < oi:
-                    seq.append(untimed[ui][1])
-                    ui += 1
-                seq.append(w)
-            seq.extend(w for _, w in untimed[ui:])
 
+            def _build_seq(timed):
+                seq = []
+                ui = 0
+                for oi, w in timed:
+                    while ui < len(untimed) and untimed[ui][0] < oi:
+                        seq.append(untimed[ui][1])
+                        ui += 1
+                    seq.append(w)
+                seq.extend(w for _, w in untimed[ui:])
+                return seq
+
+            seq = _build_seq(timed_clean)
             speech_segments = build_speech_segments(seq)
             assert speech_segments, "Whisper tidak menghasilkan segmen."
-            transkrip_penuh = transcribed["text"]
+            # Transcript text is rebuilt from kept words: the raw window
+            # texts repeat overlap words and keep dropped hallucinations.
+            transkrip_penuh = " ".join(w["word"] for w in seq) or transcribed["text"]
+            subtitle_timing = {
+                **subtitle_timing,
+                "sanitize": sanitize_report,
+            }
 
-            (output_dir / "whisper.json").write_text(
-                json.dumps(
-                    {
-                        "model": model_id,
-                        "language": "indonesian",
-                        "text": transkrip_penuh,
-                        "segments": speech_segments,
-                    },
-                    ensure_ascii=False,
-                    indent=2,
-                ),
-                encoding="utf-8",
-            )
-            maybe_backup_drive("whisper.json", output_dir / "whisper.json")
+            def _write_whisper_json():
+                (output_dir / "whisper.json").write_text(
+                    json.dumps(
+                        {
+                            "model": model_id,
+                            "language": "indonesian",
+                            "text": transkrip_penuh,
+                            "segments": speech_segments,
+                            "subtitle_timing": subtitle_timing,
+                        },
+                        ensure_ascii=False,
+                        indent=2,
+                    ),
+                    encoding="utf-8",
+                )
+
+            # Preliminary checkpoint before unload/alignment so a crash in
+            # the alignment stage still resumes from sanitized timings;
+            # overwritten with measured provenance below.
+            _write_whisper_json()
 
             # Sequential residency: Whisper large-v3 fp16 (~3.1 GB
             # weights) must be fully out before Qwen3 4-bit loads.
@@ -3671,6 +4199,52 @@ def run_pipeline(args: argparse.Namespace) -> int:
                 ctypes.CDLL("libc.so.6").malloc_trim(0)
             except Exception as exc:
                 print(f"[memory] malloc_trim unavailable: {exc}")
+
+            # Forced-alignment stage: Whisper is fully unloaded and Qwen
+            # has not loaded, so this CPU-only energy-onset pass costs no
+            # VRAM and no extra model download on the T4. Failure is
+            # non-fatal but recorded: provenance method stays "none" and
+            # display keeps the legacy bias shift for these words.
+            if forced_alignment_enabled:
+                wp("transcribing", 20, "Aligning subtitle word onsets to audio energy...")
+                try:
+                    with timings.measure("forced_alignment_sec"):
+                        envelope = load_wav_envelope(audio_wav)
+                        aligned_clean, alignment_provenance = refine_word_onsets(
+                            timed_clean, envelope
+                        )
+                    assert aligned_clean, "Forced alignment membuang semua kata."
+                    aligned_seq = _build_seq(aligned_clean)
+                    aligned_segments = build_speech_segments(aligned_seq)
+                    assert aligned_segments, "Forced alignment tidak menghasilkan segmen."
+                    # Commit only after every assert: a failed alignment
+                    # keeps the sanitized Whisper segments untouched.
+                    timed_clean = aligned_clean
+                    seq = aligned_seq
+                    speech_segments = aligned_segments
+                    subtitle_timing = {
+                        **alignment_provenance,
+                        "sanitize": sanitize_report,
+                    }
+                    transkrip_penuh = " ".join(w["word"] for w in seq)
+                    print(f"[subtitle-timing] alignment: {subtitle_timing}")
+                except Exception as exc:
+                    subtitle_timing = {
+                        **subtitle_timing,
+                        "method": "none",
+                        "timing_corrected": False,
+                        "alignment_error": str(exc),
+                    }
+                    print(f"[subtitle-timing] forced alignment failed, keeping sanitized Whisper times: {exc}")
+            else:
+                subtitle_timing = {
+                    **subtitle_timing,
+                    "method": "none",
+                    "timing_corrected": False,
+                    "alignment_disabled": True,
+                }
+            _write_whisper_json()
+            maybe_backup_drive("whisper.json", output_dir / "whisper.json")
 
         if duration_sec <= 0:
             duration_sec = _derive_video_duration_sec(video_path) or 0.0
@@ -4141,6 +4715,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
         "video": str(video_path),
         "whisper_model": whisper_config["model_id"],
         "whisper_model_key": whisper_config["key"],
+        "subtitle_timing": subtitle_timing,
         "vlm_model": effective_vlm_model_id,
         "vlm_quantization": effective_vlm_quantization,
     }
@@ -4170,6 +4745,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
             "slices": len(slice_results),
             "timings_sec": timings.snapshot(),
             "model_timings": model_timings,
+            "subtitle_timing": subtitle_timing,
         },
     }
     (output_dir / "candidates.json").write_text(
@@ -4226,6 +4802,14 @@ def main() -> int:
         "validate restores whisper.json and qwen_raw.json and rebuilds candidates.",
     )
     ap.add_argument("--install-deps", action="store_true", help="Install pinned pip deps before imports")
+    ap.add_argument(
+        "--forced-alignment",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Energy-onset forced alignment of Whisper word starts after "
+        "Whisper unload (CPU-only, measured onset correction provenance). "
+        "Disable with --no-forced-alignment or SIDE_FORCED_ALIGNMENT=0.",
+    )
     ap.add_argument(
         "--vlm-model",
         default=None,
