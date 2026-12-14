@@ -1,6 +1,6 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
-import { Link } from "react-router-dom";
-import { Upload, Sparkles, RefreshCw, Lock, Film } from "lucide-react";
+import React, { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { Link, useNavigate } from "react-router-dom";
+import { Upload, Sparkles, RefreshCw, Lock, Film, Trash2, Play } from "lucide-react";
 import Card from "../components/Card";
 import SectionHeader from "../components/SectionHeader";
 import { ELEMENT_LABELS } from "../components/review/referencePresetLabels";
@@ -27,12 +27,32 @@ import {
  * never scrolls or stacks; the preset list and detail panel scroll
  * internally when they outgrow their column.
  */
+// Import/analysis state lives at module level: analysis runs for
+// minutes in the main process (no cancel IPC exists), so navigating
+// away must not lose the busy lock, the chosen reference, or the
+// result message. Returning to the page re-reads this session.
+let session = {
+  busy: false, importing: false, reference: null, status: "", statusKind: "info",
+};
+const sessionListeners = new Set();
+function setSession(patch) {
+  session = { ...session, ...patch };
+  sessionListeners.forEach((fn) => fn());
+}
+function useStyleSession() {
+  return useSyncExternalStore(
+    (fn) => { sessionListeners.add(fn); return () => sessionListeners.delete(fn); },
+    () => session,
+    () => session,
+  );
+}
+
 export default function StyleReference() {
+  const navigate = useNavigate();
   const [presets, setPresets] = useState([BUILTIN_FUNNY_PRESET]);
   const [selectedId, setSelectedId] = useState(BUILTIN_FUNNY_PRESET.preset_id);
-  const [reference, setReference] = useState(null);
-  const [status, setStatus] = useState("");
-  const [busy, setBusy] = useState(false);
+  const { busy, importing, reference, status, statusKind } = useStyleSession();
+  const setStatus = (text, kind = "info") => setSession({ status: text, statusKind: kind });
   const [renameDraft, setRenameDraft] = useState("");
   const api = typeof window !== "undefined" ? window.electronAPI : null;
 
@@ -51,7 +71,7 @@ export default function StyleReference() {
     refreshPresets();
     const off = api?.onReferenceEvent?.((msg) => {
       if (msg?.message) setStatus(msg.message);
-      if (msg?.stage === "error") setStatus(`Gagal: ${msg.error}`);
+      if (msg?.stage === "error") setStatus(`Gagal: ${msg.error}`, "error");
     });
     return () => { if (typeof off === "function") off(); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -62,16 +82,28 @@ export default function StyleReference() {
   }, [selected?.preset_id]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const importReference = async () => {
-    const res = await api?.importReference?.();
-    if (res?.ok) {
-      setReference(res);
-      setStatus(`Referensi: ${res.name}`);
+    if (!api || session.busy || session.importing) return;
+    setSession({ importing: true });
+    try {
+      const res = await api.importReference();
+      if (res?.ok) {
+        setSession({ reference: res });
+        setStatus(`Referensi terpilih: ${res.name}`);
+      } else if (res?.canceled) {
+        setStatus("Import dibatalkan, referensi sebelumnya tidak berubah.");
+      } else {
+        setStatus(`Import gagal: ${res?.error || "file tidak bisa dibaca"}`, "error");
+      }
+    } catch (err) {
+      setStatus(`Import gagal: ${err?.message || err}`, "error");
+    } finally {
+      setSession({ importing: false });
     }
   };
 
   const analyze = async () => {
-    if (!reference?.path || busy) return;
-    setBusy(true);
+    if (!reference?.path || session.busy || session.importing) return;
+    setSession({ busy: true });
     setStatus("Analisis referensi di Colab (Omni dengar audio + lihat frame)...");
     try {
       const res = await api?.analyzeReference?.(reference.path);
@@ -83,10 +115,12 @@ export default function StyleReference() {
         setSelectedId(res.preset.preset_id);
         setStatus(`Preset "${res.preset.name}" siap. Pakai di Highlight Review.`);
       } else {
-        setStatus(`Gagal: ${res?.error || "tidak diketahui"} - preset bawaan tetap bisa dipakai.`);
+        setStatus(`Gagal: ${res?.error || "tidak diketahui"} - preset bawaan tetap bisa dipakai.`, "error");
       }
+    } catch (err) {
+      setStatus(`Gagal: ${err?.message || err} - preset bawaan tetap bisa dipakai.`, "error");
     } finally {
-      setBusy(false);
+      setSession({ busy: false });
     }
   };
 
@@ -100,8 +134,45 @@ export default function StyleReference() {
       )));
       setStatus(`Preset diganti nama jadi "${res.preset.name}".`);
     } else {
-      setStatus(`Gagal ganti nama: ${res?.error || "tidak diketahui"}`);
+      setStatus(`Gagal ganti nama: ${res?.error || "tidak diketahui"}`, "error");
     }
+  };
+
+  const deleteSelected = async () => {
+    if (!selected || isBuiltin || session.busy) return;
+    if (!window.confirm(`Hapus preset "${selected.name}"? Tindakan ini tidak bisa dibatalkan.`)) return;
+    // No reference:delete-preset IPC exists yet and this page cannot
+    // delete files itself. Say so plainly instead of pretending.
+    if (typeof api?.deleteReferencePreset !== "function") {
+      setStatus(
+        "Preset belum bisa dihapus dari aplikasi: backend belum menyediakan IPC hapus preset. Preset tidak dihapus.",
+        "error",
+      );
+      return;
+    }
+    try {
+      const res = await api.deleteReferencePreset(selected.preset_id);
+      if (res?.ok) {
+        setPresets((prev) => prev.filter((preset) => preset.preset_id !== selected.preset_id));
+        setSelectedId(BUILTIN_FUNNY_PRESET.preset_id);
+        setStatus(`Preset "${selected.name}" dihapus.`);
+      } else {
+        setStatus(`Gagal hapus preset: ${res?.error || "tidak diketahui"}`, "error");
+      }
+    } catch (err) {
+      setStatus(`Gagal hapus preset: ${err?.message || err}`, "error");
+    }
+  };
+
+  const applySelected = () => {
+    if (!selected) return;
+    // Applying is per-candidate in Highlight Review. Record the choice
+    // as the preferred preset and open Review; the picker there still
+    // confirms it for the selected candidate.
+    try {
+      window.localStorage.setItem("side.preferredReferencePresetId", selected.preset_id);
+    } catch { /* storage unavailable, navigation still works */ }
+    navigate(`/review?presetId=${encodeURIComponent(selected.preset_id)}`);
   };
 
   return (
@@ -129,16 +200,17 @@ export default function StyleReference() {
                 type="button"
                 style={styles.button}
                 onClick={importReference}
-                disabled={!api}
+                disabled={!api || busy || importing}
+                title={busy ? "Analisis sedang berjalan" : undefined}
               >
                 <Upload size={14} aria-hidden="true" />
-                Import video referensi
+                {importing ? "Membuka pemilih file..." : "Import video referensi"}
               </button>
               <button
                 type="button"
                 style={styles.primaryButton}
                 onClick={analyze}
-                disabled={!reference || busy}
+                disabled={!reference || busy || importing}
               >
                 <Sparkles size={14} aria-hidden="true" />
                 {busy ? "Menganalisis..." : "Analisis di Colab (Omni)"}
@@ -149,12 +221,27 @@ export default function StyleReference() {
                 ? `Terpilih: ${reference.name}`
                 : "Belum ada referensi terpilih. File tetap di tempatnya, tidak disalin."}
             </p>
-            {status && <p style={styles.status} role="status">{status}</p>}
+            {status && (
+              <p
+                style={{
+                  ...styles.status,
+                  ...(statusKind === "error" ? { color: "#f87171" } : {}),
+                }}
+                role={statusKind === "error" ? "alert" : "status"}
+              >
+                {status}
+              </p>
+            )}
+            {busy && (
+              <p style={styles.hint}>
+                Analisis berjalan di background dan tidak bisa dibatalkan dari sini. Boleh pindah halaman, statusnya tetap tersimpan. Jangan tutup aplikasi sampai selesai.
+              </p>
+            )}
           </Card>
 
           <Card style={styles.card}>
             <SectionHeader
-              title="Identity Lock"
+              title="Kunci Identitas (Identity Lock)"
               action={<Lock size={14} aria-hidden="true" color={colors.textMuted} />}
             />
             <p style={styles.hint}>
@@ -176,7 +263,7 @@ export default function StyleReference() {
                   type="button"
                   style={styles.iconButton}
                   onClick={refreshPresets}
-                  disabled={!api}
+                  disabled={!api || busy}
                   aria-label="Muat ulang daftar preset"
                   title="Muat ulang daftar preset"
                 >
@@ -222,22 +309,45 @@ export default function StyleReference() {
                   style={styles.renameInput}
                   value={renameDraft}
                   onChange={(e) => setRenameDraft(e.target.value)}
-                  disabled={isBuiltin || !api}
+                  disabled={isBuiltin || !api || busy}
                   aria-label="Nama preset"
                 />
                 <button
                   type="button"
                   style={styles.button}
                   onClick={renameSelected}
-                  disabled={isBuiltin || !api || !renameDraft.trim()
+                  disabled={isBuiltin || !api || busy || !renameDraft.trim()
                     || renameDraft.trim() === selected.name}
                 >
                   Ganti nama
                 </button>
               </div>
               {isBuiltin && (
-                <p style={styles.hint}>Preset bawaan tidak bisa diganti nama.</p>
+                <p style={styles.hint}>Preset bawaan tidak bisa diganti nama atau dihapus.</p>
               )}
+              <div style={{ ...styles.buttonRow, marginBottom: 10 }}>
+                <button
+                  type="button"
+                  style={styles.primaryButton}
+                  onClick={applySelected}
+                >
+                  <Play size={14} aria-hidden="true" />
+                  Pakai di Highlight Review
+                </button>
+                <button
+                  type="button"
+                  style={styles.dangerButton}
+                  onClick={deleteSelected}
+                  disabled={isBuiltin || !api || busy}
+                  title={isBuiltin ? "Preset bawaan tidak bisa dihapus" : undefined}
+                >
+                  <Trash2 size={14} aria-hidden="true" />
+                  Hapus preset
+                </button>
+              </div>
+              <p style={styles.hint}>
+                Penerapan preset per kandidat: tombol di atas membuka Highlight Review dengan preset ini sebagai pilihan, lalu konfirmasi di bar Style Referensi untuk kandidat terpilih.
+              </p>
               <div style={styles.elementGrid}>
                 {ELEMENT_KEYS.map((key) => {
                   const element = selected.elements?.[key] || {};
@@ -360,6 +470,20 @@ const styles = {
     color: colors.accentInk,
     fontSize: typography.sizes.sm,
     fontWeight: typography.weights.semibold,
+    cursor: "pointer",
+    whiteSpace: "nowrap",
+  },
+  dangerButton: {
+    display: "inline-flex",
+    alignItems: "center",
+    gap: 6,
+    padding: "7px 12px",
+    borderRadius: radii.md,
+    border: "1px solid rgba(248, 113, 113, 0.55)",
+    background: colors.surfaceRaised,
+    color: "#f87171",
+    fontSize: typography.sizes.sm,
+    fontWeight: typography.weights.medium,
     cursor: "pointer",
     whiteSpace: "nowrap",
   },

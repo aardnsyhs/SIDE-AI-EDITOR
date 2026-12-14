@@ -28,7 +28,7 @@ function fmtSize(bytes) {
 
 function fmtDate(iso) {
   if (!iso) return '--';
-  return new Date(iso).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
+  return new Date(iso).toLocaleDateString('id-ID', { year: 'numeric', month: 'short', day: 'numeric' });
 }
 
 function VodThumbCard({ vod, onOpen }) {
@@ -54,7 +54,7 @@ function VodThumbCard({ vod, onOpen }) {
       type="button"
       style={styles.vodCard}
       onClick={() => onOpen(vod.id)}
-      aria-label={`Review highlights for ${vod.originalName}`}
+      aria-label={`Review highlight ${vod.originalName}`}
     >
       <div style={styles.vodThumbWrap}>
         {thumb ? (
@@ -72,7 +72,7 @@ function VodThumbCard({ vod, onOpen }) {
         <div style={styles.vodFoot}>
           <StatusBadge status={vod.status} />
           <span style={styles.vodJobs}>
-            {vod.analysisJobs?.length || 0} job{(vod.analysisJobs?.length || 0) === 1 ? '' : 's'}
+            {vod.analysisJobs?.length || 0} job analisis
           </span>
         </div>
       </div>
@@ -132,6 +132,16 @@ export default function Dashboard() {
 
   const totalDuration = vods ? vods.reduce((a, v) => a + (v.meta?.duration || 0), 0) : 0;
   const totalJobs = vods ? vods.reduce((a, v) => a + (v.analysisJobs?.length || 0), 0) : 0;
+  // Honest pipeline state for the hero VOD: Plane 1 counts as done only
+  // when an analysis job actually reached COMPLETED. A VOD merely
+  // existing in the library proves nothing about analysis.
+  const heroJobs = heroVod?.analysisJobs || [];
+  const plane1Done = heroJobs.some((j) => j.status === 'COMPLETED');
+  const plane1Running = !plane1Done
+    && heroJobs.some((j) => ['RUNNING', 'PENDING', 'QUEUED'].includes(j.status));
+  const completedJobs = vods
+    ? vods.reduce((a, v) => a + (v.analysisJobs || []).filter((j) => j.status === 'COMPLETED').length, 0)
+    : 0;
 
   return (
     <div style={styles.page}>
@@ -140,11 +150,11 @@ export default function Dashboard() {
         <header style={styles.header}>
           <div>
             <h1 style={styles.h1}>Dashboard</h1>
-            <p style={styles.subtitle}>Local GTA V RP vertical video studio</p>
+            <p style={styles.subtitle}>Studio lokal klip vertikal GTA V RP</p>
           </div>
           <div style={styles.headerActions}>
             <Button type="button" variant="ghost" className="h-[39px] gap-1.5 border border-transparent" onClick={() => navigate('/settings')}>
-              Check Tools &amp; Storage
+              Cek Tools &amp; Penyimpanan
             </Button>
             <Button type="button" variant="default" className="h-[39px] font-semibold gap-1.5 border border-primary" onClick={() => navigate('/import')}>
               <Upload size={20} aria-hidden="true" />
@@ -160,47 +170,47 @@ export default function Dashboard() {
           .stat-cell-btn:hover { background: ${colors.surface}; }
           .stat-cell-btn:focus-visible { outline: 2px solid ${colors.sky}; outline-offset: 2px; }
         `}</style>
-        <section style={styles.statsRow} aria-label="Library summary">
+        <section style={styles.statsRow} aria-label="Ringkasan koleksi">
           <StatCell
-            label="VODs imported"
+            label="VOD terimport"
             value={vods ? vods.length : '--'}
             first
             onClick={() => navigate('/library')}
-            ariaLabel="VODs imported, open Library"
-            title="Buka Library"
+            ariaLabel="VOD terimport, buka Koleksi VOD"
+            title="Buka Koleksi VOD"
           />
           <StatCell
-            label="Total footage"
+            label="Total durasi"
             value={vods ? fmt(totalDuration) : '--'}
             onClick={() => navigate('/library')}
-            ariaLabel="Total footage, open Library"
-            title="Buka Library"
+            ariaLabel="Total durasi, buka Koleksi VOD"
+            title="Buka Koleksi VOD"
           />
           <StatCell
-            label="Analysis jobs"
+            label="Job analisis"
             value={vods ? totalJobs : '--'}
             onClick={() =>
               heroVod
                 ? navigate(`/review?vodId=${encodeURIComponent(heroVod.id)}`)
                 : navigate('/review')
             }
-            ariaLabel="Analysis jobs, open Highlight Review"
+            ariaLabel="Job analisis, buka Highlight Review"
             title="Buka Highlight Review"
           />
           <StatCell
-            label="Status"
-            value={error ? 'Error' : 'Ready'}
-            onClick={() => navigate('/settings')}
-            ariaLabel="Status, open Settings"
-            title="Buka Settings"
+            label="Job selesai"
+            value={vods ? completedJobs : '--'}
+            onClick={() => navigate('/review')}
+            ariaLabel="Job analisis selesai, buka Highlight Review"
+            title="Buka Highlight Review"
           />
         </section>
 
-        {error && <p style={styles.errMsg}>Could not load library: {error}</p>}
+        {error && <p style={styles.errMsg} role="alert">Koleksi gagal dimuat: {error}</p>}
 
         {/* Hero Section */}
         {vods === null && (
-          <section style={styles.heroCard} aria-label="Loading dashboard">
+          <section style={styles.heroCard} aria-label="Memuat dashboard">
             <Skeleton className="min-h-[250px] rounded-none" />
             <div style={{ padding: 20, display: 'flex', flexDirection: 'column', gap: 12 }}>
               <Skeleton className="h-4 w-40" />
@@ -227,13 +237,21 @@ export default function Dashboard() {
             </div>
             <div style={styles.heroBody}>
               <div style={styles.chipRow}>
-                <span style={{ ...styles.chip, ...styles.chipLight }}>LANJUTKAN REVIEW</span>
-                <span style={styles.chip}>{heroVod.meta?.videoCodec || 'H264'}</span>
+                <span style={{ ...styles.chip, ...styles.chipLight }}>
+                  {plane1Done ? 'LANJUTKAN REVIEW' : 'VOD TERBARU'}
+                </span>
+                {heroVod.meta?.videoCodec && (
+                  <span style={styles.chip}>{heroVod.meta.videoCodec}</span>
+                )}
                 <span style={styles.chip}>{fmtSize(heroVod.meta?.fileSize)}</span>
               </div>
               <h2 style={styles.heroTitle}>{heroVod.originalName}</h2>
               <p style={styles.heroDesc}>
-                Review detected moments, adjust 9:16 crop and trim boundaries, edit subtitles, and render QA-verified vertical clips.
+                {plane1Done
+                  ? 'Analisis Plane 1 selesai. Review momen terdeteksi, atur crop 9:16 dan trim, edit subtitle, lalu render klip vertikal terverifikasi QA.'
+                  : plane1Running
+                    ? 'Analisis Plane 1 masih berjalan untuk VOD ini. Buka Highlight Review untuk melihat progresnya.'
+                    : 'VOD ini belum dianalisis. Jalankan analisis Plane 1 dari Highlight Review untuk mendeteksi momen highlight.'}
               </p>
               <div style={styles.pipe}>
                 <span style={styles.pipeStep}>
@@ -241,17 +259,23 @@ export default function Dashboard() {
                   Import
                 </span>
                 <span style={styles.pipeLineDone} />
-                <span style={styles.pipeStep}>
-                  <span style={styles.pipeDotDone}><Check size={12} aria-hidden="true" /></span>
-                  Plane 1
+                <span style={{ ...styles.pipeStep, ...(plane1Done || plane1Running ? {} : { color: colors.textMuted }) }}>
+                  {plane1Done ? (
+                    <span style={styles.pipeDotDone}><Check size={12} aria-hidden="true" /></span>
+                  ) : plane1Running ? (
+                    <span style={styles.pipeDotNow}>2</span>
+                  ) : (
+                    <span style={styles.pipeDotTodo}>2</span>
+                  )}
+                  Plane 1{plane1Running ? ' (berjalan)' : ''}
                 </span>
-                <span style={styles.pipeLineDone} />
-                <span style={styles.pipeStep}>
-                  <span style={styles.pipeDotNow}>3</span>
+                <span style={plane1Done ? styles.pipeLineDone : styles.pipeLine} />
+                <span style={{ ...styles.pipeStep, ...(plane1Done ? {} : { color: colors.textMuted }) }}>
+                  <span style={plane1Done ? styles.pipeDotNow : styles.pipeDotTodo}>3</span>
                   Review
                 </span>
                 <span style={styles.pipeLine} />
-                <span style={{ ...styles.pipeStep, color: colors.textSubtle }}>
+                <span style={{ ...styles.pipeStep, color: colors.textMuted }}>
                   <span style={styles.pipeDotTodo}>4</span>
                   Render
                 </span>
@@ -264,30 +288,30 @@ export default function Dashboard() {
                   onClick={() => navigate(`/review?vodId=${encodeURIComponent(heroVod.id)}`)}
                 >
                   <Play size={20} aria-hidden="true" />
-                  Lanjut Review
+                  {plane1Done ? 'Lanjut Review' : plane1Running ? 'Lihat Progres Analisis' : 'Mulai Analisis'}
                 </Button>
                 <Button type="button" variant="secondary" className="h-[39px] gap-1.5" onClick={() => navigate('/library')}>
-                  Buka di Library
+                  Buka di Koleksi
                 </Button>
               </div>
             </div>
           </section>
         ) : (
           vods !== null && (
-            <section style={styles.emptyHero} aria-label="Get started">
+            <section style={styles.emptyHero} aria-label="Mulai">
               <EmptyState
                 icon={Film}
-                title="No VODs imported yet"
-                description="Import a local GTA V RP recording to detect highlight moments, edit subtitles, and render 9:16 clips."
+                title="Belum ada VOD terimport"
+                description="Import rekaman GTA V RP lokal untuk mendeteksi momen highlight, edit subtitle, dan render klip 9:16."
                 style={{ padding: 0 }}
                 action={(
                   <div style={styles.heroActions}>
                     <Button type="button" variant="default" className="h-[39px] font-semibold gap-1.5 border border-primary" onClick={() => navigate('/import')}>
                       <Upload size={20} aria-hidden="true" />
-                      Import your first VOD
+                      Import VOD pertama
                     </Button>
                     <Button type="button" variant="secondary" className="h-[39px] gap-1.5" onClick={() => navigate('/settings')}>
-                      Check Tools &amp; Storage
+                      Cek Tools &amp; Penyimpanan
                     </Button>
                   </div>
                 )}
@@ -310,7 +334,7 @@ export default function Dashboard() {
             </button>
           </div>
           {vods === null && (
-            <div style={styles.vodGrid} aria-label="Loading VODs">
+            <div style={styles.vodGrid} aria-label="Memuat VOD">
               {[0, 1, 2].map((i) => (
                 <div key={i} style={styles.vodCard}>
                   <Skeleton className="aspect-video w-full rounded-none" />
@@ -324,7 +348,7 @@ export default function Dashboard() {
           )}
           {vods !== null && recentVods.length === 0 && (
             <div style={styles.emptyGridNote}>
-              <span style={styles.muted}>Imported recordings will appear here as quick-launch cards.</span>
+              <span style={styles.muted}>Rekaman yang diimport akan muncul di sini sebagai kartu akses cepat.</span>
             </div>
           )}
           {vods !== null && recentVods.length > 0 && (
@@ -342,14 +366,14 @@ export default function Dashboard() {
 
         {/* Lower 2-column panels */}
         <div style={styles.grid2}>
-          <section style={styles.panel} aria-label="Antrian Tape">
+          <section style={styles.panel} aria-label="VOD terakhir diimport">
             <div style={styles.sectionHead}>
-              <h3 style={styles.panelTitle}>Antrian Tape</h3>
-              <span style={styles.badge}>LOCAL STUDIO</span>
+              <h3 style={styles.panelTitle}>VOD Terakhir Diimport</h3>
+              <span style={styles.badge}>BUKAN ANTRIAN RENDER</span>
             </div>
             {recentVods.length === 0 ? (
               <p style={styles.panelNote}>
-                Belum ada antrian render. Import VOD dan approve minimal satu kandidat untuk mulai render MP4 9:16.
+                Belum ada VOD. Import VOD, jalankan analisis, lalu approve minimal satu kandidat untuk mulai render MP4 9:16.
               </p>
             ) : (
               <div>
@@ -377,41 +401,43 @@ export default function Dashboard() {
             </div>
             <div style={styles.actList}>
               <div style={styles.actRow}>
-                <span style={{ ...styles.actDot, background: vods?.length ? colors.statusDotReady : colors.textMuted }} />
+                <span style={{ ...styles.actDot, background: error ? colors.statusDotError : vods ? colors.statusDotReady : colors.textMuted }} />
                 <div style={styles.actText}>
-                  <b>Library terhubung</b>
-                  <span>{vods ? `${vods.length} VOD terdaftar di workspace lokal` : 'Memuat registry...'}</span>
+                  <b>{error ? 'Koleksi gagal dimuat' : 'Koleksi lokal'}</b>
+                  <span>{error ? error : vods ? `${vods.length} VOD terdaftar di workspace lokal` : 'Memuat registry...'}</span>
                 </div>
               </div>
               <div style={styles.actRow}>
-                <span style={{ ...styles.actDot, background: appInfo?.ffprobeAvailable ? colors.statusDotReady : colors.textMuted }} />
+                <span style={{ ...styles.actDot, background: appInfo == null ? colors.textMuted : appInfo.ffprobeAvailable ? colors.statusDotReady : colors.statusDotError }} />
                 <div style={styles.actText}>
-                  <b>Pipeline media siap</b>
-                  <span>FFmpeg QSV + 7-gate QA validator aktif</span>
+                  <b>FFprobe</b>
+                  <span>{appInfo == null ? 'Mengecek...' : appInfo.ffprobeAvailable ? 'Terdeteksi, import dan probing bisa jalan' : 'Tidak ditemukan di PATH, import tidak akan jalan'}</span>
                 </div>
               </div>
             </div>
             <div style={styles.toolRow}>
               <div style={styles.toolCard}>
                 <b>
-                  <span style={{ ...styles.actDot, background: appInfo?.ffprobeAvailable ? colors.statusDotReady : colors.textMuted }} />
+                  <span style={{ ...styles.actDot, background: appInfo == null ? colors.textMuted : appInfo.ffprobeAvailable ? colors.statusDotReady : colors.statusDotError }} />
                   FFprobe
                 </b>
-                <small>{appInfo == null ? 'Checking...' : appInfo.ffprobeAvailable ? 'Siap' : 'Missing'}</small>
+                <small>{appInfo == null ? 'Mengecek...' : appInfo.ffprobeAvailable ? 'Terdeteksi' : 'Tidak ditemukan'}</small>
               </div>
+              {/* FFmpeg and Whisper are NOT probed on this page, so no
+                  green dot: neutral state with where to verify. */}
               <div style={styles.toolCard}>
                 <b>
-                  <span style={{ ...styles.actDot, background: colors.statusDotReady }} />
-                  FFmpeg QSV
+                  <span style={{ ...styles.actDot, background: colors.textMuted }} />
+                  FFmpeg
                 </b>
-                <small>h264_qsv</small>
+                <small>Tidak dicek di sini</small>
               </div>
               <div style={styles.toolCard}>
                 <b>
-                  <span style={{ ...styles.actDot, background: colors.statusDotReady }} />
+                  <span style={{ ...styles.actDot, background: colors.textMuted }} />
                   Whisper
                 </b>
-                <small>Offline local</small>
+                <small>Jalan di Colab, lihat Pengaturan</small>
               </div>
             </div>
           </section>
@@ -513,9 +539,9 @@ const styles = {
   },
   errMsg: {
     fontSize: typography.sizes.base,
-    color: colors.text,
+    color: '#f87171',
     background: colors.surfaceRaised,
-    border: `1px solid ${colors.borderStrong}`,
+    border: '1px solid rgba(248, 113, 113, 0.55)',
     borderRadius: radii.lg,
     padding: '10px 14px',
   },
@@ -654,7 +680,7 @@ const styles = {
     justifyContent: 'center',
     fontSize: 11,
     background: colors.surfaceTint,
-    color: colors.textSubtle,
+    color: colors.textMuted,
   },
   pipeLine: {
     width: 28,

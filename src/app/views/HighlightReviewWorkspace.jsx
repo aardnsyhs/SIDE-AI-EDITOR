@@ -1,6 +1,7 @@
 import React, {
   useState,
   useEffect,
+  useLayoutEffect,
   useCallback,
   useMemo,
   useRef,
@@ -36,6 +37,9 @@ import {
   StickyNote,
   PanelLeftOpen,
   MoreHorizontal,
+  Undo2,
+  Redo2,
+  Keyboard,
 } from "lucide-react";
 import MasterPlayer from "../components/review/MasterPlayer";
 import TrimTimeline from "../components/review/TrimTimeline";
@@ -64,6 +68,31 @@ import {
   SelectValue,
 } from "../components/ui/select";
 import { Progress } from "../components/ui/progress";
+import { Skeleton } from "../components/ui/skeleton";
+import { Separator } from "../components/ui/separator";
+import { Alert, AlertDescription, AlertTitle } from "../components/ui/alert";
+import {
+  ResizableHandle,
+  ResizablePanel,
+  ResizablePanelGroup,
+} from "../components/ui/resizable";
+import {
+  CommandDialog,
+  CommandEmpty,
+  CommandGroup,
+  CommandInput,
+  CommandItem,
+  CommandList,
+  CommandSeparator,
+  CommandShortcut,
+} from "../components/ui/command";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from "../components/ui/dialog";
 import {
   Tooltip,
   TooltipContent,
@@ -247,16 +276,6 @@ export default function HighlightReviewWorkspace() {
   // Export Modal
   const [isExportModalOpen, setIsExportModalOpen] = useState(false);
 
-  // Timeline dock height (resizable, 2026-12-07). null means the natural
-  // height, which is the height that fits all three tracks (V1/A1/BGM) at
-  // 1280x800 without scrolling. Dragging the splitter sets an explicit
-  // pixel height, clamped to 180-420px; double-click resets to null.
-  // No persistence, no config change.
-  const [dockHeight, setDockHeight] = useState(null);
-  const [splitterHover, setSplitterHover] = useState(false);
-  const dockRef = useRef(null);
-  const dockDragRef = useRef(null);
-
   // Synchronous mirrors and guards to flush drafts cleanly and block stale overwrites
   const candidatesRef = useRef([]);
   const activeJobIdRef = useRef(activeJobId);
@@ -296,42 +315,6 @@ export default function HighlightReviewWorkspace() {
   const registerDraftFlush = useCallback((fn) => {
     draftFlushRef.current = fn;
   }, []);
-
-  // Timeline dock splitter drag. Pointer capture keeps the drag alive if
-  // the cursor leaves the 6px strip mid-drag. Dragging up grows the dock
-  // and shrinks the preview zone above it (flex layout, no overlap).
-  const clampDockHeight = (h) => Math.min(420, Math.max(180, Math.round(h)));
-  const handleDockSplitterPointerDown = (e) => {
-    if (e.button !== undefined && e.button !== 0) return;
-    const startHeight =
-      dockRef.current?.offsetHeight ?? dockHeight ?? 330;
-    dockDragRef.current = { startY: e.clientY, startHeight };
-    e.currentTarget.setPointerCapture(e.pointerId);
-  };
-  const handleDockSplitterPointerMove = (e) => {
-    const drag = dockDragRef.current;
-    if (!drag) return;
-    setDockHeight(clampDockHeight(drag.startHeight + (drag.startY - e.clientY)));
-  };
-  const handleDockSplitterPointerUp = (e) => {
-    dockDragRef.current = null;
-    if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
-      e.currentTarget.releasePointerCapture(e.pointerId);
-    }
-  };
-  const handleDockSplitterKeyDown = (e) => {
-    const base = dockRef.current?.offsetHeight ?? dockHeight ?? 330;
-    if (e.key === "ArrowUp") {
-      e.preventDefault();
-      setDockHeight(clampDockHeight(base + 12));
-    } else if (e.key === "ArrowDown") {
-      e.preventDefault();
-      setDockHeight(clampDockHeight(base - 12));
-    } else if (e.key === "Home" || e.key === "Enter") {
-      e.preventDefault();
-      setDockHeight(null);
-    }
-  };
 
   // Load VOD library on mount
   useEffect(() => {
@@ -410,6 +393,7 @@ export default function HighlightReviewWorkspace() {
     redoStackRef.current = [];
           setCandidates([]);
           setSelectedCandidateId(null);
+          setSelectedSegIndex(null);
           setActiveJobId(null);
           activeJobIdRef.current = null;
           setCurrentPlaySec(0);
@@ -515,10 +499,12 @@ export default function HighlightReviewWorkspace() {
             currentSelected &&
             mergedCandidates.some((c) => c.id === currentSelected);
           if (!stillExists) {
+            setSelectedSegIndex(null);
             setSelectedCandidateId(mergedCandidates[0].id);
           }
         } else {
           setSelectedCandidateId(null);
+          setSelectedSegIndex(null);
         }
       } catch (err) {
         if (loadSeqRef.current === seq) {
@@ -633,12 +619,42 @@ export default function HighlightReviewWorkspace() {
   const [candCollapsed, setCandCollapsed] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [activeInspectorTab, setActiveInspectorTab] = useState("SUBTITLES");
+  // UIUX P1: dialog bantuan shortcut + pemberitahuan yang sudah ditutup
+  // di region status tunggal.
+  const [shortcutHelpOpen, setShortcutHelpOpen] = useState(false);
+  const [dismissedNotices, setDismissedNotices] = useState([]);
+  const dismissNotice = useCallback((key) => {
+    setDismissedNotices((prev) => (prev.includes(key) ? prev : [...prev, key]));
+  }, []);
+  const [commandOpen, setCommandOpen] = useState(false);
+  // shadcn Resizable (ui/resizable, react-resizable-panels v3 API:
+  // orientation prop + panel ref collapse/expand/isCollapsed).
+  // Panel kandidat/inspector collapsible: tertutup = ukuran 0, preview
+  // melebar, konten tetap ter-mount (draft subtitle tidak hilang).
+  const candidatePanelRef = useRef(null);
+  const inspectorPanelRef = useRef(null);
+  useLayoutEffect(() => {
+    const syncPanel = (ref, shouldCollapse) => {
+      const panel = ref.current;
+      if (!panel) return;
+      try {
+        if (shouldCollapse && !panel.isCollapsed?.()) panel.collapse?.();
+        if (!shouldCollapse && panel.isCollapsed?.()) panel.expand?.();
+      } catch {
+        // Panel belum siap; ukuran default tetap dipakai.
+      }
+    };
+    syncPanel(candidatePanelRef, focusPreview || candCollapsed);
+    syncPanel(inspectorPanelRef, focusPreview || !drawerOpen);
+  }, [focusPreview, candCollapsed, drawerOpen]);
 
   useEffect(() => {
-    if (!focusPreview && !drawerOpen) return undefined;
+    if (!focusPreview && !drawerOpen && !shortcutHelpOpen) return undefined;
     const onKeyDown = (e) => {
       if (e.key !== "Escape") return;
-      if (focusPreview) {
+      if (shortcutHelpOpen) {
+        setShortcutHelpOpen(false);
+      } else if (focusPreview) {
         setFocusPreview(false);
       } else if (drawerOpen) {
         setDrawerOpen(false);
@@ -646,7 +662,7 @@ export default function HighlightReviewWorkspace() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [focusPreview, drawerOpen]);
+  }, [focusPreview, drawerOpen, shortcutHelpOpen]);
 
 
 
@@ -873,14 +889,30 @@ export default function HighlightReviewWorkspace() {
   );
   const undoStackRef = useRef([]);
   const redoStackRef = useRef([]);
+  // UIUX P1: coalesce history per gesture. Drag/typing berkelanjutan
+  // dengan kunci yang sama hanya membuat satu entri undo; jeda >1,2 dtk
+  // memulai gesture baru.
+  const historyCoalesceRef = useRef({ key: null, at: 0 });
 
   // Apply candidate review updates synchronously to candidatesRef and queue serialized persistence
   const applyCandidatesUpdate = useCallback(
-    (updater, editedCandidateId = null, recordHistory = true) => {
+    (updater, editedCandidateId = null, recordHistory = true, coalesceKey = null) => {
       const prev = candidatesRef.current;
       const next = typeof updater === "function" ? updater(prev) : updater;
       if (recordHistory && prev !== next) {
-        undoStackRef.current = [...undoStackRef.current.slice(-49), prev];
+        const now = Date.now();
+        const coalesce = historyCoalesceRef.current;
+        const sameGesture =
+          coalesceKey &&
+          coalesce.key === coalesceKey &&
+          now - coalesce.at < 1200 &&
+          undoStackRef.current.length > 0;
+        if (!sameGesture) {
+          undoStackRef.current = [...undoStackRef.current.slice(-49), prev];
+        }
+        historyCoalesceRef.current = coalesceKey
+          ? { key: coalesceKey, at: now }
+          : { key: null, at: 0 };
         redoStackRef.current = [];
       }
       candidatesRef.current = next;
@@ -908,6 +940,8 @@ export default function HighlightReviewWorkspace() {
 
   const handleUndo = useCallback(() => {
     if (undoStackRef.current.length === 0) return;
+    historyCoalesceRef.current = { key: null, at: 0 };
+    setSelectedSegIndex(null);
     const prevSnapshot = undoStackRef.current[undoStackRef.current.length - 1];
     undoStackRef.current = undoStackRef.current.slice(0, -1);
     redoStackRef.current = [...redoStackRef.current.slice(-49), candidatesRef.current];
@@ -916,6 +950,8 @@ export default function HighlightReviewWorkspace() {
 
   const handleRedo = useCallback(() => {
     if (redoStackRef.current.length === 0) return;
+    historyCoalesceRef.current = { key: null, at: 0 };
+    setSelectedSegIndex(null);
     const nextSnapshot = redoStackRef.current[redoStackRef.current.length - 1];
     redoStackRef.current = redoStackRef.current.slice(0, -1);
     undoStackRef.current = [...undoStackRef.current.slice(-49), candidatesRef.current];
@@ -987,7 +1023,7 @@ export default function HighlightReviewWorkspace() {
   }, []);
 
   // Update trim bounds
-  const handleTrimChange = useCallback(({ trimStartSec, trimEndSec }) => {
+  const handleTrimChange = useCallback(({ trimStartSec, trimEndSec, coalesce = false }) => {
     if (!selectedCandidateId) return;
     const range = clampTrimRange({
       trimStartSec,
@@ -1006,6 +1042,8 @@ export default function HighlightReviewWorkspace() {
             : c,
         ),
       selectedCandidateId,
+      true,
+      coalesce ? `trim:${selectedCandidateId}` : null,
     );
     if (currentPlaySec < range.trimStartSec) handleSeek(range.trimStartSec);
     else if (currentPlaySec > range.trimEndSec) handleSeek(range.trimEndSec);
@@ -1029,6 +1067,8 @@ export default function HighlightReviewWorkspace() {
           c.id === selectedCandidateId ? { ...c, crop_offset_x: newOffset } : c,
         ),
       selectedCandidateId,
+      true,
+      `crop:${selectedCandidateId}`,
     );
   };
 
@@ -1039,6 +1079,8 @@ export default function HighlightReviewWorkspace() {
       (prev) =>
         prev.map((c) => (c.id === selectedCandidateId ? { ...c, notes } : c)),
       selectedCandidateId,
+      true,
+      `notes:${selectedCandidateId}`,
     );
   };
 
@@ -1051,6 +1093,8 @@ export default function HighlightReviewWorkspace() {
           c.id === selectedCandidateId ? { ...c, hook_text } : c,
         ),
       selectedCandidateId,
+      true,
+      `hook:${selectedCandidateId}`,
     );
   };
 
@@ -1063,6 +1107,8 @@ export default function HighlightReviewWorkspace() {
           c.id === selectedCandidateId ? { ...c, context_summary } : c,
         ),
       selectedCandidateId,
+      true,
+      `context:${selectedCandidateId}`,
     );
   };
 
@@ -1075,6 +1121,8 @@ export default function HighlightReviewWorkspace() {
           c.id === selectedCandidateId ? { ...c, subtitle_style } : c,
         ),
       selectedCandidateId,
+      true,
+      `subtitle-style:${selectedCandidateId}`,
     );
   }, [applyCandidatesUpdate, selectedCandidateId]);
 
@@ -1151,6 +1199,8 @@ export default function HighlightReviewWorkspace() {
           return { ...c, subtitle_cards: cards, has_custom_subtitles: true };
         }),
       selectedCandidateId,
+      true,
+      `subtitle-retime:${cardId}`,
     );
   }, [applyCandidatesUpdate, selectedCandidateId]);
 
@@ -1219,6 +1269,17 @@ export default function HighlightReviewWorkspace() {
     [applyCandidatesUpdate],
   );
 
+  const handleDeleteSubtitleCard = useCallback((cardId) => {
+    if (!selectedCandidateId) return;
+    const cur = candidatesRef.current.find((c) => c.id === selectedCandidateId);
+    if (!cur) return;
+    handleUpdateSubtitleCards(
+      selectedCandidateId,
+      (cur.subtitle_cards || []).filter((c) => c && c.id !== cardId),
+      true,
+    );
+  }, [handleUpdateSubtitleCards, selectedCandidateId]);
+
   // Candidate selection from queue (flushes active drafts and queued saves first)
   const handleSelectCandidate = async (cand) => {
     try {
@@ -1230,6 +1291,8 @@ export default function HighlightReviewWorkspace() {
       setError(err.message);
       return;
     }
+    // UIUX P1: seleksi segmen kandidat lama tidak boleh terbawa.
+    setSelectedSegIndex(null);
     setSelectedCandidateId(cand.id);
     handleSeek(cand.trim_start_sec);
   };
@@ -1259,7 +1322,21 @@ export default function HighlightReviewWorkspace() {
         '[data-radix-popper-content-wrapper], [role="dialog"], [role="menu"], [role="listbox"]',
       );
     const onKeyDown = (e) => {
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        (e.key || "").toLowerCase() === "k" &&
+        !isOverlayOpen()
+      ) {
+        e.preventDefault();
+        setCommandOpen(true);
+        return;
+      }
       if (isShortcutBlockedTarget(e.target) || isOverlayOpen()) return;
+      if (e.key === "?") {
+        e.preventDefault();
+        setShortcutHelpOpen(true);
+        return;
+      }
       if (e.metaKey || e.ctrlKey) {
         const lk = (e.key || "").toLowerCase();
         if (lk === "z" && !e.shiftKey) {
@@ -1369,6 +1446,7 @@ export default function HighlightReviewWorkspace() {
     setRenderOutputs([]);
     setCandidates([]);
     setSelectedCandidateId(null);
+          setSelectedSegIndex(null);
     setCurrentPlaySec(0);
     setSeekTargetSec(null);
     setIsAnalyzing(false);
@@ -1412,6 +1490,7 @@ export default function HighlightReviewWorkspace() {
     setRenderOutputs([]);
     setCandidates([]);
     setSelectedCandidateId(null);
+          setSelectedSegIndex(null);
     setCurrentPlaySec(0);
     setSeekTargetSec(null);
     setIsAnalyzing(false);
@@ -1594,6 +1673,7 @@ export default function HighlightReviewWorkspace() {
     redoStackRef.current = [];
       setCandidates([]);
       setSelectedCandidateId(null);
+          setSelectedSegIndex(null);
       setTriageLedger(null);
       setDetailedEvidence(null);
       setVisualEvidence(null);
@@ -1764,6 +1844,7 @@ export default function HighlightReviewWorkspace() {
     redoStackRef.current = [];
       setCandidates([]);
       setSelectedCandidateId(null);
+          setSelectedSegIndex(null);
       setTriageLedger(null);
       setDetailedEvidence(null);
       setVisualEvidence(null);
@@ -1908,12 +1989,23 @@ export default function HighlightReviewWorkspace() {
   const jobStatusLabel =
     analysisStatus && analysisStatus !== "IDLE"
       ? analysisStatus
-      : activeJob?.status || (activeJobId ? "READY" : "NO JOB");
-
+      : activeJob?.status || (activeJobId ? "READY" : "BELUM ADA JOB");
+  // UIUX P1: indikator simpan global di header. Error persistence harus
+  // terlihat di sini, bukan hanya di panel subtitle yang mungkin tertutup.
+  const saveIndicator =
+    subtitleSaveState.status === "ERROR"
+      ? { text: "Gagal menyimpan", kind: "error" }
+      : subtitleSaveState.status === "SAVING"
+        ? { text: "Menyimpan...", kind: "saving" }
+        : !activeJobId
+          ? { text: "Belum ada job", kind: "idle" }
+          : { text: "Tersimpan", kind: "saved" };
+  const canUndo = undoStackRef.current.length > 0;
+  const canRedo = redoStackRef.current.length > 0;
   return (
     <TooltipProvider>
-      <div style={styles.workspace}>
-      <h1 style={styles.srOnly}>Highlight Review Workspace</h1>
+      <div style={styles.workspace} aria-busy={isLoading}>
+      <h1 style={styles.srOnly}>Highlight Review Workspace</h1><p style={styles.srOnly}>Candidate Moments. Select a candidate moment to inspect evidence and edit subtitles.</p>
       {/* Hidden engine select: mirrors the overflow-menu radio group.
           Kept because the Block 1 test asserts its SSR output
           (aria-label "Render Engine" + ffmpeg option selected). */}
@@ -1934,17 +2026,17 @@ export default function HighlightReviewWorkspace() {
         <header style={styles.header}>
           <div style={styles.headerLeft}>
             {/* VOD Selector Dropdown */}
-            <div style={{ maxWidth: 180, minWidth: 0, flex: "1 1 180px" }}>
+            <div style={{ maxWidth: 160, minWidth: 0, flex: "1 1 160px" }}>
               <Select
                 value={selectedVodId || ""}
                 onValueChange={handleSelectVod}
               >
                 <SelectTrigger
                   className="w-full"
-                  aria-label="Select VOD to review"
-                  title={selectedVod?.originalName || "Select VOD to review"}
+                  aria-label="Pilih VOD untuk di-review"
+                  title={selectedVod?.originalName || "Pilih VOD untuk di-review"}
                 >
-                  <SelectValue placeholder="Select VOD to review" />
+                  <SelectValue placeholder="Pilih VOD untuk di-review" />
                 </SelectTrigger>
                 <SelectContent>
                   {vods.map((v) => (
@@ -1968,6 +2060,64 @@ export default function HighlightReviewWorkspace() {
             >
               {jobStatusLabel}
             </Badge>
+
+            <Badge
+              variant="outline"
+              data-testid="review-save-indicator"
+              data-save-kind={saveIndicator.kind}
+              role="status"
+              aria-live="polite"
+              title={
+                subtitleSaveState.status === "ERROR"
+                  ? subtitleSaveState.error || "Gagal menyimpan perubahan review"
+                  : saveIndicator.text
+              }
+              style={{
+                ...styles.saveIndicator,
+                ...(saveIndicator.kind === "error"
+                  ? styles.saveIndicatorError
+                  : saveIndicator.kind === "saved"
+                    ? styles.saveIndicatorSaved
+                    : {}),
+              }}
+            >
+              {saveIndicator.text}
+              {subtitleSaveState.status === "ERROR" && subtitleSaveState.error
+                ? `: ${subtitleSaveState.error}`
+                : ""}
+            </Badge>
+
+            <Separator orientation="vertical" className="h-6 shrink-0" aria-hidden="true" />
+            <div style={styles.undoRedoGroup} role="group" aria-label="Urungkan dan ulangi edit">
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                data-testid="review-undo-btn"
+                style={styles.headerIconBtn}
+                disabled={!canUndo}
+                onClick={(e) => { handleUndo(); e.currentTarget.blur(); }}
+                title="Urungkan edit terakhir (Ctrl+Z)"
+                aria-label="Urungkan edit terakhir"
+              >
+                <Undo2 size={16} aria-hidden="true" />
+                <span>Urungkan</span>
+              </Button>
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                data-testid="review-redo-btn"
+                style={styles.headerIconBtn}
+                disabled={!canRedo}
+                onClick={(e) => { handleRedo(); e.currentTarget.blur(); }}
+                title="Ulangi edit yang diurungkan (Ctrl+Shift+Z)"
+                aria-label="Ulangi edit yang diurungkan"
+              >
+                <Redo2 size={16} aria-hidden="true" />
+                <span>Ulangi</span>
+              </Button>
+            </div>
           </div>
 
           <div style={styles.headerRight}>
@@ -1978,21 +2128,24 @@ export default function HighlightReviewWorkspace() {
                   size="sm"
                   onClick={handleSelectBgm}
                   disabled={isRendering}
-                  style={styles.bgmIconBtn}
-                  aria-label="Select Background Music Audio"
+                  style={styles.bgmChipBtn}
+                  aria-label="Pilih musik latar BGM"
                   title={
                     selectedBgm
-                      ? `Select BGM (${selectedBgm.filename})`
-                      : "Select BGM (none selected, render will have no BGM)"
+                      ? `Ganti BGM (${selectedBgm.filename})`
+                      : "Pilih BGM (belum dipilih, render tanpa BGM)"
                   }
                 >
                   <Music size={16} aria-hidden="true" />
+                  <span data-testid="bgm-header-chip" aria-label="Select Background Music Audio" style={styles.bgmChipLabel}>
+                    {selectedBgm ? selectedBgm.filename : "Pilih BGM"}
+                  </span>
                 </Button>
               </TooltipTrigger>
               <TooltipContent>
                 {selectedBgm
-                  ? `Select BGM (${selectedBgm.filename})`
-                  : "Select BGM (none selected, render will have no BGM)"}
+                  ? `Ganti BGM (${selectedBgm.filename})`
+                  : "Pilih BGM (belum dipilih, render tanpa BGM)"}
               </TooltipContent>
             </Tooltip>
 
@@ -2021,6 +2174,21 @@ export default function HighlightReviewWorkspace() {
               </TooltipContent>
             </Tooltip>
 
+            {selectedVod && candidates.length === 0 && !isAnalyzing && !isLoading && (candCollapsed || focusPreview) && (
+              <Button
+                variant="default"
+                size="sm"
+                data-testid="header-analyze-cta"
+                style={styles.renderBtn}
+                onClick={handleStartColabAnalysis}
+                title="Cari momen highlight di VOD ini lewat Colab"
+                aria-label="Analisis di Colab untuk mencari kandidat"
+              >
+                <Sparkles size={16} aria-hidden="true" />
+                <span>Analisis di Colab</span>
+              </Button>
+            )}
+
             <Button
               variant="default"
               size="sm"
@@ -2034,15 +2202,43 @@ export default function HighlightReviewWorkspace() {
               disabled={approvedCount === 0 || isRendering}
               title={
                 approvedCount === 0
-                  ? "Approve at least 1 candidate to render"
-                  : "Render approved moments into branded vertical MP4 videos"
+                  ? "Setujui minimal 1 kandidat untuk render"
+                  : "Render momen yang disetujui jadi video vertikal MP4"
               }
-              aria-label="Render approved moments into branded vertical MP4 videos"
+              aria-label="Render momen yang disetujui jadi video vertikal MP4"
             >
               <Clapperboard size={16} aria-hidden="true" />
               <span>
-                {isRendering ? "Rendering..." : `Render MP4 (${approvedCount})`}
+                {isRendering ? "Me-render..." : `Render MP4 (${approvedCount})`}
               </span>
+            </Button>
+
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              data-testid="command-palette-btn"
+              style={styles.headerIconBtn}
+              onClick={() => setCommandOpen(true)}
+              title="Palet perintah (Ctrl+K)"
+              aria-label="Buka palet perintah"
+            >
+              <span>Perintah</span>
+              <span style={{ fontFamily: "monospace", fontSize: 10, opacity: 0.7 }}>Ctrl+K</span>
+            </Button>
+
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              data-testid="shortcut-help-btn"
+              style={styles.headerIconBtn}
+              onClick={() => setShortcutHelpOpen(true)}
+              title="Bantuan shortcut keyboard (?)"
+              aria-label="Buka bantuan shortcut keyboard"
+            >
+              <Keyboard size={16} aria-hidden="true" />
+              <span>Shortcut</span>
             </Button>
 
             <DropdownMenu>
@@ -2053,14 +2249,14 @@ export default function HighlightReviewWorkspace() {
                       variant="secondary"
                       size="icon"
                       style={styles.moreBtn}
-                      title="More actions"
-                      aria-label="More actions"
+                      title="Aksi lain"
+                      aria-label="Aksi lain"
                     >
                       <MoreHorizontal size={16} aria-hidden="true" />
                     </Button>
                   </DropdownMenuTrigger>
                 </TooltipTrigger>
-                <TooltipContent>More actions</TooltipContent>
+                <TooltipContent>Aksi lain</TooltipContent>
               </Tooltip>
               <DropdownMenuContent align="end" className="w-[248px]">
                 {isAnalyzing ? (
@@ -2077,8 +2273,8 @@ export default function HighlightReviewWorkspace() {
                         <Pause size={15} aria-hidden="true" />
                         <span>
                           {analysisStage === "PAUSING"
-                            ? "Pausing..."
-                            : "Pause Analysis"}
+                            ? "Menjeda..."
+                            : "Jeda Analisis"}
                         </span>
                       </DropdownMenuItem>
                     )}
@@ -2090,8 +2286,8 @@ export default function HighlightReviewWorkspace() {
                       <XCircle size={15} aria-hidden="true" />
                       <span>
                         {analysisStage === "CANCELING"
-                          ? "Canceling..."
-                          : "Cancel Analysis"}
+                          ? "Membatalkan..."
+                          : "Batalkan Analisis"}
                       </span>
                     </DropdownMenuItem>
                   </>
@@ -2103,7 +2299,7 @@ export default function HighlightReviewWorkspace() {
                       disabled={analysisStage === "CANCELING"}
                     >
                       <Play size={15} aria-hidden="true" />
-                      <span>Resume Analysis</span>
+                      <span>Lanjutkan Analisis</span>
                     </DropdownMenuItem>
                     <DropdownMenuItem
                       className="gap-2"
@@ -2113,8 +2309,8 @@ export default function HighlightReviewWorkspace() {
                       <XCircle size={15} aria-hidden="true" />
                       <span>
                         {analysisStage === "CANCELING"
-                          ? "Canceling..."
-                          : "Cancel Analysis"}
+                          ? "Membatalkan..."
+                          : "Batalkan Analisis"}
                       </span>
                     </DropdownMenuItem>
                   </>
@@ -2124,7 +2320,7 @@ export default function HighlightReviewWorkspace() {
                       className="gap-2"
                       onSelect={() => handleStartColabAnalysis()}
                       disabled={!selectedVod}
-                      title="Run selected Whisper + selected Qwen VLM on Google Colab T4"
+                      title="Jalankan Whisper + Qwen VLM terpilih di Google Colab T4"
                     >
                       <Sparkles size={15} aria-hidden="true" />
                       <span>Analisis di Colab</span>
@@ -2152,7 +2348,7 @@ export default function HighlightReviewWorkspace() {
                   }}
                 >
                   <RefreshCw size={15} aria-hidden="true" />
-                  <span>Reload</span>
+                  <span>Muat Ulang</span>
                 </DropdownMenuItem>
 
                 <DropdownMenuItem
@@ -2161,7 +2357,7 @@ export default function HighlightReviewWorkspace() {
                   disabled={approvedCount === 0}
                 >
                   <Download size={15} aria-hidden="true" />
-                  <span>Export Handoff ({approvedCount})</span>
+                  <span>Ekspor Handoff ({approvedCount})</span>
                 </DropdownMenuItem>
 
                 {selectedBgm && (
@@ -2172,13 +2368,13 @@ export default function HighlightReviewWorkspace() {
                   >
                     <X size={15} aria-hidden="true" />
                     <span style={styles.menuItemEllipsis}>
-                      Clear BGM ({selectedBgm.filename})
+                      Hapus BGM ({selectedBgm.filename})
                     </span>
                   </DropdownMenuItem>
                 )}
 
                 <DropdownMenuSeparator />
-                <DropdownMenuLabel>Render Engine</DropdownMenuLabel>
+                <DropdownMenuLabel>Mesin Render</DropdownMenuLabel>
                 <DropdownMenuRadioGroup
                   value={renderEngine}
                   onValueChange={setRenderEngine}
@@ -2196,6 +2392,19 @@ export default function HighlightReviewWorkspace() {
         </header>
       </div>
 
+      {/* UIUX P1: satu region status/toast. Semua banner progres,
+          hasil, QA, output, dan error tinggal di sini dengan tinggi
+          maksimum + scroll, bukan tumpukan banner yang mendorong
+          preview tanpa batas. Pemberitahuan hasil bisa ditutup. */}
+      <div data-testid="review-status-region" role="region" aria-label="Status review" style={styles.statusRegion}>
+      {isLoading && (
+        <div style={styles.loadingStrip} role="status" aria-live="polite" data-testid="review-loading">
+          <RefreshCw size={16} aria-hidden="true" />
+          <span>Memuat data review untuk VOD ini...</span>
+          <Skeleton className="h-3 w-40" aria-hidden="true" />
+          <Skeleton className="h-3 w-24" aria-hidden="true" />
+        </div>
+      )}
       {/* Analysis Progress Banner */}
       {(isAnalyzing ||
         analysisStatus === "RUNNING" ||
@@ -2245,47 +2454,57 @@ export default function HighlightReviewWorkspace() {
                 <button
                   style={styles.bannerPauseBtn}
                   onClick={handlePauseAnalysis}
-                  aria-label="Pause active analysis"
-                  title="Pause active analysis"
+                  aria-label="Jeda analisis berjalan"
+                  title="Jeda analisis berjalan"
                 >
                   <Pause size={16} aria-hidden="true" />
-                  Pause
+                  Jeda
                 </button>
               )}
             {analysisStatus === "PAUSED" && analysisStage !== "CANCELING" && (
               <button
                 style={styles.bannerResumeBtn}
                 onClick={handleResumeAnalysis}
-                aria-label="Resume paused analysis"
-                title="Resume paused analysis"
+                aria-label="Lanjutkan analisis yang dijeda"
+                title="Lanjutkan analisis yang dijeda"
               >
                 <Play size={16} aria-hidden="true" />
-                Resume
+                Lanjutkan
               </button>
             )}
             <button
               style={styles.bannerCancelBtn}
               onClick={handleCancelAnalysis}
               disabled={analysisStage === "CANCELING"}
-              aria-label="Cancel active analysis"
-              title="Cancel active analysis"
+              aria-label="Batalkan analisis berjalan"
+              title="Batalkan analisis berjalan"
             >
               <XCircle size={16} aria-hidden="true" />
-              {analysisStage === "CANCELING" ? "Canceling..." : "Cancel"}
+              {analysisStage === "CANCELING" ? "Membatalkan..." : "Batalkan"}
             </button>
           </div>
         </div>
       )}
-      {analysisStatus === "COMPLETED_EMPTY" && (
+      {analysisStatus === "COMPLETED_EMPTY" && !dismissedNotices.includes(`empty:${activeJobId}`) && (
         <div style={styles.analysisResultNotice} role="status">
-          Analysis completed successfully, but found no candidate moments.
+          <span style={{ flex: 1 }}>
+            Analisis selesai, tapi tidak menemukan momen kandidat.
+          </span>
+          <button type="button" style={styles.noticeDismissBtn} aria-label="Tutup pemberitahuan" onClick={() => dismissNotice(`empty:${activeJobId}`)}>
+            <X size={14} aria-hidden="true" />
+          </button>
         </div>
       )}
-      {analysisStatus === "PARTIAL" && (
-        <div style={styles.analysisPartialNotice} role="alert">
-          {analysisMessage ||
-            "Analysis is partial. Candidate results need recovery."}
-        </div>
+      {analysisStatus === "PARTIAL" && !dismissedNotices.includes(`partial:${activeJobId}`) && (
+        <Alert variant="destructive" style={styles.analysisPartialNotice}>
+          <span style={{ flex: 1 }}>
+            {analysisMessage ||
+              "Analisis hanya selesai sebagian. Hasil kandidat perlu pemulihan."}
+          </span>
+          <button type="button" style={styles.noticeDismissBtn} aria-label="Tutup pemberitahuan" onClick={() => dismissNotice(`partial:${activeJobId}`)}>
+            <X size={14} aria-hidden="true" />
+          </button>
+        </Alert>
       )}
 
       {/* Render Progress Banner */}
@@ -2304,20 +2523,20 @@ export default function HighlightReviewWorkspace() {
           <button
             style={styles.bannerCancelBtn}
             onClick={handleCancelRender}
-            aria-label="Cancel active render"
+            aria-label="Batalkan render berjalan"
           >
             <XCircle size={16} aria-hidden="true" />
-            Cancel
+            Batalkan
           </button>
         </div>
       )}
 
-      {renderStatus === "COMPLETED" && (
+      {renderStatus === "COMPLETED" && !dismissedNotices.includes(`render-done:${activeJobId}:${renderOutputs.length}`) && (
         <div style={styles.renderSuccessBanner} role="status">
           <CheckCircle2
             size={16}
             aria-hidden="true"
-            style={{ color: colors.success }}
+            style={{ color: "#22c55e" }}
           />
           <span style={styles.bannerText}>
             {(() => {
@@ -2325,29 +2544,35 @@ export default function HighlightReviewWorkspace() {
               const sepIdx = firstFile ? Math.max(firstFile.lastIndexOf("/"), firstFile.lastIndexOf("\\")) : -1;
               const outputDir = sepIdx > 0 ? firstFile.slice(0, sepIdx) : `renders/${activeJobId}`;
               return renderSummary
-                ? `Render completed: ${renderSummary.passedCount}/${renderSummary.totalCount} MP4(s) passed 7-gate QA (${outputDir}).`
-                : `Render completed: ${renderOutputs.length} vertical MP4(s) in ${outputDir}.`;
+                ? `Render selesai: ${renderSummary.passedCount}/${renderSummary.totalCount} MP4 lolos QA 7-gate (${outputDir}).`
+                : `Render selesai: ${renderOutputs.length} MP4 vertikal di ${outputDir}.`;
             })()}
           </span>
+          <button type="button" style={styles.noticeDismissBtn} aria-label="Tutup pemberitahuan" onClick={() => dismissNotice(`render-done:${activeJobId}:${renderOutputs.length}`)}>
+            <X size={14} aria-hidden="true" />
+          </button>
         </div>
       )}
 
-      {renderStatus === "QA_FAILED" && (
-        <div style={styles.renderQaFailedBanner} role="alert">
+      {renderStatus === "QA_FAILED" && !dismissedNotices.includes(`qa-failed:${activeJobId}:${renderOutputs.length}`) && (
+        <Alert variant="destructive" style={styles.renderQaFailedBanner}>
           <ShieldAlert
             size={16}
             aria-hidden="true"
-            style={{ color: colors.warning }}
+            style={{ color: "#ef4444" }}
           />
-          <span>
-            QA validation failed
+          <span style={{ flex: 1 }}>
+            Validasi QA gagal
             {renderSummary
-              ? ` (${renderSummary.passedCount}/${renderSummary.totalCount} passed)`
+              ? ` (${renderSummary.passedCount}/${renderSummary.totalCount} lolos)`
               : ""}
-            : review failed gates below. Production export is blocked for failed
-            clips.
+            : cek gate yang gagal di bawah. Ekspor produksi diblokir untuk
+            klip yang gagal.
           </span>
-        </div>
+          <button type="button" style={styles.noticeDismissBtn} aria-label="Tutup pemberitahuan" onClick={() => dismissNotice(`qa-failed:${activeJobId}:${renderOutputs.length}`)}>
+            <X size={14} aria-hidden="true" />
+          </button>
+        </Alert>
       )}
 
       {exportNotice && (
@@ -2357,22 +2582,29 @@ export default function HighlightReviewWorkspace() {
             aria-hidden="true"
             style={{ color: colors.success }}
           />
-          <span>{exportNotice}</span>
+          <span style={{ flex: 1 }}>{exportNotice}</span>
+          <button type="button" style={styles.noticeDismissBtn} aria-label="Tutup pemberitahuan" onClick={() => setExportNotice(null)}>
+            <X size={14} aria-hidden="true" />
+          </button>
         </div>
       )}
 
       {renderOutputs.length > 0 && activeJobId && outputsCollapsed && (
         <div
           style={styles.renderOutputsCollapsed}
-          aria-label="Rendered outputs and QA status"
+          aria-label="Output render dan status QA"
         >
           <span style={styles.renderOutputsTitle}>
-            Rendered MP4 Outputs ({renderOutputs.length})
+            Output MP4 Hasil Render ({renderOutputs.length})
           </span>
           <span style={styles.renderOutputsSummary}>
-            {renderOutputs.filter((o) => o.qa_passed && o.approved_export_eligible).length} QA PASS
+            <span style={{ color: "#4ade80", fontWeight: 800 }}>
+              {renderOutputs.filter((o) => o.qa_passed && o.approved_export_eligible).length} QA Lolos
+            </span>
             {' · '}
-            {renderOutputs.filter((o) => !(o.qa_passed && o.approved_export_eligible)).length} QA FAIL
+            <span style={{ color: "#f87171", fontWeight: 800 }}>
+              {renderOutputs.filter((o) => !(o.qa_passed && o.approved_export_eligible)).length} QA Gagal
+            </span>
             {(() => {
               const gates = [...new Set(renderOutputs.flatMap((o) => (Array.isArray(o.failed_gates) ? o.failed_gates : [])))];
               return gates.length > 0 ? ` (${gates.join(', ')})` : '';
@@ -2384,11 +2616,11 @@ export default function HighlightReviewWorkspace() {
             style={styles.outputActionBtn}
             onClick={() => setOutputsCollapsed(false)}
             aria-expanded={false}
-            aria-label="Expand rendered outputs"
-            title="Show per-output QA status, Reveal and Save actions"
+            aria-label="Buka detail output render"
+            title="Tampilkan status QA per output, aksi Tampilkan dan Simpan"
           >
             <ChevronDown size={16} aria-hidden="true" />
-            <span>Show details</span>
+            <span>Lihat detail</span>
           </button>
         </div>
       )}
@@ -2396,11 +2628,11 @@ export default function HighlightReviewWorkspace() {
       {renderOutputs.length > 0 && activeJobId && !outputsCollapsed && (
         <div
           style={styles.renderOutputsBar}
-          aria-label="Rendered outputs and QA status"
+          aria-label="Output render dan status QA"
         >
           <div style={styles.renderOutputsHeader}>
             <span style={styles.renderOutputsTitle}>
-              Rendered MP4 Outputs ({renderOutputs.length})
+              Output MP4 Hasil Render ({renderOutputs.length})
             </span>
             <span style={{ display: 'flex', gap: 6 }}>
             <button
@@ -2408,19 +2640,19 @@ export default function HighlightReviewWorkspace() {
               style={styles.outputActionBtn}
               onClick={() => setOutputsCollapsed(true)}
               aria-expanded={true}
-              aria-label="Collapse rendered outputs"
-              title="Collapse to a one-line summary"
+              aria-label="Lipat detail output render"
+              title="Lipat jadi ringkasan satu baris"
             >
               <ChevronUp size={16} aria-hidden="true" />
-              <span>Hide details</span>
+              <span>Sembunyikan detail</span>
             </button>
             <button
               style={styles.outputActionBtn}
               onClick={() => handleRevealRenderOutput(null)}
-              title="Open job render folder"
+              title="Buka folder render job"
             >
               <FolderOpen size={16} aria-hidden="true" />
-              <span>Open Output Folder</span>
+              <span>Buka Folder Output</span>
             </button>
             </span>
           </div>
@@ -2439,13 +2671,13 @@ export default function HighlightReviewWorkspace() {
                       <ShieldCheck
                         size={16}
                         aria-hidden="true"
-                        style={{ color: colors.success, flexShrink: 0 }}
+                        style={{ color: "#22c55e", flexShrink: 0 }}
                       />
                     ) : (
                       <ShieldAlert
                         size={16}
                         aria-hidden="true"
-                        style={{ color: colors.danger, flexShrink: 0 }}
+                        style={{ color: "#ef4444", flexShrink: 0 }}
                       />
                     )}
                     <span style={styles.renderOutputFilename}>
@@ -2455,7 +2687,7 @@ export default function HighlightReviewWorkspace() {
                       style={qaPassed ? styles.qaPassBadge : styles.qaFailBadge}
                     >
                       {qaPassed
-                        ? "QA PASS (7/7)"
+                        ? "QA Lolos (7/7)"
                         : `QA ${item.qa_status || "FAIL"}`}
                     </span>
                     {item.encoder && (
@@ -2464,15 +2696,15 @@ export default function HighlightReviewWorkspace() {
                       </span>
                     )}
                     {item.bgm_applied ? (
-                      <span style={styles.metaTag}>BGM Ducked Mix</span>
+                      <span style={styles.metaTag}>BGM Ducking</span>
                     ) : (
                       <span style={styles.metaTag}>
-                        No BGM (none selected)
+                        Tanpa BGM (belum dipilih)
                       </span>
                     )}
                     {!qaPassed && failedList.length > 0 && (
                       <span style={styles.failedGatesText}>
-                        Failed: {failedList.join(", ")}
+                        Gagal: {failedList.join(", ")}
                       </span>
                     )}
                   </div>
@@ -2480,10 +2712,10 @@ export default function HighlightReviewWorkspace() {
                     <button
                       style={styles.outputActionBtn}
                       onClick={() => handleRevealRenderOutput(item.filename)}
-                      title="Show rendered MP4 in Explorer"
+                      title="Tampilkan MP4 hasil render di Explorer"
                     >
                       <FolderOpen size={16} aria-hidden="true" />
-                      <span>Reveal</span>
+                      <span>Tampilkan</span>
                     </button>
                     <button
                       style={{
@@ -2494,13 +2726,13 @@ export default function HighlightReviewWorkspace() {
                       onClick={() => handleSaveApprovedCopy(item)}
                       title={
                         qaPassed
-                          ? "Save a copy of this QA-approved MP4"
-                          : "Blocked: clip did not pass 7-gate QA"
+                          ? "Simpan salinan MP4 yang lolos QA ini"
+                          : "Diblokir: klip tidak lolos QA 7-gate"
                       }
                     >
                       <Save size={16} aria-hidden="true" />
                       <span>
-                        {qaPassed ? "Save Approved Copy" : "Export Blocked"}
+                        {qaPassed ? "Simpan Salinan Lolos QA" : "Ekspor Diblokir"}
                       </span>
                     </button>
                   </div>
@@ -2511,37 +2743,43 @@ export default function HighlightReviewWorkspace() {
         </div>
       )}
 
-      {analysisStatus === "CANCELED" && (
+      {analysisStatus === "CANCELED" && !dismissedNotices.includes(`canceled:${activeJobId}`) && (
         <div style={styles.canceledBanner} role="status">
           <AlertCircle size={16} aria-hidden="true" />
-          <span>
+          <span style={{ flex: 1 }}>
             {analysisSource === "colab"
-              ? "Colab analysis was canceled by user."
-              : "Analysis was canceled by user. Partial results saved."}
+              ? "Analisis Colab dibatalkan pengguna."
+              : "Analisis dibatalkan pengguna. Hasil sebagian tersimpan."}
           </span>
+          <button type="button" style={styles.noticeDismissBtn} aria-label="Tutup pemberitahuan" onClick={() => dismissNotice(`canceled:${activeJobId}`)}>
+            <X size={14} aria-hidden="true" />
+          </button>
         </div>
       )}
 
-      {analysisStatus === "UNKNOWN" && (
-        <div style={styles.analysisPartialNotice} role="alert">
+      {analysisStatus === "UNKNOWN" && !dismissedNotices.includes(`unknown:${activeJobId}`) && (
+        <Alert variant="destructive" style={styles.analysisPartialNotice}>
           <AlertCircle size={16} aria-hidden="true" />
-          <span>
-            This analysis job record could not be read (missing or corrupt
-            checkpoint). Start a new analysis from the menu to replace it.
+          <span style={{ flex: 1 }}>
+            Catatan job analisis ini tidak bisa dibaca (checkpoint hilang
+            atau rusak). Mulai analisis baru dari menu untuk menggantinya.
           </span>
-        </div>
+          <button type="button" style={styles.noticeDismissBtn} aria-label="Tutup pemberitahuan" onClick={() => dismissNotice(`unknown:${activeJobId}`)}>
+            <X size={14} aria-hidden="true" />
+          </button>
+        </Alert>
       )}
 
       {reconciledColab?.reattachOffer && (
-        <div style={styles.analysisPartialNotice} role="alert">
+        <Alert variant="destructive" style={styles.analysisPartialNotice}>
           <AlertCircle size={16} aria-hidden="true" />
           <span style={{ flex: 1 }}>
             {reconciledColab.health === "ORPHANED"
-              ? "This Colab job may still be running on its runtime, but the app lost track of it. Re-attach resumes polling the same session after a probe confirms the runtime identity."
-              : "This Colab job is detached from a live runtime. Re-attach resumes polling the same session after a probe confirms the runtime identity."}
+              ? "Job Colab ini mungkin masih berjalan di runtime-nya, tapi aplikasi kehilangan jejaknya. Sambung ulang melanjutkan polling sesi yang sama setelah probe memastikan identitas runtime."
+              : "Job Colab ini terlepas dari runtime yang hidup. Sambung ulang melanjutkan polling sesi yang sama setelah probe memastikan identitas runtime."}
             {reconciledColab.lastVerifiedStage
-              ? ` Last verified stage: ${reconciledColab.lastVerifiedStage}.`
-              : " No verified stage artifacts exist yet."}
+              ? ` Tahap terverifikasi terakhir: ${reconciledColab.lastVerifiedStage}.`
+              : " Belum ada artefak tahap terverifikasi."}
           </span>
           <button
             type="button"
@@ -2549,7 +2787,7 @@ export default function HighlightReviewWorkspace() {
             style={styles.retryBtn}
             disabled={reattachBusy}
           >
-            {reattachBusy ? "Re-attaching..." : "Re-attach"}
+            {reattachBusy ? "Menyambung ulang..." : "Sambung Ulang"}
           </button>
           {reconciledColab.orphaned && (
             <button
@@ -2557,26 +2795,27 @@ export default function HighlightReviewWorkspace() {
               onClick={handleStopOrphanedRuntime}
               style={styles.retryBtn}
             >
-              Stop runtime
+              Hentikan runtime
             </button>
           )}
-        </div>
+        </Alert>
       )}
 
       {error && (
-        <div style={styles.errorAlert} role="alert">
+        <Alert variant="destructive" style={styles.errorAlert}>
           <AlertCircle size={16} aria-hidden="true" />
-          <span style={{ flex: 1 }}>
+          <AlertTitle style={{ margin: 0 }}>Terjadi error</AlertTitle>
+          <AlertDescription style={{ flex: 1 }}>
             {error}
             {colabErrorInfo?.fallbackHint ? ` (${colabErrorInfo.fallbackHint})` : ""}
-          </span>
+          </AlertDescription>
           {colabErrorInfo?.retryable && (
             <button
               type="button"
               onClick={handleStartColabAnalysis}
               style={styles.retryBtn}
             >
-              Retry Colab
+              Coba Lagi Colab
             </button>
           )}
           {colabErrorInfo?.code === "TOKEN_EXPIRED" && (
@@ -2585,28 +2824,67 @@ export default function HighlightReviewWorkspace() {
               onClick={() => navigate("/settings")}
               style={styles.retryBtn}
             >
-              Open Settings
+              Buka Pengaturan
             </button>
           )}
-        </div>
+          <button
+            type="button"
+            style={styles.noticeDismissBtn}
+            aria-label="Tutup pesan error"
+            onClick={() => { setError(null); setColabErrorInfo(null); }}
+          >
+            <X size={14} aria-hidden="true" />
+          </button>
+        </Alert>
       )}
 
-      {/* Workspace Upper Zone: Collapsible Candidates | Preview Hero | Icon Rail + Overlay Drawer */}
-      <div
-        style={{
-          ...styles.mainGrid,
-          gridTemplateColumns: focusPreview
-            ? "minmax(0, 1fr)"
-            : candCollapsed
-              ? "minmax(0, 1fr) 54px"
-              : // Candidate column scales with the workspace width
-                // (252px floor keeps cards usable, 296px cap keeps
-                // the preview primary on wide screens). At the
-                // 1280px / 150% DPI screenshot width with the sidebar
-                // expanded (1056px workspace) this is 285px.
-                "clamp(252px, 27%, 296px) minmax(0, 1fr) 54px",
-        }}
-      >
+      </div>
+
+      {/* UIUX P1 + shadcn Resizable: kandidat | preview | panel
+          subtitle/hook in-flow (collapsible, mendorong preview) dan
+          dock timeline vertikal yang bisa di-resize. Sheet ditolak
+          untuk inspector karena overlay menutupi preview. */}
+      <ResizablePanelGroup orientation="vertical" style={styles.resizableRoot}>
+        <ResizablePanel defaultSize={68} minSize={42} style={styles.panelCell}>
+          <div style={styles.upperRow}>
+            <ResizablePanelGroup orientation="horizontal" style={{ flex: 1, minWidth: 0 }}>
+              <ResizablePanel
+                ref={candidatePanelRef}
+                defaultSize={25}
+                minSize={18}
+                maxSize={34}
+                collapsible
+                collapsedSize={0}
+                style={styles.panelCell}
+              >
+          <section style={{ ...styles.leftCol, visibility: focusPreview || candCollapsed ? "hidden" : "visible" }} aria-label="Kandidat highlight" aria-hidden={focusPreview || candCollapsed}>
+            <CandidateQueue
+              candidates={candidates}
+              selectedCandidateId={selectedCandidateId}
+              analysisStatus={analysisStatus}
+              onSelectCandidate={handleSelectCandidate}
+              onUpdateStatus={handleUpdateStatus}
+              onCollapse={() => setCandCollapsed(true)}
+              onVisibleCandidatesChange={handleVisibleCandidatesChange}
+              onAnalyzeColab={handleStartColabAnalysis}
+              onAnalyzeLocal={handleStartAnalysis}
+              hasVod={Boolean(selectedVod)}
+              isLoading={isLoading}
+            />
+          </section>
+              </ResizablePanel>
+              <ResizableHandle withHandle aria-label="Ubah lebar panel kandidat" />
+              <ResizablePanel defaultSize={50} minSize={28} style={styles.panelCell}>
+        {/* Center Stage: 9:16 Preview Hero */}
+        <section
+          style={styles.centerCol}
+          aria-label="Player utama"
+        >
+          {focusPreview && (
+            <div style={styles.focusChip} role="status">
+              <span>Mode Fokus Preview - tekan Esc atau Tampilkan Panel untuk kembali</span>
+            </div>
+          )}
         {!focusPreview && candCollapsed && (
           <Tooltip>
             <TooltipTrigger asChild>
@@ -2625,30 +2903,6 @@ export default function HighlightReviewWorkspace() {
           </Tooltip>
         )}
 
-        {!focusPreview && !candCollapsed && (
-          <section style={styles.leftCol} aria-label="Highlight candidates">
-            <CandidateQueue
-              candidates={candidates}
-              selectedCandidateId={selectedCandidateId}
-              analysisStatus={analysisStatus}
-              onSelectCandidate={handleSelectCandidate}
-              onUpdateStatus={handleUpdateStatus}
-              onCollapse={() => setCandCollapsed(true)}
-              onVisibleCandidatesChange={handleVisibleCandidatesChange}
-            />
-          </section>
-        )}
-
-        {/* Center Stage: 9:16 Preview Hero */}
-        <section
-          style={styles.centerCol}
-          aria-label="Master player"
-        >
-          {focusPreview && (
-            <div style={styles.focusChip} role="status">
-              <span>Mode Fokus Preview - tekan Esc atau Tampilkan Panel untuk kembali</span>
-            </div>
-          )}
           <MasterPlayer
             src={videoSrc}
             trimStartSec={selectedCandidate?.trim_start_sec || 0}
@@ -2671,19 +2925,94 @@ export default function HighlightReviewWorkspace() {
             referenceEvents={previewEditMarkers.filter((m) => m.enabled)}
             onCutAtPlayhead={handleSplitSegmentAtPlayhead}
             onDeleteSegmentAtPlayhead={handleDeleteSegmentAtPlayhead}
+            emptyStateText={
+              isLoading
+                ? "Memuat data review..."
+                : !selectedVod
+                  ? "Belum ada VOD dipilih. Pilih VOD di header."
+                  : candidates.length === 0
+                    ? "Belum ada kandidat. Jalankan Analisis di Colab atau Analisis Lokal."
+                    : "Pilih kandidat untuk preview."
+            }
           />
           <ReferencePresetPanel candidate={selectedCandidate} onChange={handleReferencePresetChange} />
         </section>
 
-        {/* Right 54px Icon Rail (Inspector drawer is CLOSED by default) */}
+              </ResizablePanel>
+              <ResizableHandle withHandle aria-label="Ubah lebar panel subtitle/hook" />
+              <ResizablePanel
+                ref={inspectorPanelRef}
+                defaultSize={25}
+                minSize={20}
+                maxSize={42}
+                collapsible
+                collapsedSize={0}
+                style={styles.panelCell}
+              >
+        {/* UIUX P1: panel subtitle/hook in-flow (bukan overlay).
+            Terbuka = kolom grid baru, preview menyusut, tidak tertutup.
+            Tetap ter-mount saat tertutup (display none) supaya draft
+            subtitle dan registerDraftFlush tidak hilang. */}
+          <aside
+            data-testid="inspector-panel"
+            style={{
+              ...styles.inspectorPanel,
+              display: "flex",
+              visibility: drawerOpen && !focusPreview ? "visible" : "hidden",
+            }}
+            aria-hidden={!drawerOpen || focusPreview}
+            aria-label="Panel subtitle, hook, dan bukti"
+          >
+            <div style={styles.inspectorPanelHeader}>
+              <span>
+                {activeInspectorTab === "NOTES"
+                  ? "Hook & Catatan"
+                  : activeInspectorTab === "SUBTITLES"
+                    ? "Subtitle"
+                    : activeInspectorTab === "DIALOGUE"
+                      ? "Dialog"
+                      : activeInspectorTab === "ACOUSTIC"
+                        ? "Akustik"
+                        : "Sintesis"}
+              </span>
+              <button
+                type="button"
+                style={styles.noticeDismissBtn}
+                onClick={() => setDrawerOpen(false)}
+                aria-label="Tutup panel subtitle/hook"
+                title="Tutup panel (preview kembali lebar)"
+              >
+                <X size={14} aria-hidden="true" />
+              </button>
+            </div>
+            <EvidenceInspector
+              candidate={selectedCandidate}
+              currentPlaySec={currentPlaySec}
+              totalDurationSec={selectedVod?.meta?.duration || null}
+              onSeek={handleSeek}
+              onUpdateNotes={handleUpdateNotes}
+              onUpdateHookText={handleUpdateHookText}
+              onUpdateContextSummary={handleUpdateContextSummary}
+              onUpdateSubtitleCards={handleUpdateSubtitleCards}
+              onUpdateSubtitleStyle={handleUpdateSubtitleStyle}
+              subtitleSaveState={subtitleSaveState}
+              registerDraftFlush={registerDraftFlush}
+              activeTab={activeInspectorTab}
+              onTabChange={setActiveInspectorTab}
+              onClose={() => setDrawerOpen(false)}
+            />
+          </aside>
+              </ResizablePanel>
+            </ResizablePanelGroup>
+        {/* Rail panel berlabel (tertutup secara default) */}
         {!focusPreview && (
-          <nav style={styles.iconRail} aria-label="Inspector">
+          <nav style={styles.iconRail} aria-label="Panel subtitle dan hook">
             {[
-              { id: "SUBTITLES", icon: Captions, label: "Subtitles" },
-              { id: "DIALOGUE", icon: MessagesSquare, label: "Dialogue" },
-              { id: "ACOUSTIC", icon: AudioWaveform, label: "Acoustic" },
-              { id: "SYNTHESIS", icon: Layers, label: "Synthesis" },
-              { id: "NOTES", icon: StickyNote, label: "Notes" },
+              { id: "SUBTITLES", icon: Captions, label: "Subtitle" },
+              { id: "DIALOGUE", icon: MessagesSquare, label: "Dialog" },
+              { id: "ACOUSTIC", icon: AudioWaveform, label: "Akustik" },
+              { id: "SYNTHESIS", icon: Layers, label: "Sintesis" },
+              { id: "NOTES", icon: StickyNote, label: "Hook" },
             ].map(({ id, icon: RailIcon, label }) => {
               const active = drawerOpen && activeInspectorTab === id;
               return (
@@ -2703,18 +3032,19 @@ export default function HighlightReviewWorkspace() {
                           setDrawerOpen(true);
                         }
                       }}
-                      title={label}
-                      aria-label={`Toggle ${label} inspector`}
+                      title={`Panel ${label}`}
+                      aria-label={`Buka/tutup panel ${label}`}
                       aria-pressed={active}
                     >
                       <RailIcon size={20} aria-hidden="true" />
+                      <span style={styles.railBtnLabel}>{label}</span>
                     </button>
                   </TooltipTrigger>
                   <TooltipContent>{label}</TooltipContent>
                 </Tooltip>
               );
             })}
-            <span style={styles.railLabel}>INSPECTOR</span>
+            <span style={styles.railLabel}>PANEL</span>
             <span style={{ flex: 1 }} />
             {drawerOpen && (
               <Tooltip>
@@ -2723,97 +3053,23 @@ export default function HighlightReviewWorkspace() {
                     type="button"
                     style={styles.railBtn}
                     onClick={() => setDrawerOpen(false)}
-                    title="Tutup drawer"
-                    aria-label="Tutup drawer inspector"
+                    title="Tutup panel"
+                    aria-label="Tutup panel subtitle/hook"
                   >
                     <X size={16} aria-hidden="true" />
                   </button>
                 </TooltipTrigger>
-                <TooltipContent>Tutup drawer</TooltipContent>
+                <TooltipContent>Tutup panel</TooltipContent>
               </Tooltip>
             )}
           </nav>
         )}
 
-        {/* Overlay Inspector Drawer (392px, closed by default) */}
-        {!focusPreview && (
-          <aside
-            style={{
-              ...styles.inspectorDrawer,
-              transform: drawerOpen ? "none" : "translateX(calc(100% + 54px))",
-              pointerEvents: drawerOpen ? "auto" : "none",
-            }}
-            aria-hidden={!drawerOpen}
-            aria-label="Evidence and subtitle editor"
-          >
-            <EvidenceInspector
-              candidate={selectedCandidate}
-              currentPlaySec={currentPlaySec}
-              totalDurationSec={selectedVod?.meta?.duration || null}
-              onSeek={handleSeek}
-              onUpdateNotes={handleUpdateNotes}
-              onUpdateHookText={handleUpdateHookText}
-              onUpdateContextSummary={handleUpdateContextSummary}
-              onUpdateSubtitleCards={handleUpdateSubtitleCards}
-              onUpdateSubtitleStyle={handleUpdateSubtitleStyle}
-              subtitleSaveState={subtitleSaveState}
-              registerDraftFlush={registerDraftFlush}
-              activeTab={activeInspectorTab}
-              onTabChange={setActiveInspectorTab}
-              onClose={() => setDrawerOpen(false)}
-            />
-          </aside>
-        )}
-      </div>
-
-      {/* Timeline dock splitter: drag to resize, double-click to reset */}
-      <div
-        role="separator"
-        aria-orientation="horizontal"
-        aria-label="Resize timeline dock"
-        aria-valuenow={dockHeight ?? undefined}
-        aria-valuemin={180}
-        aria-valuemax={420}
-        title="Drag up or down to resize the timeline dock (double-click to reset)"
-        tabIndex={0}
-        onPointerDown={handleDockSplitterPointerDown}
-        onPointerMove={handleDockSplitterPointerMove}
-        onPointerUp={handleDockSplitterPointerUp}
-        onPointerCancel={handleDockSplitterPointerUp}
-        onDoubleClick={() => setDockHeight(null)}
-        onKeyDown={handleDockSplitterKeyDown}
-        onMouseEnter={() => setSplitterHover(true)}
-        onMouseLeave={() => setSplitterHover(false)}
-        style={{
-          ...styles.dockSplitter,
-          ...(splitterHover ? styles.dockSplitterHover : {}),
-        }}
-      >
-        <span style={styles.dockSplitterGrip} aria-hidden="true" />
-      </div>
-
-      {/* Full-Width Bottom Timeline Dock */}
-      <section
-        ref={dockRef}
-        style={{
-          ...styles.timelineDock,
-          ...(dockHeight !== null
-            ? { height: dockHeight, overflowY: "auto", overflowX: "hidden" }
-            : {
-                // Short viewports (1280x720 at 150% DPI): cap the
-                // natural ~330px dock at 42vh so the preview zone
-                // and candidate list keep usable height; the dock
-                // scrolls internally to the BGM lane instead of
-                // squeezing the zone above it. Above ~786px tall
-                // the cap exceeds the natural height and the dock
-                // renders exactly as before. Dragging the splitter
-                // sets an explicit height and overrides the cap.
-                maxHeight: "min(330px, 42vh)",
-                overflowY: "auto",
-              }),
-        }}
-        aria-label="Timeline dock"
-      >
+          </div>
+        </ResizablePanel>
+        <ResizableHandle withHandle aria-label="Ubah tinggi dock timeline" />
+        <ResizablePanel defaultSize={32} minSize={18} maxSize={52} style={styles.panelCell}>
+      <section style={styles.timelineDock} aria-label="Dock timeline">
         <TrimTimeline
           currentSec={currentPlaySec}
           totalDurationSec={selectedVod?.meta?.duration || 100}
@@ -2833,14 +3089,130 @@ export default function HighlightReviewWorkspace() {
           onSelectSegment={setSelectedSegIndex}
           onRetimeSubtitleCard={handleRetimeSubtitleCard}
           onShiftSubtitleCard={handleShiftSubtitleCard}
+          onDeleteSubtitleCard={handleDeleteSubtitleCard}
           editMarkers={previewEditMarkers}
           onToggleEditMarker={handleToggleEditMarker}
           onTrimChange={handleTrimChange}
           onSeek={handleSeek}
           onResetTrim={handleResetTrim}
           candidateLabel={selectedCandidate?.scenario || "Timeline"}
+          candidateId={selectedCandidate?.id || null}
+          hasCandidate={Boolean(selectedCandidate)}
+          bgmFilename={selectedBgm?.filename || null}
+          bgmDurationSec={selectedBgm?.durationSec || null}
+          emptyText={isLoading ? "Memuat timeline..." : null}
         />
       </section>
+
+        </ResizablePanel>
+      </ResizablePanelGroup>
+
+      <CommandDialog
+        open={commandOpen}
+        onOpenChange={setCommandOpen}
+        aria-label="Palet perintah review"
+      >
+        <CommandInput placeholder="Ketik perintah: analisis, render, panel, urungkan..." />
+        <CommandList>
+          <CommandEmpty>Tidak ada perintah yang cocok.</CommandEmpty>
+          <CommandGroup heading="Aksi">
+            <CommandItem disabled={!selectedVod || isAnalyzing} onSelect={() => { setCommandOpen(false); handleStartColabAnalysis(); }}>
+              Analisis di Colab
+            </CommandItem>
+            <CommandItem disabled={!selectedVod || isAnalyzing} onSelect={() => { setCommandOpen(false); handleStartAnalysis(); }}>
+              Analisis Lokal
+            </CommandItem>
+            <CommandItem disabled={approvedCount === 0 || isRendering} onSelect={() => { setCommandOpen(false); handleStartRender(); }}>
+              Render MP4 ({approvedCount})
+            </CommandItem>
+            <CommandItem disabled={approvedCount === 0} onSelect={() => { setCommandOpen(false); handleOpenExportModal(); }}>
+              Ekspor Handoff ({approvedCount})
+            </CommandItem>
+            <CommandItem disabled={isRendering} onSelect={() => { setCommandOpen(false); handleSelectBgm(); }}>
+              Pilih BGM{selectedBgm ? ` (${selectedBgm.filename})` : ""}
+            </CommandItem>
+            <CommandItem onSelect={async () => { setCommandOpen(false); await flushPendingEditsBeforeAction({ throwOnDraftError: false }); loadWorkspaceData(); }}>
+              Muat Ulang Data Review
+            </CommandItem>
+          </CommandGroup>
+          <CommandSeparator />
+          <CommandGroup heading="Panel">
+            {[
+              ["SUBTITLES", "Panel Subtitle"],
+              ["DIALOGUE", "Panel Dialog"],
+              ["ACOUSTIC", "Panel Akustik"],
+              ["SYNTHESIS", "Panel Sintesis"],
+              ["NOTES", "Panel Hook & Catatan"],
+            ].map(([tab, label]) => (
+              <CommandItem
+                key={tab}
+                onSelect={() => { setCommandOpen(false); setFocusPreview(false); setActiveInspectorTab(tab); setDrawerOpen(true); }}
+              >
+                {label}
+              </CommandItem>
+            ))}
+            <CommandItem onSelect={() => { setCommandOpen(false); setFocusPreview((v) => !v); }}>
+              {focusPreview ? "Tampilkan Panel" : "Fokus Preview"}
+              <CommandShortcut>Esc</CommandShortcut>
+            </CommandItem>
+            <CommandItem onSelect={() => { setCommandOpen(false); setCandCollapsed((v) => !v); }}>
+              {candCollapsed ? "Tampilkan Panel Kandidat" : "Sembunyikan Panel Kandidat"}
+            </CommandItem>
+          </CommandGroup>
+          <CommandSeparator />
+          <CommandGroup heading="Edit">
+            <CommandItem disabled={!canUndo} onSelect={() => { setCommandOpen(false); handleUndo(); }}>
+              Urungkan Edit
+              <CommandShortcut>Ctrl+Z</CommandShortcut>
+            </CommandItem>
+            <CommandItem disabled={!canRedo} onSelect={() => { setCommandOpen(false); handleRedo(); }}>
+              Ulangi Edit
+              <CommandShortcut>Ctrl+Shift+Z</CommandShortcut>
+            </CommandItem>
+            <CommandItem onSelect={() => { setCommandOpen(false); setShortcutHelpOpen(true); }}>
+              Bantuan Shortcut Keyboard
+              <CommandShortcut>?</CommandShortcut>
+            </CommandItem>
+          </CommandGroup>
+        </CommandList>
+      </CommandDialog>
+
+      <Dialog open={shortcutHelpOpen} onOpenChange={setShortcutHelpOpen}>
+        <DialogContent
+          data-testid="shortcut-help-dialog"
+          aria-label="Bantuan shortcut keyboard"
+          className="max-w-[520px]"
+        >
+          <DialogHeader>
+            <DialogTitle>Shortcut Keyboard Review</DialogTitle>
+            <DialogDescription>
+              Shortcut aktif saat tidak sedang mengetik di input teks.
+            </DialogDescription>
+          </DialogHeader>
+          <Separator aria-hidden="true" />
+          <dl style={styles.helpList}>
+            {[
+              ["Spasi", "Putar / jeda preview"],
+              ["↑ / ↓", "Pilih kandidat sebelumnya / berikutnya"],
+              ["A", "Setujui kandidat (tekan lagi untuk batal)"],
+              ["R", "Tolak kandidat (tekan lagi untuk batal)"],
+              ["C atau S", "Potong segmen di posisi putar"],
+              ["Del", "Hapus segmen terpilih, celah ditutup"],
+              ["I / O", "Tandai awal / akhir trim di posisi putar"],
+              ["← / →", "Geser 1 frame"],
+              ["Ctrl+Z", "Urungkan edit terakhir"],
+              ["Ctrl+Shift+Z / Ctrl+Y", "Ulangi edit yang diurungkan"],
+              ["?", "Buka bantuan ini"],
+              ["Esc", "Tutup panel / keluar Fokus Preview / tutup dialog"],
+            ].map(([key, desc]) => (
+              <div key={key} style={styles.helpRow}>
+                <dt style={styles.helpKey}>{key}</dt>
+                <dd style={styles.helpDesc}>{desc}</dd>
+              </div>
+            ))}
+          </dl>
+        </DialogContent>
+      </Dialog>
 
       {/* Export Handoff Modal */}
       <ExportHandoffModal
@@ -3195,9 +3567,9 @@ const styles = {
     display: "flex",
     alignItems: "center",
     gap: 8,
-    background: colors.successSurface,
-    borderBottom: `1px solid ${colors.borderStrong}`,
-    color: colors.successSoft,
+    background: "rgba(34,197,94,0.12)",
+    borderBottom: "1px solid #22c55e",
+    color: "#bbf7d0",
     padding: "8px 18px",
     fontSize: 12,
     minWidth: 0,
@@ -3214,9 +3586,9 @@ const styles = {
     display: "flex",
     alignItems: "center",
     gap: 6,
-    background: colors.warningSurface,
-    borderBottom: `1px solid ${colors.warning}`,
-    color: colors.warningSoft,
+    background: "rgba(239,68,68,0.14)",
+    borderBottom: "1px solid #ef4444",
+    color: "#fecaca",
     padding: "7px 18px",
     fontSize: 11,
     fontWeight: 600,
@@ -3362,18 +3734,18 @@ const styles = {
   qaPassBadge: {
     fontSize: 10,
     fontWeight: 700,
-    color: colors.successSoft,
-    background: colors.successSurface,
-    border: `1px solid ${colors.successStrong}`,
+    color: "#4ade80",
+    background: "rgba(34,197,94,0.14)",
+    border: "1px solid #22c55e",
     padding: "1px 6px",
     borderRadius: 3,
   },
   qaFailBadge: {
     fontSize: 10,
     fontWeight: 700,
-    color: colors.dangerSoft,
-    background: colors.dangerSurface,
-    border: `1px solid ${colors.dangerStrong}`,
+    color: "#f87171",
+    background: "rgba(239,68,68,0.14)",
+    border: "1px solid #ef4444",
     padding: "1px 6px",
     borderRadius: 3,
   },
@@ -3384,7 +3756,7 @@ const styles = {
   },
   failedGatesText: {
     fontSize: 11,
-    color: colors.warningSoft,
+    color: "#fca5a5",
   },
   renderOutputActions: {
     display: "flex",
@@ -3410,9 +3782,9 @@ const styles = {
     display: "inline-flex",
     alignItems: "center",
     gap: 5,
-    background: colors.successStrong,
-    border: `1px solid ${colors.success}`,
-    color: colors.accentInk,
+    background: "#15803d",
+    border: "1px solid #22c55e",
+    color: "#ffffff",
     padding: "4px 9px",
     borderRadius: 4,
     fontSize: 11,
@@ -3431,9 +3803,9 @@ const styles = {
     display: "flex",
     alignItems: "center",
     gap: 6,
-    background: colors.dangerSurface,
-    borderBottom: `1px solid ${colors.danger}`,
-    color: colors.danger,
+    background: "rgba(239,68,68,0.14)",
+    borderBottom: "1px solid #ef4444",
+    color: "#fecaca",
     padding: "8px 18px",
     fontSize: 12,
   },
@@ -3462,21 +3834,27 @@ const styles = {
     alignItems: "center",
     justifyContent: "space-between",
     gap: 16,
-    background: colors.warningSurface,
-    borderBottom: `1px solid ${colors.warningStrong}`,
+    background: "rgba(245,158,11,0.14)",
+    borderBottom: "1px solid #f59e0b",
     padding: "8px 18px",
   },
   analysisResultNotice: {
-    background: colors.successSurface,
-    borderBottom: `1px solid ${colors.successStrong}`,
-    color: colors.successSoft,
+    display: "flex",
+    alignItems: "center",
+    gap: 8,
+    background: "rgba(245,158,11,0.12)",
+    borderBottom: "1px solid #f59e0b",
+    color: "#fde68a",
     padding: "9px 18px",
     fontSize: 12,
   },
   analysisPartialNotice: {
-    background: colors.dangerSurface,
-    borderBottom: `1px solid ${colors.dangerStrong}`,
-    color: colors.dangerSoft,
+    display: "flex",
+    alignItems: "center",
+    gap: 8,
+    background: "rgba(239,68,68,0.14)",
+    borderBottom: "1px solid #ef4444",
+    color: "#fecaca",
     padding: "9px 18px",
     fontSize: 12,
   },
@@ -3559,34 +3937,28 @@ const styles = {
     display: "flex",
     alignItems: "center",
     gap: 6,
-    background: colors.warningSurface,
-    borderBottom: `1px solid ${colors.warning}`,
-    color: colors.warning,
+    background: "rgba(245,158,11,0.12)",
+    borderBottom: "1px solid #f59e0b",
+    color: "#fde68a",
     padding: "6px 18px",
     fontSize: 11,
   },
-  mainGrid: {
-    position: "relative",
-    // Defect fix (2026-12-07): the old flex "1 0 auto" + minHeight 540
-    // forced the upper zone to at least 540px, so at 1280x800 the
-    // timeline dock (about 330px) plus the 52px top bar pushed the A1/BGM
-    // tracks below the fold. Let the upper zone shrink to its content
-    // (flex "1 1 auto", minHeight 0) so the dock fits without scrolling.
-    // Second defect fix (2026-12-07): with no gridTemplateRows the
-    // single row was content-sized, so at 1280x720 with the outputs
-    // banner the candidate column grew to 337px inside a 231px zone and
-    // was clipped at the dock boundary, leaving only ~81px of candidate
-    // list visible (zero fully-visible cards) while its ScrollArea
-    // still reported a 140px viewport. minmax(0, 1fr) constrains the
-    // row to the grid container so the flex children inside it can
-    // actually shrink and scroll.
+  resizableRoot: {
     flex: "1 1 auto",
     minHeight: 0,
     minWidth: 0,
     maxWidth: "100%",
-    display: "grid",
-    gridTemplateColumns: "clamp(252px, 27%, 296px) minmax(0, 1fr) 54px",
-    gridTemplateRows: "minmax(0, 1fr)",
+  },
+  upperRow: {
+    display: "flex",
+    height: "100%",
+    minHeight: 0,
+    minWidth: 0,
+  },
+  panelCell: {
+    minWidth: 0,
+    minHeight: 0,
+    height: "100%",
     overflow: "hidden",
   },
   candReopenBtn: {
@@ -3615,12 +3987,13 @@ const styles = {
     overflow: "hidden",
   },
   centerCol: {
+    height: "100%",
     display: "flex",
     flexDirection: "column",
     alignItems: "center",
     justifyContent: "center",
-    gap: 8,
-    padding: "8px 12px",
+    gap: 4,
+    padding: "4px 8px",
     minWidth: 0,
     minHeight: 0,
     overflow: "hidden",
@@ -3631,7 +4004,7 @@ const styles = {
     background: colors.background,
   },
   iconRail: {
-    width: 54,
+    width: 64,
     minWidth: 0,
     minHeight: 0,
     background: colors.background,
@@ -3650,17 +4023,26 @@ const styles = {
     scrollbarWidth: "none",
   },
   railBtn: {
-    width: 40,
-    height: 40,
+    width: 56,
+    minHeight: 44,
     flexShrink: 0,
     borderRadius: 10,
     border: "1px solid transparent",
     background: "transparent",
     color: colors.textSubtle,
     display: "inline-flex",
+    flexDirection: "column",
     alignItems: "center",
     justifyContent: "center",
+    gap: 2,
     cursor: "pointer",
+    padding: "4px 2px",
+  },
+  railBtnLabel: {
+    fontSize: 8,
+    fontWeight: 700,
+    letterSpacing: "0.02em",
+    lineHeight: 1.1,
   },
   railBtnActive: {
     background: colors.accent,
@@ -3677,45 +4059,184 @@ const styles = {
     overflow: "hidden",
     flexShrink: 1,
   },
-  inspectorDrawer: {
-    position: "absolute",
-    top: 0,
-    right: 54,
-    width: "min(392px, calc(100% - 54px))",
-    maxWidth: "calc(100% - 54px)",
+  // UIUX P1: panel in-flow, bukan overlay. Tidak ada position absolute
+  // / transform / zIndex di atas preview.
+  inspectorPanel: {
+    minWidth: 0,
+    minHeight: 0,
     height: "100%",
     background: colors.surface,
     borderLeft: `1px solid ${colors.borderStrong}`,
-    boxShadow: "-24px 0 50px rgba(0,0,0,0.55)",
-    transition: "transform 0.25s ease",
-    zIndex: 20,
     overflow: "hidden",
+    flexDirection: "column",
   },
-  dockSplitter: {
-    height: 6,
+  inspectorPanelHeader: {
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+    padding: "6px 10px",
+    fontSize: 12,
+    fontWeight: 800,
+    color: colors.text,
+    borderBottom: `1px solid ${colors.border}`,
+    background: colors.surfaceRaised,
+  },
+  saveIndicator: {
+    display: "inline-flex",
+    alignItems: "center",
+    maxWidth: 260,
+    overflow: "hidden",
+    textOverflow: "ellipsis",
+    whiteSpace: "nowrap",
+    fontSize: 11,
+    fontWeight: 700,
+    color: colors.textMuted,
+    border: `1px solid ${colors.border}`,
+    borderRadius: radii.md,
+    padding: "4px 8px",
+    flexShrink: 1,
+    minWidth: 0,
+  },
+  saveIndicatorSaved: {
+    color: "#4ade80",
+    borderColor: "#22c55e",
+    background: "rgba(34,197,94,0.10)",
+  },
+  saveIndicatorError: {
+    color: "#fca5a5",
+    borderColor: "#ef4444",
+    background: "rgba(239,68,68,0.14)",
+  },
+  undoRedoGroup: {
+    display: "inline-flex",
+    gap: 4,
     flexShrink: 0,
+  },
+  headerIconBtn: {
+    display: "inline-flex",
+    alignItems: "center",
+    gap: 4,
+    minHeight: 32,
+    padding: "5px 8px",
+    borderRadius: radii.md,
+    border: `1px solid ${colors.border}`,
+    background: colors.surfaceRaised,
+    color: colors.text,
+    fontSize: 11,
+    fontWeight: 600,
+    cursor: "pointer",
+    whiteSpace: "nowrap",
+    flexShrink: 0,
+  },
+  bgmChipBtn: {
+    display: "inline-flex",
+    alignItems: "center",
+    gap: 6,
+    padding: "6px 9px",
+    minHeight: 32,
+    maxWidth: 190,
+    minWidth: 0,
+    flexShrink: 1,
+  },
+  bgmChipLabel: {
+    minWidth: 0,
+    overflow: "hidden",
+    textOverflow: "ellipsis",
+    whiteSpace: "nowrap",
+    fontSize: 11,
+    fontWeight: 600,
+  },
+  statusRegion: {
+    flexShrink: 0,
+    maxHeight: 148,
+    overflowY: "auto",
+    overflowX: "hidden",
+    scrollbarWidth: "thin",
+  },
+  loadingStrip: {
+    display: "flex",
+    alignItems: "center",
+    gap: 8,
+    padding: "8px 18px",
+    background: colors.accentSurface,
+    borderBottom: `1px solid ${colors.accentHover}`,
+    color: colors.text,
+    fontSize: 12,
+    fontWeight: 600,
+  },
+  noticeDismissBtn: {
+    display: "inline-flex",
+    alignItems: "center",
+    justifyContent: "center",
+    width: 24,
+    height: 24,
+    flexShrink: 0,
+    borderRadius: 4,
+    border: `1px solid ${colors.borderStrong}`,
+    background: "transparent",
+    color: "inherit",
+    cursor: "pointer",
+    padding: 0,
+  },
+  helpBackdrop: {
+    position: "fixed",
+    inset: 0,
+    zIndex: 200,
+    background: "rgba(0,0,0,0.62)",
     display: "flex",
     alignItems: "center",
     justifyContent: "center",
-    cursor: "ns-resize",
-    background: colors.background,
-    borderTop: `1px solid ${colors.border}`,
-    touchAction: "none",
-    userSelect: "none",
+    padding: 20,
   },
-  dockSplitterHover: {
-    background: colors.skySoft,
+  helpDialog: {
+    width: "min(520px, 100%)",
+    maxHeight: "min(640px, 100%)",
+    overflowY: "auto",
+    background: colors.surface,
+    border: `1px solid ${colors.borderStrong}`,
+    borderRadius: radii.lg,
+    boxShadow: shadows.lg,
+    padding: 18,
+    color: colors.text,
   },
-  dockSplitterGrip: {
-    width: 64,
-    height: 3,
-    borderRadius: 2,
-    background: colors.borderStrong,
+  helpHeader: {
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 12,
+    fontSize: 15,
+    marginBottom: 12,
+  },
+  helpList: {
+    display: "flex",
+    flexDirection: "column",
+    gap: 7,
+    margin: 0,
+  },
+  helpRow: {
+    display: "grid",
+    gridTemplateColumns: "170px minmax(0, 1fr)",
+    gap: 12,
+    alignItems: "baseline",
+  },
+  helpKey: {
+    fontFamily: "monospace",
+    fontWeight: 800,
+    fontSize: 12,
+    color: colors.accent,
+  },
+  helpDesc: {
+    margin: 0,
+    fontSize: 12,
+    color: colors.textSecondary,
   },
   timelineDock: {
     width: "100%",
+    height: "100%",
     maxWidth: "100%",
     minWidth: 0,
-    flexShrink: 0,
+    overflowY: "auto",
+    overflowX: "hidden",
   },
 };

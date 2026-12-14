@@ -15905,6 +15905,122 @@ test("Manual cut: cut anywhere, ripple delete, piece edge trim, export/persisten
   assert.ok(tlHtml.includes('data-testid="timeline-seg-edge-end"'));
 });
 
+
+// ---- UIUX P1 Highlight Review (appended) -------------------------------
+test("UIUX P1: timeline fit default, lane labels, honest audio strip, BGM lane, empty state", () => {
+  const TrimTimeline = loadJsxComponentForTest("../../src/app/components/review/TrimTimeline.jsx");
+  const { buildEditedTimeline } = require("../../shared/editedTimeline");
+  const tl = buildEditedTimeline({
+    trimStartSec: 10, trimEndSec: 40, hookText: "KENAPA?",
+    subtitleCards: [{ id: "s1", start_sec: 10, end_sec: 40, text: "halo" }],
+  });
+  const html = renderToStaticMarkup(React.createElement(TrimTimeline, {
+    currentSec: 12, totalDurationSec: 100, originalStartSec: 10, originalEndSec: 40,
+    trimStartSec: 10, trimEndSec: 40, editedTimeline: tl, editedTimeSec: 2,
+    candidateId: "c1", hasCandidate: true,
+    bgmFilename: "lagu.mp3", bgmDurationSec: 95,
+    onTrimChange: () => {}, onSeek: () => {}, onSeekEdited: () => {},
+    onShiftSubtitleCard: () => {}, onRetimeSubtitleCard: () => {},
+  }));
+  assert.ok(html.includes('data-testid="timeline-fit-btn"'), "fit button");
+  assert.ok(html.includes('data-testid="timeline-follow-btn"'), "follow playhead toggle");
+  assert.ok(html.includes("1x"), "zoom default fit 1x");
+  for (const lane of ["Video", "Subtitle", "Trim", "Musik"]) {
+    assert.ok(html.includes(`>${lane}<`), `lane label ${lane}`);
+  }
+  assert.ok(html.includes("Audio: data peak belum tersedia"), "honest audio empty strip");
+  assert.ok(!html.includes("Illustrative waveform"), "no fake waveform label");
+  assert.ok(html.includes('data-testid="bgm-filename-chip"') && html.includes("lagu.mp3"), "BGM filename chip");
+  assert.ok(html.includes("Ducking otomatis saat render"), "BGM volume honestly disabled");
+  assert.ok(html.includes('data-testid="timeline-subtitle-handle"'), "visible subtitle drag handles");
+  const src = fs.readFileSync(path.join(__dirname, "../../src/app/components/review/TrimTimeline.jsx"), "utf8");
+  assert.ok(!src.includes("waveformBars"), "fake waveform generator removed");
+  assert.ok(src.includes("timeline-drag-readout"), "drag readout");
+  const empty = renderToStaticMarkup(React.createElement(TrimTimeline, { hasCandidate: false }));
+  assert.ok(empty.includes('data-testid="timeline-empty"'), "honest timeline empty state");
+  assert.ok(empty.includes("Belum ada kandidat dipilih"));
+});
+
+test("UIUX P1: workspace in-flow panel, undo/redo, save indicator, status region, shortcut help", () => {
+  const ws = fs.readFileSync(path.join(__dirname, "../../src/app/views/HighlightReviewWorkspace.jsx"), "utf8");
+  // In-flow panel pushes preview, never overlays it.
+  assert.ok(ws.includes('data-testid="inspector-panel"'));
+  assert.ok(ws.includes("ResizablePanelGroup"), "resizable candidate/preview/inspector/timeline");
+  assert.ok(ws.includes('orientation="vertical"') && ws.includes('orientation="horizontal"'));
+  assert.ok(ws.includes("CommandDialog"), "command palette");
+  assert.ok(ws.includes('data-testid="command-palette-btn"'));
+  assert.ok(!ws.includes("inspectorDrawer"), "overlay drawer style removed");
+  assert.ok(!ws.includes("translateX(calc(100%"), "no overlay drawer transform");
+  for (const label of ["Subtitle", "Dialog", "Akustik", "Sintesis", "Hook"]) {
+    assert.ok(ws.includes(`label: "${label}"`), `rail label ${label}`);
+  }
+  // Visible undo/redo + coalesced history per gesture.
+  assert.ok(ws.includes('data-testid="review-undo-btn"'));
+  assert.ok(ws.includes('data-testid="review-redo-btn"'));
+  assert.ok(ws.includes("historyCoalesceRef"));
+  for (const key of ["trim:", "crop:", "hook:", "notes:", "subtitle-style:", "subtitle-retime:"]) {
+    assert.ok(ws.includes(key), `coalesce key ${key}`);
+  }
+  // Segment selection cleared on candidate switch.
+  const selectBlock = ws.slice(ws.indexOf("const handleSelectCandidate"));
+  assert.ok(selectBlock.slice(0, 600).includes("setSelectedSegIndex(null)"));
+  // Global save indicator + loading + persistence error visible in header.
+  assert.ok(ws.includes('data-testid="review-save-indicator"'));
+  assert.ok(ws.includes("Gagal menyimpan"));
+  assert.ok(ws.includes('data-testid="review-loading"'));
+  assert.ok(ws.includes("Memuat data review"));
+  // Single dismissible status region.
+  assert.ok(ws.includes('data-testid="review-status-region"'));
+  assert.ok(ws.includes("dismissNotice"));
+  assert.ok(ws.includes("Tutup pemberitahuan"));
+  // Contextual analyze CTA + BGM chip + shortcut help dialog.
+  assert.ok(ws.includes('data-testid="header-analyze-cta"'));
+  assert.ok(ws.includes('data-testid="bgm-header-chip"'));
+  assert.ok(ws.includes('data-testid="shortcut-help-dialog"'));
+  assert.ok(ws.includes('e.key === "?"'));
+  // Semantic QA colors (not monochrome theme tokens).
+  assert.ok(ws.includes('"#22c55e"') && ws.includes('"#ef4444"'));
+  assert.ok(ws.includes("QA Lolos") && ws.includes("QA Gagal"));
+  // shadcn components from existing src/app/components/ui.
+  for (const imp of ["ui/dialog", "ui/skeleton", "ui/badge", "ui/button", "ui/dropdown-menu", "ui/tooltip", "ui/progress", "ui/resizable", "ui/command", "ui/alert", "ui/separator"]) {
+    assert.ok(ws.includes(imp), `shadcn import ${imp}`);
+  }
+  const tlSrc = fs.readFileSync(path.join(__dirname, "../../src/app/components/review/TrimTimeline.jsx"), "utf8");
+  for (const imp of ["../ui/button", "../ui/slider", "../ui/switch", "../ui/context-menu", "../ui/alert-dialog"]) {
+    assert.ok(tlSrc.includes(imp), `shadcn import ${imp}`);
+  }
+});
+
+test("UIUX P1: Space after Approve plays, one-row player controls, collapsible preset, active word contrast", () => {
+  const queue = fs.readFileSync(path.join(__dirname, "../../src/app/components/review/CandidateQueue.jsx"), "utf8");
+  assert.ok(queue.includes("e.currentTarget.blur()"), "approve/reject blur so Space plays");
+  assert.ok(queue.includes("Setujui") && queue.includes("Momen Kandidat"));
+  assert.ok(queue.includes('data-testid="empty-analyze-colab"'), "empty-state analyze CTA");
+  const player = fs.readFileSync(path.join(__dirname, "../../src/app/components/review/MasterPlayer.jsx"), "utf8");
+  assert.ok(player.includes('data-testid="player-more-controls-btn"'));
+  assert.ok(player.includes('data-testid="player-secondary-controls"'));
+  assert.ok(player.includes("showMoreControls"));
+  assert.ok(player.includes("../ui/toggle-group"), "toggle group mode/speed");
+  const preset = fs.readFileSync(path.join(__dirname, "../../src/app/components/review/ReferencePresetPanel.jsx"), "utf8");
+  assert.ok(preset.includes('data-testid="preset-expand-btn"'));
+  assert.ok(preset.includes('data-testid="preset-collapsed-summary"'));
+  assert.ok(preset.includes("../ui/popover"), "popover preset elements");
+  const CropGuide916 = loadJsxComponentForTest("../../src/app/components/review/CropGuide916.jsx");
+  const html = renderToStaticMarkup(React.createElement(CropGuide916, {
+    showOverlay: true,
+    activeSubtitleCard: {
+      id: "w1", start_sec: 1, end_sec: 4, text: "satu dua",
+      words: [
+        { word: "satu", start_sec: 1, end_sec: 2 },
+        { word: "dua", start_sec: 2, end_sec: 4 },
+      ],
+    },
+    activeWordIndex: 0,
+  }));
+  assert.ok(html.includes('data-testid="live-subtitle-active-word"'));
+  assert.ok(html.includes("rgba(0, 0, 0, 0.88)"), "active word dark pill contrast");
+});
+
 // Summary runner
 (async () => {
   let passed = 0;

@@ -1,0 +1,6 @@
+import React from 'react'; import * as P from '@radix-ui/react-accordion'; import {ChevronDown} from 'lucide-react'; import {cn} from './utils';
+const Accordion=P.Root;
+const AccordionItem=React.forwardRef(({className,...p},r)=><P.Item ref={r} className={cn('border-b',className)} {...p}/>); AccordionItem.displayName='AccordionItem';
+const AccordionTrigger=React.forwardRef(({className,children,...p},r)=><P.Header className='flex'><P.Trigger ref={r} className={cn('flex flex-1 items-center justify-between py-4 text-sm font-medium transition-all hover:underline text-left [&[data-state=open]>svg]:rotate-180',className)} {...p}>{children}<ChevronDown className='h-4 w-4 shrink-0 text-muted-foreground transition-transform duration-200'/></P.Trigger></P.Header>); AccordionTrigger.displayName=P.Trigger.displayName;
+const AccordionContent=React.forwardRef(({className,children,...p},r)=><P.Content ref={r} className='overflow-hidden text-sm data-[state=closed]:animate-accordion-up data-[state=open]:animate-accordion-down' {...p}><div className={cn('pb-4 pt-0',className)}>{children}</div></P.Content>); AccordionContent.displayName=P.Content.displayName;
+export {Accordion,AccordionItem,AccordionTrigger,AccordionContent};

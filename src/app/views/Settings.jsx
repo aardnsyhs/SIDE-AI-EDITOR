@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useSyncExternalStore } from 'react';
 import {
   getAppInfo,
   getColabAuthStatus,
@@ -29,6 +29,31 @@ import Card from '../components/Card';
 import SectionHeader from '../components/SectionHeader';
 import { colors, radii, spacing, typography } from '../theme';
 
+// Busy + feedback live at module level: Setup Drive / Google sign-in
+// run in the main process with no cancel IPC, so navigating away must
+// not lose the lock or the result. Feedback is scoped to the section
+// whose controls produced it and rendered exactly once, next to them.
+let session = { busy: false, msg: null };
+const sessionListeners = new Set();
+function setSession(patch) {
+  session = { ...session, ...patch };
+  sessionListeners.forEach((fn) => fn());
+}
+function notify(scope, text, kind = 'info') {
+  setSession({ msg: text ? { scope, text, kind } : null });
+}
+function ScopedMsg({ msg, scope }) {
+  if (!msg || msg.scope !== scope) return null;
+  return (
+    <p
+      style={{ ...styles.note, ...(msg.kind === 'error' ? { color: '#f87171' } : {}) }}
+      role={msg.kind === 'error' ? 'alert' : 'status'}
+    >
+      {msg.text}
+    </p>
+  );
+}
+
 export default function Settings() {
   const [info, setInfo] = useState(null);
   const [error, setError] = useState(null);
@@ -42,9 +67,12 @@ export default function Settings() {
   const [clientSecret, setClientSecret] = useState('');
   const [manualUrl, setManualUrl] = useState('');
   const [manualCode, setManualCode] = useState('');
-  const [colabBusy, setColabBusy] = useState(false);
-  const [colabMsg, setColabMsg] = useState(null);
-  const [archiveMsg, setArchiveMsg] = useState(null);
+  const { busy: colabBusy, msg } = useSyncExternalStore(
+    (fn) => { sessionListeners.add(fn); return () => sessionListeners.delete(fn); },
+    () => session,
+    () => session,
+  );
+  const setColabBusy = (busy) => setSession({ busy });
   const [storageSettings, setStorageSettings] = useState(null);
 
   useEffect(() => {
@@ -100,12 +128,12 @@ export default function Settings() {
     const unsubscribeArchive = onDriveArchiveEvent((event) => {
       if (!active || !event) return;
       if (event.phase === 'completed') {
-        setArchiveMsg(`Archived ${event.jobId} to Drive (${event.archived} files verified${event.pruned ? `, ${event.pruned} render files pruned` : ''}).`);
+        notify('drive', `Job ${event.jobId} terarsip ke Drive (${event.archived} file terverifikasi${event.pruned ? `, ${event.pruned} file render lokal dihapus` : ''}).`);
         getColabDriveStatus().then((res) => { if (active && res) setDriveStatus(res); }).catch(() => {});
       } else if (event.phase === 'failed' || event.phase === 'not-ready') {
-        setArchiveMsg(`Drive archive needs attention for ${event.jobId}: ${event.error || 'Drive is not ready. Press Setup Drive.'}`);
+        notify('drive', `Arsip Drive job ${event.jobId} butuh perhatian: ${event.error || 'Drive belum siap. Tekan Setup Drive.'}`, 'error');
       } else if (event.phase === 'uploading') {
-        setArchiveMsg(`Archiving ${event.relativePath} (${event.uploadedBytes}/${event.totalBytes} bytes)...`);
+        notify('drive', `Mengarsip ${event.relativePath} (${event.uploadedBytes}/${event.totalBytes} byte)...`);
       }
     });
     return () => {
@@ -123,13 +151,13 @@ export default function Settings() {
   const handleSaveOAuthConfig = async (e) => {
     e.preventDefault();
     setColabBusy(true);
-    setColabMsg(null);
+    notify('drive-auth', null);
     try {
       const res = await saveColabOAuthConfig({ clientId, clientSecret });
       setColabStatus(res);
-      setColabMsg('OAuth Client ID saved in OS credential storage.');
+      notify('drive-auth', 'Client ID OAuth tersimpan di credential storage OS.');
     } catch (err) {
-      setColabMsg(err.message);
+      notify('drive-auth', err.message, 'error');
     } finally {
       setColabBusy(false);
     }
@@ -137,16 +165,16 @@ export default function Settings() {
 
   const handleSignInColab = async () => {
     setColabBusy(true);
-    setColabMsg(null);
+    notify('drive-auth', null);
     try {
       const res = await startColabOAuth();
       setColabStatus(res);
       setManualUrl('');
       setManualCode('');
-      setColabMsg('Connected to Google.');
+      notify('drive-auth', 'Terhubung ke Google.');
       refreshDriveStatus().catch(() => {});
     } catch (err) {
-      setColabMsg(err.message);
+      notify('drive-auth', err.message, 'error');
     } finally {
       setColabBusy(false);
     }
@@ -154,12 +182,12 @@ export default function Settings() {
 
   const handlePrepareManualAuth = async () => {
     setColabBusy(true);
-    setColabMsg(null);
+    notify('drive-auth', null);
     try {
       const res = await getColabManualAuthUrl();
       setManualUrl(res.authUrl);
     } catch (err) {
-      setColabMsg(err.message);
+      notify('drive-auth', err.message, 'error');
     } finally {
       setColabBusy(false);
     }
@@ -167,16 +195,16 @@ export default function Settings() {
 
   const handleCompleteManualCode = async () => {
     setColabBusy(true);
-    setColabMsg(null);
+    notify('drive-auth', null);
     try {
       const res = await completeColabOAuthCode(manualCode);
       setColabStatus(res);
       setManualUrl('');
       setManualCode('');
-      setColabMsg('Connected to Google.');
+      notify('drive-auth', 'Terhubung ke Google.');
       refreshDriveStatus().catch(() => {});
     } catch (err) {
-      setColabMsg(err.message);
+      notify('drive-auth', err.message, 'error');
     } finally {
       setColabBusy(false);
     }
@@ -184,19 +212,19 @@ export default function Settings() {
 
   const handleLogoutColab = async () => {
     setColabBusy(true);
-    setColabMsg(null);
+    notify('drive-auth', null);
     try {
       const res = await logoutColab();
       // m20: the main process blocks logout while a Colab job runs.
       if (res && res.blocked) {
-        setColabMsg(res.message || 'A Colab job is still running. Wait for it to finish or cancel it first, then sign out.');
+        notify('drive-auth', res.message || 'Job Colab masih berjalan. Tunggu selesai atau batalkan dulu, baru keluar.');
         return;
       }
       setColabStatus(res);
-      setColabMsg('Signed out from Google.');
+      notify('drive-auth', 'Keluar dari Google.');
       refreshDriveStatus().catch(() => {});
     } catch (err) {
-      setColabMsg(err.message);
+      notify('drive-auth', err.message, 'error');
     } finally {
       setColabBusy(false);
     }
@@ -204,19 +232,19 @@ export default function Settings() {
 
   const handleDriveToggle = async () => {
     setColabBusy(true);
-    setColabMsg(null);
+    notify('drive', null);
     try {
       const res = await setColabDriveBackupEnabled(!driveStatus?.enabled);
       setDriveStatus(res);
-      setColabMsg(
+      notify('drive', 
         res.enabled
           ? (res.ready
-            ? 'Drive backup turned on. New Colab jobs will also keep an off-machine copy in Google Drive.'
-            : 'Drive backup is on but Drive is not ready yet. Press Setup Drive to finish.')
-          : 'Drive backup turned off. Jobs keep working on local durability alone.',
+            ? 'Backup Drive menyala. Job Colab baru juga menyimpan salinan di Google Drive.'
+            : 'Backup Drive menyala tapi Drive belum siap. Tekan Setup Drive untuk menyelesaikan.')
+          : 'Backup Drive mati. Job tetap jalan dengan ketahanan lokal saja.',
       );
     } catch (err) {
-      setColabMsg(err.message);
+      notify('drive', err.message, 'error');
     } finally {
       setColabBusy(false);
     }
@@ -224,19 +252,19 @@ export default function Settings() {
 
   const handleSetupDrive = async () => {
     setColabBusy(true);
-    setColabMsg(null);
+    notify('drive', null);
     try {
       const res = await setupColabDrive();
       setDriveStatus(res);
       const auth = await getColabAuthStatus();
       if (auth) setColabStatus(auth);
-      setColabMsg(
+      notify('drive', 
         res.ready
-          ? 'Drive is ready. Backup and auto-archive are on. Auto-prune stays off until you turn it on.'
-          : 'Drive setup finished but Drive is not ready yet. See the checklist below.',
+          ? 'Drive siap. Backup dan auto-arsip menyala. Auto-hapus tetap mati sampai kamu menyalakannya.'
+          : 'Setup Drive selesai tapi Drive belum siap. Lihat checklist di bawah.',
       );
     } catch (err) {
-      setColabMsg(err.message);
+      notify('drive', err.message, 'error');
       refreshDriveStatus().catch(() => {});
     } finally {
       setColabBusy(false);
@@ -245,12 +273,12 @@ export default function Settings() {
 
   const handleArchiveSetting = async (patch) => {
     setColabBusy(true);
-    setColabMsg(null);
+    notify('drive', null);
     try {
       const res = await setColabDriveArchiveSettings(patch);
       setDriveStatus(res);
     } catch (err) {
-      setColabMsg(err.message);
+      notify('drive', err.message, 'error');
     } finally {
       setColabBusy(false);
     }
@@ -258,7 +286,7 @@ export default function Settings() {
 
   const handleBackendChange = async (nextBackend) => {
     setColabBusy(true);
-    setColabMsg(null);
+    notify('colab', null);
     try {
       const res = await setColabBackend(nextBackend);
       setColabBackendState(res.backend);
@@ -266,9 +294,9 @@ export default function Settings() {
         const st = await getColabCliStatus();
         setCliStatus(st);
       }
-      setColabMsg(`Colab backend set to ${res.backend}.`);
+      notify('colab', `Backend Colab diatur ke ${res.backend}.`);
     } catch (err) {
-      setColabMsg(err.message);
+      notify('colab', err.message, 'error');
     } finally {
       setColabBusy(false);
     }
@@ -276,17 +304,17 @@ export default function Settings() {
 
   const handleVlmModelChange = async (nextModel) => {
     setColabBusy(true);
-    setColabMsg(null);
+    notify('colab', null);
     try {
       const res = await setColabVlmModel(nextModel);
       setColabVlmModelState(res.vlmModel);
-      setColabMsg(
+      notify('colab', 
         res.vlmModel === 'qwen2.5-vl-7b'
-          ? 'Colab VLM set to Qwen2.5-VL-7B fallback for new jobs.'
-          : 'Colab VLM set to Qwen3-VL-8B bnb-4bit for new jobs.',
+          ? 'VLM Colab diatur ke fallback Qwen2.5-VL-7B untuk job baru.'
+          : 'VLM Colab diatur ke Qwen3-VL-8B bnb-4bit untuk job baru.',
       );
     } catch (err) {
-      setColabMsg(err.message);
+      notify('colab', err.message, 'error');
     } finally {
       setColabBusy(false);
     }
@@ -294,17 +322,17 @@ export default function Settings() {
 
   const handleWhisperModelChange = async (nextModel) => {
     setColabBusy(true);
-    setColabMsg(null);
+    notify('colab', null);
     try {
       const res = await setColabWhisperModel(nextModel);
       setColabWhisperModelState(res.whisperModel);
-      setColabMsg(
+      notify('colab', 
         res.whisperModel === 'large-v3-turbo'
-          ? 'Whisper set to large-v3-turbo fallback for new jobs.'
-          : 'Whisper set to large-v3 full for new jobs.',
+          ? 'Whisper diatur ke fallback large-v3-turbo untuk job baru.'
+          : 'Whisper diatur ke large-v3 full untuk job baru.',
       );
     } catch (err) {
-      setColabMsg(err.message);
+      notify('colab', err.message, 'error');
     } finally {
       setColabBusy(false);
     }
@@ -312,35 +340,35 @@ export default function Settings() {
 
   const handleRefreshCliStatus = async () => {
     setColabBusy(true);
-    setColabMsg(null);
+    notify('colab', null);
     try {
       const st = await getColabCliStatus();
       setCliStatus(st);
     } catch (err) {
-      setColabMsg(err.message);
+      notify('colab', err.message, 'error');
     } finally {
       setColabBusy(false);
     }
   };
 
   const handleCliLogout = async () => {
-    if (!window.confirm('Sign out of google-colab-cli in WSL2 (colab logout)?')) {
+    if (!window.confirm('Keluar dari google-colab-cli di WSL2 (colab logout)?')) {
       return;
     }
     setColabBusy(true);
-    setColabMsg(null);
+    notify('colab', null);
     try {
       const res = await logoutColabCli();
       // m20: the main process blocks logout while a Colab job runs.
       if (res && res.blocked) {
-        setColabMsg(res.message || 'A Colab job is still running. Wait for it to finish or cancel it first, then sign out.');
+        notify('colab', res.message || 'Job Colab masih berjalan. Tunggu selesai atau batalkan dulu, baru keluar.');
         return;
       }
       const st = await getColabCliStatus();
       setCliStatus(st);
-      setColabMsg('Signed out from Colab CLI in WSL2.');
+      notify('colab', 'Keluar dari Colab CLI di WSL2.');
     } catch (err) {
-      setColabMsg(err.message);
+      notify('colab', err.message, 'error');
     } finally {
       setColabBusy(false);
     }
@@ -348,15 +376,15 @@ export default function Settings() {
 
   const handleChooseRendersDir = async () => {
     setColabBusy(true);
-    setColabMsg(null);
+    notify('storage', null);
     try {
       const res = await chooseRendersDir();
       setStorageSettings(res.settings);
       if (!res.canceled) {
-        setColabMsg(`Renders folder set to ${res.settings.rendersDir}. Applies to the next render and archive. Existing renders are not moved.`);
+        notify('storage', `Folder renders diatur ke ${res.settings.rendersDir}. Berlaku untuk render dan arsip berikutnya. Render lama tidak dipindah.`);
       }
     } catch (err) {
-      setColabMsg(err.message);
+      notify('storage', err.message, 'error');
     } finally {
       setColabBusy(false);
     }
@@ -364,13 +392,13 @@ export default function Settings() {
 
   const handleResetRendersDir = async () => {
     setColabBusy(true);
-    setColabMsg(null);
+    notify('storage', null);
     try {
       const res = await setRendersDir(null);
       setStorageSettings(res.settings);
-      setColabMsg(`Renders folder reset to the default: ${res.settings.rendersDir}.`);
+      notify('storage', `Folder renders direset ke default: ${res.settings.rendersDir}.`);
     } catch (err) {
-      setColabMsg(err.message);
+      notify('storage', err.message, 'error');
     } finally {
       setColabBusy(false);
     }
@@ -378,17 +406,17 @@ export default function Settings() {
 
   const handleMediaAutoClean = async (enabled) => {
     setColabBusy(true);
-    setColabMsg(null);
+    notify('storage', null);
     try {
       const res = await setMediaAutoClean(enabled);
       setStorageSettings(res);
-      setColabMsg(
+      notify('storage', 
         enabled
-          ? 'Media auto-clean on. A copied VOD is deleted only after its render archive passes Drive verification, and only when no other job still needs it. Rendering again then needs a re-import.'
-          : 'Media auto-clean off. Copied VODs stay in the media directory.',
+          ? 'Pembersihan media otomatis menyala. Salinan VOD hanya dihapus setelah arsip render-nya lolos verifikasi Drive, dan hanya bila tidak ada job lain yang masih membutuhkannya. Render ulang setelah itu butuh import ulang.'
+          : 'Pembersihan media otomatis mati. Salinan VOD tetap di folder media.',
       );
     } catch (err) {
-      setColabMsg(err.message);
+      notify('storage', err.message, 'error');
     } finally {
       setColabBusy(false);
     }
@@ -397,52 +425,57 @@ export default function Settings() {
   return (
     <div style={styles.page}>
       <header style={styles.header}>
-        <h1 style={styles.h1}>Settings</h1>
-        <p style={styles.subtitle}>Application metadata, local storage paths, and media tooling</p>
+        <h1 style={styles.h1}>Pengaturan</h1>
+        <p style={styles.subtitle}>Metadata aplikasi, path penyimpanan lokal, dan tools media</p>
       </header>
 
-      {error && <p style={styles.errMsg}>{error}</p>}
+      {error && <p style={styles.errMsg} role="alert">{error}</p>}
+      {colabBusy && (
+        <p style={styles.note} role="status">
+          Operasi berjalan dan tidak bisa dibatalkan dari sini. Boleh pindah halaman, status dan hasilnya tetap tersimpan di halaman ini. Jangan tutup aplikasi sampai selesai.
+        </p>
+      )}
 
       <div style={styles.sectionsGrid}>
         <section style={styles.section} aria-labelledby="sec-about">
-          <SectionHeader id="sec-about" title="About" style={{ marginBottom: 0 }} />
+          <SectionHeader id="sec-about" title="Tentang" style={{ marginBottom: 0 }} />
           <Card style={styles.card}>
-            <InfoRow label="Application" value="SIDE AI Video Editor" />
-            <InfoRow label="Version" value={info?.version ?? '--'} />
-            <InfoRow label="Edition" value="Desktop Studio" />
+            <InfoRow label="Aplikasi" value="SIDE AI Video Editor" />
+            <InfoRow label="Versi" value={info?.version ?? '--'} />
+            <InfoRow label="Edisi" value="Desktop Studio" />
           </Card>
         </section>
 
         <section style={styles.section} aria-labelledby="sec-tools">
-          <SectionHeader id="sec-tools" title="Tools" style={{ marginBottom: 0 }} />
+          <SectionHeader id="sec-tools" title="Tools Media" style={{ marginBottom: 0 }} />
           <Card style={styles.card}>
             <InfoRow
               label="FFprobe"
-              value={info == null ? 'Checking...' : info.ffprobeAvailable ? 'Available' : 'Not found'}
+              value={info == null ? 'Mengecek...' : info.ffprobeAvailable ? 'Terdeteksi' : 'Tidak ditemukan'}
               highlight={info?.ffprobeAvailable === false ? 'error' : info?.ffprobeAvailable ? 'ok' : null}
             />
           </Card>
           {info?.ffprobeAvailable === false && (
             <p style={styles.warnMsg}>
-              FFprobe was not found on PATH. Video probing and import will not work. Install FFmpeg and ensure it is on the system PATH.
+              FFprobe tidak ditemukan di PATH. Probing dan import video tidak akan jalan. Install FFmpeg dan pastikan ada di PATH sistem.
             </p>
           )}
         </section>
       </div>
 
       <section style={styles.section} aria-labelledby="sec-paths">
-        <SectionHeader id="sec-paths" title="Local storage" style={{ marginBottom: 0 }} />
+        <SectionHeader id="sec-paths" title="Penyimpanan lokal" style={{ marginBottom: 0 }} />
         <Card style={styles.card}>
-          <InfoRow label="App data directory" value={info?.dataDir ?? '--'} mono />
-          <InfoRow label="Media directory" value={info?.mediaDir ?? '--'} mono />
-          <InfoRow label="Renders directory" value={storageSettings?.rendersDir ?? '--'} mono />
+          <InfoRow label="Folder data aplikasi" value={info?.dataDir ?? '--'} mono />
+          <InfoRow label="Folder media" value={info?.mediaDir ?? '--'} mono />
+          <InfoRow label="Folder renders" value={storageSettings?.rendersDir ?? '--'} mono />
           <InfoRow
-            label="Renders source"
-            value={storageSettings == null ? 'Checking...' : storageSettings.rendersDirSource === 'user' ? 'Custom folder' : 'Default (out/renders)'}
+            label="Sumber folder renders"
+            value={storageSettings == null ? 'Mengecek...' : storageSettings.rendersDirSource === 'user' ? 'Folder pilihan sendiri' : 'Default (out/renders)'}
           />
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', padding: '12px 18px' }}>
             <button type="button" disabled={colabBusy} onClick={handleChooseRendersDir} style={styles.btn}>
-              Choose renders folder
+              Pilih folder renders
             </button>
             <button
               type="button"
@@ -450,7 +483,7 @@ export default function Settings() {
               onClick={handleResetRendersDir}
               style={styles.btn}
             >
-              Reset to default
+              Reset ke default
             </button>
           </div>
           <label style={{ ...styles.rowLabel, display: 'flex', gap: 8, alignItems: 'center', padding: '0 18px 14px' }}>
@@ -460,29 +493,32 @@ export default function Settings() {
               disabled={colabBusy}
               onChange={(e) => handleMediaAutoClean(e.target.checked)}
             />
-            Auto-clean copied VOD after its render archive is verified in Drive
+            Bersihkan otomatis salinan VOD setelah arsip render-nya terverifikasi di Drive
           </label>
+          <div style={{ padding: '0 18px 14px' }}>
+            <ScopedMsg msg={msg} scope="storage" />
+          </div>
         </Card>
         {storageSettings?.rendersDirError && (
           <p style={styles.warnMsg}>
-            Saved renders folder is unusable ({storageSettings.rendersDirError}). The default folder is in use until you pick a valid one.
+            Folder renders tersimpan tidak bisa dipakai ({storageSettings.rendersDirError}). Folder default dipakai sampai kamu memilih folder yang valid.
           </p>
         )}
         <p style={styles.note}>
-          Copy imports land in the media directory, reference imports stay in place. Changing the renders folder applies to the next render and archive, existing renders are not moved. See the Storage page for sizes and per-job archive state.
+          Import salinan masuk ke folder media, import referensi tetap di tempatnya. Mengganti folder renders berlaku untuk render dan arsip berikutnya, render lama tidak dipindah. Lihat halaman Penyimpanan untuk ukuran dan status arsip per job.
         </p>
       </section>
       <section style={styles.section} aria-labelledby="sec-google-drive">
-        <SectionHeader id="sec-google-drive" title="Google Account & Drive" style={{ marginBottom: 0 }} />
+        <SectionHeader id="sec-google-drive" title="Akun Google & Drive" style={{ marginBottom: 0 }} />
         <div style={{ ...styles.card, padding: '14px 16px', gap: 12 }}>
           <InfoRow
-            label="Google Connection"
+            label="Koneksi Google"
             value={
               colabStatus?.authenticated
-                ? 'Connected'
+                ? 'Terhubung'
                 : colabStatus?.tokenExpired
-                  ? 'Token expired'
-                  : 'Not connected'
+                  ? 'Token kedaluwarsa'
+                  : 'Belum terhubung'
             }
             highlight={colabStatus?.authenticated ? 'ok' : colabStatus?.tokenExpired ? 'error' : null}
           />
@@ -496,22 +532,24 @@ export default function Settings() {
               value={clientId}
               onChange={(e) => setClientId(e.target.value)}
               placeholder="xxxxxxxx.apps.googleusercontent.com"
+              disabled={colabBusy}
               style={styles.input}
             />
             <label style={styles.rowLabel} htmlFor="colab-client-secret">
-              OAuth Client Secret (optional for Desktop PKCE)
+              OAuth Client Secret (opsional untuk Desktop PKCE)
             </label>
             <input
               id="colab-client-secret"
               type="password"
               value={clientSecret}
               onChange={(e) => setClientSecret(e.target.value)}
-              placeholder={colabStatus?.hasClientSecret ? 'Stored in safeStorage' : 'Optional'}
+              placeholder={colabStatus?.hasClientSecret ? 'Tersimpan di safeStorage' : 'Opsional'}
+              disabled={colabBusy}
               style={styles.input}
             />
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 4 }}>
               <button type="submit" disabled={colabBusy} style={styles.btn}>
-                Save OAuth Config
+                Simpan Konfigurasi OAuth
               </button>
               <button
                 type="button"
@@ -519,7 +557,7 @@ export default function Settings() {
                 onClick={handleSignInColab}
                 style={styles.btnPrimary}
               >
-                Sign in with Google
+                Masuk dengan Google
               </button>
               <button
                 type="button"
@@ -527,20 +565,21 @@ export default function Settings() {
                 onClick={handlePrepareManualAuth}
                 style={styles.btn}
               >
-                Manual Code Fallback
+                Fallback Kode Manual
               </button>
               {colabStatus?.authenticated && (
                 <button type="button" disabled={colabBusy} onClick={handleLogoutColab} style={styles.btn}>
-                  Sign Out
+                  Keluar
                 </button>
               )}
             </div>
           </form>
+          <ScopedMsg msg={msg} scope="drive-auth" />
 
           {manualUrl && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 8, paddingTop: 6 }}>
               <p style={styles.note}>
-                Open this URL in your browser, approve access, then paste the returned code or callback URL below:
+                Buka URL ini di browser, setujui akses, lalu tempel kode atau URL callback yang dikembalikan di bawah:
               </p>
               <input type="text" readOnly value={manualUrl} style={{ ...styles.input, ...styles.mono }} />
               <div style={{ display: 'flex', gap: 8 }}>
@@ -548,7 +587,7 @@ export default function Settings() {
                   type="text"
                   value={manualCode}
                   onChange={(e) => setManualCode(e.target.value)}
-                  placeholder="Paste authorization code or callback URL"
+                  placeholder="Tempel kode otorisasi atau URL callback"
                   style={{ ...styles.input, flex: 1 }}
                 />
                 <button
@@ -557,22 +596,22 @@ export default function Settings() {
                   onClick={handleCompleteManualCode}
                   style={styles.btnPrimary}
                 >
-                  Complete
+                  Selesaikan
                 </button>
               </div>
             </div>
           )}
 
           <div style={{ borderTop: '1px solid #262626', paddingTop: 12, display: 'flex', flexDirection: 'column', gap: 8 }}>
-            <InfoRow label="Client configured" value={driveStatus == null ? 'Checking...' : driveStatus.clientConfigured ? 'Yes' : 'No'} highlight={driveStatus?.clientConfigured ? 'ok' : 'error'} />
-            <InfoRow label="Signed in" value={driveStatus == null ? 'Checking...' : driveStatus.authenticated ? 'Yes' : 'No'} highlight={driveStatus?.authenticated ? 'ok' : 'error'} />
-            <InfoRow label="Drive scope granted" value={driveStatus == null ? 'Checking...' : driveStatus.driveScopeGranted ? 'Yes' : 'No'} highlight={driveStatus?.driveScopeGranted ? 'ok' : 'error'} />
-            <InfoRow label="Backup folder ready" value={driveStatus == null ? 'Checking...' : driveStatus.backupFolderReady ? driveStatus.folderName : 'No'} highlight={driveStatus?.backupFolderReady ? 'ok' : 'error'} />
-            <InfoRow label="Archive folder ready" value={driveStatus == null ? 'Checking...' : driveStatus.archiveFolderReady ? driveStatus.archiveFolderName : 'No'} highlight={driveStatus?.archiveFolderReady ? 'ok' : 'error'} />
-            <InfoRow label="Drive ready" value={driveStatus == null ? 'Checking...' : driveStatus.ready ? 'Ready' : 'Not ready'} highlight={driveStatus?.ready ? 'ok' : 'error'} />
+            <InfoRow label="Client terkonfigurasi" value={driveStatus == null ? 'Mengecek...' : driveStatus.clientConfigured ? 'Ya' : 'Tidak'} highlight={driveStatus == null ? null : driveStatus.clientConfigured ? 'ok' : 'error'} />
+            <InfoRow label="Sudah masuk" value={driveStatus == null ? 'Mengecek...' : driveStatus.authenticated ? 'Ya' : 'Tidak'} highlight={driveStatus == null ? null : driveStatus.authenticated ? 'ok' : 'error'} />
+            <InfoRow label="Scope Drive diberikan" value={driveStatus == null ? 'Mengecek...' : driveStatus.driveScopeGranted ? 'Ya' : 'Tidak'} highlight={driveStatus == null ? null : driveStatus.driveScopeGranted ? 'ok' : 'error'} />
+            <InfoRow label="Folder backup siap" value={driveStatus == null ? 'Mengecek...' : driveStatus.backupFolderReady ? driveStatus.folderName : 'Tidak'} highlight={driveStatus == null ? null : driveStatus.backupFolderReady ? 'ok' : 'error'} />
+            <InfoRow label="Folder arsip siap" value={driveStatus == null ? 'Mengecek...' : driveStatus.archiveFolderReady ? driveStatus.archiveFolderName : 'Tidak'} highlight={driveStatus == null ? null : driveStatus.archiveFolderReady ? 'ok' : 'error'} />
+            <InfoRow label="Drive siap" value={driveStatus == null ? 'Mengecek...' : driveStatus.ready ? 'Siap' : 'Belum siap'} highlight={driveStatus == null ? null : driveStatus.ready ? 'ok' : 'error'} />
             {driveStatus && (driveStatus.enabled || driveStatus.autoArchive) && !driveStatus.ready && (
               <div style={styles.warnMsg}>
-                <strong>Drive backup or auto-archive is on, but Drive is not ready.</strong>
+                <strong>Backup atau auto-arsip Drive menyala, tapi Drive belum siap.</strong>
                 {(driveStatus.issues || []).map((issue) => (
                   <div key={issue.code}>{issue.message}</div>
                 ))}
@@ -590,15 +629,15 @@ export default function Settings() {
             )}
             <label style={{ ...styles.rowLabel, display: 'flex', gap: 8, alignItems: 'center' }}>
               <input type="checkbox" checked={Boolean(driveStatus?.enabled)} disabled={colabBusy} onChange={handleDriveToggle} />
-              Drive backup for Colab stage artifacts
+              Backup Drive untuk artefak tahap Colab
             </label>
             <label style={{ ...styles.rowLabel, display: 'flex', gap: 8, alignItems: 'center' }}>
               <input type="checkbox" checked={Boolean(driveStatus?.autoArchive)} disabled={colabBusy} onChange={(e) => handleArchiveSetting({ autoArchive: e.target.checked })} />
-              Auto-archive analysis results and renders to Drive
+              Arsip otomatis hasil analisis dan render ke Drive
             </label>
             <label style={{ ...styles.rowLabel, display: 'flex', gap: 8, alignItems: 'center' }}>
               <input type="checkbox" checked={Boolean(driveStatus?.autoPrune)} disabled={colabBusy} onChange={(e) => handleArchiveSetting({ autoPrune: e.target.checked })} />
-              Auto-prune local renders after Drive verification
+              Hapus otomatis render lokal setelah verifikasi Drive
             </label>
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
               <button type="button" disabled={colabBusy} onClick={handleSetupDrive} style={styles.btnPrimary}>
@@ -606,19 +645,18 @@ export default function Settings() {
               </button>
             </div>
             <p style={styles.note}>
-              Setup Drive signs you in if needed, creates or reuses the backup and archive folders, and turns on backup plus auto-archive. Auto-prune is never turned on by setup. Local render files are deleted only after the Drive copy passes size and MD5 verification.
+              Setup Drive akan memintamu masuk bila perlu, membuat atau memakai ulang folder backup dan arsip, lalu menyalakan backup plus auto-arsip. Auto-hapus tidak pernah dinyalakan oleh setup. File render lokal hanya dihapus setelah salinan Drive lolos verifikasi ukuran dan MD5.
             </p>
-            {archiveMsg && <p style={styles.note}>{archiveMsg}</p>}
-            {colabMsg && <p style={styles.note}>{colabMsg}</p>}
+            <ScopedMsg msg={msg} scope="drive" />
           </div>
         </div>
       </section>
       <section style={styles.section} aria-labelledby="sec-colab">
-        <SectionHeader id="sec-colab" title="Google Colab Worker" style={{ marginBottom: 0 }} />
+        <SectionHeader id="sec-colab" title="Worker Google Colab" style={{ marginBottom: 0 }} />
         <div style={{ ...styles.card, padding: '14px 16px', gap: 12 }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
             <label style={styles.rowLabel} htmlFor="colab-backend-select">
-              Colab Backend
+              Backend Colab
             </label>
             <select
               id="colab-backend-select"
@@ -634,7 +672,7 @@ export default function Settings() {
 
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
             <label style={styles.rowLabel} htmlFor="colab-vlm-model-select">
-              Vision Model
+              Model Vision
             </label>
             <select
               id="colab-vlm-model-select"
@@ -650,7 +688,7 @@ export default function Settings() {
 
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
             <label style={styles.rowLabel} htmlFor="colab-whisper-model-select">
-              Transcription Model
+              Model Transkripsi
             </label>
             <select
               id="colab-whisper-model-select"
@@ -664,20 +702,22 @@ export default function Settings() {
             </select>
           </div>
 
+          <ScopedMsg msg={msg} scope="colab" />
+
           {colabBackend === 'cli-wsl' ? (
             <>
               <InfoRow
-                label="WSL2 & CLI Status"
+                label="Status WSL2 & CLI"
                 value={
                   cliStatus == null
-                    ? 'Checking...'
+                    ? 'Mengecek...'
                     : !cliStatus.wslAvailable
-                      ? 'WSL2 unavailable'
+                      ? 'WSL2 tidak tersedia'
                       : cliStatus.installed
-                        ? `Version ${cliStatus.version || 'installed'}`
+                        ? `Versi ${cliStatus.version || 'terinstall'}`
                         : cliStatus.installed === null
-                          ? cliStatus.error || 'status unknown, refresh to retry'
-                          : 'not installed'
+                          ? cliStatus.error || 'status tidak diketahui, muat ulang untuk coba lagi'
+                          : 'belum terinstall'
                 }
                 highlight={cliStatus?.installed ? 'ok' : cliStatus ? 'error' : null}
               />
@@ -686,36 +726,34 @@ export default function Settings() {
               )}
               <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                 <button type="button" disabled={colabBusy} onClick={handleRefreshCliStatus} style={styles.btn}>
-                  Refresh CLI Status
+                  Muat Ulang Status CLI
                 </button>
                 <button type="button" disabled={colabBusy || !cliStatus?.installed} onClick={handleCliLogout} style={styles.btn}>
-                  Sign Out (colab logout)
+                  Keluar (colab logout)
                 </button>
               </div>
-              {colabMsg && <p style={styles.note}>{colabMsg}</p>}
             </>
           ) : (
             <>
           <InfoRow
-            label="Connection Status"
+            label="Status Koneksi"
             value={
               colabStatus?.authenticated
-                ? 'Connected'
+                ? 'Terhubung'
                 : colabStatus?.tokenExpired
-                  ? 'Token expired'
-                  : 'Not connected'
+                  ? 'Token kedaluwarsa'
+                  : 'Belum terhubung'
             }
             highlight={colabStatus?.authenticated ? 'ok' : colabStatus?.tokenExpired ? 'error' : null}
           />
-          {colabMsg && <p style={styles.note}>{colabMsg}</p>}
             </>
           )}
 
         </div>
         <p style={styles.note}>
           {colabBackend === 'cli-wsl'
-            ? 'Runs google-colab-cli inside WSL2 (no Cloud billing required). Requires uv + keyrings.alt keyring setup and browser login via colab new in WSL.'
-            : 'Requires a Google Cloud project with the Colaboratory API enabled and scope https://www.googleapis.com/auth/colaboratory. Tokens are stored encrypted via Electron safeStorage.'}
+            ? 'Menjalankan google-colab-cli di dalam WSL2 (tanpa billing Cloud). Butuh uv + setup keyring keyrings.alt dan login browser lewat colab new di WSL.'
+            : 'Butuh project Google Cloud dengan Colaboratory API aktif dan scope https://www.googleapis.com/auth/colaboratory. Token disimpan terenkripsi lewat Electron safeStorage.'}
         </p>
       </section>
     </div>
@@ -726,8 +764,8 @@ function InfoRow({ label, value, mono, highlight }) {
   const valueStyle = {
     ...styles.rowValue,
     ...(mono ? styles.mono : {}),
-    ...(highlight === 'ok' ? { color: colors.successSoft } : {}),
-    ...(highlight === 'error' ? { color: colors.dangerSoft } : {}),
+    ...(highlight === 'ok' ? { color: '#4ade80' } : {}),
+    ...(highlight === 'error' ? { color: '#f87171' } : {}),
   };
   return (
     <div style={styles.row}>
@@ -762,10 +800,10 @@ const styles = {
   mono: { fontFamily: typography.monoFamily, fontSize: typography.sizes.xs, color: colors.textMuted, fontWeight: typography.weights.regular },
   note: { fontSize: typography.sizes.sm, color: colors.textMuted, lineHeight: typography.lineHeights.normal, margin: '2px 0 0' },
   warnMsg: {
-    fontSize: typography.sizes.sm, color: colors.warningSoft, background: colors.warningSurface,
-    border: `1px solid ${colors.warningStrong}`, borderRadius: radii.md, padding: '10px 14px', lineHeight: typography.lineHeights.normal,
+    fontSize: typography.sizes.sm, color: '#fbbf24', background: colors.warningSurface,
+    border: '1px solid rgba(251, 191, 36, 0.55)', borderRadius: radii.md, padding: '10px 14px', lineHeight: typography.lineHeights.normal,
   },
-  errMsg: { fontSize: typography.sizes.base, color: colors.dangerSoft, background: colors.dangerSurface, border: `1px solid ${colors.dangerStrong}`, borderRadius: radii.md, padding: '10px 14px' },
+  errMsg: { fontSize: typography.sizes.base, color: '#f87171', background: colors.dangerSurface, border: '1px solid rgba(248, 113, 113, 0.55)', borderRadius: radii.md, padding: '10px 14px' },
   input: {
     background: '#0a0a0a',
     border: '1px solid #262626',
@@ -795,7 +833,7 @@ const styles = {
     cursor: 'pointer',
   },
   sectionLabel: {
-    fontSize: 11, fontWeight: 600, color: '#555',
+    fontSize: 11, fontWeight: 600, color: colors.textMuted,
     textTransform: 'uppercase', letterSpacing: '0.07em',
   },
 };

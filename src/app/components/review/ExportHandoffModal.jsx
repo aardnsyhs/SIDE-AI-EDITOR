@@ -41,7 +41,7 @@ export default function ExportHandoffModal({
       const res = await onConfirmExport();
       setExportResult(res);
     } catch (err) {
-      setErrorMsg(err.message || 'Export failed');
+      setErrorMsg(err.message || 'Ekspor gagal');
     } finally {
       setIsExporting(false);
     }
@@ -62,7 +62,7 @@ export default function ExportHandoffModal({
           <DialogTitle style={styles.title}>
             <span style={styles.titleGroup}>
               <FileCheck size={16} aria-hidden="true" style={{ color: colors.accent }} />
-              Export Renderer Handoff Contract
+              Ekspor Kontrak Handoff Renderer
             </span>
           </DialogTitle>
         </DialogHeader>
@@ -71,42 +71,42 @@ export default function ExportHandoffModal({
         <div style={styles.body}>
           {exportResult ? (
             <div style={styles.successState}>
-              <CheckCircle2 size={36} aria-hidden="true" style={{ color: colors.success }} />
-              <h4 style={styles.successHeading}>Handoff Contract Exported</h4>
+              <CheckCircle2 size={36} aria-hidden="true" style={{ color: '#22c55e' }} />
+              <h4 style={styles.successHeading}>Kontrak Handoff Diekspor</h4>
               <p style={styles.successText}>
-                {exportResult.candidateCount || approvedCandidates.length} approved moments exported to:
+                {exportResult.candidateCount || approvedCandidates.length} momen disetujui diekspor ke:
               </p>
               <code style={styles.pathCode}>{exportResult.handoffPath}</code>
               <p style={styles.infoNote}>
-                Ready for Intel QSV FFmpeg pipeline (default) or Remotion compositor.
+                Siap untuk pipeline FFmpeg Intel QSV (default) atau compositor Remotion.
               </p>
             </div>
           ) : (
             <>
               <DialogDescription style={styles.description}>
-                Compiles approved roleplay moments into a validated handoff contract (`render_handoff.json`)
-                with exact trim boundaries, 9:16 portrait framing coordinates, and brand typography anchors.
+                Menyusun momen roleplay yang disetujui jadi kontrak handoff tervalidasi (`render_handoff.json`)
+                dengan batas trim persis, koordinat framing portrait 9:16, dan anchor tipografi brand.
               </DialogDescription>
 
               {/* Summary Metrics */}
               <div style={styles.statsGrid}>
                 <div style={styles.statItem}>
-                  <span style={styles.statLabel}>Approved Moments</span>
+                  <span style={styles.statLabel}>Momen Disetujui</span>
                   <span style={styles.statValue}>{approvedCandidates.length}</span>
                 </div>
                 <div style={styles.statItem}>
-                  <span style={styles.statLabel}>Total Render Duration</span>
+                  <span style={styles.statLabel}>Total Durasi Render</span>
                   <span style={styles.statValue}>{totalDuration.toFixed(1)}s</span>
                 </div>
                 <div style={styles.statItem}>
-                  <span style={styles.statLabel}>Target Format</span>
+                  <span style={styles.statLabel}>Format Target</span>
                   <span style={styles.statValue}>1080x1920 @ 60fps</span>
                 </div>
               </div>
 
               {/* Candidate List Preview */}
               <div style={styles.previewList}>
-                <h4 style={styles.previewHeading}>Moments to Render:</h4>
+                <h4 style={styles.previewHeading}>Momen yang Akan Dirender:</h4>
                 <ul style={styles.candidatesUl} role="list">
                   {approvedCandidates.map((c, idx) => (
                     <li key={c.id || idx} style={styles.candidateRow}>
@@ -126,16 +126,16 @@ export default function ExportHandoffModal({
               {/* Invariants Checklist */}
               <div style={styles.checklist}>
                 <div style={styles.checkItem}>
-                  <CheckCircle2 size={16} aria-hidden="true" style={{ color: colors.success }} />
-                  <span>3-Band Layout: Top 460px, Center 1000px, Bottom 460px</span>
+                  <CheckCircle2 size={16} aria-hidden="true" style={{ color: '#22c55e' }} />
+                  <span>Layout 3-Band: Atas 460px, Tengah 1000px, Bawah 460px</span>
                 </div>
                 <div style={styles.checkItem}>
-                  <CheckCircle2 size={16} aria-hidden="true" style={{ color: colors.success }} />
-                  <span>Brand Watermark: Montserrat Bold 38px at Y=428</span>
+                  <CheckCircle2 size={16} aria-hidden="true" style={{ color: '#22c55e' }} />
+                  <span>Watermark Brand: Montserrat Bold 38px at Y=428</span>
                 </div>
                 <div style={styles.checkItem}>
-                  <CheckCircle2 size={16} aria-hidden="true" style={{ color: colors.success }} />
-                  <span>Brand Subtitles: Bungee Regular 54px at Y=1562</span>
+                  <CheckCircle2 size={16} aria-hidden="true" style={{ color: '#22c55e' }} />
+                  <span>Subtitle Brand: Bungee Regular 54px at Y=1562</span>
                 </div>
               </div>
 
@@ -154,7 +154,7 @@ export default function ExportHandoffModal({
           {exportResult ? (
             <div style={{ display: 'flex', gap: 10, width: '100%', justifyContent: 'flex-end' }}>
               <button style={styles.cancelBtn} onClick={onClose}>
-                Close
+                Tutup
               </button>
               {onStartRender && (
                 <button
@@ -165,14 +165,14 @@ export default function ExportHandoffModal({
                   }}
                 >
                   <Film size={16} aria-hidden="true" />
-                  <span>Render Branded MP4s Now</span>
+                  <span>Render MP4 Brand Sekarang</span>
                 </button>
               )}
             </div>
           ) : (
             <>
               <button style={styles.cancelBtn} onClick={onClose} disabled={isExporting}>
-                Cancel
+                Batal
               </button>
               <button
                 style={styles.primaryBtn}
@@ -180,7 +180,7 @@ export default function ExportHandoffModal({
                 disabled={isExporting || approvedCandidates.length === 0}
               >
                 <Download size={16} aria-hidden="true" />
-                <span>{isExporting ? 'Exporting...' : 'Export Handoff Contract'}</span>
+                <span>{isExporting ? 'Mengekspor...' : 'Ekspor Kontrak Handoff'}</span>
               </button>
             </>
           )}

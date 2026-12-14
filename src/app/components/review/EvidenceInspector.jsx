@@ -12,6 +12,7 @@ import {
 import SubtitleEditorPanel from './SubtitleEditorPanel';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '../ui/tabs';
 import { ScrollArea } from '../ui/scroll-area';
+import { Switch } from '../ui/switch';
 import {
   Tooltip,
   TooltipContent,
@@ -53,7 +54,7 @@ export default function EvidenceInspector({
   if (!candidate) {
     return (
       <div style={styles.emptyContainer}>
-        <p style={styles.emptyText}>Select a candidate moment to inspect evidence and edit subtitles.</p>
+        <p style={styles.emptyText}>Pilih satu kandidat untuk melihat bukti, mengedit subtitle, dan menulis hook.</p>
       </div>
     );
   }
@@ -77,13 +78,13 @@ export default function EvidenceInspector({
                     type="button"
                     style={styles.closeBtn}
                     onClick={onClose}
-                    title="Tutup inspector"
-                    aria-label="Tutup inspector"
+                    title="Tutup panel subtitle/hook"
+                    aria-label="Tutup panel subtitle/hook"
                   >
                     <X size={16} aria-hidden="true" />
                   </button>
                 </TooltipTrigger>
-                <TooltipContent>Tutup inspector</TooltipContent>
+                <TooltipContent>Tutup panel subtitle/hook</TooltipContent>
               </Tooltip>
             )}
           </div>
@@ -91,7 +92,7 @@ export default function EvidenceInspector({
         <div style={styles.timeInfo}>
           <Clock size={16} aria-hidden="true" style={styles.clockIcon} />
           <span>
-            {fmtTime(candidate.trim_start_sec)} to {fmtTime(candidate.trim_end_sec)} ({Math.max(0, candidate.trim_end_sec - candidate.trim_start_sec).toFixed(1)}s)
+            {fmtTime(candidate.trim_start_sec)} sampai {fmtTime(candidate.trim_end_sec)} ({Math.max(0, candidate.trim_end_sec - candidate.trim_start_sec).toFixed(1)}s)
           </span>
         </div>
       </div>
@@ -110,27 +111,27 @@ export default function EvidenceInspector({
       >
         <TabsList
           className="w-full rounded-none border-b border-border bg-transparent p-0"
-          aria-label="Evidence and editor categories"
+          aria-label="Kategori bukti dan editor"
         >
-          <TabsTrigger value="SUBTITLES" className="flex-1 px-1 py-2 text-[10px] gap-1">
+          <TabsTrigger value="SUBTITLES" className="flex-1 px-1 py-2 text-[10px] gap-1" aria-label={`Subtitles (${subtitleCards.length})`}>
             <Captions size={16} aria-hidden="true" />
-            <span>Subtitles ({subtitleCards.length})</span>
+            <span>Subtitle ({subtitleCards.length})</span>
           </TabsTrigger>
-          <TabsTrigger value="DIALOGUE" className="flex-1 px-1 py-2 text-[10px] gap-1">
+          <TabsTrigger value="DIALOGUE" className="flex-1 px-1 py-2 text-[10px] gap-1" aria-label={`Dialogue (${speechSegments.length})`}>
             <MessagesSquare size={16} aria-hidden="true" />
-            <span>Dialogue ({speechSegments.length})</span>
+            <span>Dialog ({speechSegments.length})</span>
           </TabsTrigger>
           <TabsTrigger value="ACOUSTIC" className="flex-1 px-1 py-2 text-[10px] gap-1">
             <AudioWaveform size={16} aria-hidden="true" />
-            <span>Acoustic ({acousticEvents.length})</span>
+            <span>Akustik ({acousticEvents.length})</span>
           </TabsTrigger>
           <TabsTrigger value="SYNTHESIS" className="flex-1 px-1 py-2 text-[10px] gap-1">
             <Layers size={16} aria-hidden="true" />
-            <span>Synthesis</span>
+            <span>Sintesis</span>
           </TabsTrigger>
           <TabsTrigger value="NOTES" className="flex-1 px-1 py-2 text-[10px] gap-1">
             <StickyNote size={16} aria-hidden="true" />
-            <span>Notes</span>
+            <span>Hook &amp; Catatan</span>
           </TabsTrigger>
         </TabsList>
 
@@ -157,7 +158,7 @@ export default function EvidenceInspector({
               }}
             >
               <label style={{ display: 'flex', alignItems: 'center', gap: 4, color: colors.textMuted }}>
-                Size
+                Ukuran
                 <input
                   type="range"
                   min={40}
@@ -170,7 +171,7 @@ export default function EvidenceInspector({
                       fontSizePx: Number(e.target.value),
                     })
                   }
-                  aria-label="Subtitle font size"
+                  aria-label="Ukuran font subtitle"
                   style={{ width: 64 }}
                 />
                 <span style={{ fontFamily: 'monospace', color: colors.text }}>
@@ -191,7 +192,7 @@ export default function EvidenceInspector({
                       anchorY: Number(e.target.value),
                     })
                   }
-                  aria-label="Subtitle vertical anchor Y"
+                  aria-label="Posisi vertikal subtitle Y"
                   style={{ width: 64 }}
                 />
                 <span style={{ fontFamily: 'monospace', color: colors.text }}>
@@ -211,7 +212,7 @@ export default function EvidenceInspector({
                           textColor: hex,
                         })
                       }
-                      aria-label={`Subtitle color ${hex}`}
+                      aria-label={`Warna subtitle ${hex}`}
                       style={{
                         width: 16,
                         height: 16,
@@ -237,11 +238,11 @@ export default function EvidenceInspector({
                     cursor: 'pointer',
                   }}
                 >
-                  Reset
+                  Atur ulang
                 </button>
               </div>
               <label style={{ display: 'flex', alignItems: 'center', gap: 4, color: colors.textMuted }}>
-                Unspoken
+                Belum terucap
                 <select
                   data-testid="unspoken-word-select"
                   value={candidate.subtitle_style?.unspokenMode || 'dimmed'}
@@ -251,7 +252,7 @@ export default function EvidenceInspector({
                       unspokenMode: e.target.value,
                     })
                   }
-                  aria-label="Unspoken word treatment"
+                  aria-label="Tampilan kata belum terucap"
                   style={{
                     background: colors.bg,
                     color: colors.text,
@@ -261,23 +262,22 @@ export default function EvidenceInspector({
                     padding: '1px 4px',
                   }}
                 >
-                  <option value="dimmed">Dimmed</option>
-                  <option value="reveal">Reveal</option>
-                  <option value="off">Full</option>
+                  <option value="dimmed">Redup</option>
+                  <option value="reveal">Muncul bertahap</option>
+                  <option value="off">Penuh</option>
                 </select>
               </label>
               <label style={{ display: 'flex', alignItems: 'center', gap: 4, color: colors.textMuted }}>
-                <input
-                  type="checkbox"
+                <Switch
                   data-testid="sfx-enabled-toggle"
                   checked={candidate.subtitle_style?.sfxEnabled !== false}
-                  onChange={(e) =>
+                  onCheckedChange={(checked) =>
                     onUpdateSubtitleStyle({
                       ...(candidate.subtitle_style || {}),
-                      sfxEnabled: e.target.checked,
+                      sfxEnabled: checked,
                     })
                   }
-                  aria-label="Sound effects on edit events"
+                  aria-label="Efek suara di titik edit"
                 />
                 SFX
               </label>
@@ -298,7 +298,7 @@ export default function EvidenceInspector({
         <TabsContent value="DIALOGUE" className="mt-0">
           <div style={styles.tabContent}>
             {speechSegments.length === 0 ? (
-              <p style={styles.muted}>No transcribed speech detected in this interval.</p>
+              <p style={styles.muted}>Tidak ada ucapan tertranskrip di interval ini.</p>
             ) : (
               <ul style={styles.itemList} role="list">
                 {speechSegments.map((seg, idx) => (
@@ -306,7 +306,7 @@ export default function EvidenceInspector({
                     key={idx}
                     style={styles.transcriptItem}
                     onClick={() => onSeek && onSeek(seg.start_sec)}
-                    title="Click to seek to this dialogue line"
+                    title="Klik untuk lompat ke baris dialog ini"
                     role="button"
                     tabIndex={0}
                     onKeyDown={(e) => {
@@ -320,7 +320,7 @@ export default function EvidenceInspector({
                       <span style={styles.itemTime}>{fmtTime(seg.start_sec)}</span>
                       {seg.confidence != null && (
                         <span style={styles.confidenceMini}>
-                          {Math.round(seg.confidence * 100)}% conf
+                          {Math.round(seg.confidence * 100)}% yakin
                         </span>
                       )}
                     </div>
@@ -336,7 +336,7 @@ export default function EvidenceInspector({
         <TabsContent value="ACOUSTIC" className="mt-0">
           <div style={styles.tabContent}>
             {acousticEvents.length === 0 ? (
-              <p style={styles.muted}>No distinctive non-speech audio events detected.</p>
+              <p style={styles.muted}>Tidak ada kejadian audio non-ucapan yang khas terdeteksi.</p>
             ) : (
               <ul style={styles.itemList} role="list">
                 {acousticEvents.map((ev, idx) => (
@@ -344,7 +344,7 @@ export default function EvidenceInspector({
                     key={idx}
                     style={styles.acousticItem}
                     onClick={() => onSeek && onSeek(ev.start_sec)}
-                    title="Click to seek to this sound event"
+                    title="Klik untuk lompat ke kejadian suara ini"
                     role="button"
                     tabIndex={0}
                     onKeyDown={(e) => {
@@ -361,7 +361,7 @@ export default function EvidenceInspector({
                       </span>
                     </div>
                     <p style={styles.acousticName}>
-                      {ev.display_name || ev.class_name || 'Acoustic Event'}
+                      {ev.display_name || ev.class_name || 'Kejadian Akustik'}
                     </p>
                     {ev.category && (
                       <span style={styles.categoryTag}>{ev.category}</span>
@@ -377,10 +377,10 @@ export default function EvidenceInspector({
         <TabsContent value="SYNTHESIS" className="mt-0">
           <div style={styles.tabContent}>
             <div style={styles.metaBlock}>
-              <h4 style={styles.metaHeading}>Multimodal Evidence Summary</h4>
+              <h4 style={styles.metaHeading}>Ringkasan Bukti Multimodal</h4>
               <dl style={styles.metaList}>
                 <div style={styles.metaRow}>
-                  <dt style={styles.dt}>Scenario Type:</dt>
+                  <dt style={styles.dt}>Jenis Skenario:</dt>
                   <dd style={styles.dd}>{candidate.scenario || 'UNKNOWN'}</dd>
                 </div>
                 <div style={styles.metaRow}>
@@ -393,20 +393,20 @@ export default function EvidenceInspector({
                 </div>
                 {candidate.actual_pre_margin_sec != null && (
                   <div style={styles.metaRow}>
-                    <dt style={styles.dt}>Context Margins:</dt>
+                    <dt style={styles.dt}>Margin Konteks:</dt>
                     <dd style={styles.dd}>
-                      +{candidate.actual_pre_margin_sec}s pre / +{candidate.actual_post_margin_sec}s post
+                      +{candidate.actual_pre_margin_sec} dtk sebelum / +{candidate.actual_post_margin_sec} dtk sesudah
                     </dd>
                   </div>
                 )}
                 <div style={styles.metaRow}>
-                  <dt style={styles.dt}>AI Interval:</dt>
+                  <dt style={styles.dt}>Interval AI:</dt>
                   <dd style={styles.dd}>
                     {fmtTime(candidate.original_start_sec)} - {fmtTime(candidate.original_end_sec)}
                   </dd>
                 </div>
                 <div style={styles.metaRow}>
-                  <dt style={styles.dt}>User Trimmed:</dt>
+                  <dt style={styles.dt}>Trim Pengguna:</dt>
                   <dd style={styles.dd}>
                     {fmtTime(candidate.trim_start_sec)} - {fmtTime(candidate.trim_end_sec)}
                   </dd>
@@ -417,13 +417,13 @@ export default function EvidenceInspector({
             <div style={styles.provenanceBlock}>
               <div style={styles.provHeader}>
                 <ShieldCheck size={16} aria-hidden="true" style={{ color: colors.success }} />
-                <h4 style={styles.provHeading}>Trust & Provenance</h4>
+                <h4 style={styles.provHeading}>Kepercayaan &amp; Provenans</h4>
               </div>
               <p style={styles.provText}>
-                Source: {candidate.provenance?.source || candidate.transcript_source || 'Unavailable'}
+                Sumber: {candidate.provenance?.source || candidate.transcript_source || 'Tidak tersedia'}
               </p>
               <p style={styles.provText}>
-                Model: {candidate.provenance?.model || candidate.transcript_model || 'Unavailable'}
+                Model: {candidate.provenance?.model || candidate.transcript_model || 'Tidak tersedia'}
               </p>
             </div>
           </div>
@@ -433,7 +433,7 @@ export default function EvidenceInspector({
         <TabsContent value="NOTES" className="mt-0">
           <div style={styles.tabContent}>
             <label htmlFor="hook-text-input" style={styles.notesLabel}>
-              Opening Hook Text (0-1.5s, max ~10 words):
+              Teks Hook Pembuka (0-1,5 dtk, maks ~10 kata):
             </label>
             <textarea
               id="hook-text-input"
@@ -444,7 +444,7 @@ export default function EvidenceInspector({
               rows={2}
             />
             <label htmlFor="context-summary-input" style={styles.notesLabel}>
-              Context Summary (KONTEKS{candidate.context_missing ? ' - context_missing' : ''}):
+              Ringkasan Konteks (KONTEKS{candidate.context_missing ? ' - konteks tidak ada' : ''}):
             </label>
             <textarea
               id="context-summary-input"
@@ -457,18 +457,18 @@ export default function EvidenceInspector({
             />
             {Array.isArray(candidate.secondary_signals) && candidate.secondary_signals.length > 0 && (
               <p style={{ ...styles.provText, marginBottom: 8 }}>
-                Secondary signal: {candidate.secondary_signals.join(', ')}
+                Sinyal sekunder: {candidate.secondary_signals.join(', ')}
               </p>
             )}
             <label htmlFor="editor-notes-input" style={styles.notesLabel}>
-              Clip Annotations & Production Notes:
+              Catatan Klip &amp; Produksi:
             </label>
             <textarea
               id="editor-notes-input"
               style={styles.notesArea}
               value={candidate.notes || ''}
               onChange={(e) => onUpdateNotes && onUpdateNotes(e.target.value)}
-              placeholder="Add editor notes, hook ideas, or roleplay context..."
+              placeholder="Tambah catatan editor, ide hook, atau konteks roleplay..."
               rows={6}
             />
           </div>
@@ -488,7 +488,8 @@ const styles = {
     background: colors.surface,
     border: `1px solid ${colors.border}`,
     borderRadius: 8,
-    height: '100%',
+    flex: 1,
+    minHeight: 0,
     overflow: 'hidden',
   },
   emptyContainer: {

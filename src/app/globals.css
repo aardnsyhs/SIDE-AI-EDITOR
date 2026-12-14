@@ -21,7 +21,7 @@
     --secondary: 0 0% 10%;
     --secondary-foreground: 0 0% 96%;
     --muted: 0 0% 10%;
-    --muted-foreground: 0 0% 64%;
+    --muted-foreground: 0 0% 72%; /* bumped for small-text contrast on #0a0a0a */
     --accent: 0 0% 14%;
     --accent-foreground: 0 0% 96%;
     --border: 0 0% 15%;
@@ -30,6 +30,10 @@
     --sky: 199 89% 48%;
     --sky-soft: 199 89% 48%;
     --radius: 0.5rem;
+    /* Semantic status colours: only for status text/dots, never fills. */
+    --status-ok: #4ade80;
+    --status-warn: #fbbf24;
+    --status-danger: #f87171;
   }
 
   * {
@@ -51,5 +55,21 @@
   :focus-visible {
     outline: 2px solid hsl(var(--ring));
     outline-offset: 2px;
+  }
+
+  /* Uniform disabled styling everywhere (inline styles set cursor:pointer
+     on many buttons, so !important is required to win). Pointer events
+     stay on so title tooltips explaining why a control is disabled
+     still show. */
+  button:disabled,
+  input:disabled,
+  select:disabled,
+  textarea:disabled,
+  [aria-disabled="true"] {
+    opacity: 0.45;
+    cursor: not-allowed !important;
+  }
+  button:not(:disabled) {
+    cursor: pointer;
   }
 }

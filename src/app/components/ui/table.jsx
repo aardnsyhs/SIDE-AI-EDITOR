@@ -1,0 +1,10 @@
+import React from 'react'; import {cn} from './utils';
+const Table=React.forwardRef(({className,...p},r)=><div className='relative w-full overflow-auto'><table ref={r} className={cn('w-full caption-bottom text-sm',className)} {...p}/></div>); Table.displayName='Table';
+const TableHeader=React.forwardRef(({className,...p},r)=><thead ref={r} className={cn('[&_tr]:border-b',className)} {...p}/>); TableHeader.displayName='TableHeader';
+const TableBody=React.forwardRef(({className,...p},r)=><tbody ref={r} className={cn('[&_tr:last-child]:border-0',className)} {...p}/>); TableBody.displayName='TableBody';
+const TableFooter=React.forwardRef(({className,...p},r)=><tfoot ref={r} className={cn('border-t bg-muted/50 font-medium [&>tr]:last:border-b-0',className)} {...p}/>); TableFooter.displayName='TableFooter';
+const TableRow=React.forwardRef(({className,...p},r)=><tr ref={r} className={cn('border-b transition-colors hover:bg-muted/50 data-[state=selected]:bg-muted',className)} {...p}/>); TableRow.displayName='TableRow';
+const TableHead=React.forwardRef(({className,...p},r)=><th ref={r} className={cn('h-10 px-2 text-left align-middle font-medium text-muted-foreground [&:has([role=checkbox])]:pr-0 [&>[role=checkbox]]:translate-y-[2px]',className)} {...p}/>); TableHead.displayName='TableHead';
+const TableCell=React.forwardRef(({className,...p},r)=><td ref={r} className={cn('p-2 align-middle [&:has([role=checkbox])]:pr-0 [&>[role=checkbox]]:translate-y-[2px]',className)} {...p}/>); TableCell.displayName='TableCell';
+const TableCaption=React.forwardRef(({className,...p},r)=><caption ref={r} className={cn('mt-4 text-sm text-muted-foreground',className)} {...p}/>); TableCaption.displayName='TableCaption';
+export {Table,TableHeader,TableBody,TableFooter,TableHead,TableRow,TableCell,TableCaption};

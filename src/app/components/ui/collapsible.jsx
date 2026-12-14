@@ -1,0 +1,1 @@
+import * as P from '@radix-ui/react-collapsible'; const Collapsible=P.Root,CollapsibleTrigger=P.CollapsibleTrigger,CollapsibleContent=P.CollapsibleContent; export {Collapsible,CollapsibleTrigger,CollapsibleContent};

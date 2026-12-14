@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useState, useSyncExternalStore } from 'react';
 import { HardDrive, RefreshCw } from 'lucide-react';
 import {
   archiveColabJob,
@@ -35,12 +35,31 @@ const LOCATION_LABELS = {
   'drive-only': 'Drive saja',
 };
 
+// Busy/message state lives at module level so a long archive/restore
+// keeps its lock and its result when the user navigates away and back
+// (the IPC itself keeps running in the main process; there is no
+// cancel IPC for archive/restore, so the honest affordance is a
+// persistent lock + status, not a fake cancel button).
+let session = { busyJobs: {}, bulkBusy: false, msg: null };
+const sessionListeners = new Set();
+function setSession(patch) {
+  session = { ...session, ...patch };
+  sessionListeners.forEach((fn) => fn());
+}
+function useStorageSession() {
+  return useSyncExternalStore(
+    (fn) => { sessionListeners.add(fn); return () => sessionListeners.delete(fn); },
+    () => session,
+    () => session,
+  );
+}
+
 export default function Storage() {
   const [overview, setOverview] = useState(null);
   const [error, setError] = useState(null);
-  const [msg, setMsg] = useState(null);
-  const [busyJob, setBusyJob] = useState(null);
-  const [bulkBusy, setBulkBusy] = useState(false);
+  const { busyJobs, bulkBusy, msg } = useStorageSession();
+  const setMsg = (text) => setSession({ msg: text });
+  const anyBusy = bulkBusy || Object.keys(busyJobs).length > 0;
 
   const load = useCallback(() => {
     getStorageOverview()
@@ -65,7 +84,7 @@ export default function Storage() {
         setMsg(
           event.phase === 'media-cleaned'
             ? 'Media copy dibersihkan setelah arsip render terverifikasi.'
-            : `Job ${event.jobId}: ${event.phase}${event.error ? `, ${event.error}` : ''}.`,
+            : `Job ${event.jobId}: ${{ completed: 'arsip selesai', failed: 'arsip gagal', 'restore-completed': 'restore selesai', 'restore-failed': 'restore gagal', pruned: 'render lokal dihapus' }[event.phase] || event.phase}${event.error ? `, ${event.error}` : ''}.`,
         );
         load();
       }
@@ -76,8 +95,8 @@ export default function Storage() {
   }, [load]);
 
   async function runJobAction(jobId, action, label) {
-    setBusyJob(jobId);
-    setMsg(null);
+    if (session.busyJobs[jobId] || session.bulkBusy) return;
+    setSession({ busyJobs: { ...session.busyJobs, [jobId]: label }, msg: null });
     try {
       const res = await action(jobId);
       if (res && res.ok === false) {
@@ -88,7 +107,9 @@ export default function Storage() {
     } catch (e) {
       setMsg(`${label} ${jobId} gagal: ${e.message}`);
     } finally {
-      setBusyJob(null);
+      const next = { ...session.busyJobs };
+      delete next[jobId];
+      setSession({ busyJobs: next });
       load();
     }
   }
@@ -98,15 +119,15 @@ export default function Storage() {
     const confirmed = window.confirm(
       `Hapus render lokal terverifikasi dari ${overview.prunableJobs} job (${fmtSize(overview.prunableBytes)})? Salinan Drive tetap ada dan bisa di-restore dari halaman ini.`,
     );
-    if (!confirmed) return;
-    setBulkBusy(true);
+    if (!confirmed || Object.keys(session.busyJobs).length > 0) return;
+    setSession({ bulkBusy: true, msg: null });
     try {
       const res = await bulkPruneVerifiedRenders();
-      setMsg(res.ok === false ? `Bulk cleanup: ${res.pruned} file dihapus, sisanya dilewati. ${res.error || ''}` : `Bulk cleanup selesai: ${res.pruned} file render lokal dihapus.`);
+      setMsg(res.ok === false ? `Pembersihan massal: ${res.pruned} file dihapus, sisanya dilewati. ${res.error || ''}` : `Pembersihan massal selesai: ${res.pruned} file render lokal dihapus.`);
     } catch (e) {
-      setMsg(`Bulk cleanup gagal: ${e.message}`);
+      setMsg(`Pembersihan massal gagal: ${e.message}`);
     } finally {
-      setBulkBusy(false);
+      setSession({ bulkBusy: false });
       load();
     }
   }
@@ -115,18 +136,29 @@ export default function Storage() {
     <div style={styles.page}>
       <header style={styles.header}>
         <div>
-          <h1 style={styles.h1}>Storage</h1>
+          <h1 style={styles.h1}>Penyimpanan (Storage)</h1>
           <p style={styles.subtitle}>
             Ukuran lokal per kategori dan status arsip Drive per job. Laptop adalah workspace, Drive adalah penyimpanan permanen.
           </p>
         </div>
-        <button type="button" style={styles.btn} onClick={load}>
-          <RefreshCw size={14} aria-hidden="true" /> Refresh
+        <button
+          type="button"
+          style={styles.btn}
+          onClick={load}
+          disabled={anyBusy}
+          title={anyBusy ? 'Tunggu operasi berjalan selesai dulu' : undefined}
+        >
+          <RefreshCw size={14} aria-hidden="true" /> Muat ulang
         </button>
       </header>
 
       {error && <p style={styles.errMsg} role="alert">{error}</p>}
-      {msg && <p style={styles.note} role="status">{msg}</p>}
+            {msg && <p style={styles.note} role="status">{msg}</p>}
+      {anyBusy && (
+        <p style={styles.note} role="status">
+          Operasi berjalan di background dan tidak bisa dibatalkan dari sini. Boleh pindah halaman, statusnya tetap tersimpan di sini. Jangan tutup aplikasi sampai selesai.
+        </p>
+      )}
       {!overview && !error && <p style={styles.note}>Memindai storage...</p>}
 
       {overview && (
@@ -150,18 +182,18 @@ export default function Storage() {
             <button
               type="button"
               style={styles.btn}
-              disabled={bulkBusy || overview.prunableBytes <= 0}
+              disabled={anyBusy || overview.prunableBytes <= 0}
               onClick={handleBulkPrune}
-              title={overview.prunableBytes <= 0 ? 'Tidak ada render terverifikasi yang bisa di-prune' : undefined}
+              title={anyBusy ? 'Ada operasi lain yang sedang berjalan' : overview.prunableBytes <= 0 ? 'Tidak ada render terverifikasi yang bisa di-prune' : undefined}
             >
-              {bulkBusy ? 'Membersihkan...' : 'Bulk cleanup render terverifikasi'}
+              {bulkBusy ? 'Membersihkan...' : 'Bersihkan semua render terverifikasi'}
             </button>
           </div>
 
           <Card style={styles.tableCard}>
             <div style={styles.tableHead}>
               <span>Job</span>
-              <span>Analysis</span>
+              <span>Analisis</span>
               <span>Renders lokal</span>
               <span>Status arsip</span>
               <span>Lokasi</span>
@@ -169,11 +201,12 @@ export default function Storage() {
             </div>
             {overview.jobs.length === 0 && (
               <p style={{ ...styles.note, padding: '14px 16px' }}>
-                Belum ada job analysis atau render.
+                Belum ada job analisis atau render.
               </p>
             )}
             {overview.jobs.map((job) => {
-              const busy = busyJob === job.jobId;
+              const busyLabel = busyJobs[job.jobId];
+              const busy = Boolean(busyLabel) || bulkBusy;
               const canRestore = job.hasManifest && job.verifiedFiles > 0;
               const canPrune = job.prunableBytes > 0;
               const canOpen = job.hasManifest && job.verifiedFiles > 0;
@@ -182,7 +215,7 @@ export default function Storage() {
                   <span style={styles.mono} title={job.jobId}>{job.jobId}</span>
                   <span>{fmtSize(job.analysisBytes)}</span>
                   <span>{fmtSize(job.renderBytes)}</span>
-                  <span>
+                  <span style={{ color: job.archiveStatus === 'verified' ? '#4ade80' : ['failed', 'manifest-corrupt'].includes(job.archiveStatus) ? '#f87171' : job.archiveStatus === 'partial' ? '#fbbf24' : colors.text }}>
                     {ARCHIVE_LABELS[job.archiveStatus] || job.archiveStatus}
                     {job.verifiedFiles > 0 ? ` (${job.verifiedFiles} file)` : ''}
                     {job.lastError ? <span style={styles.jobError}>{job.lastError}</span> : null}
@@ -193,9 +226,9 @@ export default function Storage() {
                       type="button"
                       style={styles.smallBtn}
                       disabled={busy}
-                      onClick={() => runJobAction(job.jobId, (id) => archiveColabJob(id, false), 'Archive')}
+                      onClick={() => runJobAction(job.jobId, (id) => archiveColabJob(id, false), 'Arsip')}
                     >
-                      Archive
+                      {busyLabel === 'Arsip' ? 'Mengarsip...' : 'Arsip'}
                     </button>
                     <button
                       type="button"
@@ -204,7 +237,7 @@ export default function Storage() {
                       title={!canRestore ? 'Tidak ada manifest arsip terverifikasi untuk job ini' : undefined}
                       onClick={() => runJobAction(job.jobId, restoreArchivedJob, 'Restore')}
                     >
-                      Restore
+                      {busyLabel === 'Restore' ? 'Me-restore...' : 'Restore'}
                     </button>
                     <button
                       type="button"
@@ -213,20 +246,20 @@ export default function Storage() {
                       title={!canPrune ? 'Render job ini belum terverifikasi di Drive' : undefined}
                       onClick={() => {
                         if (window.confirm(`Hapus render lokal ${job.jobId} (${fmtSize(job.prunableBytes)})? Salinan Drive tetap ada.`)) {
-                          runJobAction(job.jobId, pruneArchivedColabJob, 'Prune');
+                          runJobAction(job.jobId, pruneArchivedColabJob, 'Hapus lokal');
                         }
                       }}
                     >
-                      Prune
+                      {busyLabel === 'Hapus lokal' ? 'Menghapus...' : 'Hapus lokal'}
                     </button>
                     <button
                       type="button"
                       style={styles.smallBtn}
                       disabled={busy || !canOpen}
                       title={!canOpen ? 'Folder Drive job ini belum tercatat' : undefined}
-                      onClick={() => runJobAction(job.jobId, openJobInDrive, 'Open in Drive')}
+                      onClick={() => runJobAction(job.jobId, openJobInDrive, 'Buka di Drive')}
                     >
-                      Drive
+                      {busyLabel === 'Buka di Drive' ? 'Membuka...' : 'Drive'}
                     </button>
                   </span>
                 </div>
@@ -251,7 +284,7 @@ const styles = {
   categoryCard: { background: colors.surface, border: `1px solid ${colors.border}`, borderRadius: radii.lg, padding: '12px 14px', display: 'flex', flexDirection: 'column', gap: 2 },
   categoryLabel: { fontSize: typography.sizes.sm, color: colors.textMuted },
   categorySize: { fontSize: typography.sizes.lg, fontWeight: typography.weights.bold, color: colors.text },
-  categoryMeta: { fontSize: typography.sizes.sm, color: colors.textSubtle },
+  categoryMeta: { fontSize: typography.sizes.sm, color: colors.textMuted },
   bulkRow: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: spacing.lg },
   tableCard: { background: colors.surface, border: `1px solid ${colors.border}`, borderRadius: radii.lg, padding: 0, overflow: 'hidden' },
   tableHead: {
@@ -278,6 +311,6 @@ const styles = {
   },
   mono: { fontFamily: typography.monoFamily, fontSize: typography.sizes.xs, color: colors.textMuted, wordBreak: 'break-all' },
   note: { fontSize: typography.sizes.sm, color: colors.textMuted, lineHeight: typography.lineHeights.normal, margin: 0 },
-  errMsg: { fontSize: typography.sizes.base, color: colors.dangerSoft, background: colors.dangerSurface, border: `1px solid ${colors.dangerStrong}`, borderRadius: radii.md, padding: '10px 14px', margin: 0 },
-  jobError: { display: 'block', color: colors.dangerSoft, fontSize: typography.sizes.xs, marginTop: 2 },
+  errMsg: { fontSize: typography.sizes.base, color: '#f87171', background: colors.dangerSurface, border: '1px solid rgba(248, 113, 113, 0.55)', borderRadius: radii.md, padding: '10px 14px', margin: 0 },
+  jobError: { display: 'block', color: '#f87171', fontSize: typography.sizes.xs, marginTop: 2 },
 };

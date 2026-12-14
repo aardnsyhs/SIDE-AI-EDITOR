@@ -78,6 +78,11 @@ export default function CandidateQueue({
   // order, so keyboard review shortcuts move through what the user
   // actually sees, not the unfiltered list.
   onVisibleCandidatesChange,
+  // UIUX P1: CTA analisis kontekstual di empty state.
+  onAnalyzeColab = null,
+  onAnalyzeLocal = null,
+  hasVod = false,
+  isLoading = false,
 }) {
   const [scenarioFilter, setScenarioFilter] = useState('ALL');
   const [statusFilter, setStatusFilter] = useState('ALL');
@@ -140,12 +145,12 @@ export default function CandidateQueue({
       {/* Header with summary count */}
       <div style={styles.header}>
         <div style={styles.titleRow}>
-          <h2 style={styles.title}>Candidate Moments</h2>
+          <h2 style={styles.title} aria-label="Candidate Moments">Momen Kandidat</h2>
           <div style={styles.titleRight}>
             <span
               style={styles.statsBadge}
-              title={`${approvedCount} approved of ${safeCandidates.length} candidates`}
-              aria-label={`${approvedCount} approved of ${safeCandidates.length} candidates`}
+              title={`${approvedCount} disetujui dari ${safeCandidates.length} kandidat`}
+              aria-label={`${approvedCount} disetujui dari ${safeCandidates.length} kandidat`}
             >
               {approvedCount}/{safeCandidates.length}
             </span>
@@ -156,13 +161,13 @@ export default function CandidateQueue({
                     type="button"
                     style={styles.collapseBtn}
                     onClick={onCollapse}
-                    title="Collapse panel kandidat"
-                    aria-label="Collapse panel kandidat"
+                    title="Sembunyikan panel kandidat"
+                    aria-label="Sembunyikan panel kandidat"
                   >
                     <PanelLeftClose size={16} aria-hidden="true" />
                   </button>
                 </TooltipTrigger>
-                <TooltipContent>Collapse panel kandidat</TooltipContent>
+                <TooltipContent>Sembunyikan panel kandidat</TooltipContent>
               </Tooltip>
             )}
           </div>
@@ -170,18 +175,18 @@ export default function CandidateQueue({
 
         {/* Status Filter Tabs */}
         <Tabs value={statusFilter} onValueChange={setStatusFilter}>
-          <TabsList className="flex w-full min-w-0 p-0.5" aria-label="Filter candidates by status">
-            <TabsTrigger value="ALL" className="min-w-0 flex-1 overflow-hidden text-ellipsis px-0.5 py-1 text-[10px]" aria-label="Filter by status ALL">
-              ALL
+          <TabsList className="flex w-full min-w-0 p-0.5" aria-label="Filter kandidat berdasarkan status">
+            <TabsTrigger value="ALL" className="min-w-0 flex-1 overflow-hidden text-ellipsis px-0.5 py-1 text-[10px]" aria-label="Filter status SEMUA">
+              SEMUA
             </TabsTrigger>
-            <TabsTrigger value="PENDING" className="min-w-0 flex-1 overflow-hidden text-ellipsis px-0.5 py-1 text-[10px]" aria-label="Filter by status PENDING">
-              PENDING {pendingCount}
+            <TabsTrigger value="PENDING" className="min-w-0 flex-1 overflow-hidden text-ellipsis px-0.5 py-1 text-[10px]" aria-label="Filter status MENUNGGU">
+              MENUNGGU {pendingCount}
             </TabsTrigger>
-            <TabsTrigger value="APPROVED" className="min-w-0 flex-1 overflow-hidden text-ellipsis px-0.5 py-1 text-[10px]" aria-label="Filter by status APPROVED">
-              APPROVED {approvedCount}
+            <TabsTrigger value="APPROVED" className="min-w-0 flex-1 overflow-hidden text-ellipsis px-0.5 py-1 text-[10px]" aria-label="Filter status DISETUJUI">
+              DISETUJUI {approvedCount}
             </TabsTrigger>
-            <TabsTrigger value="REJECTED" className="min-w-0 flex-1 overflow-hidden text-ellipsis px-0.5 py-1 text-[10px]" aria-label="Filter by status REJECTED">
-              REJECTED {rejectedCount}
+            <TabsTrigger value="REJECTED" className="min-w-0 flex-1 overflow-hidden text-ellipsis px-0.5 py-1 text-[10px]" aria-label="Filter status DITOLAK">
+              DITOLAK {rejectedCount}
             </TabsTrigger>
           </TabsList>
         </Tabs>
@@ -190,33 +195,33 @@ export default function CandidateQueue({
         <div style={styles.subFilterRow}>
           <div style={{ flex: 1, minWidth: 0 }}>
             <Select value={scenarioFilter} onValueChange={setScenarioFilter}>
-              <SelectTrigger className="h-6 min-w-0 px-2 text-[11px] [&>span]:min-w-0" aria-label="Filter by scenario type">
+              <SelectTrigger className="h-6 min-w-0 px-2 text-[11px] [&>span]:min-w-0" aria-label="Filter jenis skenario">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="ALL">All Scenarios</SelectItem>
-                <SelectItem value="VEHICLE_PURSUIT">Vehicle Pursuit</SelectItem>
-                <SelectItem value="COMBAT_ACTION">Combat Action</SelectItem>
-                <SelectItem value="POLICE_ENCOUNTER">Police Encounter</SelectItem>
-                <SelectItem value="CONFRONTATION">Confrontation</SelectItem>
-                <SelectItem value="GROUP_INTERACTION">Group Interaction</SelectItem>
-                <SelectItem value="CHARACTER_INTERACTION">Character Interaction</SelectItem>
-                <SelectItem value="COMEDIC_MOMENT">Comedic Moment</SelectItem>
-                <SelectItem value="OTHER">Other</SelectItem>
+                <SelectItem value="ALL">Semua Skenario</SelectItem>
+                <SelectItem value="VEHICLE_PURSUIT">Kejar Kendaraan</SelectItem>
+                <SelectItem value="COMBAT_ACTION">Aksi Tempur</SelectItem>
+                <SelectItem value="POLICE_ENCOUNTER">Ketemu Polisi</SelectItem>
+                <SelectItem value="CONFRONTATION">Konfrontasi</SelectItem>
+                <SelectItem value="GROUP_INTERACTION">Interaksi Grup</SelectItem>
+                <SelectItem value="CHARACTER_INTERACTION">Interaksi Karakter</SelectItem>
+                <SelectItem value="COMEDIC_MOMENT">Momen Lucu</SelectItem>
+                <SelectItem value="OTHER">Lainnya</SelectItem>
               </SelectContent>
             </Select>
           </div>
 
           <div style={{ flex: 1, minWidth: 0 }}>
             <Select value={sortBy} onValueChange={setSortBy}>
-              <SelectTrigger className="h-6 min-w-0 px-2 text-[11px] [&>span]:min-w-0" aria-label="Sort candidates by">
+              <SelectTrigger className="h-6 min-w-0 px-2 text-[11px] [&>span]:min-w-0" aria-label="Urutkan kandidat">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="TIME_ASC">Time (Ascending)</SelectItem>
-                <SelectItem value="TIME_DESC">Time (Descending)</SelectItem>
-                <SelectItem value="CONF_DESC">Ranking score (High to Low)</SelectItem>
-                <SelectItem value="DUR_DESC">Duration (Longest First)</SelectItem>
+                <SelectItem value="TIME_ASC">Waktu (Naik)</SelectItem>
+                <SelectItem value="TIME_DESC">Waktu (Turun)</SelectItem>
+                <SelectItem value="CONF_DESC">Skor ranking (Tinggi ke Rendah)</SelectItem>
+                <SelectItem value="DUR_DESC">Durasi (Terpanjang Dulu)</SelectItem>
               </SelectContent>
             </Select>
           </div>
@@ -227,19 +232,51 @@ export default function CandidateQueue({
       <div
         style={{ ...styles.listContainer, overflow: 'hidden', padding: 0 }}
         role="feed"
-        aria-label="Highlight candidate moments"
+        aria-label="Momen kandidat highlight"
       >
         <ScrollArea className="h-full w-full min-w-0">
           <div style={styles.listInner}>
         {filteredCandidates.length === 0 ? (
-          <div style={styles.empty}>
+          <div style={styles.empty} data-testid="candidate-empty-state">
             <p style={styles.emptyText}>
-              {analysisStatus === "FAILED"
-                ? "Analysis failed, so there are no candidates. Check the error above and retry."
-                : analysisStatus === "UNKNOWN"
-                  ? "This analysis job could not be read, so there are no candidates."
-                  : "No candidates match the selected filters."}
+              {isLoading
+                ? "Memuat kandidat..."
+                : safeCandidates.length > 0
+                ? "Tidak ada kandidat yang cocok dengan filter ini."
+                : !hasVod
+                  ? "Belum ada VOD dipilih. Pilih VOD di header untuk mulai review."
+                  : analysisStatus === "FAILED"
+                    ? "Analisis gagal, jadi belum ada kandidat. Cek pesan error di atas lalu coba lagi."
+                    : analysisStatus === "UNKNOWN"
+                      ? "Job analisis ini tidak bisa dibaca, jadi belum ada kandidat."
+                      : analysisStatus === "RUNNING"
+                        ? "Analisis sedang berjalan. Kandidat muncul setelah selesai."
+                        : analysisStatus === "COMPLETED_EMPTY"
+                          ? "Analisis selesai tapi tidak menemukan momen kandidat di VOD ini."
+                          : "Belum ada kandidat. Jalankan analisis untuk mencari momen highlight."}
             </p>
+            {isLoading ? null : safeCandidates.length > 0 ? (
+              <button
+                type="button"
+                style={styles.emptyCtaBtn}
+                onClick={() => { setStatusFilter('ALL'); setScenarioFilter('ALL'); }}
+              >
+                Reset filter
+              </button>
+            ) : hasVod && analysisStatus !== "RUNNING" && (onAnalyzeColab || onAnalyzeLocal) ? (
+              <div style={styles.emptyCtaRow}>
+                {onAnalyzeColab && (
+                  <button type="button" style={styles.emptyCtaBtn} data-testid="empty-analyze-colab" onClick={onAnalyzeColab}>
+                    Analisis di Colab
+                  </button>
+                )}
+                {onAnalyzeLocal && (
+                  <button type="button" style={styles.emptyCtaBtn} data-testid="empty-analyze-local" onClick={onAnalyzeLocal}>
+                    Analisis Lokal
+                  </button>
+                )}
+              </div>
+            ) : null}
           </div>
         ) : (
           filteredCandidates.map((cand, candIndex) => {
@@ -277,7 +314,7 @@ export default function CandidateQueue({
                 }}
                 onClick={() => onSelectCandidate && onSelectCandidate(cand)}
                 role="article"
-                aria-label={`${scenarioLabel} moment at ${fmtTime(trimStart)}`}
+                aria-label={`Momen ${scenarioLabel} di ${fmtTime(trimStart)}`}
                 tabIndex={0}
                 // Enter selects the card. Space is deliberately NOT handled
                 // here: the MasterPlayer window listener toggles
@@ -304,9 +341,9 @@ export default function CandidateQueue({
                     style={styles.confidenceScore}
                     title={
                       rankingScore !== null
-                        ? `Ranking score ${(Math.min(1, Math.max(0, rankingScore)) * 10).toFixed(1)}/10` +
+                        ? `Skor ranking ${(Math.min(1, Math.max(0, rankingScore)) * 10).toFixed(1)}/10` +
                           (confidence === null
-                            ? ' (no calibrated confidence)'
+                            ? ' (tanpa confidence terkalibrasi)'
                             : '')
                         : confidence === null
                           ? 'No ranking or confidence score'
@@ -355,9 +392,9 @@ export default function CandidateQueue({
                 {attentionLine && (
                   <p
                     style={styles.speechSnippet}
-                    title={`Strongest opening line: ${attentionLine}`}
+                    title={`Kalimat pembuka terkuat: ${attentionLine}`}
                   >
-                    Opening: &ldquo;{attentionLine}&rdquo;
+                    Pembuka: &ldquo;{attentionLine}&rdquo;
                   </p>
                 )}
 
@@ -365,7 +402,7 @@ export default function CandidateQueue({
                 <div style={styles.cardBottom}>
                   <span
                     style={styles.concordanceBadge}
-                    title={concordanceLabel || 'No concordance evidence'}
+                    title={concordanceLabel || 'Tidak ada bukti concordance'}
                   >
                     {concordanceLabel || '--'}
                     {secondarySignals.length > 0 ? ` · ${secondarySignals.join(', ')}` : ''}
@@ -383,12 +420,15 @@ export default function CandidateQueue({
                       onClick={(e) => {
                         e.stopPropagation();
                         onUpdateStatus && onUpdateStatus(cand.id, isApproved ? 'PENDING' : 'APPROVED');
+                        // UIUX P1: blur supaya Spasi berikutnya memutar
+                        // video, bukan menekan tombol Setujui lagi.
+                        e.currentTarget.blur();
                       }}
-                      title={isApproved ? 'Mark as Pending (A)' : 'Approve for Rendering (A)'}
-                      aria-label={`Approve ${scenarioLabel} moment`}
+                      title={isApproved ? 'Kembalikan ke Menunggu (A)' : 'Setujui untuk render (A)'}
+                      aria-label={`Setujui momen ${scenarioLabel}`}
                     >
                       <CheckCircle2 size={16} aria-hidden="true" className="shrink-0" />
-                      <span>{isApproved ? 'Approved' : 'Approve'}</span>
+                      <span>{isApproved ? 'Disetujui' : 'Setujui'}</span>
                     </Button>
 
                     <Button
@@ -402,12 +442,13 @@ export default function CandidateQueue({
                       onClick={(e) => {
                         e.stopPropagation();
                         onUpdateStatus && onUpdateStatus(cand.id, isRejected ? 'PENDING' : 'REJECTED');
+                        e.currentTarget.blur();
                       }}
-                      title={isRejected ? 'Mark as Pending (R)' : 'Reject moment (R)'}
-                      aria-label={`Reject ${scenarioLabel} moment`}
+                      title={isRejected ? 'Kembalikan ke Menunggu (R)' : 'Tolak momen ini (R)'}
+                      aria-label={`Tolak momen ${scenarioLabel}`}
                     >
                       <XCircle size={16} aria-hidden="true" className="shrink-0" />
-                      <span>{isRejected ? 'Rejected' : 'Reject'}</span>
+                      <span>{isRejected ? 'Ditolak' : 'Tolak'}</span>
                     </Button>
                   </div>
                 </div>
@@ -424,7 +465,7 @@ export default function CandidateQueue({
           interaction harness asserts on "pilih kandidat"), so this
           footer is 2 lines tall and the card/dock compaction below
           budgets for it. */}
-      <div style={styles.shortcutHint} aria-label="Keyboard shortcuts for candidate review">
+      <div style={styles.shortcutHint} aria-label="Shortcut keyboard review kandidat">
         <span>&#8593; &#8595; pilih kandidat &middot; A setujui &middot; R tolak &middot; Spasi putar/jeda</span>
       </div>
     </div>
@@ -573,6 +614,22 @@ const styles = {
     padding: 24,
     textAlign: 'center',
   },
+  emptyCtaRow: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 6,
+    marginTop: 10,
+  },
+  emptyCtaBtn: {
+    padding: '7px 10px',
+    borderRadius: 6,
+    border: `1px solid ${colors.borderStrong}`,
+    background: colors.surfaceRaised,
+    color: colors.text,
+    fontSize: 12,
+    fontWeight: 700,
+    cursor: 'pointer',
+  },
   emptyText: {
     color: colors.textSubtle,
     fontSize: 12,
@@ -636,13 +693,13 @@ const styles = {
   approvedCard: {
     borderLeftWidth: 3,
     borderLeftStyle: 'solid',
-    borderLeftColor: colors.success,
+    borderLeftColor: '#22c55e',
   },
   rejectedCard: {
     opacity: 0.6,
     borderLeftWidth: 3,
     borderLeftStyle: 'solid',
-    borderLeftColor: colors.danger,
+    borderLeftColor: '#ef4444',
   },
   cardTop: {
     display: 'flex',
@@ -804,12 +861,12 @@ const styles = {
     borderLeftColor: colors.border,
   },
   approvedBtnActive: {
-    background: colors.successStrong,
-    color: colors.accentInk,
-    borderTopColor: colors.success,
-    borderRightColor: colors.success,
-    borderBottomColor: colors.success,
-    borderLeftColor: colors.success,
+    background: '#15803d',
+    color: '#ffffff',
+    borderTopColor: '#22c55e',
+    borderRightColor: '#22c55e',
+    borderBottomColor: '#22c55e',
+    borderLeftColor: '#22c55e',
   },
   rejectBtn: {
     background: colors.surfaceRaised,
@@ -820,11 +877,11 @@ const styles = {
     borderLeftColor: colors.border,
   },
   rejectedBtnActive: {
-    background: colors.dangerStrong,
-    color: colors.white,
-    borderTopColor: colors.danger,
-    borderRightColor: colors.danger,
-    borderBottomColor: colors.danger,
-    borderLeftColor: colors.danger,
+    background: '#b91c1c',
+    color: '#ffffff',
+    borderTopColor: '#ef4444',
+    borderRightColor: '#ef4444',
+    borderBottomColor: '#ef4444',
+    borderLeftColor: '#ef4444',
   },
 };

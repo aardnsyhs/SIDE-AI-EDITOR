@@ -1,4 +1,4 @@
-import React, { useRef, useState, useCallback, useMemo } from "react";
+import React, { useRef, useState, useCallback, useEffect } from "react";
 import { RotateCcw, ArrowLeftToLine, ArrowRightToLine, Scissors } from "lucide-react";
 import {
   clampTrimRange,
@@ -6,6 +6,27 @@ import {
   MIN_CLIP_SEC,
 } from "../../utils/trimUtils";
 import { colors } from '../../theme';
+import { Button } from '../ui/button';
+import { Slider } from '../ui/slider';
+import { Switch } from '../ui/switch';
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from '../ui/alert-dialog';
+import {
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuItem,
+  ContextMenuLabel,
+  ContextMenuSeparator,
+  ContextMenuTrigger,
+} from '../ui/context-menu';
 
 function fmtTime(sec) {
   if (sec == null || isNaN(sec)) return "00:00.00";
@@ -15,38 +36,9 @@ function fmtTime(sec) {
   return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}.${String(ms).padStart(2, "0")}`;
 }
 
-// Deterministic waveform pattern (TrimTimeline.jsx, waveformBars, line 35).
-// VERIFIED by grep (2026-12-07): no real audio peak or sample data exists
-// anywhere in src/app. The only "peak" in the codebase is EvidenceInspector's
-// peak_score, a candidate scoring value, not audio samples, and TrimTimeline
-// receives only time bounds, a label, and bgmApplied. So this renders a
-// stable, deterministic bar pattern seeded from the clip identity, NOT
-// measured audio. It is labelled illustrative in the UI (title attributes on
-// both waveform layers) and must never be presented as measured peaks.
-function hashSeed(str) {
-  let h = 2166136261;
-  for (let i = 0; i < str.length; i++) {
-    h ^= str.charCodeAt(i);
-    h = Math.imul(h, 16777619);
-  }
-  return h >>> 0;
-}
-
-function waveformBars(seed, count) {
-  let state = hashSeed(seed) || 1;
-  const bars = [];
-  for (let i = 0; i < count; i++) {
-    // mulberry32 step, deterministic across renders for the same seed.
-    state = (state + 0x6d2b79f5) | 0;
-    let t = state;
-    t = Math.imul(t ^ (t >>> 15), t | 1);
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-    const r = ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-    const env = 0.55 + 0.45 * Math.abs(Math.sin(i / 8));
-    bars.push(Math.max(0.12, Math.min(1, (0.2 + 0.8 * r) * env)));
-  }
-  return bars;
-}
+// UIUX P1: tidak ada data peak audio terukur yang tersedia untuk
+// komponen ini (tidak ada IPC peaks), jadi strip audio ditampilkan
+// sebagai keadaan kosong yang jujur, bukan pola waveform buatan.
 
 export default function TrimTimeline({
   currentSec = 0,
@@ -66,6 +58,7 @@ export default function TrimTimeline({
   selectedSegIndex: controlledSegIndex = undefined,
   onSelectSegment = null,
   onRetimeSubtitleCard = null,
+  onDeleteSubtitleCard = null,
   onShiftSubtitleCard = null,
   editMarkers = [],
   onToggleEditMarker = null,
@@ -73,6 +66,11 @@ export default function TrimTimeline({
   onSeek,
   onResetTrim,
   candidateLabel = "Timeline",
+  candidateId = null,
+  hasCandidate = true,
+  bgmFilename = null,
+  bgmDurationSec = null,
+  emptyText = null,
 }) {
   const trackRef = useRef(null);
   const dragRef = useRef(null);
@@ -81,7 +79,12 @@ export default function TrimTimeline({
   // never intercept clicks or drags; it is hidden while a trim handle
   // is being dragged.
   const [hover, setHover] = useState(null);
-  const [timelineZoom, setTimelineZoom] = useState(1.5);
+  // UIUX P1: default fit (1x) supaya seluruh klip terlihat tanpa scroll.
+  const [timelineZoom, setTimelineZoom] = useState(1);
+  const [followPlayhead, setFollowPlayhead] = useState(true);
+  const [dragReadout, setDragReadout] = useState(null);
+  const [pendingDeleteSeg, setPendingDeleteSeg] = useState(null);
+  const scrollRef = useRef(null);
   const [internalSegIndex, setInternalSegIndex] = useState(null);
   const selectedSegIndex = controlledSegIndex !== undefined ? controlledSegIndex : internalSegIndex;
   const setSelectedSegIndex = (idx) => {
@@ -92,29 +95,35 @@ export default function TrimTimeline({
   const [selectedSubId, setSelectedSubId] = useState(null);
   const subTrackRef = useRef(null);
   const subDragRef = useRef(null);
+  // UIUX P1: ganti kandidat membersihkan seleksi segmen/subtitle internal.
+  useEffect(() => {
+    setInternalSegIndex(null);
+    setSelectedSubId(null);
+    setDragReadout(null);
+  }, [candidateId]);
   const duration = Math.max(0, trimEndSec - trimStartSec);
   const minDuration = Math.min(MIN_CLIP_SEC, Math.max(0, totalDurationSec));
   const maxDuration = Math.min(MAX_CLIP_SEC, Math.max(0, totalDurationSec));
 
   // Platform duration classification badge
-  let badgeColor = colors.danger; // Red
+  let badgeColor = "#ef4444"; // semantic danger
   let badgeText =
     totalDurationSec < MIN_CLIP_SEC
-      ? `Source shorter than ${MIN_CLIP_SEC}s minimum`
-      : `Out of Bounds (<${MIN_CLIP_SEC}s or >${MAX_CLIP_SEC}s)`;
+      ? `Sumber lebih pendek dari minimum ${MIN_CLIP_SEC} dtk`
+      : `Di luar batas (<${MIN_CLIP_SEC} dtk atau >${MAX_CLIP_SEC} dtk)`;
   if (duration >= 20.0 && duration <= 60.0) {
-    badgeColor = colors.success; // Green
-    badgeText = "Optimal TikTok / Shorts (20s - 60s)";
+    badgeColor = "#22c55e"; // semantic success
+    badgeText = "Optimal TikTok / Shorts (20-60 dtk)";
   } else if (duration > 60.0 && duration <= 90.0) {
-    badgeColor = colors.warning; // Amber
-    badgeText = "Acceptable Long-Form (60s - 90s)";
+    badgeColor = "#f59e0b"; // semantic warning
+    badgeText = "Panjang, masih diterima (60-90 dtk)";
   } else if (
     totalDurationSec >= MIN_CLIP_SEC &&
     duration >= MIN_CLIP_SEC &&
     duration < 20.0
   ) {
     badgeColor = colors.warning;
-    badgeText = "Short Clip (10s - 20s)";
+    badgeText = "Klip pendek (10-20 dtk)";
   }
 
   // Calculate percentages relative to the local context window around the moment:
@@ -143,17 +152,6 @@ export default function TrimTimeline({
     coreStartSec <= trimEndSec;
   const contextEndPct = hasContextLead ? getPct(Math.min(coreStartSec, trimEndSec)) : trimStartPct;
   const playheadPct = getPct(currentSec);
-
-  // Illustrative waveform bars, deterministic per clip (see waveformBars).
-  // Same clip and same view window always produce the same bars.
-  const zoomWave = useMemo(
-    () =>
-      waveformBars(
-        `zoom:${candidateLabel}:${totalDurationSec}:${viewStart.toFixed(2)}-${viewEnd.toFixed(2)}`,
-        96,
-      ),
-    [candidateLabel, totalDurationSec, viewStart, viewEnd],
-  );
 
   const handleTrackClick = useCallback(
     (e) => {
@@ -207,20 +205,25 @@ export default function TrimTimeline({
       Math.min(1, (e.clientX - rect.left) / rect.width),
     );
     const pointerSec = viewStart + ratio * viewSpan;
-    onTrimChange(
-      clampTrimRange({
+    setDragReadout(
+      `Trim ${drag.edge === "start" ? "awal" : "akhir"}: ${fmtTime(pointerSec)}`,
+    );
+    onTrimChange({
+      ...clampTrimRange({
         trimStartSec,
         trimEndSec,
         totalDurationSec,
         edge: drag.edge,
         pointerSec,
       }),
-    );
+      coalesce: true,
+    });
   };
 
   const endPointerDrag = (e) => {
     if (dragRef.current?.pointerId !== e.pointerId) return;
     dragRef.current = null;
+    setDragReadout(null);
     if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
       e.currentTarget.releasePointerCapture(e.pointerId);
     }
@@ -239,21 +242,22 @@ export default function TrimTimeline({
     else return;
     e.preventDefault();
     e.stopPropagation();
-    onTrimChange(
-      clampTrimRange({
+    onTrimChange({
+      ...clampTrimRange({
         trimStartSec,
         trimEndSec,
         totalDurationSec,
         edge,
         pointerSec,
       }),
-    );
+      coalesce: true,
+    });
   };
 
   const handleProps = (edge, value) => ({
     role: "slider",
     tabIndex: onTrimChange ? 0 : -1,
-    "aria-label": edge === "start" ? "Trim start" : "Trim end",
+    "aria-label": edge === "start" ? "Trim awal" : "Trim akhir",
     "aria-valuemin":
       edge === "start"
         ? Math.max(0, trimEndSec - maxDuration)
@@ -323,21 +327,44 @@ export default function TrimTimeline({
       ? Math.max(0, Math.min(100, ((editedTimeSec || 0) / displayDuration) * 100))
       : 0;
 
+  // UIUX P1: ikuti playhead saat zoom > fit; hanya scroll bila playhead
+  // keluar dari area terlihat, supaya tidak melawan scroll manual user.
+  useEffect(() => {
+    if (!followPlayhead || timelineZoom <= 1 || !scrollRef.current) return;
+    const el = scrollRef.current;
+    const pct = hasEditedSegments ? editedPlayheadPct : playheadPct;
+    const x = (pct / 100) * el.scrollWidth;
+    if (x < el.scrollLeft + 24 || x > el.scrollLeft + el.clientWidth - 24) {
+      el.scrollLeft = Math.max(0, x - el.clientWidth / 2);
+    }
+  }, [followPlayhead, timelineZoom, editedTimeSec, currentSec, hasEditedSegments, editedPlayheadPct, playheadPct]);
+
+  if (!hasCandidate) {
+    return (
+      <div style={styles.container}>
+        <div data-testid="timeline-empty" role="status" style={styles.emptyLane}>
+          {emptyText ||
+            "Belum ada kandidat dipilih. Timeline muncul setelah analisis menghasilkan kandidat dan satu kandidat dipilih."}
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div style={styles.container}>
       <div style={styles.headerRow}>
         <div style={styles.timecodeGroup}>
-          <span style={styles.label}>{hasEditedSegments ? "Edited:" : "In:"}</span>
+          <span style={styles.label}>{hasEditedSegments ? "Hasil edit:" : "Awal:"}</span>
           <span style={styles.playheadTimecode} data-testid="edited-time-readout">
             {hasEditedSegments ? `${fmtTime(editedTimeSec || 0)} / ${fmtTime(displayDuration)}` : fmtTime(trimStartSec)}
           </span>
-          <span style={styles.label}>Source:</span>
+          <span style={styles.label}>Sumber:</span>
           <span style={styles.timecode}>
             {fmtTime(trimStartSec)} - {fmtTime(trimEndSec)}
           </span>
           {!hasEditedSegments && (
             <>
-              <span style={styles.label}>Playhead:</span>
+              <span style={styles.label}>Posisi putar:</span>
               <span style={styles.playheadTimecode}>{fmtTime(currentSec)}</span>
             </>
           )}
@@ -355,30 +382,36 @@ export default function TrimTimeline({
           </span>
         </div>
 
+        {dragReadout && (
+          <span data-testid="timeline-drag-readout" role="status" style={styles.dragReadout}>
+            {dragReadout}
+          </span>
+        )}
+
         <div style={styles.buttonGroup}>
           <button
             style={styles.actionBtn}
             onClick={handleSetInToPlayhead}
-            title="Set In-point to current playhead position"
-            aria-label="Set In-point to current playhead"
+            title="Tandai awal trim di posisi putar (I)"
+            aria-label="Tandai awal trim di posisi putar"
           >
             <ArrowLeftToLine size={16} aria-hidden="true" />
-            Set In
+            Awal
           </button>
           <button
             style={styles.actionBtn}
             onClick={handleSetOutToPlayhead}
-            title="Set Out-point to current playhead position"
-            aria-label="Set Out-point to current playhead"
+            title="Tandai akhir trim di posisi putar (O)"
+            aria-label="Tandai akhir trim di posisi putar"
           >
             <ArrowRightToLine size={16} aria-hidden="true" />
-            Set Out
+            Akhir
           </button>
           <button
             style={styles.actionBtn}
             onClick={handleReset}
-            title="Reset trim bounds to original AI detection interval"
-            aria-label="Reset trim to AI bounds"
+            title="Reset trim ke interval deteksi AI awal"
+            aria-label="Reset trim ke batas AI"
           >
             <RotateCcw size={16} aria-hidden="true" />
             Reset AI
@@ -389,10 +422,10 @@ export default function TrimTimeline({
               data-testid="timeline-split-btn"
               style={styles.actionBtn}
               onClick={() => onSplitSegment(editedTimeSec || 0)}
-              title="Cut at playhead: split the piece under the playhead (C or S). Click the ruler/segment to seek first, then cut."
+              title="Potong di posisi putar (C atau S). Klik segmen untuk seek dulu, lalu potong."
               aria-label="Cut at playhead"
             >
-              <Scissors size={14} aria-hidden="true" /> Cut
+              <Scissors size={14} aria-hidden="true" /> Potong
             </button>
           )}
           {hasEditedSegments && onDeleteSegment && (
@@ -405,14 +438,11 @@ export default function TrimTimeline({
                 opacity: selectedSegIndex === null || (editedTimeline?.render_segments?.length || 0) <= 1 ? 0.45 : 1,
               }}
               onClick={() => {
-                if (selectedSegIndex !== null) {
-                  onDeleteSegment(selectedSegIndex);
-                  setSelectedSegIndex(null);
-                }
+                if (selectedSegIndex !== null) setPendingDeleteSeg(selectedSegIndex);
               }}
-              title="Ripple delete selected piece: removes it and closes the gap (Del)"
+              title="Hapus segmen terpilih dan tutup celahnya (Del)"
             >
-              Del Seg
+              Hapus segmen
             </button>
           )}
           <button
@@ -420,7 +450,7 @@ export default function TrimTimeline({
             data-testid="timeline-zoom-out"
             style={styles.actionBtn}
             onClick={() => setTimelineZoom((z) => Math.max(1, Number((z - 0.5).toFixed(1))))}
-            title="Zoom out timeline"
+            title="Perkecil timeline" aria-label="Perkecil timeline"
           >
             -
           </button>
@@ -432,16 +462,39 @@ export default function TrimTimeline({
             data-testid="timeline-zoom-in"
             style={styles.actionBtn}
             onClick={() => setTimelineZoom((z) => Math.min(4, Number((z + 0.5).toFixed(1))))}
-            title="Zoom in timeline"
+            title="Perbesar timeline" aria-label="Perbesar timeline"
           >
             +
           </button>
+          <Button
+            type="button"
+            variant={timelineZoom === 1 ? "sky" : "secondary"}
+            size="sm"
+            data-testid="timeline-fit-btn"
+            style={styles.actionBtn}
+            onClick={() => setTimelineZoom(1)}
+            title="Pas-kan seluruh klip ke lebar timeline"
+            aria-pressed={timelineZoom === 1}
+          >
+            Pas
+          </Button>
+          <label style={styles.followLabel} title="Timeline mengikuti posisi putar saat zoom">
+            <Switch
+              data-testid="timeline-follow-btn"
+              checked={followPlayhead}
+              onCheckedChange={setFollowPlayhead}
+              aria-label="Ikuti posisi putar"
+            />
+            Ikuti posisi
+          </label>
         </div>
       </div>
 
-      <div style={{ overflowX: 'auto', width: '100%' }}>
+      <div ref={scrollRef} data-testid="timeline-scroll" style={{ overflowX: 'auto', width: '100%' }}>
         <div style={{ width: `${timelineZoom * 100}%`, minWidth: '100%' }}>
       {hasEditedSegments && (
+        <div style={styles.laneRow}>
+          <span style={styles.laneLabel} data-testid="timeline-lane-label">Video</span>
         <div
           data-testid="edited-timeline-track"
           onPointerMove={(e) => {
@@ -452,11 +505,12 @@ export default function TrimTimeline({
             if (Math.abs(e.clientX - drag.startX) < 2) return;
             drag.moved = true;
             const dt = ((e.clientX - drag.startX) / rect.width) * displayDuration;
+            setDragReadout(`Tepi segmen ${drag.edge === "start" ? "awal" : "akhir"}: ${fmtTime(drag.origSourceSec + dt)} (sumber)`);
             onTrimSegmentEdge(drag.renderIndex, drag.edge, drag.origSourceSec + dt, !drag.recorded);
             drag.recorded = true;
           }}
-          onPointerUp={() => { segDragRef.current = segDragRef.current?.moved ? { moved: true } : null; }}
-          onPointerCancel={() => { segDragRef.current = null; }}
+          onPointerUp={() => { segDragRef.current = segDragRef.current?.moved ? { moved: true } : null; setDragReadout(null); }}
+          onPointerCancel={() => { segDragRef.current = null; setDragReadout(null); }}
           onClick={(e) => {
             if (!onSeekEdited) return;
             const rect = e.currentTarget.getBoundingClientRect();
@@ -472,10 +526,11 @@ export default function TrimTimeline({
             display: "flex",
             background: "rgba(255,255,255,0.04)",
             border: `1px solid ${colors.border}`,
-            marginBottom: 4,
+            flex: 1,
+            minWidth: 0,
             cursor: onSeekEdited ? "pointer" : "default",
           }}
-          title="Edited Timeline (click to seek or select segment)"
+          title="Timeline hasil edit (klik untuk seek atau pilih segmen)"
         >
           {editedSegments.map((seg) => {
             const segDur = Math.max(0, seg.edited_end_sec - seg.edited_start_sec);
@@ -501,9 +556,15 @@ export default function TrimTimeline({
             const isSegSelected =
               !seg.is_hook && typeof seg.render_index === "number" && seg.render_index === selectedSegIndex;
             return (
+              <ContextMenu key={seg.id}>
+                <ContextMenuTrigger asChild>
               <div
-                key={seg.id}
                 data-testid={testId}
+                onContextMenu={() => {
+                  if (!seg.is_hook && typeof seg.render_index === "number") {
+                    setSelectedSegIndex(seg.render_index);
+                  }
+                }}
                 onClick={(e) => {
                   if (segDragRef.current?.moved) { segDragRef.current = null; return; }
                   if (!seg.is_hook && typeof seg.render_index === "number") {
@@ -551,7 +612,7 @@ export default function TrimTimeline({
                     <span
                       key={edge}
                       data-testid={`timeline-seg-edge-${edge}`}
-                      title={`Drag to trim piece ${edge === "start" ? "start" : "end"}`}
+                      title={`Seret untuk trim tepi ${edge === "start" ? "awal" : "akhir"} segmen`}
                       onPointerDown={(e) => {
                         e.preventDefault();
                         e.stopPropagation();
@@ -580,6 +641,32 @@ export default function TrimTimeline({
                 })()}
                 {seg.kind === "HOOK" ? `HOOK ${segDur.toFixed(1)}s` : `${seg.label} (${segDur.toFixed(1)}s)`}
               </div>
+                </ContextMenuTrigger>
+                <ContextMenuContent>
+                  <ContextMenuLabel>
+                    Segmen {seg.kind} ({segDur.toFixed(1)} dtk)
+                  </ContextMenuLabel>
+                  <ContextMenuItem
+                    disabled={!onSeekEdited}
+                    onSelect={() => onSeekEdited && onSeekEdited(seg.edited_start_sec)}
+                  >
+                    Lompat ke awal segmen
+                  </ContextMenuItem>
+                  <ContextMenuItem
+                    disabled={seg.is_hook || !onSplitSegment}
+                    onSelect={() => onSplitSegment && onSplitSegment(editedTimeSec || 0)}
+                  >
+                    Potong di posisi putar (C)
+                  </ContextMenuItem>
+                  <ContextMenuSeparator />
+                  <ContextMenuItem
+                    disabled={seg.is_hook || typeof seg.render_index !== "number" || !onDeleteSegment}
+                    onSelect={() => setPendingDeleteSeg(seg.render_index)}
+                  >
+                    Hapus segmen...
+                  </ContextMenuItem>
+                </ContextMenuContent>
+              </ContextMenu>
             );
           })}
           <div
@@ -594,9 +681,12 @@ export default function TrimTimeline({
             }}
           />
         </div>
+        </div>
       )}
 
       {hasEditedSegments && Array.isArray(editedTimeline?.editedSubtitleCards) && (
+        <div style={styles.laneRow}>
+          <span style={styles.laneLabel} data-testid="timeline-lane-label">Subtitle</span>
         <div
           ref={subTrackRef}
           data-testid="timeline-subtitle-track"
@@ -609,6 +699,7 @@ export default function TrimTimeline({
             if (drag.edge === "move") {
               if (!onShiftSubtitleCard || Math.abs(e.clientX - drag.startX) < 3) return;
               drag.moved = true;
+              setDragReadout(`Geser subtitle: ${dt >= 0 ? "+" : ""}${dt.toFixed(2)} dtk`);
               // Cumulative delta from drag start; workspace snaps the
               // resulting start to the nearest speech onset.
               onShiftSubtitleCard(drag.cardId, drag.absStart, dt, !drag.recorded);
@@ -623,6 +714,7 @@ export default function TrimTimeline({
             } else {
               nextEnd = Math.min(drag.maxEnd, Math.max(drag.origStart + 0.2, drag.origEnd + dt));
             }
+            setDragReadout(`Subtitle: ${fmtTime(nextStart)} - ${fmtTime(nextEnd)} (hasil edit)`);
             const deltaStart = nextStart - drag.origStart;
             const deltaEnd = nextEnd - drag.origEnd;
             onRetimeSubtitleCard(
@@ -631,18 +723,19 @@ export default function TrimTimeline({
               Number((drag.absEnd + deltaEnd).toFixed(3)),
             );
           }}
-          onPointerUp={() => { subDragRef.current = subDragRef.current?.moved ? { moved: true } : null; }}
-          onPointerCancel={() => { subDragRef.current = null; }}
+          onPointerUp={() => { subDragRef.current = subDragRef.current?.moved ? { moved: true } : null; setDragReadout(null); }}
+          onPointerCancel={() => { subDragRef.current = null; setDragReadout(null); }}
           style={{
             position: "relative",
             height: 20,
             borderRadius: 4,
             background: "rgba(255,255,255,0.02)",
             border: `1px solid ${colors.border}`,
-            marginBottom: 6,
+            flex: 1,
+            minWidth: 0,
             overflow: "hidden",
           }}
-          title="Subtitle Track (click block to seek, drag block to shift timing with speech-onset snap, drag edges to retime)"
+          title="Track subtitle (klik blok untuk seek, seret blok untuk geser waktu, seret tepi untuk ubah timing)"
         >
           {editedTimeline.editedSubtitleCards.map((card, idx, arr) => {
             const leftPct = (card.start_sec / displayDuration) * 100;
@@ -654,9 +747,11 @@ export default function TrimTimeline({
             const absEnd = origAbsCard ? origAbsCard.end_sec : card.end_sec;
             const isSel = selectedSubId === card.id;
             return (
+              <ContextMenu key={card.id || idx}>
+                <ContextMenuTrigger asChild>
               <div
-                key={card.id || idx}
                 data-testid="timeline-subtitle-block"
+                onContextMenu={() => setSelectedSubId(card.id)}
                 onPointerDown={(e) => {
                   if (!onShiftSubtitleCard) return;
                   subDragRef.current = {
@@ -677,8 +772,8 @@ export default function TrimTimeline({
                   bottom: 2,
                   left: `${leftPct}%`,
                   width: `${wPct}%`,
-                  background: isSel ? "rgba(250, 204, 21, 0.35)" : "rgba(250, 204, 21, 0.18)",
-                  border: `1px solid ${colors.warning}`,
+                  background: isSel ? "rgba(250, 204, 21, 0.55)" : "rgba(250, 204, 21, 0.22)",
+                  border: isSel ? "2px solid #facc15" : "1px solid #f59e0b",
                   borderRadius: 3,
                   display: "flex",
                   alignItems: "center",
@@ -709,7 +804,7 @@ export default function TrimTimeline({
                     };
                     e.currentTarget.setPointerCapture?.(e.pointerId);
                   }}
-                  style={{ width: 4, height: "100%", cursor: "ew-resize", flexShrink: 0 }}
+                  data-testid="timeline-subtitle-handle" title="Seret untuk ubah timing subtitle" style={{ width: 8, height: "100%", cursor: "ew-resize", flexShrink: 0, background: "#f59e0b", borderRadius: 2, touchAction: "none" }}
                 />
                 <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{card.text}</span>
                 <span
@@ -728,19 +823,40 @@ export default function TrimTimeline({
                     };
                     e.currentTarget.setPointerCapture?.(e.pointerId);
                   }}
-                  style={{ width: 4, height: "100%", cursor: "ew-resize", flexShrink: 0 }}
+                  data-testid="timeline-subtitle-handle" title="Seret untuk ubah timing subtitle" style={{ width: 8, height: "100%", cursor: "ew-resize", flexShrink: 0, background: "#f59e0b", borderRadius: 2, touchAction: "none" }}
                 />
               </div>
+                </ContextMenuTrigger>
+                <ContextMenuContent>
+                  <ContextMenuLabel>Subtitle {fmtTime(card.start_sec)} - {fmtTime(card.end_sec)}</ContextMenuLabel>
+                  <ContextMenuItem
+                    disabled={!onSeekEdited}
+                    onSelect={() => onSeekEdited && onSeekEdited(card.start_sec)}
+                  >
+                    Lompat ke subtitle ini
+                  </ContextMenuItem>
+                  <ContextMenuSeparator />
+                  <ContextMenuItem
+                    disabled={!onDeleteSubtitleCard}
+                    onSelect={() => onDeleteSubtitleCard && onDeleteSubtitleCard(card.id)}
+                  >
+                    Hapus kartu subtitle
+                  </ContextMenuItem>
+                </ContextMenuContent>
+              </ContextMenu>
             );
           })}
+        </div>
         </div>
       )}
 
       {hasEditedSegments && Array.isArray(editMarkers) && editMarkers.length > 0 && (
+        <div style={styles.laneRow}>
+          <span style={styles.laneLabel} data-testid="timeline-lane-label">Penanda</span>
         <div
           data-testid="timeline-marker-track"
-          style={{ position: "relative", height: 16, marginBottom: 6 }}
-          title="SFX / edit variation markers (click to enable or disable)"
+          style={{ position: "relative", height: 16, flex: 1, minWidth: 0 }}
+          title="Penanda SFX / variasi edit (klik untuk aktif/nonaktif)"
         >
           {editMarkers.map((marker) => (
             <button
@@ -750,8 +866,8 @@ export default function TrimTimeline({
               data-marker-id={marker.marker_id}
               data-enabled={marker.enabled ? "true" : "false"}
               aria-pressed={Boolean(marker.enabled)}
-              aria-label={`${marker.kind}${marker.sfx_kind ? ` ${marker.sfx_kind}` : ""} marker at ${marker.at_sec.toFixed(2)}s, ${marker.enabled ? "enabled" : "disabled"}`}
-              title={`${marker.kind}${marker.sfx_kind ? ` ${marker.sfx_kind}` : ""} @ ${marker.at_sec.toFixed(2)}s (${marker.enabled ? "on, click to disable" : "off, click to enable"})`}
+              aria-label={`${marker.kind}${marker.sfx_kind ? ` ${marker.sfx_kind}` : ""} marker at ${marker.at_sec.toFixed(2)}s, ${marker.enabled ? "aktif" : "nonaktif"}`}
+              title={`${marker.kind}${marker.sfx_kind ? ` ${marker.sfx_kind}` : ""} @ ${marker.at_sec.toFixed(2)}s (${marker.enabled ? "aktif, klik untuk nonaktifkan" : "nonaktif, klik untuk aktifkan"})`}
               onClick={(e) => { e.stopPropagation(); onToggleEditMarker && onToggleEditMarker(marker.marker_id); }}
               style={{
                 position: "absolute",
@@ -772,9 +888,12 @@ export default function TrimTimeline({
             </button>
           ))}
         </div>
+        </div>
       )}
 
       {/* Interactive Timeline Track */}
+      <div style={styles.laneRow}>
+        <span style={styles.laneLabel} data-testid="timeline-lane-label">Trim</span>
       <div
         ref={trackRef}
         style={styles.timelineTrack}
@@ -793,7 +912,7 @@ export default function TrimTimeline({
         }}
         role="group"
         tabIndex={0}
-        aria-label="Video scrubber and trim timeline"
+        aria-label="Scrubber video dan timeline trim"
       >
         {/* Original AI Interval Marker (Subtle blue-gray background) */}
         <div
@@ -802,7 +921,7 @@ export default function TrimTimeline({
             left: `${origStartPct}%`,
             width: `${Math.max(0, origEndPct - origStartPct)}%`,
           }}
-          title={`Original AI Evidence Interval: ${fmtTime(originalStartSec)} - ${fmtTime(originalEndSec)}`}
+          title={`Interval bukti AI awal: ${fmtTime(originalStartSec)} - ${fmtTime(originalEndSec)}`}
         />
 
         {/* User Active Trim Selection (Vibrant cyan/blue zone) */}
@@ -848,34 +967,16 @@ export default function TrimTimeline({
           </div>
         )}
 
-        {/* Illustrative waveform in the Context Zoom Window strip.
-            Deterministic pattern, not measured audio peaks. */}
+        {/* UIUX P1: strip audio jujur, tanpa bar buatan. testid lama
+            dipertahankan untuk kompatibilitas harness. */}
         <div
-          style={styles.waveformStrip}
+          style={styles.audioEmptyStrip}
           aria-hidden="true"
-          title="Illustrative waveform pattern, not measured audio peaks"
+          title="Data peak audio belum tersedia"
         >
-          <span
-            data-testid="waveform-illustrative-label"
-            style={{
-              position: "absolute",
-              left: 6,
-              top: 2,
-              fontSize: 9,
-              fontFamily: "monospace",
-              color: colors.textSubtle,
-              pointerEvents: "none",
-              zIndex: 1,
-            }}
-          >
-            Illustrative waveform (not measured peaks)
+          <span data-testid="waveform-illustrative-label" style={styles.audioEmptyLabel}>
+            Audio: data peak belum tersedia
           </span>
-          {zoomWave.map((h, i) => (
-            <span
-              key={i}
-              style={{ ...styles.waveformBar, height: `${Math.round(h * 100)}%` }}
-            />
-          ))}
         </div>
 
         {/* Trim In Handle */}
@@ -886,7 +987,7 @@ export default function TrimTimeline({
             ...styles.handleIn,
             left: `${trimStartPct}%`,
           }}
-          title={`Trim In: ${fmtTime(trimStartSec)}`}
+          title={`Trim awal: ${fmtTime(trimStartSec)}`}
         >
           <span style={styles.handleLabel}>[</span>
         </div>
@@ -899,7 +1000,7 @@ export default function TrimTimeline({
             ...styles.handleOut,
             left: `${trimEndPct}%`,
           }}
-          title={`Trim Out: ${fmtTime(trimEndSec)}`}
+          title={`Trim akhir: ${fmtTime(trimEndSec)}`}
         >
           <span style={styles.handleLabel}>]</span>
         </div>
@@ -926,12 +1027,71 @@ export default function TrimTimeline({
           </div>
         )}
       </div>
+      </div>
+
+      {/* UIUX P1: lane BGM dengan chip nama file. Volume belum bisa
+          diatur manual: render memakai ducking otomatis dan tidak ada
+          parameter volume di IPC render, jadi slider dinonaktifkan
+          secara jujur, bukan kontrol palsu. */}
+      <div style={styles.laneRow}>
+        <span style={styles.laneLabel} data-testid="timeline-lane-label">Musik</span>
+        <div data-testid="timeline-bgm-lane" style={styles.bgmLane}>
+          <span data-testid="bgm-filename-chip" style={styles.bgmChip} title={bgmFilename || undefined}>
+            {bgmFilename
+              ? `BGM: ${bgmFilename}${bgmDurationSec ? ` (${Number(bgmDurationSec).toFixed(1)} dtk)` : ""}`
+              : "BGM belum dipilih, render tanpa BGM"}
+          </span>
+          <label style={styles.bgmVolumeLabel}>
+            Volume
+            <Slider
+              min={-24}
+              max={0}
+              step={1}
+              value={[-12]}
+              disabled
+              aria-label="Volume BGM, ducking otomatis saat render, belum bisa diatur manual"
+              title="Ducking otomatis saat render, belum bisa diatur manual"
+              className="w-[90px]"
+            />
+          </label>
+          <span style={styles.bgmNote}>Ducking otomatis saat render</span>
+        </div>
+      </div>
         </div>
       </div>
 
+      <AlertDialog
+        open={pendingDeleteSeg !== null}
+        onOpenChange={(open) => { if (!open) setPendingDeleteSeg(null); }}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Hapus segmen ini?</AlertDialogTitle>
+            <AlertDialogDescription>
+              Segmen terpilih akan dihapus dan celahnya ditutup (ripple delete).
+              Kamu masih bisa Urungkan (Ctrl+Z) setelahnya.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Batal</AlertDialogCancel>
+            <AlertDialogAction
+              onClick={() => {
+                if (pendingDeleteSeg !== null && onDeleteSegment) {
+                  onDeleteSegment(pendingDeleteSeg);
+                  setSelectedSegIndex(null);
+                }
+                setPendingDeleteSeg(null);
+              }}
+            >
+              Hapus segmen
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
       <div style={styles.footerRow}>
         <span style={styles.muted}>{fmtTime(viewStart)}</span>
-        <span style={styles.muted}>Context Zoom Window</span>
+        <span style={styles.muted}>Jendela konteks di sekitar kandidat</span>
         <span style={styles.muted}>{fmtTime(viewEnd)}</span>
       </div>
 
@@ -1020,9 +1180,114 @@ const styles = {
     cursor: "pointer",
     transition: "background 0.15s",
   },
+  laneRow: {
+    display: "flex",
+    alignItems: "center",
+    gap: 0,
+    marginBottom: 4,
+    minWidth: 0,
+  },
+  laneLabel: {
+    width: 64,
+    flexShrink: 0,
+    textAlign: "right",
+    paddingRight: 8,
+    fontSize: 10,
+    fontWeight: 700,
+    letterSpacing: "0.04em",
+    textTransform: "uppercase",
+    color: colors.textMuted,
+    fontFamily: "sans-serif",
+  },
+  dragReadout: {
+    fontSize: 11,
+    fontFamily: "monospace",
+    fontVariantNumeric: "tabular-nums",
+    fontWeight: 700,
+    color: "#111827",
+    background: "#facc15",
+    borderRadius: 4,
+    padding: "2px 8px",
+    whiteSpace: "nowrap",
+  },
+  actionBtnActive: {
+    background: colors.accentHover,
+    color: colors.accentInk,
+    borderColor: colors.accent,
+  },
+  emptyLane: {
+    padding: "14px 16px",
+    border: `1px dashed ${colors.borderStrong}`,
+    borderRadius: 8,
+    color: colors.textMuted,
+    fontSize: 12,
+    textAlign: "center",
+  },
+  audioEmptyStrip: {
+    position: "absolute",
+    left: 6,
+    bottom: 4,
+    pointerEvents: "none",
+    zIndex: 2,
+  },
+  audioEmptyLabel: {
+    fontSize: 9,
+    fontFamily: "monospace",
+    color: colors.textSubtle,
+    background: colors.background,
+    border: `1px solid ${colors.border}`,
+    borderRadius: 3,
+    padding: "1px 5px",
+  },
+  bgmLane: {
+    flex: 1,
+    minWidth: 0,
+    display: "flex",
+    alignItems: "center",
+    gap: 10,
+    flexWrap: "wrap",
+    border: `1px solid ${colors.border}`,
+    borderRadius: 6,
+    background: "rgba(255,255,255,0.02)",
+    padding: "3px 8px",
+    minHeight: 24,
+    boxSizing: "border-box",
+  },
+  bgmChip: {
+    fontSize: 11,
+    fontWeight: 600,
+    color: colors.text,
+    maxWidth: 320,
+    overflow: "hidden",
+    textOverflow: "ellipsis",
+    whiteSpace: "nowrap",
+  },
+  followLabel: {
+    display: "inline-flex",
+    alignItems: "center",
+    gap: 6,
+    fontSize: 11,
+    fontWeight: 600,
+    color: colors.text,
+    cursor: "pointer",
+    whiteSpace: "nowrap",
+  },
+  bgmVolumeLabel: {
+    display: "inline-flex",
+    alignItems: "center",
+    gap: 6,
+    fontSize: 11,
+    color: colors.textMuted,
+  },
+  bgmNote: {
+    fontSize: 10,
+    color: colors.textSubtle,
+  },
   timelineTrack: {
+    flex: 1,
+    minWidth: 0,
     position: "relative",
-    height: 48,
+    height: 40,
     background: colors.surface,
     border: `1px solid ${colors.borderStrong}`,
     borderRadius: 8,
@@ -1184,47 +1449,11 @@ const styles = {
     overflow: "hidden",
     textOverflow: "ellipsis",
     // Defect fix (2026-12-07): the label used to sit directly on top of
-    // the tall waveform bars at the left edge of the A1 clip, which made
-    // it unreadable. A solid chip keeps the text legible while the
-    // waveform stays visible around and behind it.
+    // other lane content at the left edge of the A1 clip, which made
+    // it unreadable. A solid chip keeps the text legible.
     background: colors.background,
     border: `1px solid ${colors.borderStrong}`,
     borderRadius: 4,
     padding: "2px 6px",
-  },
-  waveformStrip: {
-    position: "absolute",
-    left: 2,
-    right: 2,
-    bottom: 4,
-    height: 40,
-    display: "flex",
-    alignItems: "flex-end",
-    gap: 1,
-    pointerEvents: "none",
-    zIndex: 2,
-  },
-  waveformBar: {
-    flex: "1 1 0",
-    minWidth: 1,
-    background: "rgba(255, 255, 255, 0.35)",
-    borderRadius: 1,
-  },
-  waveformStripAudio: {
-    position: "absolute",
-    left: 8,
-    right: 8,
-    bottom: 4,
-    height: 24,
-    display: "flex",
-    alignItems: "flex-end",
-    gap: 1,
-    pointerEvents: "none",
-  },
-  waveformBarAudio: {
-    flex: "1 1 0",
-    minWidth: 1,
-    background: "rgba(255, 255, 255, 0.45)",
-    borderRadius: 1,
   },
 };

@@ -10,6 +10,7 @@ import StyleReference from './views/StyleReference';
 import Storage from './views/Storage';
 import ReviewErrorBoundary from './components/ReviewErrorBoundary';
 import { onMenuImportVod } from './utils/electronClient';
+import { Toaster } from './components/ui/sonner';
 import { colors } from './theme';
 
 function AppShell() {
@@ -41,6 +42,7 @@ function AppShell() {
           <Route path="/settings" element={<Settings />} />
         </Routes>
       </main>
+      <Toaster richColors closeButton position="bottom-right" />
     </div>
   );
 }

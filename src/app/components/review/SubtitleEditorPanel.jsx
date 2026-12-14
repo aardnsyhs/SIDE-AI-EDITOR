@@ -32,6 +32,17 @@ import {
 import { colors } from '../../theme';
 import { Input } from '../ui/input';
 import { Label } from '../ui/label';
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+  AlertDialogTrigger,
+} from '../ui/alert-dialog';
 
 function fmtSec(sec) {
   if (sec == null || Number.isNaN(Number(sec))) return '0.00';
@@ -380,12 +391,12 @@ export default function SubtitleEditorPanel({
   const hasAiSpeech = aiDefaultCards.length > 0;
   const saveStatusText =
     subtitleSaveState.status === 'SAVING'
-      ? 'Saving...'
+      ? 'Menyimpan...'
       : subtitleSaveState.status === 'SAVED'
-      ? 'Saved'
+      ? 'Tersimpan'
       : subtitleSaveState.status === 'ERROR'
-      ? 'Save Failed'
-      : (candidate.has_custom_subtitles ? 'Custom Saved' : 'Synced');
+      ? 'Gagal menyimpan'
+      : (candidate.has_custom_subtitles ? 'Kustom tersimpan' : 'Sinkron');
 
   return (
     <div style={styles.wrapper}>
@@ -394,7 +405,7 @@ export default function SubtitleEditorPanel({
         <div style={styles.toolbarTopRow}>
           <div style={styles.playheadPill}>
             <Play size={16} aria-hidden="true" style={{ color: colors.accent }} />
-            <span>Playhead: {fmtTimecode(currentPlaySec)} ({fmtSec(currentPlaySec)}s)</span>
+            <span>Posisi putar: {fmtTimecode(currentPlaySec)} ({fmtSec(currentPlaySec)}s)</span>
           </div>
           <span
             style={{
@@ -420,7 +431,7 @@ export default function SubtitleEditorPanel({
             aria-expanded={isAddOpen}
           >
             <Plus size={16} aria-hidden="true" />
-            <span>{isAddOpen ? 'Close Add Form' : 'Add Card'}</span>
+            <span>{isAddOpen ? 'Tutup Form Tambah' : 'Tambah Kartu'}</span>
           </button>
 
           {hasAiSpeech && (
@@ -431,12 +442,12 @@ export default function SubtitleEditorPanel({
               disabled={!candidate.has_custom_subtitles}
               title={
                 candidate.has_custom_subtitles
-                  ? 'Restore all subtitle cards to original AI transcription'
-                  : 'Subtitles already match AI defaults'
+                  ? 'Pulihkan semua kartu subtitle ke transkrip AI awal'
+                  : 'Subtitle sudah sama dengan default AI'
               }
             >
               <RotateCcw size={16} aria-hidden="true" />
-              <span>Restore All AI</span>
+              <span>Pulihkan Semua AI</span>
             </button>
           )}
         </div>
@@ -446,13 +457,13 @@ export default function SubtitleEditorPanel({
       {(validationError || subtitleSaveState.status === 'ERROR') && (
         <div style={styles.errorBanner} role="alert">
           <AlertCircle size={16} aria-hidden="true" style={{ flexShrink: 0 }} />
-          <span>{validationError || subtitleSaveState.error || 'Subtitle validation or save error.'}</span>
+          <span>{validationError || subtitleSaveState.error || 'Error validasi atau simpan subtitle.'}</span>
           {validationError && (
             <button
               type="button"
               style={styles.dismissErrorBtn}
               onClick={() => setValidationError(null)}
-              aria-label="Dismiss validation error"
+              aria-label="Tutup error validasi"
             >
               <X size={16} aria-hidden="true" />
             </button>
@@ -473,12 +484,12 @@ export default function SubtitleEditorPanel({
           }}
         >
           <div style={styles.addFormHeader}>
-            <span style={styles.addFormTitle}>New Subtitle Card (VOD Seconds)</span>
+            <span style={styles.addFormTitle}>Kartu Subtitle Baru (Detik VOD)</span>
           </div>
 
           <div style={styles.addTimeGrid}>
             <div style={styles.fieldGroup}>
-              <Label htmlFor="add-card-start" style={styles.fieldLabel}>Start (s)</Label>
+              <Label htmlFor="add-card-start" style={styles.fieldLabel}>Mulai (dtk)</Label>
               <div style={styles.inlineFieldRow}>
                 <Input
                   id="add-card-start"
@@ -493,8 +504,8 @@ export default function SubtitleEditorPanel({
                   type="button"
                   style={styles.miniBtn}
                   onClick={() => setAddStartStr(fmtSec(Math.max(0, currentPlaySec)))}
-                  title="Use current playhead for start time"
-                  aria-label="Use current playhead for new card start time"
+                  title="Pakai posisi putar untuk waktu mulai"
+                  aria-label="Pakai posisi putar untuk mulai kartu baru"
                 >
                   <Crosshair size={16} aria-hidden="true" />
                 </button>
@@ -502,7 +513,7 @@ export default function SubtitleEditorPanel({
             </div>
 
             <div style={styles.fieldGroup}>
-              <Label htmlFor="add-card-end" style={styles.fieldLabel}>End (s)</Label>
+              <Label htmlFor="add-card-end" style={styles.fieldLabel}>Akhir (dtk)</Label>
               <div style={styles.inlineFieldRow}>
                 <Input
                   id="add-card-end"
@@ -517,8 +528,8 @@ export default function SubtitleEditorPanel({
                   type="button"
                   style={styles.miniBtn}
                   onClick={() => setAddEndStr(fmtSec(Math.max(0, currentPlaySec)))}
-                  title="Use current playhead for end time"
-                  aria-label="Use current playhead for new card end time"
+                  title="Pakai posisi putar untuk waktu akhir"
+                  aria-label="Pakai posisi putar untuk akhir kartu baru"
                 >
                   <Crosshair size={16} aria-hidden="true" />
                 </button>
@@ -541,7 +552,7 @@ export default function SubtitleEditorPanel({
           <div style={styles.formButtons}>
             <button type="submit" style={styles.applyBtn}>
               <Check size={16} aria-hidden="true" />
-              <span>Create Card</span>
+              <span>Buat Kartu</span>
             </button>
             <button
               type="button"
@@ -551,7 +562,7 @@ export default function SubtitleEditorPanel({
                 setValidationError(null);
               }}
             >
-              Cancel
+              Batal
             </button>
           </div>
         </form>
@@ -562,13 +573,13 @@ export default function SubtitleEditorPanel({
         <div style={styles.emptyBox}>
           <p style={styles.emptyHeadline}>
             {hasAiSpeech
-              ? 'All subtitle cards were removed.'
+              ? 'Semua kartu subtitle sudah dihapus.'
               : 'Zero-speech clip: no detected speech.'}
           </p>
           <p style={styles.emptyDesc}>
             {hasAiSpeech
-              ? 'An empty subtitle track will be preserved on save and render unless you add a card or restore AI defaults.'
-              : 'You can add manual subtitle cards for sound effects, reactions, or narration at any playhead position.'}
+              ? 'Track subtitle kosong akan dipertahankan saat simpan dan render, kecuali kamu tambah kartu atau pulihkan default AI.'
+              : 'Kamu bisa tambah kartu subtitle manual untuk efek suara, reaksi, atau narasi di posisi putar mana pun.'}
           </p>
           <div style={styles.emptyActions}>
             {!isAddOpen && (
@@ -580,13 +591,13 @@ export default function SubtitleEditorPanel({
             {hasAiSpeech && (
               <button type="button" style={styles.secondaryActionBtn} onClick={handleRestoreAllAi}>
                 <RotateCcw size={16} aria-hidden="true" />
-                <span>Restore AI Cards</span>
+                <span>Pulihkan Kartu AI</span>
               </button>
             )}
           </div>
         </div>
       ) : (
-        <ul style={styles.cardList} aria-label="Chronological subtitle cards">
+        <ul style={styles.cardList} aria-label="Kartu subtitle urut waktu">
           {cards.map((card, idx) => {
             const isActiveCard = card.id === activeCardId;
             const isEditingText = editingTextCardId === card.id;
@@ -652,7 +663,7 @@ export default function SubtitleEditorPanel({
                 {isEditingText ? (
                   <div style={styles.inlineEditBox}>
                     <label htmlFor={`sub-text-${card.id}`} style={styles.fieldLabel}>
-                      Edit Subtitle Text
+                      Edit Teks Subtitle
                     </label>
                     <textarea
                       id={`sub-text-${card.id}`}
@@ -675,7 +686,7 @@ export default function SubtitleEditorPanel({
                     />
                     {hasWords && (
                       <p style={styles.syncHint}>
-                        Saving changed text removes old word timestamps and switches this card to card-level sync.
+                        Menyimpan teks yang diubah menghapus timestamp kata lama dan kartu ini jadi sinkron per kartu.
                       </p>
                     )}
                     <div style={styles.formButtons}>
@@ -685,7 +696,7 @@ export default function SubtitleEditorPanel({
                         onClick={commitTextDraft}
                       >
                         <Check size={16} aria-hidden="true" />
-                        <span>Apply Text</span>
+                        <span>Terapkan Teks</span>
                       </button>
                       <button
                         type="button"
@@ -697,12 +708,12 @@ export default function SubtitleEditorPanel({
                           setValidationError(null);
                         }}
                       >
-                        Cancel
+                        Batal
                       </button>
                     </div>
                   </div>
                 ) : hasWords ? (
-                  <div style={styles.wordStrip} aria-label="Word timestamps">
+                  <div style={styles.wordStrip} aria-label="Timestamp kata">
                     {card.words.map((w, wIdx) => {
                       const isActiveWord = isActiveCard && activeWordIndex === wIdx;
                       const wordEdit = card.word_edits && card.word_edits[wIdx];
@@ -748,7 +759,7 @@ export default function SubtitleEditorPanel({
                             setWordDraft(w.word);
                           }}
                           title={`${fmtSec(w.start_sec)}s - ${fmtSec(w.end_sec)}s (click to seek and edit word, timing preserved)${wordEdit ? `, edited from "${wordEdit.original}"` : ''}`}
-                          aria-label={`Edit word ${w.word} at ${fmtSec(w.start_sec)} seconds`}
+                          aria-label={`Seek to word ${w.word} at ${fmtSec(w.start_sec)} seconds`}
                         >
                           {w.word}
                         </button>
@@ -772,7 +783,7 @@ export default function SubtitleEditorPanel({
                 {/* Timing Controls (VOD-Absolute Seconds) */}
                 <div style={styles.timingGrid}>
                   <div style={styles.timingRow}>
-                    <Label htmlFor={`sub-start-${card.id}`} style={styles.timingLabel}>Start (s)</Label>
+                    <Label htmlFor={`sub-start-${card.id}`} style={styles.timingLabel}>Mulai (dtk)</Label>
                     <button
                       type="button"
                       style={styles.nudgeBtn}
@@ -827,7 +838,7 @@ export default function SubtitleEditorPanel({
                   </div>
 
                   <div style={styles.timingRow}>
-                    <Label htmlFor={`sub-end-${card.id}`} style={styles.timingLabel}>End (s)</Label>
+                    <Label htmlFor={`sub-end-${card.id}`} style={styles.timingLabel}>Akhir (dtk)</Label>
                     <button
                       type="button"
                       style={styles.nudgeBtn}
@@ -892,7 +903,7 @@ export default function SubtitleEditorPanel({
                       setTextDraft(card.text);
                       setValidationError(null);
                     }}
-                    aria-label={`Edit text of card ${idx + 1}`}
+                    aria-label={`Edit teks kartu ${idx + 1}`}
                   >
                     <Pencil size={16} aria-hidden="true" />
                     <span>Edit</span>
@@ -906,14 +917,14 @@ export default function SubtitleEditorPanel({
                     title={
                       splitInfo.canSplit
                         ? (splitInfo.usesPlayhead
-                          ? `Split card at current playhead (${fmtSec(splitInfo.targetSec)}s)`
+                          ? `Potong kartu di posisi putar (${fmtSec(splitInfo.targetSec)} dtk)`
                           : `Split card at midpoint (${fmtSec(splitInfo.targetSec)}s)`)
                         : splitInfo.reason
                     }
-                    aria-label={`Split card ${idx + 1}`}
+                    aria-label={`Potong kartu ${idx + 1}`}
                   >
                     <Scissors size={16} aria-hidden="true" />
-                    <span>{splitInfo.usesPlayhead ? `Split @ ${splitInfo.targetSec.toFixed(1)}s` : 'Split Mid'}</span>
+                    <span>{splitInfo.usesPlayhead ? `Potong @ ${splitInfo.targetSec.toFixed(1)} dtk` : 'Potong Tengah'}</span>
                   </button>
 
                   <button
@@ -922,10 +933,10 @@ export default function SubtitleEditorPanel({
                     disabled={!canMergeNext}
                     onClick={() => handleMergeNext(card.id)}
                     title={canMergeNext ? 'Merge this card with the next card' : 'No following card to merge'}
-                    aria-label={`Merge card ${idx + 1} with next card`}
+                    aria-label={`Gabung kartu ${idx + 1} dengan kartu berikutnya`}
                   >
                     <Merge size={16} aria-hidden="true" />
-                    <span>Merge</span>
+                    <span>Gabung</span>
                   </button>
 
                   {aiMatch && (
@@ -936,26 +947,44 @@ export default function SubtitleEditorPanel({
                       onClick={() => handleResetSingleCard(card.id)}
                       title={
                         canResetToAi
-                          ? 'Reset this card back to original AI timing and text'
-                          : 'Card already matches original AI timing and text'
+                          ? 'Reset kartu ini ke timing dan teks AI awal'
+                          : 'Kartu sudah sama dengan timing dan teks AI awal'
                       }
-                      aria-label={`Reset card ${idx + 1} to original AI content`}
+                      aria-label={`Reset kartu ${idx + 1} ke konten AI awal`}
                     >
                       <RotateCcw size={16} aria-hidden="true" />
                       <span>Reset AI</span>
                     </button>
                   )}
 
-                  <button
-                    type="button"
-                    style={styles.deleteBtn}
-                    onClick={() => handleDeleteCard(card.id)}
-                    title="Delete this subtitle card"
-                    aria-label={`Delete card ${idx + 1}`}
-                  >
-                    <Trash2 size={16} aria-hidden="true" />
-                    <span>Delete</span>
-                  </button>
+                  <AlertDialog>
+                    <AlertDialogTrigger asChild>
+                      <button
+                        type="button"
+                        style={styles.deleteBtn}
+                        title="Hapus kartu subtitle ini"
+                        aria-label={`Hapus kartu ${idx + 1}`}
+                      >
+                        <Trash2 size={16} aria-hidden="true" />
+                        <span>Hapus</span>
+                      </button>
+                    </AlertDialogTrigger>
+                    <AlertDialogContent>
+                      <AlertDialogHeader>
+                        <AlertDialogTitle>Hapus kartu subtitle ini?</AlertDialogTitle>
+                        <AlertDialogDescription>
+                          Kartu &ldquo;{card.text}&rdquo; akan dihapus dari track subtitle.
+                          Kamu masih bisa Urungkan (Ctrl+Z) setelahnya.
+                        </AlertDialogDescription>
+                      </AlertDialogHeader>
+                      <AlertDialogFooter>
+                        <AlertDialogCancel>Batal</AlertDialogCancel>
+                        <AlertDialogAction onClick={() => handleDeleteCard(card.id)}>
+                          Hapus kartu
+                        </AlertDialogAction>
+                      </AlertDialogFooter>
+                    </AlertDialogContent>
+                  </AlertDialog>
                 </div>
               </li>
             );
@@ -1006,9 +1035,9 @@ const styles = {
     borderColor: colors.textSubtle,
   },
   saveBadgeSaved: {
-    color: colors.successSoft,
-    background: colors.successSurface,
-    borderColor: colors.successStrong,
+    color: '#4ade80',
+    background: 'rgba(34,197,94,0.12)',
+    borderColor: '#22c55e',
   },
   saveBadgeSaving: {
     color: colors.accentSoft,
@@ -1016,9 +1045,9 @@ const styles = {
     borderColor: colors.accentHover,
   },
   saveBadgeError: {
-    color: colors.dangerSoft,
-    background: colors.dangerSurface,
-    borderColor: colors.dangerStrong,
+    color: '#fca5a5',
+    background: 'rgba(239,68,68,0.14)',
+    borderColor: '#ef4444',
   },
   toolbarActions: {
     display: 'flex',
@@ -1321,11 +1350,13 @@ const styles = {
     transition: 'background 0.1s ease, border-color 0.1s ease',
   },
   activeWordChip: {
-    background: colors.accentHover,
-    borderColor: colors.warningSoft,
-    color: colors.warningSoft,
-    fontWeight: 700,
+    // UIUX P1: kontras tinggi, kuning di atas hitam.
+    background: '#111827',
+    borderColor: '#facc15',
+    color: '#facc15',
+    fontWeight: 800,
     textDecoration: 'underline',
+    boxShadow: '0 0 0 1px #facc15',
   },
   segmentTextBlock: {
     display: 'flex',

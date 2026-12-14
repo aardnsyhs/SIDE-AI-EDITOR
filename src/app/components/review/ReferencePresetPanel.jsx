@@ -1,5 +1,8 @@
 import React, { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
+import { Button } from "../ui/button";
+import { Popover, PopoverContent, PopoverTrigger } from "../ui/popover";
+import { Switch } from "../ui/switch";
 import { ELEMENT_LABELS } from "./referencePresetLabels";
 import { colors, radii, typography } from "../../theme";
 import {
@@ -18,6 +21,8 @@ import {
  */
 export default function ReferencePresetPanel({ candidate, onChange }) {
   const [presets, setPresets] = useState([BUILTIN_FUNNY_PRESET]);
+  // UIUX P1: bar preset dilipat secara default supaya preview lebih besar.
+  const [expanded, setExpanded] = useState(false);
   const api = typeof window !== "undefined" ? window.electronAPI : null;
 
   const activePreset = candidate?.reference_preset || null;
@@ -56,8 +61,26 @@ export default function ReferencePresetPanel({ candidate, onChange }) {
     : 0;
 
   return (
-    <section aria-label="Reference style preset" style={styles.bar}>
+    <section aria-label="Preset style referensi" style={styles.bar}>
       <strong style={styles.label}>Style Referensi</strong>
+      {!expanded && (
+        <span style={styles.collapsedSummary} data-testid="preset-collapsed-summary">
+          {activePreset ? activePreset.name : "Tanpa preset"}
+          {effective ? ` · elemen ${activeCount}/${ELEMENT_KEYS.length}` : ""}
+        </span>
+      )}
+      <button
+        type="button"
+        data-testid="preset-expand-btn"
+        style={styles.expandBtn}
+        onClick={() => setExpanded((v) => !v)}
+        aria-expanded={expanded}
+        title={expanded ? "Lipat bar preset" : "Buka pilihan preset dan elemen"}
+      >
+        {expanded ? "Lipat" : "Atur preset"}
+      </button>
+      {/* Tetap di DOM saat dilipat (hidden) supaya state select tidak hilang. */}
+      <div hidden={!expanded} aria-hidden={!expanded} style={{ display: expanded ? "contents" : "none" }}>
       <select
         style={styles.select}
         value={activePreset?.preset_id || ""}
@@ -70,27 +93,38 @@ export default function ReferencePresetPanel({ candidate, onChange }) {
         ))}
       </select>
       {effective && (
-        <details style={styles.details}>
-          <summary style={styles.summary} aria-label="Toggle elemen preset">
-            Elemen ({activeCount}/{ELEMENT_KEYS.length})
-          </summary>
-          <div style={styles.popover}>
-            {ELEMENT_KEYS.map((key) => (
-              <label key={key} style={styles.toggleLabel}>
-                <input
-                  type="checkbox"
-                  checked={Boolean(effective.elements[key].enabled)}
-                  onChange={(e) => toggle(key, e.target.checked)}
-                />
-                {ELEMENT_LABELS[key]}
-              </label>
-            ))}
-          </div>
-        </details>
+        <Popover>
+          <PopoverTrigger asChild>
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              aria-label="Toggle elemen preset"
+              style={styles.summary}
+            >
+              Elemen ({activeCount}/{ELEMENT_KEYS.length})
+            </Button>
+          </PopoverTrigger>
+          <PopoverContent align="end" className="w-72" aria-label="Elemen preset style">
+            <div style={styles.popoverGrid}>
+              {ELEMENT_KEYS.map((key) => (
+                <label key={key} style={styles.toggleLabel}>
+                  <Switch
+                    checked={Boolean(effective.elements[key].enabled)}
+                    onCheckedChange={(checked) => toggle(key, checked)}
+                    aria-label={ELEMENT_LABELS[key]}
+                  />
+                  {ELEMENT_LABELS[key]}
+                </label>
+              ))}
+            </div>
+          </PopoverContent>
+        </Popover>
       )}
       <Link to="/style-reference" style={styles.link}>
         Kelola preset
       </Link>
+      </div>
     </section>
   );
 }
@@ -114,6 +148,25 @@ const styles = {
     boxSizing: "border-box",
   },
   label: { fontSize: typography.sizes.sm, flexShrink: 0 },
+  collapsedSummary: {
+    fontSize: typography.sizes.sm,
+    color: colors.textSecondary,
+    minWidth: 0,
+    overflow: "hidden",
+    textOverflow: "ellipsis",
+  },
+  expandBtn: {
+    fontSize: typography.sizes.sm,
+    fontWeight: 600,
+    padding: "3px 8px",
+    borderRadius: radii.sm,
+    border: `1px solid ${colors.border}`,
+    background: colors.surfaceRaised,
+    color: colors.text,
+    cursor: "pointer",
+    flexShrink: 0,
+    marginLeft: "auto",
+  },
   select: {
     minWidth: 0,
     maxWidth: 220,
@@ -131,19 +184,10 @@ const styles = {
     cursor: "pointer",
     listStyle: "none",
   },
-  popover: {
-    position: "absolute",
-    bottom: "calc(100% + 10px)",
-    right: 0,
-    zIndex: 30,
+  popoverGrid: {
     display: "grid",
     gridTemplateColumns: "1fr 1fr",
-    gap: "6px 14px",
-    padding: 12,
-    borderRadius: radii.md,
-    border: `1px solid ${colors.borderStrong}`,
-    background: colors.surfaceRaised,
-    boxShadow: "0 12px 32px rgba(0, 0, 0, 0.55)",
+    gap: "8px 14px",
   },
   toggleLabel: {
     display: "flex",

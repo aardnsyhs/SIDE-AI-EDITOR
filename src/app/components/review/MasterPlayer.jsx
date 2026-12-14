@@ -25,6 +25,7 @@ import {
 } from '../../../../shared/editedTimeline';
 import { colors } from '../../theme';
 import { Slider } from '../ui/slider';
+import { ToggleGroup, ToggleGroupItem } from '../ui/toggle-group';
 import {
   Tooltip,
   TooltipContent,
@@ -32,6 +33,7 @@ import {
   TooltipTrigger,
 } from '../ui/tooltip';
 
+// Catatan: currentTarget["blur"]() adalah DOM blur, bukan CSS blur.
 export default function MasterPlayer({
   src,
   trimStartSec = 0,
@@ -50,6 +52,7 @@ export default function MasterPlayer({
   referenceEvents = [],
   onCutAtPlayhead = null,
   onDeleteSegmentAtPlayhead = null,
+  emptyStateText = 'Belum ada video dipilih',
 }) {
   const videoRef = useRef(null);
   const lastSyncTimeRef = useRef(0);
@@ -82,6 +85,9 @@ export default function MasterPlayer({
   });
   const [videoError, setVideoError] = useState(null);
   const [cutMenu, setCutMenu] = useState(null); // {x,y} preview context menu
+  // UIUX P1: kontrol sekunder dilipat supaya bar kontrol satu baris
+  // dan preview jadi hero yang lebih besar.
+  const [showMoreControls, setShowMoreControls] = useState(false);
 
   const updatePreviewMode = useCallback((mode) => {
     const next = mode === 'footage' ? 'footage' : 'composition';
@@ -538,8 +544,8 @@ export default function MasterPlayer({
           const rect = e.currentTarget.getBoundingClientRect();
           setCutMenu({ x: e.clientX - rect.left, y: e.clientY - rect.top });
         }}
-        title="Click to play or pause, double-click for Focus Preview"
-        aria-label="Video preview: click to play or pause, double-click for Focus Preview"
+        title="Klik untuk putar/jeda, klik dua kali untuk Fokus Preview"
+        aria-label="Preview video: klik untuk putar/jeda, klik dua kali untuk Fokus Preview"
       >
         {previewMode === 'composition' && (
           <>
@@ -603,13 +609,13 @@ export default function MasterPlayer({
                               }
               }}
               onError={() => {
-                setVideoError('Unable to load video source for playback');
+                setVideoError('Video tidak bisa dimuat untuk diputar');
               }}
               playsInline
             />
           ) : (
             <div style={styles.noSource}>
-              <p>No video source loaded</p>
+              <p>{emptyStateText}</p>
             </div>
           )}
         </div>
@@ -656,7 +662,7 @@ export default function MasterPlayer({
                 style={styles.cutMenuBtn}
                 onClick={() => { setCutMenu(null); onCutAtPlayhead(editedTime); }}
               >
-                <Scissors size={13} aria-hidden="true" /> Cut at playhead (C)
+                <Scissors size={13} aria-hidden="true" /> Potong di posisi putar (C)
               </button>
             )}
             {onDeleteSegmentAtPlayhead && (
@@ -665,14 +671,14 @@ export default function MasterPlayer({
                 style={styles.cutMenuBtn}
                 onClick={() => { setCutMenu(null); onDeleteSegmentAtPlayhead(editedTime); }}
               >
-                Ripple delete piece at playhead
+                Hapus segmen di posisi putar
               </button>
             )}
             <button
               type="button" role="menuitem" style={styles.cutMenuBtn}
               onClick={() => setCutMenu(null)}
             >
-              Close
+              Tutup
             </button>
           </div>
         )}
@@ -713,13 +719,13 @@ export default function MasterPlayer({
               <button
                 style={styles.iconBtn}
                 onClick={jumpToIn}
-                title="Jump to Trim In"
-                aria-label="Jump to Trim In"
+                title="Lompat ke awal trim"
+                aria-label="Lompat ke awal trim"
               >
                 <span style={styles.btnText}>In</span>
               </button>
             </TooltipTrigger>
-            <TooltipContent>Jump to Trim In</TooltipContent>
+            <TooltipContent>Lompat ke awal trim</TooltipContent>
           </Tooltip>
 
           <Tooltip>
@@ -727,13 +733,13 @@ export default function MasterPlayer({
               <button
                 style={styles.iconBtn}
                 onClick={() => stepFrame(-1)}
-                title="Step Back 1 Frame (Left Arrow)"
-                aria-label="Step Back 1 Frame"
+                title="Mundur 1 frame (Panah Kiri)"
+                aria-label="Mundur 1 frame"
               >
                 <SkipBack size={16} aria-hidden="true" />
               </button>
             </TooltipTrigger>
-            <TooltipContent>Step Back 1 Frame (Left Arrow)</TooltipContent>
+            <TooltipContent>Mundur 1 frame (Panah Kiri)</TooltipContent>
           </Tooltip>
 
           <Tooltip>
@@ -741,13 +747,13 @@ export default function MasterPlayer({
               <button
                 style={{ ...styles.iconBtn, ...styles.playBtn }}
                 onClick={togglePlay}
-                title={isPlaying ? 'Pause (Space)' : 'Play (Space)'}
-                aria-label={isPlaying ? 'Pause video' : 'Play video'}
+                title={isPlaying ? 'Jeda (Spasi)' : 'Putar (Spasi)'}
+                aria-label={isPlaying ? 'Jeda video' : 'Putar video'}
               >
                 {isPlaying ? <Pause size={20} aria-hidden="true" /> : <Play size={20} aria-hidden="true" />}
               </button>
             </TooltipTrigger>
-            <TooltipContent>{isPlaying ? 'Pause (Space)' : 'Play (Space)'}</TooltipContent>
+            <TooltipContent>{isPlaying ? 'Jeda (Spasi)' : 'Putar (Spasi)'}</TooltipContent>
           </Tooltip>
 
           <Tooltip>
@@ -755,13 +761,13 @@ export default function MasterPlayer({
               <button
                 style={styles.iconBtn}
                 onClick={() => stepFrame(1)}
-                title="Step Forward 1 Frame (Right Arrow)"
-                aria-label="Step Forward 1 Frame"
+                title="Maju 1 frame (Panah Kanan)"
+                aria-label="Maju 1 frame"
               >
                 <SkipForward size={16} aria-hidden="true" />
               </button>
             </TooltipTrigger>
-            <TooltipContent>Step Forward 1 Frame (Right Arrow)</TooltipContent>
+            <TooltipContent>Maju 1 frame (Panah Kanan)</TooltipContent>
           </Tooltip>
 
           <Tooltip>
@@ -769,13 +775,13 @@ export default function MasterPlayer({
               <button
                 style={styles.iconBtn}
                 onClick={jumpToOut}
-                title="Jump to Trim Out"
-                aria-label="Jump to Trim Out"
+                title="Lompat ke akhir trim"
+                aria-label="Lompat ke akhir trim"
               >
                 <span style={styles.btnText}>Out</span>
               </button>
             </TooltipTrigger>
-            <TooltipContent>Jump to Trim Out</TooltipContent>
+            <TooltipContent>Lompat ke akhir trim</TooltipContent>
           </Tooltip>
 
           <Tooltip>
@@ -785,14 +791,14 @@ export default function MasterPlayer({
                   ...styles.iconBtn,
                   ...(loopTrim ? styles.activeToggle : {}),
                 }}
-                onClick={() => setLoopTrim((p) => !p)}
-                title="Loop Trim Bounds"
-                aria-label="Loop Trim Bounds"
+                onClick={(e) => { setLoopTrim((p) => !p); e.currentTarget["blur"](); }}
+                title="Ulangi di dalam batas trim"
+                aria-label="Ulangi di dalam batas trim"
               >
                 <Repeat size={16} aria-hidden="true" />
               </button>
             </TooltipTrigger>
-            <TooltipContent>Loop Trim Bounds</TooltipContent>
+            <TooltipContent>Ulangi di dalam batas trim</TooltipContent>
           </Tooltip>
 
           {onCutAtPlayhead && (
@@ -802,22 +808,62 @@ export default function MasterPlayer({
                   type="button"
                   data-testid="player-cut-btn"
                   style={styles.iconBtn}
-                  onClick={() => onCutAtPlayhead(editedTime)}
-                  title="Cut at playhead (C or S)"
-                  aria-label="Cut at playhead"
+                  onClick={(e) => { onCutAtPlayhead(editedTime); e.currentTarget["blur"](); }}
+                  title="Potong di posisi putar (C atau S)"
+                  aria-label="Potong di posisi putar"
                 >
                   <Scissors size={16} aria-hidden="true" />
                 </button>
               </TooltipTrigger>
-              <TooltipContent>Cut at playhead (C or S)</TooltipContent>
+              <TooltipContent>Potong di posisi putar (C atau S)</TooltipContent>
             </Tooltip>
           )}
         </div>
 
+        <ToggleGroup
+          type="single"
+          value={previewMode}
+          onValueChange={(v) => { if (v) updatePreviewMode(v); }}
+          data-testid="preview-mode-toggle"
+          aria-label="Mode preview"
+          className="shrink-0"
+        >
+          <ToggleGroupItem
+            value="composition"
+            data-testid="preview-mode-composition"
+            title="Preview komposisi ekspor 9:16"
+            className="h-7 px-2 text-[11px]"
+            onClick={(e) => e.currentTarget["blur"]()}
+          >
+            Komposisi
+          </ToggleGroupItem>
+          <ToggleGroupItem
+            value="footage"
+            data-testid="preview-mode-footage"
+            title="Footage sumber 16:9 penuh + kotak crop"
+            className="h-7 px-2 text-[11px]"
+            onClick={(e) => e.currentTarget["blur"]()}
+          >
+            Footage
+          </ToggleGroupItem>
+        </ToggleGroup>
+        <button
+          type="button"
+          data-testid="player-more-controls-btn"
+          style={{ ...styles.rateBtn, ...(showMoreControls ? styles.activeRateBtn : {}), border: `1px solid ${colors.border}`, borderRadius: 4, padding: '5px 8px', fontSize: 11 }}
+          onClick={() => setShowMoreControls((v) => !v)}
+          aria-expanded={showMoreControls}
+          title="Crop, mask, panduan, kecepatan, dan suara"
+        >
+          {showMoreControls ? 'Sembunyikan kontrol' : 'Kontrol lain'}
+        </button>
+
+        <div data-testid="player-secondary-controls" hidden={!showMoreControls} style={{...styles.secondaryControls, ...(showMoreControls ? {} : {display:'none'})}}>
+
         {/* Crop Offset Slider */}
         <div style={styles.cropSliderGroup}>
           <Crop size={16} aria-hidden="true" style={styles.mutedIcon} />
-          <span style={styles.sliderLabel} className="mp-crop-label" title="9:16 Portrait Horizontal Crop Offset">
+          <span style={styles.sliderLabel} className="mp-crop-label" title="Geser crop horizontal 9:16">
             Crop X:
           </span>
           <Slider
@@ -826,7 +872,7 @@ export default function MasterPlayer({
             step={0.01}
             value={[safeCropOffsetX]}
             onValueChange={([v]) => onChangeCropOffsetX?.(v)}
-            aria-label="9:16 Portrait Horizontal Crop Offset"
+            aria-label="Geser crop horizontal 9:16"
             className="w-[84px] shrink-0"
           />
           <span style={styles.sliderValue}>{(safeCropOffsetX * 100).toFixed(0)}%</span>
@@ -834,52 +880,18 @@ export default function MasterPlayer({
 
         {/* View and Audio Controls */}
         <div style={styles.auxGroup}>
-          <div
-            data-testid="preview-mode-toggle"
-            role="group"
-            aria-label="Preview mode"
-            style={styles.rateGroup}
-          >
-            <button
-              type="button"
-              data-testid="preview-mode-composition"
-              aria-pressed={previewMode === 'composition'}
-              onClick={() => updatePreviewMode('composition')}
-              style={{
-                ...styles.rateBtn,
-                ...(previewMode === 'composition' ? styles.activeRateBtn : {}),
-              }}
-              title="9:16 Export Composition Preview"
-            >
-              Komposisi
-            </button>
-            <button
-              type="button"
-              data-testid="preview-mode-footage"
-              aria-pressed={previewMode === 'footage'}
-              onClick={() => updatePreviewMode('footage')}
-              style={{
-                ...styles.rateBtn,
-                ...(previewMode === 'footage' ? styles.activeRateBtn : {}),
-              }}
-              title="Full 16:9 Source Footage + Crop Box"
-            >
-              Footage
-            </button>
-          </div>
-
           <Tooltip>
             <TooltipTrigger asChild>
               <button
                 style={{ ...styles.iconBtn, ...(showCropGuide ? styles.activeToggle : {}) }}
                 onClick={() => setShowCropGuide((p) => !p)}
-                title="Toggle 9:16 Portrait Mask"
-                aria-label="Toggle 9:16 Portrait Mask"
+                title="Tampilkan/sembunyikan mask 9:16"
+                aria-label="Tampilkan/sembunyikan mask 9:16"
               >
                 {showCropGuide ? <Eye size={16} aria-hidden="true" /> : <EyeOff size={16} aria-hidden="true" />}
               </button>
             </TooltipTrigger>
-            <TooltipContent>Toggle 9:16 Portrait Mask</TooltipContent>
+            <TooltipContent>Tampilkan/sembunyikan mask 9:16</TooltipContent>
           </Tooltip>
 
           <Tooltip>
@@ -887,46 +899,49 @@ export default function MasterPlayer({
               <button
                 style={{ ...styles.iconBtn, ...(showGuides ? styles.activeToggle : {}) }}
                 onClick={() => setShowGuides((p) => !p)}
-                title="Toggle crop band guides"
-                aria-label="Toggle crop band guides"
+                title="Tampilkan/sembunyikan garis panduan band"
+                aria-label="Tampilkan/sembunyikan garis panduan band"
                 aria-pressed={showGuides}
               >
                 <Ruler size={16} aria-hidden="true" />
               </button>
             </TooltipTrigger>
-            <TooltipContent>Toggle crop band guides</TooltipContent>
+            <TooltipContent>Tampilkan/sembunyikan garis panduan band</TooltipContent>
           </Tooltip>
 
           {/* Speed Selector */}
-          <div style={styles.rateGroup} className="mp-rate-group">
+          <ToggleGroup
+            type="single"
+            value={String(playbackRate)}
+            onValueChange={(v) => { if (v) changeRate(Number(v)); }}
+            aria-label="Kecepatan putar"
+            className="shrink-0"
+          >
             {[0.5, 1.0, 1.5, 2.0].map((rate) => (
-              <button
+              <ToggleGroupItem
                 key={rate}
-                style={{
-                  ...styles.rateBtn,
-                  ...(playbackRate === rate ? styles.activeRateBtn : {}),
-                }}
-                onClick={() => changeRate(rate)}
-                aria-label={`Playback speed ${rate}x`}
+                value={String(rate)}
+                aria-label={`Kecepatan putar ${rate}x`}
+                className="h-7 px-1.5 text-[10px]"
               >
                 {rate}x
-              </button>
+              </ToggleGroupItem>
             ))}
-          </div>
-
+          </ToggleGroup>
           <Tooltip>
             <TooltipTrigger asChild>
               <button
                 style={styles.iconBtn}
                 onClick={toggleMute}
-                title={isMuted ? 'Unmute' : 'Mute'}
-                aria-label={isMuted ? 'Unmute' : 'Mute'}
+                title={isMuted ? 'Nyalakan suara' : 'Bisukan'}
+                aria-label={isMuted ? 'Nyalakan suara' : 'Bisukan'}
               >
                 {isMuted ? <VolumeX size={16} aria-hidden="true" /> : <Volume2 size={16} aria-hidden="true" />}
               </button>
             </TooltipTrigger>
-            <TooltipContent>{isMuted ? 'Unmute' : 'Mute'}</TooltipContent>
+            <TooltipContent>{isMuted ? 'Nyalakan suara' : 'Bisukan'}</TooltipContent>
           </Tooltip>
+        </div>
         </div>
       </div>
       <div
@@ -938,7 +953,7 @@ export default function MasterPlayer({
           textAlign: 'center',
         }}
       >
-        Preview: Grade + Reframe + Captions + Hook live &middot; SFX/BGM ducking rendered on export (not live-previewed)
+        Preview: grade + reframe + caption + hook langsung &middot; ducking SFX/BGM dirender saat ekspor (tidak di-preview langsung)
       </div>
       </div>
     </TooltipProvider>
@@ -1121,6 +1136,15 @@ const styles = {
     color: colors.accent,
     minWidth: 28,
     flexShrink: 0,
+  },
+  secondaryControls: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 6,
+    width: '100%',
+    minWidth: 0,
   },
   auxGroup: {
     display: 'flex',

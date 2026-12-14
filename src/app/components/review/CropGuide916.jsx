@@ -42,6 +42,8 @@ export default function CropGuide916({
   // not drags and fall through to the viewport click handler.
   const dragRef = useRef(null);
   const justDraggedRef = useRef(false);
+  // UIUX P1: readout saat drag crop/subtitle anchor terlihat.
+  const [cropDragPct, setCropDragPct] = useState(null);
 
   useEffect(() => {
     const el = cropWindowRef.current;
@@ -185,13 +187,16 @@ export default function CropGuide916({
     const next = isFootageMode
       ? drag.startOffset + ((dx / drag.viewportWidth) * 100) / maxLeftPct
       : drag.startOffset + dx / (drag.viewportWidth * maxPanRatio);
-    onChangeCropOffsetX(Math.max(0, Math.min(1, next)));
+    const clamped = Math.max(0, Math.min(1, next));
+    setCropDragPct(Math.round(clamped * 100));
+    onChangeCropOffsetX(clamped);
   };
 
   const endCropDrag = (e) => {
     const drag = dragRef.current;
     if (!drag) return;
     dragRef.current = null;
+    setCropDragPct(null);
     justDraggedRef.current = drag.moved;
     if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
       e.currentTarget.releasePointerCapture(e.pointerId);
@@ -234,7 +239,7 @@ export default function CropGuide916({
         data-testid="crop-window-916"
         data-crop-drag="true"
         data-preview-mode={previewMode}
-        title="Drag to move the 9:16 crop (or use the Crop X slider)"
+        title="Seret untuk geser crop 9:16 (atau pakai slider Crop X)"
         onPointerDown={handleCropPointerDown}
         onPointerMove={handleCropPointerMove}
         onPointerUp={endCropDrag}
@@ -253,6 +258,13 @@ export default function CropGuide916({
           WebkitUserSelect: 'none',
         }}
       >
+        <span aria-hidden="true" style={{ ...styles.cropHandle, left: 0 }} />
+        <span aria-hidden="true" style={{ ...styles.cropHandle, right: 0 }} />
+        {cropDragPct !== null && (
+          <span data-testid="crop-drag-readout" role="status" style={styles.cropReadout}>
+            Crop X {cropDragPct}%
+          </span>
+        )}
         {showGuides && (
           <div style={styles.guidesWrapper} aria-hidden="true">
             <div
@@ -338,7 +350,7 @@ export default function CropGuide916({
             <div
               data-testid="preview-hook-overlay"
               role="region"
-              aria-label={`Hook preview: ${hookText.trim()}`}
+              aria-label={`Preview hook: ${hookText.trim()}`}
               style={{
                 position: 'absolute',
                 top: '50%',
@@ -413,7 +425,7 @@ export default function CropGuide916({
               data-testid="live-subtitle-overlay"
               data-active-word-index={hasWordSync ? activeWordIndex : -1}
               role="region"
-              aria-label={`Live 9:16 subtitle preview: ${subtitleText}`}
+              aria-label={`Preview subtitle 9:16 langsung: ${subtitleText}`}
               style={{
                 position: 'absolute',
                 top: effectiveSubtitleTop,
@@ -457,13 +469,24 @@ export default function CropGuide916({
                               : undefined
                           }
                           data-word-state={wordState}
-                          style={{
-                            color:
-                              tokenIndex === activeWordIndex
-                                ? typographyConfig.mode1_bumbu.active_word_color
-                                : customTextColor,
-                            opacity: wordOpacity,
-                          }}
+                          style={
+                            tokenIndex === activeWordIndex
+                              ? {
+                                  // UIUX P1: pill gelap + kuning terang,
+                                  // kontras tinggi di atas footage terang.
+                                  // Preview-only; render tetap whole-card.
+                                  color: typographyConfig.mode1_bumbu.active_word_color,
+                                  background: 'rgba(0, 0, 0, 0.88)',
+                                  borderRadius: '0.18em',
+                                  padding: '0 0.14em',
+                                  margin: '0 -0.14em',
+                                  boxShadow: '0 0 0 0.04em rgba(0,0,0,0.88)',
+                                  display: 'inline-block',
+                                  transform: 'scale(1.06)',
+                                  opacity: 1,
+                                }
+                              : { color: customTextColor, opacity: wordOpacity }
+                          }
                         >
                           {token}
                         </span>
@@ -494,6 +517,34 @@ export default function CropGuide916({
 }
 
 const styles = {
+  cropHandle: {
+    position: 'absolute',
+    top: '50%',
+    transform: 'translateY(-50%)',
+    width: 6,
+    height: 56,
+    borderRadius: 3,
+    background: 'rgba(56, 189, 248, 0.9)',
+    boxShadow: '0 0 0 1px rgba(0,0,0,0.6)',
+    pointerEvents: 'none',
+    zIndex: 4,
+  },
+  cropReadout: {
+    position: 'absolute',
+    top: 10,
+    left: '50%',
+    transform: 'translateX(-50%)',
+    background: '#facc15',
+    color: '#111827',
+    fontFamily: 'monospace',
+    fontWeight: 700,
+    fontSize: 12,
+    borderRadius: 4,
+    padding: '2px 8px',
+    pointerEvents: 'none',
+    zIndex: 5,
+    whiteSpace: 'nowrap',
+  },
   overlayContainer: {
     position: 'absolute',
     top: 0,

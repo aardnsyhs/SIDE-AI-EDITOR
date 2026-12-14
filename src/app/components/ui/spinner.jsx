@@ -1,0 +1,1 @@
+import React from 'react'; import {Loader2} from 'lucide-react'; import {cn} from './utils'; const Spinner=({className,...p})=><Loader2 role='status' aria-label='Memuat' className={cn('size-4 animate-spin',className)} {...p}/>; export {Spinner};
