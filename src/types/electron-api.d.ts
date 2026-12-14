@@ -22,6 +22,13 @@ export interface VodRecord {
   originalName: string;
   storedName?: string;
   storedPath?: string;
+  importMode?: 'copy' | 'reference';
+  sourcePath?: string;
+  sourceSize?: number;
+  sourceMtimeMs?: number;
+  sourceFingerprint?: string;
+  sourceStatus?: { mode: string; status: string; path: string | null; message: string | null };
+  mediaCleanedAt?: string;
   thumbnailPath?: string | null;
   sha256?: string | null;
   fingerprint?: string | null;
@@ -139,6 +146,39 @@ export interface ColabArchiveResult {
   failed?: number;
   pruned: number;
   error?: string;
+}
+
+export interface StorageSettings {
+  rendersDir: string;
+  defaultRendersDir: string;
+  configuredRendersDir: string | null;
+  rendersDirSource: string;
+  rendersDirError: string | null;
+  mediaAutoClean: boolean;
+}
+
+export interface StorageJob {
+  jobId: string;
+  analysisBytes: number;
+  renderBytes: number;
+  hasManifest: boolean;
+  archiveStatus: string;
+  location: string;
+  verifiedFiles: number;
+  failedFiles: number;
+  prunedFiles: number;
+  prunableBytes: number;
+  lastError: string | null;
+}
+
+export interface StorageOverview {
+  rendersDir: string;
+  categories: Array<{ key: string; label: string; dir: string | null; bytes: number; files: number }>;
+  totalBytes: number;
+  jobs: StorageJob[];
+  prunableBytes: number;
+  prunableJobs: number;
+  settings: StorageSettings;
 }
 
 export interface ColabReconciledState {
@@ -457,7 +497,8 @@ export type ElectronUnsubscribe = () => void;
 export interface ElectronAPI {
   openFileDialog(): Promise<OpenFileDialogResult | null>;
   probeVideo(filePath: string): Promise<ProbedMediaMeta>;
-  importVod(filePath: string): Promise<ImportVodResult>;
+  importVod(filePath: string, mode?: 'copy' | 'reference'): Promise<ImportVodResult>;
+  relinkVod(vodId: string): Promise<{ ok: boolean; canceled?: boolean; vod?: VodRecord }>;
   listVods(): Promise<ListedVodRecord[]>;
   deleteVodRecord(id: string): Promise<DeleteVodResult>;
   getThumbnailData(vodId: string): Promise<string | null>;
@@ -502,6 +543,14 @@ export interface ElectronAPI {
   getColabArchiveStatus(jobId?: string): Promise<{ drive: ColabDriveStatus; job: ColabArchiveJobStatus | null }>;
   archiveColabJob(jobId: string, prune?: boolean): Promise<ColabArchiveResult>;
   pruneArchivedColabJob(jobId: string): Promise<ColabArchiveResult>;
+  getStorageOverview(): Promise<StorageOverview>;
+  restoreArchivedJob(jobId: string): Promise<ColabArchiveResult & { restored?: number; skipped?: number }>;
+  bulkPruneVerifiedRenders(): Promise<{ ok: boolean; pruned: number; jobs: Array<{ jobId: string; pruned: number }> }>;
+  openJobInDrive(jobId: string): Promise<{ ok: true; url: string }>;
+  getStorageSettings(): Promise<StorageSettings>;
+  chooseRendersDir(): Promise<{ canceled: boolean; settings: StorageSettings }>;
+  setRendersDir(path: string | null): Promise<{ canceled: boolean; settings: StorageSettings }>;
+  setMediaAutoClean(enabled: boolean): Promise<StorageSettings>;
   onDriveArchiveEvent(cb: (msg: Record<string, unknown>) => void): ElectronUnsubscribe;
   saveColabOAuthConfig(params: { clientId: string; clientSecret?: string }): Promise<Record<string, unknown>>;
   startColabOAuth(): Promise<Record<string, unknown>>;

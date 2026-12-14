@@ -3,6 +3,7 @@
 const fsDefault = require("fs");
 const pathDefault = require("path");
 const { spawn: spawnDefault } = require("child_process");
+const { assertVodUsable } = require("../vodMedia");
 
 const DEFAULT_ARTIFACT_FILES = Object.freeze({
   TRIAGE_LEDGER: "triage_ledger.json",
@@ -54,9 +55,18 @@ function registerAnalysisIpc(ctx) {
   }
 
   ipcMain.handle("vod:start-analysis", async (_e, params) => {
-    const { vodId, vodPath, durationSec, hasAudio, hasVideo, resumeJobId } =
-      params;
+    const { vodId, durationSec, hasAudio, hasVideo, resumeJobId } = params;
+    let { vodPath } = params;
     if (!vodId || !vodPath) throw new Error("vodId and vodPath are required");
+    if (helpers.loadRegistry) {
+      const record = (helpers.loadRegistry().vods || []).find(
+        (vod) => vod.id === vodId,
+      );
+      vodPath = assertVodUsable(record, vodPath, {
+        fs,
+        mediaDir: paths.MEDIA_DIR,
+      });
+    }
     if (!fs.existsSync(vodPath))
       throw new Error(`VOD file not found: ${vodPath}`);
 

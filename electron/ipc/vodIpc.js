@@ -6,6 +6,13 @@ const cryptoDefault = require("crypto");
 const { spawn: spawnDefault } = require("child_process");
 const { reconcileColabJob } = require("../colab/reconciler");
 const { sanitizeColabErrorMessage } = require("../colab/mcpClient");
+const {
+  computePartialFingerprint,
+  importModeOf,
+  resolveVodMediaPath,
+  checkVodSource,
+  validateRelinkCandidate,
+} = require("../vodMedia");
 
 function readJsonFile(fs, filePath) {
   try {
@@ -230,7 +237,11 @@ function registerVodIpc(ctx) {
     return parseProbedMeta(raw);
   });
 
-  ipcMain.handle("import-vod", async (_e, filePath) => {
+  ipcMain.handle("import-vod", async (_e, payload) => {
+    const filePath =
+      typeof payload === "string" ? payload : payload && payload.filePath;
+    const importMode =
+      payload && payload.mode === "reference" ? "reference" : "copy";
     if (typeof filePath !== "string" || !filePath)
       throw new Error("Invalid path");
     if (!fs.existsSync(filePath)) throw new Error("Source file does not exist");
@@ -265,12 +276,13 @@ function registerVodIpc(ctx) {
       fullSha256 = await computeFullSha256(filePath);
       for (const candidate of candidates) {
         let candidateSha = candidate.sha256;
+        const candidatePath = resolveVodMediaPath(candidate, MEDIA_DIR, path);
         if (
           !candidateSha &&
-          candidate.storedPath &&
-          fs.existsSync(candidate.storedPath)
+          candidatePath &&
+          fs.existsSync(candidatePath)
         ) {
-          candidateSha = await computeFullSha256(candidate.storedPath);
+          candidateSha = await computeFullSha256(candidatePath);
           candidate.sha256 = candidateSha;
           saveRegistry(reg);
         }
@@ -281,6 +293,31 @@ function registerVodIpc(ctx) {
     }
 
     const vodId = `vod_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    if (importMode === "reference") {
+      const identity = computePartialFingerprint(filePath, fs);
+      const thumbPath = await extractThumbnail(filePath, vodId, meta.duration);
+      const record = {
+        id: vodId,
+        originalName: path.basename(filePath),
+        storedName: path.basename(filePath),
+        storedPath: path.resolve(filePath),
+        importMode: "reference",
+        sourcePath: path.resolve(filePath),
+        sourceSize: identity.size,
+        sourceMtimeMs: identity.mtimeMs,
+        sourceFingerprint: identity.fingerprint,
+        thumbnailPath: thumbPath,
+        sha256: fullSha256,
+        fingerprint: identity.fingerprint,
+        headerFingerprint,
+        importedAt: new Date().toISOString(),
+        status: "imported",
+        meta: { ...meta, fileSize: stat.size },
+      };
+      reg.vods.push(record);
+      saveRegistry(reg);
+      return { duplicate: false, vod: record };
+    }
     const ext = path.extname(filePath);
     const baseName = path.basename(filePath, ext);
     const safeBase = baseName.replace(/[^a-zA-Z0-9_\-.]/g, "_").slice(0, 120);
@@ -343,6 +380,10 @@ function registerVodIpc(ctx) {
         originalName: path.basename(filePath),
         storedName: destName,
         storedPath: destPath,
+        importMode: "copy",
+        sourcePath: path.resolve(filePath),
+        sourceSize: stat.size,
+        sourceMtimeMs: Math.round(stat.mtimeMs),
         thumbnailPath: thumbPath,
         sha256: finalSha256,
         fingerprint: finalSha256,
@@ -378,6 +419,9 @@ function registerVodIpc(ctx) {
     const reg = loadRegistry();
     return reg.vods.map((v) => ({
       ...v,
+      storedPath: resolveVodMediaPath(v, MEDIA_DIR, path) || v.storedPath,
+      importMode: importModeOf(v),
+      sourceStatus: checkVodSource(v, { fs, mediaDir: MEDIA_DIR }),
       hasThumbnail: !!v.thumbnailPath,
       analysisJobs: listAnalysisJobs({
         fs,
@@ -398,7 +442,11 @@ function registerVodIpc(ctx) {
     if (idx === -1) throw new Error("Record not found");
     const [removed] = reg.vods.splice(idx, 1);
     saveRegistry(reg);
-    for (const p of [removed.storedPath, removed.thumbnailPath]) {
+    const deletable =
+      importModeOf(removed) === "reference"
+        ? [removed.thumbnailPath]
+        : [resolveVodMediaPath(removed, MEDIA_DIR, path), removed.thumbnailPath];
+    for (const p of deletable) {
       if (p) {
         try {
           assertSafeDataPath(p);
@@ -412,6 +460,49 @@ function registerVodIpc(ctx) {
       }
     }
     return { ok: true };
+  });
+
+  ipcMain.handle("relink-vod", async (_e, payload) => {
+    const vodId = payload && payload.vodId;
+    if (typeof vodId !== "string" || !vodId) throw new Error("Invalid id");
+    const reg = loadRegistry();
+    const record = reg.vods.find((v) => v.id === vodId);
+    if (!record) throw new Error("Record not found");
+    if (importModeOf(record) !== "reference") {
+      throw new Error("Only reference imports can be relinked.");
+    }
+    let candidatePath = payload && payload.filePath;
+    if (!candidatePath) {
+      const result = await dialog.showOpenDialog({
+        title: "Relink reference VOD",
+        filters: [
+          {
+            name: "Video Files",
+            extensions: ["mp4", "mkv", "mov", "avi", "webm", "ts", "flv", "m4v"],
+          },
+          { name: "All Files", extensions: ["*"] },
+        ],
+        properties: ["openFile"],
+      });
+      if (result.canceled || result.filePaths.length === 0) {
+        return { ok: false, canceled: true };
+      }
+      candidatePath = result.filePaths[0];
+    }
+    const identity = validateRelinkCandidate(record, candidatePath, { fs });
+    record.sourcePath = path.resolve(candidatePath);
+    record.storedPath = path.resolve(candidatePath);
+    record.sourceSize = identity.size;
+    record.sourceMtimeMs = identity.mtimeMs;
+    record.sourceFingerprint = identity.fingerprint;
+    saveRegistry(reg);
+    return {
+      ok: true,
+      vod: {
+        ...record,
+        sourceStatus: checkVodSource(record, { fs, mediaDir: MEDIA_DIR }),
+      },
+    };
   });
 
   ipcMain.handle("get-thumbnail-data", async (_e, vodId) => {

@@ -115,3 +115,38 @@ Drive until you delete them yourself.
   `archive_state.json` manifest and shown in Settings. Fix the cause
   and archive the job again; verified files are reused, not uploaded
   twice.
+
+## Storage page, restore, and cleanup
+
+The Storage page lists local sizes per category (media, analysis,
+renders in the active folder, thumbnails, registry) and every job
+with its archive status and location: local only, local plus Drive,
+or Drive only. Per job you can Archive, Restore, Prune, and open the
+Drive folder. Bulk cleanup prunes every verified local render at
+once, after a confirmation.
+
+Restore downloads the manifest files that are missing locally,
+verifies size and MD5, and only then moves them into place. A
+download that fails verification is removed and reported, never left
+behind as if it succeeded. Files that already exist locally with a
+matching checksum are skipped.
+
+## Renders folder, reference import, media auto-clean
+
+Settings, Local storage, can point renders at a custom folder. The
+change applies to the next render and archive; existing renders are
+not moved, and the Storage page counts only the active folder.
+Reset returns to the default `out/renders`.
+
+Import VOD offers Copy (default) and Reference. Reference records
+the original path, size, mtime, and a partial fingerprint (size plus
+SHA-256 over the start, middle, and end 1 MiB chunks, so importing a
+multi-GB VOD stays fast) without copying the file. If the source is
+moved or changed, the Library shows the problem and offers Relink,
+which only accepts a file with matching size and fingerprint.
+Deleting a reference record never deletes the original file.
+
+Media auto-clean is OFF by default. When on, a copied VOD is deleted
+only after its render archive is verified in Drive and no other job
+for the same VOD still needs the media copy. Rendering again after
+cleanup needs a re-import.

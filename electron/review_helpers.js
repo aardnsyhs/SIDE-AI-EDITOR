@@ -9,6 +9,7 @@ const fs = require('fs');
 const path = require('path');
 const { Readable } = require('stream');
 const { validateSubtitleCards } = require('../shared/subtitleUtils');
+const { checkVodSource } = require('./vodMedia');
 
 function createLogger(scope = 'electron', sink = console) {
   const isDebug = () => process.env.SIDE_DEBUG === '1' || String(process.env.SIDE_LOG_LEVEL || '').toUpperCase() === 'DEBUG';
@@ -214,10 +215,9 @@ function resolveMediaFile(urlStr, reg, mediaDir) {
       if (!vodId) return null;
       const vods = (reg && Array.isArray(reg.vods)) ? reg.vods : [];
       const match = vods.find((v) => v.id === vodId);
-      if (match && match.storedPath && fs.existsSync(match.storedPath)) {
-        return path.resolve(match.storedPath);
-      }
-      return null;
+      if (!match) return null;
+      const source = checkVodSource(match, { fs, mediaDir });
+      return source.status === 'ok' ? source.path : null;
     }
 
     if (host === 'media') {

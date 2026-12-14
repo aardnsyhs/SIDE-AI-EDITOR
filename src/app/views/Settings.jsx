@@ -20,6 +20,10 @@ import {
   setColabWhisperModel,
   getColabCliStatus,
   logoutColabCli,
+  getStorageSettings,
+  chooseRendersDir,
+  setRendersDir,
+  setMediaAutoClean,
 } from '../utils/electronClient';
 import Card from '../components/Card';
 import SectionHeader from '../components/SectionHeader';
@@ -41,6 +45,7 @@ export default function Settings() {
   const [colabBusy, setColabBusy] = useState(false);
   const [colabMsg, setColabMsg] = useState(null);
   const [archiveMsg, setArchiveMsg] = useState(null);
+  const [storageSettings, setStorageSettings] = useState(null);
 
   useEffect(() => {
     let active = true;
@@ -85,6 +90,11 @@ export default function Settings() {
     getColabDriveStatus()
       .then((res) => {
         if (active && res) setDriveStatus(res);
+      })
+      .catch(() => {});
+    getStorageSettings()
+      .then((res) => {
+        if (active && res) setStorageSettings(res);
       })
       .catch(() => {});
     const unsubscribeArchive = onDriveArchiveEvent((event) => {
@@ -336,6 +346,54 @@ export default function Settings() {
     }
   };
 
+  const handleChooseRendersDir = async () => {
+    setColabBusy(true);
+    setColabMsg(null);
+    try {
+      const res = await chooseRendersDir();
+      setStorageSettings(res.settings);
+      if (!res.canceled) {
+        setColabMsg(`Renders folder set to ${res.settings.rendersDir}. Applies to the next render and archive. Existing renders are not moved.`);
+      }
+    } catch (err) {
+      setColabMsg(err.message);
+    } finally {
+      setColabBusy(false);
+    }
+  };
+
+  const handleResetRendersDir = async () => {
+    setColabBusy(true);
+    setColabMsg(null);
+    try {
+      const res = await setRendersDir(null);
+      setStorageSettings(res.settings);
+      setColabMsg(`Renders folder reset to the default: ${res.settings.rendersDir}.`);
+    } catch (err) {
+      setColabMsg(err.message);
+    } finally {
+      setColabBusy(false);
+    }
+  };
+
+  const handleMediaAutoClean = async (enabled) => {
+    setColabBusy(true);
+    setColabMsg(null);
+    try {
+      const res = await setMediaAutoClean(enabled);
+      setStorageSettings(res);
+      setColabMsg(
+        enabled
+          ? 'Media auto-clean on. A copied VOD is deleted only after its render archive passes Drive verification, and only when no other job still needs it. Rendering again then needs a re-import.'
+          : 'Media auto-clean off. Copied VODs stay in the media directory.',
+      );
+    } catch (err) {
+      setColabMsg(err.message);
+    } finally {
+      setColabBusy(false);
+    }
+  };
+
   return (
     <div style={styles.page}>
       <header style={styles.header}>
@@ -377,9 +435,41 @@ export default function Settings() {
         <Card style={styles.card}>
           <InfoRow label="App data directory" value={info?.dataDir ?? '--'} mono />
           <InfoRow label="Media directory" value={info?.mediaDir ?? '--'} mono />
+          <InfoRow label="Renders directory" value={storageSettings?.rendersDir ?? '--'} mono />
+          <InfoRow
+            label="Renders source"
+            value={storageSettings == null ? 'Checking...' : storageSettings.rendersDirSource === 'user' ? 'Custom folder' : 'Default (out/renders)'}
+          />
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', padding: '12px 18px' }}>
+            <button type="button" disabled={colabBusy} onClick={handleChooseRendersDir} style={styles.btn}>
+              Choose renders folder
+            </button>
+            <button
+              type="button"
+              disabled={colabBusy || storageSettings?.rendersDirSource !== 'user'}
+              onClick={handleResetRendersDir}
+              style={styles.btn}
+            >
+              Reset to default
+            </button>
+          </div>
+          <label style={{ ...styles.rowLabel, display: 'flex', gap: 8, alignItems: 'center', padding: '0 18px 14px' }}>
+            <input
+              type="checkbox"
+              checked={Boolean(storageSettings?.mediaAutoClean)}
+              disabled={colabBusy}
+              onChange={(e) => handleMediaAutoClean(e.target.checked)}
+            />
+            Auto-clean copied VOD after its render archive is verified in Drive
+          </label>
         </Card>
+        {storageSettings?.rendersDirError && (
+          <p style={styles.warnMsg}>
+            Saved renders folder is unusable ({storageSettings.rendersDirError}). The default folder is in use until you pick a valid one.
+          </p>
+        )}
         <p style={styles.note}>
-          Imported VODs are copied into the media directory. Thumbnails and the VOD registry are stored alongside them. These directories are managed by the application.
+          Copy imports land in the media directory, reference imports stay in place. Changing the renders folder applies to the next render and archive, existing renders are not moved. See the Storage page for sizes and per-job archive state.
         </p>
       </section>
       <section style={styles.section} aria-labelledby="sec-google-drive">

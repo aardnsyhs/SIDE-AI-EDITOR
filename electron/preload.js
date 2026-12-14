@@ -5,7 +5,8 @@ const { contextBridge, ipcRenderer } = require('electron');
 contextBridge.exposeInMainWorld('electronAPI', {
   openFileDialog: () => ipcRenderer.invoke('open-file-dialog'),
   probeVideo: (filePath) => ipcRenderer.invoke('probe-video', filePath),
-  importVod: (filePath) => ipcRenderer.invoke('import-vod', filePath),
+  importVod: (filePath, mode) => ipcRenderer.invoke('import-vod', { filePath, mode }),
+  relinkVod: (vodId) => ipcRenderer.invoke('relink-vod', { vodId }),
   listVods: () => ipcRenderer.invoke('list-vods'),
   deleteVodRecord: (id) => ipcRenderer.invoke('delete-vod-record', id),
   getThumbnailData: (vodId) => ipcRenderer.invoke('get-thumbnail-data', vodId),
@@ -65,6 +66,14 @@ contextBridge.exposeInMainWorld('electronAPI', {
   getColabArchiveStatus: (jobId) => ipcRenderer.invoke('colab:get-archive-status', { jobId }),
   archiveColabJob: (jobId, prune) => ipcRenderer.invoke('colab:archive-job', { jobId, prune }),
   pruneArchivedColabJob: (jobId) => ipcRenderer.invoke('colab:prune-archived-job', { jobId }),
+  getStorageOverview: () => ipcRenderer.invoke('storage:get-overview'),
+  restoreArchivedJob: (jobId) => ipcRenderer.invoke('storage:restore-job', { jobId }),
+  bulkPruneVerifiedRenders: () => ipcRenderer.invoke('storage:bulk-prune-verified'),
+  openJobInDrive: (jobId) => ipcRenderer.invoke('storage:open-in-drive', { jobId }),
+  getStorageSettings: () => ipcRenderer.invoke('storage:get-settings'),
+  chooseRendersDir: () => ipcRenderer.invoke('storage:choose-renders-dir'),
+  setRendersDir: (path) => ipcRenderer.invoke('storage:set-renders-dir', { path }),
+  setMediaAutoClean: (enabled) => ipcRenderer.invoke('storage:set-media-auto-clean', { enabled }),
   onDriveArchiveEvent: (cb) => {
     const handler = (_e, msg) => cb(msg);
     ipcRenderer.on('colab:archive-event', handler);

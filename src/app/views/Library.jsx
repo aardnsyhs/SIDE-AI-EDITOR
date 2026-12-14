@@ -11,6 +11,7 @@ import {
   listVods,
   getThumbnailData,
   deleteVodRecord,
+  relinkVod,
 } from "../utils/electronClient";
 import {
   AlertDialog,
@@ -52,7 +53,7 @@ function fmtDate(iso) {
   });
 }
 
-function VodCard({ vod, onDelete }) {
+function VodCard({ vod, onDelete, onRelinked }) {
   const [thumb, setThumb] = useState(null);
   const [deleting, setDeleting] = useState(false);
   const [confirmOpen, setConfirmOpen] = useState(false);
@@ -78,6 +79,24 @@ function VodCard({ vod, onDelete }) {
   // Destructive confirm lives in an AlertDialog (replaces window.confirm);
   // a failed delete stays visible as a persistent inline error in the card
   // (replaces window.alert) so the failure is not lost when a dialog closes.
+  const [relinking, setRelinking] = useState(false);
+  const sourceStatus = vod.sourceStatus;
+  const sourceProblem =
+    sourceStatus && sourceStatus.status !== "ok" ? sourceStatus : null;
+
+  async function handleRelink() {
+    setDeleteError(null);
+    setRelinking(true);
+    try {
+      const res = await relinkVod(vod.id);
+      if (res.ok && onRelinked) onRelinked();
+    } catch (e) {
+      setDeleteError(`Relink failed: ${e.message}`);
+    } finally {
+      setRelinking(false);
+    }
+  }
+
   async function handleDelete() {
     setDeleteError(null);
     setDeleting(true);
@@ -134,6 +153,15 @@ function VodCard({ vod, onDelete }) {
           {vod.analysisJobs?.length || 0} job
           {(vod.analysisJobs?.length || 0) === 1 ? "" : "s"}
         </span>
+        <span style={styles.cardSub}>
+          {vod.importMode === "reference" ? "Reference (tanpa salin)" : "Copy"}
+          {vod.mediaCleanedAt ? " \u00b7 media copy dibersihkan, re-import untuk render lagi" : ""}
+        </span>
+        {sourceProblem && (
+          <p style={styles.deleteError} role="alert">
+            {sourceProblem.message}
+          </p>
+        )}
         {vod.analysisJobs?.length > 0 && (
           <div
             style={styles.jobs}
@@ -179,6 +207,20 @@ function VodCard({ vod, onDelete }) {
               <Film size={16} aria-hidden="true" />
               Review
             </Button>
+            {vod.importMode === "reference" && sourceProblem && (
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                style={styles.deleteBtn}
+                className="h-auto leading-normal"
+                onClick={handleRelink}
+                disabled={relinking}
+                aria-label={`Relink ${vod.originalName}`}
+              >
+                {relinking ? "Relinking..." : "Relink"}
+              </Button>
+            )}
             <Button
               type="button"
               variant="danger"
@@ -206,7 +248,9 @@ function VodCard({ vod, onDelete }) {
         <AlertDialogHeader>
           <AlertDialogTitle>Remove this VOD?</AlertDialogTitle>
           <AlertDialogDescription>
-            {`Remove "${vod.originalName}" from the library? The stored copy will be deleted.`}
+            {vod.importMode === "reference"
+              ? `Remove "${vod.originalName}" from the library? The original file stays untouched, only the library record and thumbnail are removed.`
+              : `Remove "${vod.originalName}" from the library? The stored copy will be deleted.`}
           </AlertDialogDescription>
         </AlertDialogHeader>
         <AlertDialogFooter>
@@ -320,7 +364,7 @@ export default function Library() {
         <ul style={styles.grid} role="list" aria-label="Imported VODs">
           {vods.map((v) => (
             <li key={v.id}>
-              <VodCard vod={v} onDelete={handleDelete} />
+              <VodCard vod={v} onDelete={handleDelete} onRelinked={load} />
             </li>
           ))}
         </ul>

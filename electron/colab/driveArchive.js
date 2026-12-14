@@ -11,6 +11,7 @@ const fsDefault = require("fs");
 const pathDefault = require("path");
 const {
   createDriveFolder,
+  downloadDriveFile,
   findDriveChild,
   getDriveFileMeta,
   uploadDriveFileResumable,
@@ -98,7 +99,12 @@ function createDriveArchiveService(opts = {}) {
   const now = typeof opts.now === "function" ? opts.now : () => new Date();
 
   const analysisRoot = paths.ANALYSIS_CACHE_DIR;
-  const rendersRoot = paths.RENDERS_DIR;
+  // Renders root is read at call time so a Settings change applies to
+  // the next archive, restore, and prune without an app restart.
+  const rendersRootOf = () =>
+    typeof opts.getRendersDir === "function"
+      ? opts.getRendersDir()
+      : paths.RENDERS_DIR;
 
   // Single-flight queue: archive and prune work runs one job at a time,
   // in the order it was requested, so manifests never race.
@@ -128,7 +134,7 @@ function createDriveArchiveService(opts = {}) {
   }
 
   function jobRendersDir(jobId) {
-    return path.join(rendersRoot, jobId);
+    return path.join(rendersRootOf(), jobId);
   }
 
   function manifestPath(jobId) {
@@ -265,6 +271,7 @@ function createDriveArchiveService(opts = {}) {
             relative_path: file.relativePath,
             kind: file.kind,
             drive_file_id: knownId,
+            drive_folder_id: destFolder,
             size: stat.size,
             md5,
             status: "verified",
@@ -316,6 +323,7 @@ function createDriveArchiveService(opts = {}) {
       relative_path: file.relativePath,
       kind: file.kind,
       drive_file_id: uploaded.id,
+      drive_folder_id: destFolder,
       size: stat.size,
       md5,
       status: "verified",
@@ -521,10 +529,191 @@ function createDriveArchiveService(opts = {}) {
     };
   }
 
+  function restoreTargetPath(jobId, entry) {
+    const root =
+      entry.kind === "render" ? jobRendersDir(jobId) : jobAnalysisDir(jobId);
+    const resolvedRoot = path.resolve(root);
+    const parts = String(entry.relative_path || "").split("/");
+    if (
+      parts.length === 0 ||
+      parts.some((part) => !part || part === "." || part === "..")
+    ) {
+      throw new DriveArchiveError(
+        "INVALID_ARCHIVE_PATH",
+        `Archive manifest path is unsafe: ${entry.relative_path}`,
+      );
+    }
+    if (entry.kind === "analysis" && !ANALYSIS_ALLOWLIST.has(parts.join("/"))) {
+      throw new DriveArchiveError(
+        "INVALID_ARCHIVE_PATH",
+        `Archive manifest analysis file is not allowlisted: ${entry.relative_path}`,
+      );
+    }
+    const target = path.resolve(resolvedRoot, ...parts);
+    if (target !== resolvedRoot && !target.startsWith(resolvedRoot + path.sep)) {
+      throw new DriveArchiveError(
+        "INVALID_ARCHIVE_PATH",
+        `Archive manifest path escapes its folder: ${entry.relative_path}`,
+      );
+    }
+    return target;
+  }
+
+  async function restoreJobNow(jobId) {
+    assertSafeArchiveJobId(jobId);
+    const manifest = readManifest(jobId);
+    if (!manifest) {
+      return {
+        ok: false,
+        jobId,
+        restored: 0,
+        skipped: 0,
+        failed: 1,
+        failures: [{ relativePath: null, error: "No archive manifest for this job. Archive it first." }],
+        error: "No archive manifest for this job. Archive it first.",
+      };
+    }
+    emit({ jobId, phase: "restore-started" });
+    const failures = [];
+    let restored = 0;
+    let skipped = 0;
+    try {
+      if (!oauth || typeof oauth.getDriveAccessToken !== "function") {
+        throw new DriveArchiveError(
+          "DRIVE_ARCHIVE_NOT_SETUP",
+          "Drive archive is not set up. Run Setup Drive in Settings first.",
+        );
+      }
+      const token = await oauth.getDriveAccessToken();
+      for (const entry of manifest.files) {
+        if (entry.status !== "verified" || !entry.drive_file_id) continue;
+        try {
+          const target = restoreTargetPath(jobId, entry);
+          if (fs.existsSync(target) && fs.statSync(target).isFile()) {
+            const localMd5 = await computeFileMd5(fs, target);
+            if (fs.statSync(target).size === entry.size && localMd5 === entry.md5) {
+              if (entry.pruned_at) {
+                entry.pruned_at = null;
+                entry.restored_at = now().toISOString();
+              }
+              skipped += 1;
+              continue;
+            }
+            throw new DriveArchiveError(
+              "RESTORE_LOCAL_MISMATCH",
+              `Local file exists but does not match the archive manifest, left untouched: ${entry.relative_path}`,
+            );
+          }
+          fs.mkdirSync(path.dirname(target), { recursive: true });
+          const tempTarget = `${target}.restore-tmp`;
+          try {
+            await downloadDriveFile(fetchFn, token, entry.drive_file_id, tempTarget, fs);
+            const stat = fs.statSync(tempTarget);
+            const md5 = await computeFileMd5(fs, tempTarget);
+            if (stat.size !== entry.size || md5 !== entry.md5) {
+              throw new DriveArchiveError(
+                "DRIVE_RESTORE_VERIFY_FAILED",
+                `Restored copy of ${entry.relative_path} failed verification (expected ${entry.size} bytes, md5 ${entry.md5}; got ${stat.size} bytes, md5 ${md5}). Corrupt download removed.`,
+              );
+            }
+            fs.renameSync(tempTarget, target);
+          } catch (err) {
+            try {
+              fs.rmSync(tempTarget, { force: true });
+              fs.rmSync(`${tempTarget}.tmp`, { force: true });
+            } catch {
+              // Cleanup failure must not mask the restore error.
+            }
+            throw err;
+          }
+          entry.pruned_at = null;
+          entry.restored_at = now().toISOString();
+          restored += 1;
+          writeManifest(jobId, manifest);
+          emit({
+            jobId,
+            phase: "file-restored",
+            kind: entry.kind,
+            relativePath: entry.relative_path,
+          });
+        } catch (err) {
+          const message = redactSensitiveText(
+            err && err.message ? err.message : String(err),
+          );
+          failures.push({ relativePath: entry.relative_path, error: message });
+          emit({
+            jobId,
+            phase: "restore-file-failed",
+            kind: entry.kind,
+            relativePath: entry.relative_path,
+            error: message,
+          });
+        }
+      }
+    } catch (err) {
+      const message = redactSensitiveText(
+        err && err.message ? err.message : String(err),
+      );
+      failures.push({ relativePath: null, error: message });
+    }
+    manifest.last_error = failures.length > 0 ? failures[0].error : null;
+    const doc = writeManifest(jobId, manifest);
+    const result = {
+      ok: failures.length === 0,
+      jobId,
+      restored,
+      skipped,
+      failed: failures.length,
+      failures,
+      manifest: doc,
+    };
+    emit({
+      jobId,
+      phase: result.ok ? "restore-completed" : "restore-failed",
+      restored,
+      skipped,
+      failed: failures.length,
+      error: failures.length > 0 ? failures[0].error : null,
+    });
+    return result;
+  }
+
+  function bulkPruneNow() {
+    let pruned = 0;
+    const jobs = [];
+    let entries = [];
+    try {
+      entries = fs.existsSync(analysisRoot)
+        ? fs.readdirSync(analysisRoot, { withFileTypes: true })
+        : [];
+    } catch {
+      entries = [];
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory() || !JOB_ID_PATTERN.test(entry.name)) continue;
+      const manifest = readManifest(entry.name);
+      if (!manifest) continue;
+      const count = pruneVerifiedRenders(entry.name, manifest);
+      if (count > 0) {
+        writeManifest(entry.name, manifest);
+        pruned += count;
+        jobs.push({ jobId: entry.name, pruned: count });
+        emit({ jobId: entry.name, phase: "pruned", pruned: count });
+      }
+    }
+    return { ok: true, pruned, jobs };
+  }
+
   return {
     archiveJob: (jobId, options) => enqueue(() => archiveJobNow(jobId, options)),
     pruneJob: (jobId) => enqueue(async () => pruneJobNow(jobId)),
+    restoreJob: (jobId) => enqueue(() => restoreJobNow(jobId)),
+    bulkPruneVerified: () => enqueue(async () => bulkPruneNow()),
     getJobArchiveStatus,
+    readManifest: (jobId) => {
+      assertSafeArchiveJobId(jobId);
+      return readManifest(jobId);
+    },
   };
 }
 

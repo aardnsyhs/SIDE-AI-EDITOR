@@ -4,6 +4,7 @@ const fsDefault = require('fs');
 const pathDefault = require('path');
 const { spawn: spawnDefault } = require('child_process');
 const { buildRenderCompletionSummary } = require('../review_helpers');
+const { assertVodUsable } = require('../vodMedia');
 
 const DEFAULT_RENDER_RESULTS_FILE = 'render_results.json';
 const DEFAULT_RENDER_HANDOFF_FILE = 'render_handoff.json';
@@ -77,7 +78,9 @@ function registerRenderIpc(ctx) {
   const handoffFileName = artifactFiles.RENDER_HANDOFF || DEFAULT_RENDER_HANDOFF_FILE;
   const resultsFileName = artifactFiles.RENDER_RESULTS || DEFAULT_RENDER_RESULTS_FILE;
 
-  const { ANALYSIS_CACHE_DIR, RENDERS_DIR, VENV_INTEL_PYTHON, RENDER_ORCHESTRATOR } = paths;
+  const { ANALYSIS_CACHE_DIR, VENV_INTEL_PYTHON, RENDER_ORCHESTRATOR } = paths;
+  const rendersDirOf = () =>
+    typeof ctx.getRendersDir === 'function' ? ctx.getRendersDir() : paths.RENDERS_DIR;
   const {
     DEFAULT_RENDER_ENGINE,
     VALID_RENDER_ENGINES,
@@ -152,6 +155,28 @@ function registerRenderIpc(ctx) {
       throw new Error(`No render_handoff.json found for job ID "${jobId}". Export handoff first.`);
     }
 
+    // A reference VOD that moved or changed must fail here with a
+    // clear message, not render from a different file.
+    try {
+      const handoffDoc = JSON.parse(fs.readFileSync(handoffPath, 'utf8'));
+      if (handoffDoc && handoffDoc.vod_id && helpers.loadRegistry) {
+        const record = (helpers.loadRegistry().vods || []).find(
+          (vod) => vod.id === handoffDoc.vod_id,
+        );
+        if (record) {
+          assertVodUsable(record, handoffDoc.source_path, {
+            fs,
+            mediaDir: paths.MEDIA_DIR,
+          });
+        }
+      }
+    } catch (err) {
+      if (err instanceof SyntaxError) {
+        // Invalid JSON handled by orchestrator
+      } else {
+        throw err;
+      }
+    }
     let resolvedBgm = bgmPath ? validateBgmPathFormat(bgmPath) : null;
     if (!resolvedBgm) {
       try {
@@ -174,7 +199,7 @@ function registerRenderIpc(ctx) {
       }
     }
 
-    const outDir = path.join(RENDERS_DIR, jobId);
+    const outDir = path.join(rendersDirOf(), jobId);
     if (!fs.existsSync(outDir)) fs.mkdirSync(outDir, { recursive: true });
 
     const workerEnv = buildWorkerEnv();
@@ -306,7 +331,7 @@ function registerRenderIpc(ctx) {
 
   ipcMain.handle('vod:get-render-outputs', async (_e, { jobId }) => {
     assertSafeJobId(jobId);
-    const outDir = path.join(RENDERS_DIR, jobId);
+    const outDir = path.join(rendersDirOf(), jobId);
     if (!fs.existsSync(outDir)) return [];
     const files = fs.readdirSync(outDir).filter((f) => f.toLowerCase().endsWith('.mp4'));
     const rawEntries = files.map((f) => {
@@ -325,9 +350,9 @@ function registerRenderIpc(ctx) {
 
   ipcMain.handle('vod:reveal-render-output', async (_e, { jobId, filename = null }) => {
     assertSafeJobId(jobId);
-    const outDir = path.resolve(RENDERS_DIR, jobId);
+    const outDir = path.resolve(rendersDirOf(), jobId);
     if (filename) {
-      const targetPath = resolveSafeRenderOutputPath(RENDERS_DIR, jobId, filename);
+      const targetPath = resolveSafeRenderOutputPath(rendersDirOf(), jobId, filename);
       if (!fs.existsSync(targetPath)) {
         throw new Error(`Rendered output file not found: ${filename}`);
       }
@@ -346,12 +371,12 @@ function registerRenderIpc(ctx) {
 
   ipcMain.handle('vod:save-render-copy', async (_e, { jobId, filename, destinationPath = null }) => {
     assertSafeJobId(jobId);
-    const sourcePath = resolveSafeRenderOutputPath(RENDERS_DIR, jobId, filename);
+    const sourcePath = resolveSafeRenderOutputPath(rendersDirOf(), jobId, filename);
     if (!fs.existsSync(sourcePath)) {
       throw new Error(`Rendered output file not found: ${filename}`);
     }
 
-    const outDir = path.resolve(RENDERS_DIR, jobId);
+    const outDir = path.resolve(rendersDirOf(), jobId);
     const resultsDoc = readRenderResultsDoc(outDir, fs, path, resultsFileName);
     const enriched = enrichRenderOutputsWithResults([{ filename, filePath: sourcePath }], resultsDoc);
     const record = enriched[0];

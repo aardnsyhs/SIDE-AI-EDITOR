@@ -29,6 +29,7 @@ export default function ImportVod() {
   const [probedMeta, setProbedMeta] = useState(null);
   const [errorMsg, setErrorMsg] = useState('');
   const [importedVod, setImportedVod] = useState(null);
+  const [importMode, setImportMode] = useState('copy');
 
   // Wire File > Import VOD menu shortcut: handled in App.jsx via navigate('/import'),
   // which remounts this component, so we just need to auto-open on first render
@@ -71,7 +72,7 @@ export default function ImportVod() {
     if (!selectedFile) return;
     setPhase('importing');
     try {
-      const result = await importVod(selectedFile.filePath);
+      const result = await importVod(selectedFile.filePath, importMode);
       setImportedVod(result.vod);
       setPhase(result.duplicate ? 'duplicate' : 'done');
     } catch (e) {
@@ -132,7 +133,7 @@ export default function ImportVod() {
             <span style={styles.stepNum}>3</span>
             <div>
               <b style={styles.stepTitle}>Import</b>
-              <span style={styles.stepText}>The file is copied into your library, ready to review.</span>
+              <span style={styles.stepText}>Copy it into the library, or reference it in place without copying.</span>
             </div>
           </div>
         </div>
@@ -164,6 +165,29 @@ export default function ImportVod() {
               <MetaItem label="Container" value={probedMeta.formatName} />
             )}
           </dl>
+          <fieldset style={styles.modeFieldset}>
+            <legend style={styles.metaLabel}>Import mode</legend>
+            <label style={styles.modeOption}>
+              <input
+                type="radio"
+                name="import-mode"
+                value="copy"
+                checked={importMode === 'copy'}
+                onChange={() => setImportMode('copy')}
+              />
+              <span><b>Copy</b> (default): file disalin ke media directory, aman kalau file asli dipindah.</span>
+            </label>
+            <label style={styles.modeOption}>
+              <input
+                type="radio"
+                name="import-mode"
+                value="reference"
+                checked={importMode === 'reference'}
+                onChange={() => setImportMode('reference')}
+              />
+              <span><b>Reference</b>: tanpa salin, hemat disk. File asli harus tetap di tempatnya, kalau dipindah atau berubah app akan minta relink.</span>
+            </label>
+          </fieldset>
           <div style={styles.actions}>
             <Button type="button" variant="secondary" style={styles.cancelBtn} className="h-auto gap-1.5 leading-normal" onClick={reset}>Cancel</Button>
             <Button type="button" variant="default" style={styles.importBtn} className="h-auto gap-1.5 leading-normal" onClick={handleImport}>
@@ -175,7 +199,7 @@ export default function ImportVod() {
 
       {/* Importing */}
       {phase === 'importing' && (
-        <StatusCard icon={null} title="Importing..." subtitle="Copying file and extracting thumbnail. This may take a moment for large VODs." busy />
+        <StatusCard icon={null} title="Importing..." subtitle={importMode === 'reference' ? 'Recording the reference and extracting thumbnail. No copy is made.' : 'Copying file and extracting thumbnail. This may take a moment for large VODs.'} busy />
       )}
 
       {/* Success */}
@@ -298,6 +322,8 @@ const styles = {
   metaLabel: { fontSize: typography.sizes.sm, color: colors.textMuted },
   metaValue: { fontSize: typography.sizes.sm, color: colors.text, fontVariantNumeric: 'tabular-nums' },
   actions: { display: 'flex', gap: 10, justifyContent: 'flex-end', paddingTop: 4 },
+  modeFieldset: { border: `1px solid ${colors.border}`, borderRadius: radii.md, padding: '12px 16px', display: 'flex', flexDirection: 'column', gap: 8 },
+  modeOption: { display: 'flex', gap: 8, alignItems: 'flex-start', fontSize: typography.sizes.sm, color: colors.textMuted, lineHeight: typography.lineHeights.normal, cursor: 'pointer' },
   cancelBtn: {
     background: colors.surfaceRaised, border: `1px solid ${colors.border}`, color: colors.textSecondary,
     borderRadius: radii.md, padding: '8px 16px', fontSize: typography.sizes.base, cursor: 'pointer',

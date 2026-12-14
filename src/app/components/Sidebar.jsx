@@ -7,6 +7,7 @@ import {
   Settings,
   Film,
   Sparkles,
+  HardDrive,
   ChevronsLeft,
   ChevronsRight,
 } from 'lucide-react';
@@ -17,6 +18,7 @@ const NAV_ITEMS = [
   { to: '/library', icon: Library, label: 'VOD Library' },
   { to: '/review', icon: Film, label: 'Highlight Review' },
   { to: '/style-reference', icon: Sparkles, label: 'Style Referensi' },
+  { to: '/storage', icon: HardDrive, label: 'Storage' },
   { to: '/import', icon: Upload, label: 'Import VOD' },
   { to: '/settings', icon: Settings, label: 'Settings' },
 ];

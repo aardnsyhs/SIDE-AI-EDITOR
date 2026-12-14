@@ -222,6 +222,8 @@ function validateVodRecord(
     "storedPath",
     "status",
     "importedAt",
+    "importMode",
+    "sourcePath",
   ]) {
     if (
       hasOwn(vod, optStrKey) &&
@@ -738,6 +740,16 @@ function createElectronClient(options = {}) {
     return res;
   }
 
+  function validateStorageSettings(method, res) {
+    if (
+      !isPlainObject(res) ||
+      !isNonEmptyString(res.rendersDir) ||
+      typeof res.mediaAutoClean !== "boolean"
+    )
+      failMalformed(method, "expected storage settings object");
+    return res;
+  }
+
   function validateNullableArtifact(method) {
     return (res) => {
       if (res === null) return null;
@@ -784,8 +796,8 @@ function createElectronClient(options = {}) {
         },
       }),
 
-    importVod: (filePath) =>
-      invokeValidated("importVod", [filePath], {
+    importVod: (filePath, mode) =>
+      invokeValidated("importVod", [filePath, mode], {
         validate: (res) => {
           if (!isPlainObject(res) || typeof res.duplicate !== "boolean") {
             failMalformed("importVod", "expected { duplicate: boolean, vod }");
@@ -795,6 +807,22 @@ function createElectronClient(options = {}) {
             requireFullMeta: !res.duplicate,
             method: "importVod",
           });
+          return res;
+        },
+      }),
+
+    relinkVod: (vodId) =>
+      invokeValidated("relinkVod", [vodId], {
+        validate: (res) => {
+          if (!isPlainObject(res) || typeof res.ok !== "boolean")
+            failMalformed("relinkVod", "expected { ok: boolean }");
+          if (res.ok && res.vod) {
+            validateVodRecord(res.vod, {
+              requireHasThumbnail: false,
+              requireFullMeta: false,
+              method: "relinkVod",
+            });
+          }
           return res;
         },
       }),
@@ -1308,6 +1336,78 @@ function createElectronClient(options = {}) {
             failMalformed("pruneArchivedColabJob", "expected prune result object");
           return res;
         },
+      }),
+
+    getStorageOverview: () =>
+      invokeValidated("getStorageOverview", [], {
+        validate: (res) => {
+          if (
+            !isPlainObject(res) ||
+            !Array.isArray(res.categories) ||
+            !Array.isArray(res.jobs) ||
+            !isPlainObject(res.settings)
+          )
+            failMalformed("getStorageOverview", "expected storage overview object");
+          validateStorageSettings("getStorageOverview", res.settings);
+          return res;
+        },
+      }),
+
+    restoreArchivedJob: (jobId) =>
+      invokeValidated("restoreArchivedJob", [jobId], {
+        validate: (res) => {
+          if (!isPlainObject(res) || typeof res.ok !== "boolean")
+            failMalformed("restoreArchivedJob", "expected restore result object");
+          return res;
+        },
+      }),
+
+    bulkPruneVerifiedRenders: () =>
+      invokeValidated("bulkPruneVerifiedRenders", [], {
+        validate: (res) => {
+          if (!isPlainObject(res) || typeof res.ok !== "boolean")
+            failMalformed("bulkPruneVerifiedRenders", "expected bulk prune result object");
+          return res;
+        },
+      }),
+
+    openJobInDrive: (jobId) =>
+      invokeValidated("openJobInDrive", [jobId], {
+        validate: (res) => {
+          if (!isPlainObject(res) || res.ok !== true)
+            failMalformed("openJobInDrive", "expected { ok: true }");
+          return res;
+        },
+      }),
+
+    getStorageSettings: () =>
+      invokeValidated("getStorageSettings", [], {
+        validate: (res) => validateStorageSettings("getStorageSettings", res),
+      }),
+
+    chooseRendersDir: () =>
+      invokeValidated("chooseRendersDir", [], {
+        validate: (res) => {
+          if (!isPlainObject(res) || typeof res.canceled !== "boolean")
+            failMalformed("chooseRendersDir", "expected { canceled, settings }");
+          validateStorageSettings("chooseRendersDir", res.settings);
+          return res;
+        },
+      }),
+
+    setRendersDir: (path) =>
+      invokeValidated("setRendersDir", [path], {
+        validate: (res) => {
+          if (!isPlainObject(res) || typeof res.canceled !== "boolean")
+            failMalformed("setRendersDir", "expected { canceled, settings }");
+          validateStorageSettings("setRendersDir", res.settings);
+          return res;
+        },
+      }),
+
+    setMediaAutoClean: (enabled) =>
+      invokeValidated("setMediaAutoClean", [enabled], {
+        validate: (res) => validateStorageSettings("setMediaAutoClean", res),
       }),
 
     onDriveArchiveEvent: (cb) => subscribe("onDriveArchiveEvent", cb),

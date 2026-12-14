@@ -20,6 +20,8 @@ const { readSessionRecord } = require("../colab/sessionRecord");
 const { createAnalysisOwnerChecker } = require("../colab/analysisOwner");
 const { isValidVlmModel, normalizeVlmModel } = require("../colab/vlmModel");
 const { isValidWhisperModel, normalizeWhisperModel } = require("../colab/whisperModel");
+const { maybeCleanMediaCopy } = require("../mediaAutoClean");
+const { assertVodUsable } = require("../vodMedia");
 
 const VALID_COLAB_BACKENDS = new Set(["mcp", "cli-wsl"]);
 
@@ -236,6 +238,7 @@ function registerColabIpc(ctx) {
     createDriveArchiveService({
       oauth,
       paths,
+      getRendersDir: ctx.getRendersDir,
       fs,
       path,
       fetchFn: ctx.driveFetch || globalThis.fetch,
@@ -274,7 +277,38 @@ function registerColabIpc(ctx) {
     }
     Promise.resolve(
       driveArchive.archiveJob(jobId, { prune: archive.autoPrune, reason }),
-    ).catch((err) => {
+    )
+      .then((result) => {
+        if (reason !== "render") return;
+        try {
+          const cleaned = maybeCleanMediaCopy({
+            enabled: readSettings().media_auto_clean === true,
+            jobId,
+            archiveResult: result,
+            analysisRoot: paths.ANALYSIS_CACHE_DIR,
+            mediaDir: paths.MEDIA_DIR,
+            fs,
+            path,
+            loadRegistry: ctx.helpers.loadRegistry,
+            saveRegistry: ctx.helpers.saveRegistry,
+          });
+          if (cleaned.cleaned && typeof sendToRenderer === "function") {
+            sendToRenderer("colab:archive-event", {
+              jobId,
+              phase: "media-cleaned",
+              vodId: cleaned.vodId,
+            });
+          }
+        } catch (err) {
+          if (log && typeof log.warn === "function") {
+            log.warn("media_auto_clean_failed", {
+              jobId,
+              error: err && err.message ? err.message : String(err),
+            });
+          }
+        }
+      })
+      .catch((err) => {
       if (log && typeof log.warn === "function") {
         log.warn("drive_auto_archive_failed", {
           jobId,
@@ -286,6 +320,14 @@ function registerColabIpc(ctx) {
   }
 
   ctx.onRenderCompleted = (jobId) => maybeAutoArchive(jobId, "render");
+  ctx.driveArchive = driveArchive;
+  ctx.getDriveArchiveFolderId = () => {
+    const settings =
+      typeof oauth.getDriveSettings === "function"
+        ? oauth.getDriveSettings()
+        : {};
+    return settings.archiveFolderId || null;
+  };
 
   const runtimeManager =
     ctx.colabRuntimeManager || createColabRuntimeManager({});
@@ -596,6 +638,18 @@ function registerColabIpc(ctx) {
   });
 
   ipcMain.handle("colab:start-analysis", async (_e, params) => {
+    if (params && params.vodId && ctx.helpers && ctx.helpers.loadRegistry) {
+      const record = (ctx.helpers.loadRegistry().vods || []).find(
+        (vod) => vod.id === params.vodId,
+      );
+      params = {
+        ...params,
+        vodPath: assertVodUsable(record, params.vodPath, {
+          fs,
+          mediaDir: paths.MEDIA_DIR,
+        }),
+      };
+    }
     const backend = readBackendSetting();
     if (backend === "cli-wsl") {
       return await cliRunner.startColabJob(params || {});

@@ -14551,6 +14551,7 @@ function makeFakeDriveFetch(options = {}) {
         parents: session.parents,
         size: String(session.total),
         md5Checksum: options.wrongMd5 ? "0".repeat(32) : md5,
+        buffer: Buffer.from(session.buffer),
       });
       return { ok: true, status: 201, headers: { get: () => null }, json: async () => files.get(id) };
     }
@@ -14587,6 +14588,22 @@ function makeFakeDriveFetch(options = {}) {
       const id = `folder-${++folderSeq}`;
       folders.set(id, { id, name: metadata.name, mimeType: metadata.mimeType, parents: metadata.parents || [] });
       return { ok: true, status: 200, headers: { get: () => null }, json: async () => ({ id, name: metadata.name }) };
+    }
+    const downloadMatch = url.match(/\/files\/([^?]+)\?alt=media/);
+    if (downloadMatch) {
+      const item = files.get(decodeURIComponent(downloadMatch[1]));
+      if (!item) return { ok: false, status: 404, headers: { get: () => null }, json: async () => ({}) };
+      const content = options.corruptDownload
+        ? Buffer.from("corrupt-content!")
+        : item.buffer || Buffer.alloc(0);
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => null },
+        json: async () => ({}),
+        arrayBuffer: async () =>
+          content.buffer.slice(content.byteOffset, content.byteOffset + content.byteLength),
+      };
     }
     const metaMatch = url.match(/\/files\/([^?]+)\?fields=/);
     if (metaMatch) {
@@ -14765,6 +14782,404 @@ test("Drive setup: status issues are actionable and Setup Drive is idempotent", 
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+
+// ---- Phase C: storage scan, restore, bulk prune -----------------------
+
+function makeStorageFixture() {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-storage-"));
+  const paths = {
+    DATA_DIR: tmpDir,
+    MEDIA_DIR: path.join(tmpDir, "media"),
+    ANALYSIS_CACHE_DIR: path.join(tmpDir, "vod-analysis"),
+    THUMB_DIR: path.join(tmpDir, "thumbnails"),
+    RENDERS_DIR: path.join(tmpDir, "renders"),
+  };
+  for (const dir of Object.values(paths)) fs.mkdirSync(dir, { recursive: true });
+  return { tmpDir, paths };
+}
+
+function writeManifestFixture(paths, jobId, files, extra = {}) {
+  const dir = path.join(paths.ANALYSIS_CACHE_DIR, jobId);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(
+    path.join(dir, "archive_state.json"),
+    JSON.stringify({ version: 1, job_id: jobId, updated_at: null, last_error: extra.last_error || null, files }, null, 2),
+  );
+}
+
+test("Storage scan: categories and job states local-only, both, drive-only, failed", () => {
+  const { scanStorage } = require("../../electron/storageService");
+  const { tmpDir, paths } = makeStorageFixture();
+  try {
+    fs.writeFileSync(path.join(paths.MEDIA_DIR, "vod.mp4"), Buffer.alloc(100));
+    fs.writeFileSync(path.join(paths.THUMB_DIR, "vod.jpg"), Buffer.alloc(10));
+    fs.writeFileSync(path.join(paths.DATA_DIR, "vod-registry.json"), "{}");
+    // local only
+    fs.mkdirSync(path.join(paths.ANALYSIS_CACHE_DIR, "job_local"), { recursive: true });
+    fs.writeFileSync(path.join(paths.ANALYSIS_CACHE_DIR, "job_local", "whisper.json"), "{}");
+    fs.mkdirSync(path.join(paths.RENDERS_DIR, "job_local"), { recursive: true });
+    fs.writeFileSync(path.join(paths.RENDERS_DIR, "job_local", "a.mp4"), Buffer.alloc(50));
+    // both, verified, prunable
+    fs.mkdirSync(path.join(paths.RENDERS_DIR, "job_both"), { recursive: true });
+    fs.writeFileSync(path.join(paths.RENDERS_DIR, "job_both", "b.mp4"), Buffer.alloc(60));
+    writeManifestFixture(paths, "job_both", [
+      { relative_path: "b.mp4", kind: "render", drive_file_id: "f1", size: 60, md5: "x", status: "verified", pruned_at: null },
+    ]);
+    // drive only, pruned
+    writeManifestFixture(paths, "job_drive", [
+      { relative_path: "c.mp4", kind: "render", drive_file_id: "f2", size: 70, md5: "y", status: "verified", pruned_at: "2026-12-14T00:00:00.000Z" },
+    ]);
+    // failed manifest
+    writeManifestFixture(paths, "job_failed", [
+      { relative_path: "d.mp4", kind: "render", drive_file_id: null, size: null, md5: null, status: "failed", pruned_at: null, error: "boom" },
+    ], { last_error: "boom" });
+
+    const overview = scanStorage({ paths });
+    const byKey = Object.fromEntries(overview.categories.map((c) => [c.key, c]));
+    assert.strictEqual(byKey.media.bytes, 100);
+    assert.strictEqual(byKey.thumbnails.bytes, 10);
+    assert.strictEqual(byKey.renders.bytes, 110);
+    assert.ok(byKey.registry.bytes > 0);
+    const byJob = Object.fromEntries(overview.jobs.map((j) => [j.jobId, j]));
+    assert.strictEqual(byJob.job_local.location, "local-only");
+    assert.strictEqual(byJob.job_local.archiveStatus, "not-archived");
+    assert.strictEqual(byJob.job_both.location, "both");
+    assert.strictEqual(byJob.job_both.archiveStatus, "verified");
+    assert.strictEqual(byJob.job_both.prunableBytes, 60);
+    assert.strictEqual(byJob.job_drive.location, "drive-only");
+    assert.strictEqual(byJob.job_drive.prunedFiles, 1);
+    assert.strictEqual(byJob.job_failed.archiveStatus, "failed");
+    assert.strictEqual(byJob.job_failed.lastError, "boom");
+    assert.strictEqual(overview.prunableBytes, 60);
+    assert.strictEqual(overview.prunableJobs, 1);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Drive restore: downloads missing, verifies, idempotent, corrupt rejected, traversal rejected", async () => {
+  const { createDriveArchiveService } = require("../../electron/colab/driveArchive");
+  const { tmpDir, paths } = makeStorageFixture();
+  const jobId = "job_restore1";
+  try {
+    fs.mkdirSync(path.join(paths.ANALYSIS_CACHE_DIR, jobId), { recursive: true });
+    fs.mkdirSync(path.join(paths.RENDERS_DIR, jobId), { recursive: true });
+    fs.writeFileSync(path.join(paths.ANALYSIS_CACHE_DIR, jobId, "whisper.json"), "{\"text\":\"halo\"}");
+    fs.writeFileSync(path.join(paths.RENDERS_DIR, jobId, "clip.mp4"), Buffer.alloc(2048, 7));
+    const fake = makeFakeDriveFetch();
+    const oauth = {
+      getDriveAccessToken: async () => "tok",
+      getDriveSettings: () => ({ archiveFolderId: "archive-root" }),
+    };
+    const service = createDriveArchiveService({ oauth, paths, fetchFn: fake.fetchFn });
+    const archived = await service.archiveJob(jobId, { prune: true });
+    assert.strictEqual(archived.ok, true, JSON.stringify(archived.failures));
+    assert.strictEqual(fs.existsSync(path.join(paths.RENDERS_DIR, jobId, "clip.mp4")), false, "render pruned");
+
+    const restored = await service.restoreJob(jobId);
+    assert.strictEqual(restored.ok, true, JSON.stringify(restored.failures));
+    assert.strictEqual(restored.restored, 1, "only the missing render downloads");
+    assert.strictEqual(restored.skipped, 1, "existing analysis file skipped");
+    assert.strictEqual(fs.statSync(path.join(paths.RENDERS_DIR, jobId, "clip.mp4")).size, 2048);
+    const manifest = JSON.parse(fs.readFileSync(path.join(paths.ANALYSIS_CACHE_DIR, jobId, "archive_state.json"), "utf8"));
+    const renderEntry = manifest.files.find((f) => f.kind === "render");
+    assert.strictEqual(renderEntry.pruned_at, null);
+    assert.ok(renderEntry.restored_at, "restored_at recorded");
+
+    const again = await service.restoreJob(jobId);
+    assert.strictEqual(again.ok, true);
+    assert.strictEqual(again.restored, 0, "idempotent");
+    assert.strictEqual(again.skipped, 2);
+
+    // Corrupt download: prune again, restore with corrupt content.
+    await service.pruneJob(jobId);
+    const corruptService = createDriveArchiveService({
+      oauth,
+      paths,
+      fetchFn: makeFakeDriveFetch({ corruptDownload: true }).fetchFn,
+    });
+    // The corrupt fake has no files, so point its files at the real fake
+    // by reusing the real fetch with a wrapper that corrupts alt=media.
+    const corruptingFetch = async (url, init) => {
+      if (String(url).includes("alt=media")) {
+        const bad = Buffer.from("corrupt-content!");
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: () => null },
+          json: async () => ({}),
+          arrayBuffer: async () => bad.buffer.slice(bad.byteOffset, bad.byteOffset + bad.byteLength),
+        };
+      }
+      return fake.fetchFn(url, init);
+    };
+    void corruptService;
+    const badService = createDriveArchiveService({ oauth, paths, fetchFn: corruptingFetch });
+    const bad = await badService.restoreJob(jobId);
+    assert.strictEqual(bad.ok, false);
+    assert.strictEqual(
+      fs.existsSync(path.join(paths.RENDERS_DIR, jobId, "clip.mp4")),
+      false,
+      "corrupt download does not stay behind",
+    );
+    assert.strictEqual(
+      fs.existsSync(path.join(paths.RENDERS_DIR, jobId, "clip.mp4.restore-tmp")),
+      false,
+      "temp file cleaned",
+    );
+
+    // Traversal in manifest relative_path is rejected per file.
+    const manifestPath = path.join(paths.ANALYSIS_CACHE_DIR, jobId, "archive_state.json");
+    const doc = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+    doc.files.push({
+      relative_path: "../escape.mp4",
+      kind: "render",
+      drive_file_id: "file-x",
+      size: 1,
+      md5: "z",
+      status: "verified",
+      pruned_at: null,
+    });
+    fs.writeFileSync(manifestPath, JSON.stringify(doc));
+    const traversal = await service.restoreJob(jobId);
+    assert.strictEqual(traversal.ok, false);
+    assert.ok(traversal.failures.some((f) => /unsafe|escapes/.test(f.error)));
+    assert.strictEqual(fs.existsSync(path.join(paths.RENDERS_DIR, "escape.mp4")), false);
+    await assert.rejects(() => service.restoreJob("../evil"), /Invalid job ID/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Drive bulk prune: only verified renders across jobs", async () => {
+  const { createDriveArchiveService } = require("../../electron/colab/driveArchive");
+  const { tmpDir, paths } = makeStorageFixture();
+  try {
+    for (const [jobId, status] of [["job_ok", "verified"], ["job_bad", "failed"]]) {
+      fs.mkdirSync(path.join(paths.RENDERS_DIR, jobId), { recursive: true });
+      fs.writeFileSync(path.join(paths.RENDERS_DIR, jobId, "clip.mp4"), Buffer.alloc(10));
+      writeManifestFixture(paths, jobId, [
+        { relative_path: "clip.mp4", kind: "render", drive_file_id: "f", size: 10, md5: "x", status, pruned_at: null },
+      ]);
+    }
+    const service = createDriveArchiveService({ oauth: null, paths, fetchFn: async () => { throw new Error("no network"); } });
+    const result = await service.bulkPruneVerified();
+    assert.strictEqual(result.ok, true);
+    assert.strictEqual(result.pruned, 1);
+    assert.strictEqual(fs.existsSync(path.join(paths.RENDERS_DIR, "job_ok", "clip.mp4")), false);
+    assert.strictEqual(fs.existsSync(path.join(paths.RENDERS_DIR, "job_bad", "clip.mp4")), true, "unverified render kept");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+// ---- Phase D: renders dir, reference import, media auto-clean ---------
+
+test("Renders dir setting: validation, fallback, reset, smoke wins", () => {
+  const { validateRendersDir, resolveRendersDir, writeAppSettings, readAppSettings } = require("../../electron/appSettings");
+  const { tmpDir, paths } = makeStorageFixture();
+  try {
+    const custom = path.join(tmpDir, "my-renders");
+    assert.strictEqual(
+      validateRendersDir(custom, { mediaDir: paths.MEDIA_DIR, analysisDir: paths.ANALYSIS_CACHE_DIR }),
+      custom,
+    );
+    assert.ok(fs.existsSync(custom), "folder created");
+    assert.throws(() => validateRendersDir("relative/path", {}), /absolute/);
+    assert.throws(
+      () => validateRendersDir(path.join(paths.MEDIA_DIR, "renders"), { mediaDir: paths.MEDIA_DIR, analysisDir: paths.ANALYSIS_CACHE_DIR }),
+      /inside the media/,
+    );
+    assert.throws(
+      () => validateRendersDir(path.join(paths.ANALYSIS_CACHE_DIR, "renders"), { mediaDir: paths.MEDIA_DIR, analysisDir: paths.ANALYSIS_CACHE_DIR }),
+      /inside the analysis/,
+    );
+    const fallback = resolveRendersDir({
+      defaultDir: paths.RENDERS_DIR,
+      configuredDir: path.join(paths.MEDIA_DIR, "renders"),
+      mediaDir: paths.MEDIA_DIR,
+      analysisDir: paths.ANALYSIS_CACHE_DIR,
+    });
+    assert.strictEqual(fallback.rendersDir, paths.RENDERS_DIR);
+    assert.ok(fallback.error, "fallback reports why");
+    const smoke = resolveRendersDir({
+      defaultDir: paths.RENDERS_DIR,
+      smokeDir: path.join(tmpDir, "smoke-renders"),
+      isSmokeMode: true,
+      configuredDir: custom,
+    });
+    assert.strictEqual(smoke.source, "smoke");
+    writeAppSettings(paths.DATA_DIR, { renders_dir: custom });
+    assert.strictEqual(readAppSettings(paths.DATA_DIR).renders_dir, custom);
+    writeAppSettings(paths.DATA_DIR, { renders_dir: null });
+    assert.strictEqual(readAppSettings(paths.DATA_DIR).renders_dir, null, "reset clears the setting");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Reference import: registry, resolver, moved/changed detection, delete keeps source", async () => {
+  const { registerVodIpc } = require("../../electron/ipc/vodIpc");
+  const { resolveVodMediaPath, checkVodSource } = require("../../electron/vodMedia");
+  const { tmpDir, paths } = makeStorageFixture();
+  const sourceDir = path.join(tmpDir, "originals");
+  fs.mkdirSync(sourceDir, { recursive: true });
+  const sourcePath = path.join(sourceDir, "vod-reference.mp4");
+  fs.writeFileSync(sourcePath, Buffer.alloc(4096, 3));
+  const handlers = new Map();
+  let registry = { version: 1, vods: [] };
+  const ctx = {
+    ipcMain: { handle: (channel, fn) => handlers.set(channel, fn) },
+    dialog: { showOpenDialog: async () => ({ canceled: true, filePaths: [] }) },
+    app: { getVersion: () => "test" },
+    paths,
+    registry: { terminateProcessTree: () => {} },
+    helpers: {
+      loadRegistry: () => registry,
+      saveRegistry: (reg) => { registry = reg; },
+      ffprobeExec: async () => ({
+        format: { duration: "60", size: "4096", format_name: "mov" },
+        streams: [{ codec_type: "video", width: 1920, height: 1080, r_frame_rate: "60/1", codec_name: "h264" }],
+      }),
+      parseProbedMeta: () => ({ duration: 60, width: 1920, height: 1080, fps: 60, videoCodec: "h264", audioCodec: null, audioChannels: null, audioSampleRate: null, fileSize: 4096, formatName: "mov" }),
+      extractThumbnail: async () => null,
+      computeHeaderFingerprint: () => "header-fp",
+      computeFullSha256: async () => "full-sha",
+      assertSafeDest: () => {},
+      assertSafeDataPath: (target) => {
+        if (!path.resolve(target).startsWith(path.resolve(paths.DATA_DIR) + path.sep)) {
+          throw new Error("escapes data dir");
+        }
+      },
+    },
+    log: { warn: () => {} },
+  };
+  try {
+    registerVodIpc(ctx);
+    const imported = await handlers.get("import-vod")(null, { filePath: sourcePath, mode: "reference" });
+    assert.strictEqual(imported.duplicate, false);
+    assert.strictEqual(imported.vod.importMode, "reference");
+    assert.strictEqual(imported.vod.sourcePath, sourcePath);
+    assert.strictEqual(imported.vod.sourceSize, 4096);
+    assert.ok(imported.vod.sourceFingerprint, "partial fingerprint recorded");
+    assert.deepStrictEqual(fs.readdirSync(paths.MEDIA_DIR), [], "no copy made");
+    assert.strictEqual(resolveVodMediaPath(imported.vod, paths.MEDIA_DIR), sourcePath);
+    assert.strictEqual(checkVodSource(imported.vod, { mediaDir: paths.MEDIA_DIR }).status, "ok");
+
+    const listed = await handlers.get("list-vods")();
+    assert.strictEqual(listed[0].sourceStatus.status, "ok");
+    assert.strictEqual(listed[0].storedPath, sourcePath);
+
+    // Changed content, same size: fingerprint catches it.
+    fs.writeFileSync(sourcePath, Buffer.alloc(4096, 9));
+    assert.strictEqual(checkVodSource(imported.vod, { mediaDir: paths.MEDIA_DIR }).status, "changed");
+    await assert.rejects(
+      () => handlers.get("relink-vod")(null, { vodId: imported.vod.id, filePath: sourcePath }),
+      /fingerprint does not match/,
+    );
+    // Restore original content, relink from a moved location works.
+    fs.writeFileSync(sourcePath, Buffer.alloc(4096, 3));
+    const movedPath = path.join(sourceDir, "moved.mp4");
+    fs.renameSync(sourcePath, movedPath);
+    assert.strictEqual(checkVodSource(imported.vod, { mediaDir: paths.MEDIA_DIR }).status, "missing");
+    const relinked = await handlers.get("relink-vod")(null, { vodId: imported.vod.id, filePath: movedPath });
+    assert.strictEqual(relinked.ok, true);
+    assert.strictEqual(relinked.vod.sourcePath, movedPath);
+    assert.strictEqual(relinked.vod.sourceStatus.status, "ok");
+
+    await handlers.get("delete-vod-record")(null, imported.vod.id);
+    assert.strictEqual(fs.existsSync(movedPath), true, "delete never removes the reference source");
+    assert.strictEqual(registry.vods.length, 0);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Media auto-clean: only after verified render archive, never on failure or reference", () => {
+  const { maybeCleanMediaCopy } = require("../../electron/mediaAutoClean");
+  const { tmpDir, paths } = makeStorageFixture();
+  const jobId = "job_clean1";
+  try {
+    const mediaPath = path.join(paths.MEDIA_DIR, "vod.mp4");
+    fs.writeFileSync(mediaPath, Buffer.alloc(100));
+    fs.mkdirSync(path.join(paths.ANALYSIS_CACHE_DIR, jobId), { recursive: true });
+    fs.writeFileSync(
+      path.join(paths.ANALYSIS_CACHE_DIR, jobId, "checkpoint.json"),
+      JSON.stringify({ vod_id: "vod_1" }),
+    );
+    let registry = {
+      version: 1,
+      vods: [{ id: "vod_1", importMode: "copy", storedPath: mediaPath }],
+    };
+    const deps = {
+      jobId,
+      analysisRoot: paths.ANALYSIS_CACHE_DIR,
+      mediaDir: paths.MEDIA_DIR,
+      loadRegistry: () => registry,
+      saveRegistry: (reg) => { registry = reg; },
+    };
+    const verified = {
+      ok: true,
+      manifest: { files: [{ kind: "render", status: "verified" }] },
+    };
+    assert.strictEqual(maybeCleanMediaCopy({ ...deps, enabled: false, archiveResult: verified }).cleaned, false);
+    assert.strictEqual(
+      maybeCleanMediaCopy({ ...deps, enabled: true, archiveResult: { ok: false, manifest: verified.manifest } }).cleaned,
+      false,
+      "failed archive never cleans",
+    );
+    assert.strictEqual(
+      maybeCleanMediaCopy({
+        ...deps,
+        enabled: true,
+        archiveResult: { ok: true, manifest: { files: [{ kind: "render", status: "failed" }] } },
+      }).cleaned,
+      false,
+      "unverified render never cleans",
+    );
+    assert.strictEqual(fs.existsSync(mediaPath), true);
+    const cleaned = maybeCleanMediaCopy({ ...deps, enabled: true, archiveResult: verified });
+    assert.strictEqual(cleaned.cleaned, true);
+    assert.strictEqual(fs.existsSync(mediaPath), false);
+    assert.ok(registry.vods[0].mediaCleanedAt, "cleanup recorded in registry");
+
+    // Reference mode is never cleaned.
+    const refPath = path.join(tmpDir, "ref.mp4");
+    fs.writeFileSync(refPath, Buffer.alloc(10));
+    registry = {
+      version: 1,
+      vods: [{ id: "vod_1", importMode: "reference", sourcePath: refPath, storedPath: refPath }],
+    };
+    assert.strictEqual(maybeCleanMediaCopy({ ...deps, enabled: true, archiveResult: verified }).cleaned, false);
+    assert.strictEqual(fs.existsSync(refPath), true);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("storage: page renders categories, jobs, and actions; sidebar and route wired", () => {
+  const { MemoryRouter, Routes, Route } = require("react-router-dom");
+  const Storage = loadJsxComponentForTest("../../src/app/views/Storage.jsx");
+  const html = renderToStaticMarkup(
+    React.createElement(
+      MemoryRouter,
+      { initialEntries: ["/storage"] },
+      React.createElement(
+        Routes,
+        null,
+        React.createElement(Route, { path: "/storage", element: React.createElement(Storage) }),
+      ),
+    ),
+  );
+  assert.ok(html.includes("Storage"));
+  assert.ok(html.includes("Memindai storage"));
+  const appSrc = fs.readFileSync(path.join(__dirname, "../../src/app/App.jsx"), "utf8");
+  assert.ok(appSrc.includes('path="/storage"'));
+  const sidebarSrc = fs.readFileSync(path.join(__dirname, "../../src/app/components/Sidebar.jsx"), "utf8");
+  assert.ok(sidebarSrc.includes("'/storage'"));
+  assert.ok(!html.includes("blur"), "no CSS blur");
 });
 
 // Summary runner

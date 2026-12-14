@@ -34,6 +34,8 @@ const { registerReviewIpc } = require('./ipc/reviewIpc');
 const { registerRenderIpc } = require('./ipc/renderIpc');
 const { registerColabIpc } = require('./ipc/colabIpc');
 const { registerReferenceIpc } = require('./ipc/referenceIpc');
+const { registerStorageIpc } = require('./ipc/storageIpc');
+const { readAppSettings, resolveRendersDir } = require('./appSettings');
 
 let colabRuntimeCleanup = null;
 
@@ -82,7 +84,34 @@ const SIDE_CACHE_MODEL_DIR = path.join(REPO_ROOT, '.side-cache', 'models');
 const VENV_INTEL_PYTHON = path.join(REPO_ROOT, '.venv-intelligence', 'Scripts', 'python.exe');
 const ANALYSIS_WORKER = path.join(REPO_ROOT, 'scripts', 'intelligence', 'analysis_worker.py');
 const RENDER_ORCHESTRATOR = path.join(REPO_ROOT, 'scripts', 'render_orchestrator.py');
-const RENDERS_DIR = isSmokeMode ? path.join(DATA_DIR, 'renders') : path.join(REPO_ROOT, 'out', 'renders');
+const DEFAULT_RENDERS_DIR = path.join(REPO_ROOT, 'out', 'renders');
+const SMOKE_RENDERS_DIR = path.join(DATA_DIR, 'renders');
+// Active renders dir: user setting when valid, default otherwise,
+// smoke mode always isolated. Refreshed when Settings changes it, and
+// every consumer reads it through getRendersDir at call time.
+let rendersDirState = resolveRendersDir({
+  defaultDir: DEFAULT_RENDERS_DIR,
+  smokeDir: SMOKE_RENDERS_DIR,
+  isSmokeMode,
+  configuredDir: readAppSettings(DATA_DIR).renders_dir,
+  mediaDir: MEDIA_DIR,
+  analysisDir: ANALYSIS_CACHE_DIR,
+});
+function getRendersDir() {
+  return rendersDirState.rendersDir;
+}
+function refreshRendersDir() {
+  rendersDirState = resolveRendersDir({
+    defaultDir: DEFAULT_RENDERS_DIR,
+    smokeDir: SMOKE_RENDERS_DIR,
+    isSmokeMode,
+    configuredDir: readAppSettings(DATA_DIR).renders_dir,
+    mediaDir: MEDIA_DIR,
+    analysisDir: ANALYSIS_CACHE_DIR,
+  });
+  return rendersDirState;
+}
+const RENDERS_DIR = getRendersDir();
 
 const JOB_ARTIFACT_FILES = Object.freeze({
   TRIAGE_LEDGER: 'triage_ledger.json',
@@ -97,7 +126,7 @@ const JOB_ARTIFACT_FILES = Object.freeze({
 });
 
 function ensureDirs() {
-  for (const d of [DATA_DIR, MEDIA_DIR, THUMB_DIR, ANALYSIS_CACHE_DIR, RENDERS_DIR]) {
+  for (const d of [DATA_DIR, MEDIA_DIR, THUMB_DIR, ANALYSIS_CACHE_DIR, getRendersDir()]) {
     if (!fs.existsSync(d)) fs.mkdirSync(d, { recursive: true });
   }
 }
@@ -344,7 +373,8 @@ function createIpcContext(overrides = {}) {
       MEDIA_DIR,
       THUMB_DIR,
       ANALYSIS_CACHE_DIR,
-      RENDERS_DIR,
+      RENDERS_DIR: getRendersDir(),
+      DEFAULT_RENDERS_DIR,
       REPO_ROOT,
       SIDE_CACHE_MODEL_DIR,
       VENV_INTEL_PYTHON,
@@ -382,6 +412,9 @@ function createIpcContext(overrides = {}) {
       ALLOWED_BGM_EXTENSIONS,
       ...(overrides.helpers || {}),
     },
+    getRendersDir: overrides.getRendersDir || getRendersDir,
+    refreshRendersDir: overrides.refreshRendersDir || refreshRendersDir,
+    resolveRendersDir: overrides.resolveRendersDir || (() => rendersDirState),
     sendToRenderer: overrides.sendToRenderer || ((channel, ...args) => sendToRenderer(winGetter(), channel, ...args)),
     getMainWindow: winGetter,
     log: overrides.log || log,
@@ -500,6 +533,7 @@ if (app && typeof app.whenReady === 'function') {
     registerRenderIpc(ctx);
     const colabCtrl = registerColabIpc(ctx);
     registerReferenceIpc(ctx);
+    registerStorageIpc(ctx);
     // Stale RUNNING reconciliation: list-vods reads live state from the
     // local worker registry and both Colab runners, so a RUNNING
     // checkpoint with no live job reads as UNKNOWN after an app restart
@@ -609,5 +643,6 @@ if (typeof module !== 'undefined' && module.exports) {
     registerMediaProtocol,
     MEDIA_DIR,
     DATA_DIR,
+    getRendersDir,
   };
 }
