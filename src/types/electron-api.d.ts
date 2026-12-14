@@ -98,12 +98,47 @@ export interface ActiveAnalysisState {
 // Phase 2 durability: the reconciled Colab job state. `status` is the
 // derived job status, `health` the runtime health enum, and the re-attach
 // fields say whether the job can be resumed on its live session.
+export interface ColabDriveIssue {
+  code: string;
+  message: string;
+  action: string;
+}
+
 export interface ColabDriveStatus {
   enabled: boolean;
   folderId: string | null;
   folderName: string;
-  driveScopeGranted: boolean;
+  archiveFolderId: string | null;
+  archiveFolderName: string;
+  autoArchive: boolean;
+  autoPrune: boolean;
+  clientConfigured: boolean;
   authenticated: boolean;
+  driveScopeGranted: boolean;
+  backupFolderReady: boolean;
+  archiveFolderReady: boolean;
+  ready: boolean;
+  issues: ColabDriveIssue[];
+}
+
+export interface ColabArchiveJobStatus {
+  jobId: string;
+  hasManifest: boolean;
+  updatedAt: string | null;
+  lastError: string | null;
+  verified: number;
+  failed: number;
+  pruned: number;
+  files: Array<Record<string, unknown>>;
+}
+
+export interface ColabArchiveResult {
+  ok: boolean;
+  jobId: string;
+  archived?: number;
+  failed?: number;
+  pruned: number;
+  error?: string;
 }
 
 export interface ColabReconciledState {
@@ -461,7 +496,13 @@ export interface ElectronAPI {
   getColabAuthStatus(): Promise<Record<string, unknown>>;
   getColabDriveStatus(): Promise<ColabDriveStatus>;
   setColabDriveBackupEnabled(enabled: boolean): Promise<ColabDriveStatus>;
+  setColabDriveArchiveSettings(settings: { autoArchive?: boolean; autoPrune?: boolean }): Promise<ColabDriveStatus>;
+  setupColabDrive(): Promise<ColabDriveStatus>;
   setupColabDriveFolder(): Promise<ColabDriveStatus>;
+  getColabArchiveStatus(jobId?: string): Promise<{ drive: ColabDriveStatus; job: ColabArchiveJobStatus | null }>;
+  archiveColabJob(jobId: string, prune?: boolean): Promise<ColabArchiveResult>;
+  pruneArchivedColabJob(jobId: string): Promise<ColabArchiveResult>;
+  onDriveArchiveEvent(cb: (msg: Record<string, unknown>) => void): ElectronUnsubscribe;
   saveColabOAuthConfig(params: { clientId: string; clientSecret?: string }): Promise<Record<string, unknown>>;
   startColabOAuth(): Promise<Record<string, unknown>>;
   getColabManualAuthUrl(): Promise<{ authUrl: string }>;

@@ -4,7 +4,9 @@ import {
   getColabAuthStatus,
   getColabDriveStatus,
   setColabDriveBackupEnabled,
-  setupColabDriveFolder,
+  setColabDriveArchiveSettings,
+  setupColabDrive,
+  onDriveArchiveEvent,
   saveColabOAuthConfig,
   startColabOAuth,
   getColabManualAuthUrl,
@@ -38,6 +40,7 @@ export default function Settings() {
   const [manualCode, setManualCode] = useState('');
   const [colabBusy, setColabBusy] = useState(false);
   const [colabMsg, setColabMsg] = useState(null);
+  const [archiveMsg, setArchiveMsg] = useState(null);
 
   useEffect(() => {
     let active = true;
@@ -84,10 +87,28 @@ export default function Settings() {
         if (active && res) setDriveStatus(res);
       })
       .catch(() => {});
+    const unsubscribeArchive = onDriveArchiveEvent((event) => {
+      if (!active || !event) return;
+      if (event.phase === 'completed') {
+        setArchiveMsg(`Archived ${event.jobId} to Drive (${event.archived} files verified${event.pruned ? `, ${event.pruned} render files pruned` : ''}).`);
+        getColabDriveStatus().then((res) => { if (active && res) setDriveStatus(res); }).catch(() => {});
+      } else if (event.phase === 'failed' || event.phase === 'not-ready') {
+        setArchiveMsg(`Drive archive needs attention for ${event.jobId}: ${event.error || 'Drive is not ready. Press Setup Drive.'}`);
+      } else if (event.phase === 'uploading') {
+        setArchiveMsg(`Archiving ${event.relativePath} (${event.uploadedBytes}/${event.totalBytes} bytes)...`);
+      }
+    });
     return () => {
       active = false;
+      if (typeof unsubscribeArchive === 'function') unsubscribeArchive();
     };
   }, []);
+
+  const refreshDriveStatus = async () => {
+    const res = await getColabDriveStatus();
+    if (res) setDriveStatus(res);
+    return res;
+  };
 
   const handleSaveOAuthConfig = async (e) => {
     e.preventDefault();
@@ -112,7 +133,8 @@ export default function Settings() {
       setColabStatus(res);
       setManualUrl('');
       setManualCode('');
-      setColabMsg('Connected to Google Colab MCP.');
+      setColabMsg('Connected to Google.');
+      refreshDriveStatus().catch(() => {});
     } catch (err) {
       setColabMsg(err.message);
     } finally {
@@ -141,7 +163,8 @@ export default function Settings() {
       setColabStatus(res);
       setManualUrl('');
       setManualCode('');
-      setColabMsg('Connected to Google Colab MCP.');
+      setColabMsg('Connected to Google.');
+      refreshDriveStatus().catch(() => {});
     } catch (err) {
       setColabMsg(err.message);
     } finally {
@@ -160,7 +183,8 @@ export default function Settings() {
         return;
       }
       setColabStatus(res);
-      setColabMsg('Signed out from Google Colab MCP.');
+      setColabMsg('Signed out from Google.');
+      refreshDriveStatus().catch(() => {});
     } catch (err) {
       setColabMsg(err.message);
     } finally {
@@ -176,7 +200,9 @@ export default function Settings() {
       setDriveStatus(res);
       setColabMsg(
         res.enabled
-          ? 'Drive backup turned on. New Colab jobs will also keep an off-machine copy in Google Drive.'
+          ? (res.ready
+            ? 'Drive backup turned on. New Colab jobs will also keep an off-machine copy in Google Drive.'
+            : 'Drive backup is on but Drive is not ready yet. Press Setup Drive to finish.')
           : 'Drive backup turned off. Jobs keep working on local durability alone.',
       );
     } catch (err) {
@@ -186,13 +212,33 @@ export default function Settings() {
     }
   };
 
-  const handleSetupDriveFolder = async () => {
+  const handleSetupDrive = async () => {
     setColabBusy(true);
     setColabMsg(null);
     try {
-      const res = await setupColabDriveFolder();
+      const res = await setupColabDrive();
       setDriveStatus(res);
-      setColabMsg('Drive backup folder is ready.');
+      const auth = await getColabAuthStatus();
+      if (auth) setColabStatus(auth);
+      setColabMsg(
+        res.ready
+          ? 'Drive is ready. Backup and auto-archive are on. Auto-prune stays off until you turn it on.'
+          : 'Drive setup finished but Drive is not ready yet. See the checklist below.',
+      );
+    } catch (err) {
+      setColabMsg(err.message);
+      refreshDriveStatus().catch(() => {});
+    } finally {
+      setColabBusy(false);
+    }
+  };
+
+  const handleArchiveSetting = async (patch) => {
+    setColabBusy(true);
+    setColabMsg(null);
+    try {
+      const res = await setColabDriveArchiveSettings(patch);
+      setDriveStatus(res);
     } catch (err) {
       setColabMsg(err.message);
     } finally {
@@ -336,6 +382,147 @@ export default function Settings() {
           Imported VODs are copied into the media directory. Thumbnails and the VOD registry are stored alongside them. These directories are managed by the application.
         </p>
       </section>
+      <section style={styles.section} aria-labelledby="sec-google-drive">
+        <SectionHeader id="sec-google-drive" title="Google Account & Drive" style={{ marginBottom: 0 }} />
+        <div style={{ ...styles.card, padding: '14px 16px', gap: 12 }}>
+          <InfoRow
+            label="Google Connection"
+            value={
+              colabStatus?.authenticated
+                ? 'Connected'
+                : colabStatus?.tokenExpired
+                  ? 'Token expired'
+                  : 'Not connected'
+            }
+            highlight={colabStatus?.authenticated ? 'ok' : colabStatus?.tokenExpired ? 'error' : null}
+          />
+          <form onSubmit={handleSaveOAuthConfig} style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            <label style={styles.rowLabel} htmlFor="colab-client-id">
+              OAuth Desktop Client ID
+            </label>
+            <input
+              id="colab-client-id"
+              type="text"
+              value={clientId}
+              onChange={(e) => setClientId(e.target.value)}
+              placeholder="xxxxxxxx.apps.googleusercontent.com"
+              style={styles.input}
+            />
+            <label style={styles.rowLabel} htmlFor="colab-client-secret">
+              OAuth Client Secret (optional for Desktop PKCE)
+            </label>
+            <input
+              id="colab-client-secret"
+              type="password"
+              value={clientSecret}
+              onChange={(e) => setClientSecret(e.target.value)}
+              placeholder={colabStatus?.hasClientSecret ? 'Stored in safeStorage' : 'Optional'}
+              style={styles.input}
+            />
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 4 }}>
+              <button type="submit" disabled={colabBusy} style={styles.btn}>
+                Save OAuth Config
+              </button>
+              <button
+                type="button"
+                disabled={colabBusy || !colabStatus?.configured}
+                onClick={handleSignInColab}
+                style={styles.btnPrimary}
+              >
+                Sign in with Google
+              </button>
+              <button
+                type="button"
+                disabled={colabBusy || !colabStatus?.configured}
+                onClick={handlePrepareManualAuth}
+                style={styles.btn}
+              >
+                Manual Code Fallback
+              </button>
+              {colabStatus?.authenticated && (
+                <button type="button" disabled={colabBusy} onClick={handleLogoutColab} style={styles.btn}>
+                  Sign Out
+                </button>
+              )}
+            </div>
+          </form>
+
+          {manualUrl && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8, paddingTop: 6 }}>
+              <p style={styles.note}>
+                Open this URL in your browser, approve access, then paste the returned code or callback URL below:
+              </p>
+              <input type="text" readOnly value={manualUrl} style={{ ...styles.input, ...styles.mono }} />
+              <div style={{ display: 'flex', gap: 8 }}>
+                <input
+                  type="text"
+                  value={manualCode}
+                  onChange={(e) => setManualCode(e.target.value)}
+                  placeholder="Paste authorization code or callback URL"
+                  style={{ ...styles.input, flex: 1 }}
+                />
+                <button
+                  type="button"
+                  disabled={colabBusy || !manualCode.trim()}
+                  onClick={handleCompleteManualCode}
+                  style={styles.btnPrimary}
+                >
+                  Complete
+                </button>
+              </div>
+            </div>
+          )}
+
+          <div style={{ borderTop: '1px solid #262626', paddingTop: 12, display: 'flex', flexDirection: 'column', gap: 8 }}>
+            <InfoRow label="Client configured" value={driveStatus == null ? 'Checking...' : driveStatus.clientConfigured ? 'Yes' : 'No'} highlight={driveStatus?.clientConfigured ? 'ok' : 'error'} />
+            <InfoRow label="Signed in" value={driveStatus == null ? 'Checking...' : driveStatus.authenticated ? 'Yes' : 'No'} highlight={driveStatus?.authenticated ? 'ok' : 'error'} />
+            <InfoRow label="Drive scope granted" value={driveStatus == null ? 'Checking...' : driveStatus.driveScopeGranted ? 'Yes' : 'No'} highlight={driveStatus?.driveScopeGranted ? 'ok' : 'error'} />
+            <InfoRow label="Backup folder ready" value={driveStatus == null ? 'Checking...' : driveStatus.backupFolderReady ? driveStatus.folderName : 'No'} highlight={driveStatus?.backupFolderReady ? 'ok' : 'error'} />
+            <InfoRow label="Archive folder ready" value={driveStatus == null ? 'Checking...' : driveStatus.archiveFolderReady ? driveStatus.archiveFolderName : 'No'} highlight={driveStatus?.archiveFolderReady ? 'ok' : 'error'} />
+            <InfoRow label="Drive ready" value={driveStatus == null ? 'Checking...' : driveStatus.ready ? 'Ready' : 'Not ready'} highlight={driveStatus?.ready ? 'ok' : 'error'} />
+            {driveStatus && (driveStatus.enabled || driveStatus.autoArchive) && !driveStatus.ready && (
+              <div style={styles.warnMsg}>
+                <strong>Drive backup or auto-archive is on, but Drive is not ready.</strong>
+                {(driveStatus.issues || []).map((issue) => (
+                  <div key={issue.code}>{issue.message}</div>
+                ))}
+                <div style={{ marginTop: 8 }}>
+                  <button type="button" disabled={colabBusy} onClick={handleSetupDrive} style={styles.btnPrimary}>
+                    Setup Drive
+                  </button>
+                </div>
+              </div>
+            )}
+            {driveStatus && !driveStatus.enabled && !driveStatus.autoArchive && (driveStatus.issues || []).length > 0 && (
+              <p style={styles.note}>
+                {(driveStatus.issues || []).map((issue) => issue.message).join(' ')}
+              </p>
+            )}
+            <label style={{ ...styles.rowLabel, display: 'flex', gap: 8, alignItems: 'center' }}>
+              <input type="checkbox" checked={Boolean(driveStatus?.enabled)} disabled={colabBusy} onChange={handleDriveToggle} />
+              Drive backup for Colab stage artifacts
+            </label>
+            <label style={{ ...styles.rowLabel, display: 'flex', gap: 8, alignItems: 'center' }}>
+              <input type="checkbox" checked={Boolean(driveStatus?.autoArchive)} disabled={colabBusy} onChange={(e) => handleArchiveSetting({ autoArchive: e.target.checked })} />
+              Auto-archive analysis results and renders to Drive
+            </label>
+            <label style={{ ...styles.rowLabel, display: 'flex', gap: 8, alignItems: 'center' }}>
+              <input type="checkbox" checked={Boolean(driveStatus?.autoPrune)} disabled={colabBusy} onChange={(e) => handleArchiveSetting({ autoPrune: e.target.checked })} />
+              Auto-prune local renders after Drive verification
+            </label>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              <button type="button" disabled={colabBusy} onClick={handleSetupDrive} style={styles.btnPrimary}>
+                Setup Drive
+              </button>
+            </div>
+            <p style={styles.note}>
+              Setup Drive signs you in if needed, creates or reuses the backup and archive folders, and turns on backup plus auto-archive. Auto-prune is never turned on by setup. Local render files are deleted only after the Drive copy passes size and MD5 verification.
+            </p>
+            {archiveMsg && <p style={styles.note}>{archiveMsg}</p>}
+            {colabMsg && <p style={styles.note}>{colabMsg}</p>}
+          </div>
+        </div>
+      </section>
       <section style={styles.section} aria-labelledby="sec-colab">
         <SectionHeader id="sec-colab" title="Google Colab Worker" style={{ marginBottom: 0 }} />
         <div style={{ ...styles.card, padding: '14px 16px', gap: 12 }}>
@@ -430,125 +617,10 @@ export default function Settings() {
             }
             highlight={colabStatus?.authenticated ? 'ok' : colabStatus?.tokenExpired ? 'error' : null}
           />
-          <form onSubmit={handleSaveOAuthConfig} style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-            <label style={styles.rowLabel} htmlFor="colab-client-id">
-              OAuth Desktop Client ID
-            </label>
-            <input
-              id="colab-client-id"
-              type="text"
-              value={clientId}
-              onChange={(e) => setClientId(e.target.value)}
-              placeholder="xxxxxxxx.apps.googleusercontent.com"
-              style={styles.input}
-            />
-            <label style={styles.rowLabel} htmlFor="colab-client-secret">
-              OAuth Client Secret (optional for Desktop PKCE)
-            </label>
-            <input
-              id="colab-client-secret"
-              type="password"
-              value={clientSecret}
-              onChange={(e) => setClientSecret(e.target.value)}
-              placeholder={colabStatus?.hasClientSecret ? 'Stored in safeStorage' : 'Optional'}
-              style={styles.input}
-            />
-            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 4 }}>
-              <button type="submit" disabled={colabBusy} style={styles.btn}>
-                Save OAuth Config
-              </button>
-              <button
-                type="button"
-                disabled={colabBusy || !colabStatus?.configured}
-                onClick={handleSignInColab}
-                style={styles.btnPrimary}
-              >
-                Sign in with Google
-              </button>
-              <button
-                type="button"
-                disabled={colabBusy || !colabStatus?.configured}
-                onClick={handlePrepareManualAuth}
-                style={styles.btn}
-              >
-                Manual Code Fallback
-              </button>
-              {colabStatus?.authenticated && (
-                <button type="button" disabled={colabBusy} onClick={handleLogoutColab} style={styles.btn}>
-                  Sign Out
-                </button>
-              )}
-            </div>
-          </form>
-
-          {manualUrl && (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 8, paddingTop: 6 }}>
-              <p style={styles.note}>
-                Open this URL in your browser, approve access, then paste the returned code or callback URL below:
-              </p>
-              <input type="text" readOnly value={manualUrl} style={{ ...styles.input, ...styles.mono }} />
-              <div style={{ display: 'flex', gap: 8 }}>
-                <input
-                  type="text"
-                  value={manualCode}
-                  onChange={(e) => setManualCode(e.target.value)}
-                  placeholder="Paste authorization code or callback URL"
-                  style={{ ...styles.input, flex: 1 }}
-                />
-                <button
-                  type="button"
-                  disabled={colabBusy || !manualCode.trim()}
-                  onClick={handleCompleteManualCode}
-                  style={styles.btnPrimary}
-                >
-                  Complete
-                </button>
-              </div>
-            </div>
-          )}
-
           {colabMsg && <p style={styles.note}>{colabMsg}</p>}
             </>
           )}
 
-          <div style={{ borderTop: '1px solid #262626', paddingTop: 12, display: 'flex', flexDirection: 'column', gap: 8 }}>
-            <InfoRow
-              label="Drive Backup"
-              value={driveStatus == null ? 'Checking...' : driveStatus.enabled ? 'On' : 'Off'}
-              highlight={driveStatus?.enabled ? 'ok' : null}
-            />
-            <InfoRow
-              label="Drive Access"
-              value={
-                driveStatus == null
-                  ? 'Checking...'
-                  : !driveStatus.authenticated
-                    ? 'Not signed in'
-                    : !driveStatus.driveScopeGranted
-                      ? 'Needs re-sign-in to grant Drive access'
-                      : driveStatus.folderId
-                        ? `${driveStatus.folderName} (${driveStatus.folderId})`
-                        : 'Signed in with Drive scope; folder not set up yet'
-              }
-              highlight={driveStatus?.driveScopeGranted && driveStatus?.folderId ? 'ok' : driveStatus?.authenticated ? 'error' : null}
-            />
-            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-              <button type="button" disabled={colabBusy} onClick={handleDriveToggle} style={styles.btn}>
-                {driveStatus?.enabled ? 'Turn Drive backup off' : 'Turn Drive backup on'}
-              </button>
-              <button
-                type="button"
-                disabled={colabBusy || !driveStatus?.authenticated || !driveStatus?.driveScopeGranted}
-                onClick={handleSetupDriveFolder}
-                style={styles.btn}
-              >
-                Set up Drive folder
-              </button>
-            </div>
-            <p style={styles.note}>
-              Drive backup is off by default, and jobs work without it: each stage is already saved to this machine as it completes. Turning it on also keeps an off-machine copy of each stage artifact in Google Drive, so a lost runtime can be repaired from Drive on retry.
-            </p>
-          </div>
         </div>
         <p style={styles.note}>
           {colabBackend === 'cli-wsl'

@@ -255,6 +255,20 @@ function registerRenderIpc(ctx) {
           renders: summary.renders,
           summary,
         });
+        // Auto-archive hook, wired by colabIpc on the shared context.
+        // Fire and forget: archiving must never fail a finished render.
+        if (typeof ctx.onRenderCompleted === 'function') {
+          try {
+            ctx.onRenderCompleted(jobId);
+          } catch (err) {
+            if (log && typeof log.warn === 'function') {
+              log.warn('drive_auto_archive_hook_failed', {
+                jobId,
+                error: err && err.message ? err.message : String(err),
+              });
+            }
+          }
+        }
       } else {
         sendToRenderer('vod:render-event', {
           event: 'render_error',

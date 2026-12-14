@@ -1,11 +1,16 @@
-# Drive backup setup (Phase 3)
+# Drive backup and archive setup
 
 Drive backup keeps an off-machine copy of each Colab stage artifact
 (`whisper.json`, `qwen_raw.json`, `candidates.json`, `.done`,
 `progress.json`) in Google Drive, so a lost runtime can be repaired
-from Drive on retry. It is OFF by default, and jobs work without it:
-Phase 1 local durability already saves each stage to this machine as
-it completes.
+from Drive on retry. Drive archive keeps finished job results in
+Drive as the permanent store: analysis artifacts under
+`SIDE-AI-EDITOR-archive/analysis/<job>` and renders under
+`SIDE-AI-EDITOR-archive/renders/<job>`, the same structure the earlier
+external rclone archive used, so existing Drive copies are adopted
+instead of duplicated. Both are OFF by default, and jobs work without
+them: Phase 1 local durability already saves each stage to this
+machine as it completes.
 
 Setup is needed only once, before the first Drive-backed job. Do all
 of it in the browser and in the app Settings; nothing here asks for a
@@ -15,8 +20,15 @@ password, a secret, or a key file, and no credential goes in this doc.
 
 - The Google OAuth refresh token stays on this machine only, in the
   safeStorage-encrypted file `colab-auth.enc` (app data dir), together
-  with the recorded consent scopes and the Drive backup settings
-  (enabled flag, folder id).
+  with the recorded consent scopes and the Drive folder ids. The token
+  file is never archived. Auto-archive and auto-prune toggles are
+  non-secret settings in `colab-settings.json`.
+- Each archived job has an `archive_state.json` manifest in its local
+  analysis folder. It records every archived file with its Drive file
+  id, size, MD5, verification status, and prune time. A local render
+  file is deleted only after the Drive copy passes size and MD5
+  verification. A failed verification keeps the local file and records
+  the failure in the manifest.
 - Only a short-lived access token (1 hour) ever goes to the Colab
   runtime, at `/content/.drive_access_token` (chmod 600). It dies
   with the ephemeral runtime. The refresh token never leaves the
@@ -53,41 +65,53 @@ password, a secret, or a key file, and no credential goes in this doc.
    - Application type: Desktop app. Create it and copy the client
      ID and client secret.
 5. Enter the client ID and secret in the app:
-   - Settings, Google Colab Worker, OAuth Desktop Client ID and
-     Client Secret, Save OAuth Config. (If a client is already
-     saved there, this step is done; the same client is reused.)
-6. Sign in (this grants the Drive scope):
-   - Settings, Google Colab Worker, Sign in with Google. Approve
-     both Colab and Drive access in the Google consent screen.
-   - If the app was signed in before Phase 3, sign in again: a
-     token consented before Phase 3 has no Drive scope, and the
-     Drive status line says "Needs re-sign-in to grant Drive
-     access" until you do.
-7. Enable Drive backup and set up the folder:
-   - Settings, Google Colab Worker, Drive Backup section.
-   - Press "Set up Drive folder". The app creates (or reuses) a
-     folder named `SIDE AI Editor Colab backups` in your Drive
-     and stores its id.
-   - Press "Turn Drive backup on".
-8. Run a Colab job as usual. Each stage artifact is uploaded to
-   that Drive folder as it completes, and the poll log shows the
-   Drive file ids.
+   - Settings, Google Account & Drive, OAuth Desktop Client ID and
+     Client Secret, Save OAuth Config. This section is always visible,
+     whichever Colab backend is selected. The Client ID must end in
+     `.apps.googleusercontent.com`. (If a client is already saved
+     there, this step is done; the same client is reused.)
+6. Press "Setup Drive" in the same section. Setup signs you in if
+   needed (approve both Colab and Drive access on the consent
+   screen), creates or reuses the `SIDE AI Editor Colab backups` and
+   `SIDE-AI-EDITOR-archive` folders, and turns on Drive backup plus
+   auto-archive. Setup is idempotent: pressing it again reuses the
+   same folders. It never turns on auto-prune.
+7. Check the checklist in the same section: client configured, signed
+   in, Drive scope granted, both folders ready, Drive ready. If
+   backup or auto-archive is on while Drive is not ready, Settings
+   shows a warning banner with the exact issue and a Setup Drive
+   button instead of failing silently in a log.
+8. Optionally turn on "Auto-prune local renders after Drive
+   verification". It is OFF by default. With it on, local render
+   files are deleted after a job archives successfully and every
+   render copy is verified in Drive. Analysis artifacts, media, and
+   the registry are never pruned.
+9. Run a Colab job and a render as usual. Stage artifacts are backed
+   up as they complete. When analysis finishes and when a render
+   finishes, the job is archived to Drive automatically. Archiving
+   never fails the analysis or render; a failure is recorded in the
+   job manifest and shown in Settings.
 
 ## Turning it off
 
-Press "Turn Drive backup off" in the same section. Jobs keep
-working on local durability alone, and already-uploaded Drive
-copies stay in the folder until you delete them yourself in Drive.
+Use the toggles in Settings, Google Account & Drive: Drive backup,
+auto-archive, and auto-prune are independent. Jobs keep working on
+local durability alone, and already-uploaded Drive copies stay in
+Drive until you delete them yourself.
 
 ## If something goes wrong
 
-- "Needs re-sign-in to grant Drive access": sign in again (step 6).
-  The old token predates the Drive scope.
-- "Sign in with Google first": the app has no stored Google sign-in
-  at all; do step 6.
-- "Drive backup is enabled but no Drive folder is configured": press
-  "Set up Drive folder" (step 7). The job still runs; only the
-  Drive copy is skipped, and the log says so.
-- A Drive upload failure mid-job never fails the job: the failure
-  is recorded in `progress.json` under `drive_backup` with its
-  error code, and Phase 1 local durability carries the job.
+- The checklist names the exact missing piece, and the banner offers
+  Setup Drive. An old token without the Drive scope, a missing
+  sign-in, and missing folders are all fixed by pressing Setup Drive
+  once the Client ID is saved.
+- "OAuth Desktop Client ID is not saved yet": finish steps 1 to 5.
+  Setup cannot create a Google Cloud OAuth client for you.
+- A Drive backup upload failure mid-job never fails the job: the
+  failure is recorded in `progress.json` under `drive_backup` with
+  its error code, and Phase 1 local durability carries the job.
+- An archive failure never fails analysis or rendering and never
+  deletes local files. It is recorded in the job
+  `archive_state.json` manifest and shown in Settings. Fix the cause
+  and archive the job again; verified files are reused, not uploaded
+  twice.

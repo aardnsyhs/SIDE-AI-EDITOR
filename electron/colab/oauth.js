@@ -89,11 +89,21 @@ function createColabOAuthManager(opts = {}) {
         "Google OAuth Client ID is required.",
       );
     }
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]*\.apps\.googleusercontent\.com$/.test(cleanId)) {
+      throw new ColabAuthError(
+        "INVALID_OAUTH_CONFIG",
+        "Google OAuth Client ID must be a Desktop client id ending in .apps.googleusercontent.com. Copy it from Google Cloud Console, APIs and Services, Credentials.",
+      );
+    }
     const store = readStore();
     writeStore({
       ...store,
       clientId: cleanId,
-      clientSecret: cleanSecret,
+      // Re-saving the same client with a blank secret field keeps the
+      // stored secret. A different client id clears it.
+      clientSecret:
+        cleanSecret ||
+        (store.clientId === cleanId ? store.clientSecret || "" : ""),
     });
     return getAuthStatus();
   }
@@ -149,10 +159,14 @@ function createColabOAuthManager(opts = {}) {
         typeof store.driveFolderId === "string" && store.driveFolderId
           ? store.driveFolderId
           : null,
+      archiveFolderId:
+        typeof store.driveArchiveFolderId === "string" && store.driveArchiveFolderId
+          ? store.driveArchiveFolderId
+          : null,
     };
   }
 
-  function saveDriveSettings({ enabled, folderId } = {}) {
+  function saveDriveSettings({ enabled, folderId, archiveFolderId } = {}) {
     const store = readStore();
     const next = { ...store };
     if (enabled !== undefined) {
@@ -172,6 +186,19 @@ function createColabOAuthManager(opts = {}) {
         );
       }
       next.driveFolderId = folderId === null ? null : folderId.trim();
+    }
+    if (archiveFolderId !== undefined) {
+      if (
+        archiveFolderId !== null &&
+        (typeof archiveFolderId !== "string" || !archiveFolderId.trim())
+      ) {
+        throw new ColabAuthError(
+          "INVALID_DRIVE_SETTINGS",
+          "Drive archive folder id must be a non-empty string or null.",
+        );
+      }
+      next.driveArchiveFolderId =
+        archiveFolderId === null ? null : archiveFolderId.trim();
     }
     writeStore(next);
     return getDriveSettings();

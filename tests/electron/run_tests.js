@@ -11892,12 +11892,13 @@ test("Phase 3 oauth: combined consent requests both scopes, records scopes at ex
     assert.strictEqual(await oauth.getDriveAccessToken(true), "access_refreshed");
 
     // Drive settings round-trip in the same encrypted store.
-    assert.deepStrictEqual(oauth.getDriveSettings(), { enabled: false, folderId: null });
+    assert.deepStrictEqual(oauth.getDriveSettings(), { enabled: false, folderId: null, archiveFolderId: null });
     assert.deepStrictEqual(oauth.saveDriveSettings({ enabled: true, folderId: "folder-1" }), {
       enabled: true,
       folderId: "folder-1",
+      archiveFolderId: null,
     });
-    assert.deepStrictEqual(oauth.getDriveSettings(), { enabled: true, folderId: "folder-1" });
+    assert.deepStrictEqual(oauth.getDriveSettings(), { enabled: true, folderId: "folder-1", archiveFolderId: null });
     assert.throws(
       () => oauth.saveDriveSettings({ enabled: "yes" }),
       (err) => err instanceof ColabAuthError && err.code === "INVALID_DRIVE_SETTINGS",
@@ -11928,7 +11929,7 @@ test("Phase 3 oauth: combined consent requests both scopes, records scopes at ex
     });
     assert.strictEqual(legacy.getAuthStatus().driveScopeGranted, false);
     assert.strictEqual(legacy.getAuthStatus().authenticated, true);
-    assert.deepStrictEqual(legacy.getDriveSettings(), { enabled: false, folderId: null });
+    assert.deepStrictEqual(legacy.getDriveSettings(), { enabled: false, folderId: null, archiveFolderId: null });
     await assert.rejects(
       () => legacy.getDriveAccessToken(false),
       (err) => err instanceof ColabAuthError && err.code === "DRIVE_SCOPE_MISSING",
@@ -12544,8 +12545,18 @@ test("Phase 3 IPC: get-drive-status, set-drive-backup-enabled validation, setup-
     }
     if (url.endsWith("/files") && init.method === "POST") {
       const body = JSON.parse(init.body);
-      assert.strictEqual(body.name, "SIDE AI Editor Colab backups");
-      return { ok: true, status: 200, json: async () => ({ id: "folder-new", name: body.name }) };
+      assert.ok(
+        ["SIDE AI Editor Colab backups", "SIDE-AI-EDITOR-archive"].includes(body.name),
+        `unexpected folder ${body.name}`,
+      );
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          id: body.name === "SIDE-AI-EDITOR-archive" ? "archive-new" : "folder-new",
+          name: body.name,
+        }),
+      };
     }
     throw new Error(`unexpected drive fetch ${url}`);
   };
@@ -12571,13 +12582,17 @@ test("Phase 3 IPC: get-drive-status, set-drive-backup-enabled validation, setup-
     });
   try {
     register();
-    assert.deepStrictEqual(await handlers.get("colab:get-drive-status")(), {
-      enabled: false,
-      folderId: null,
-      folderName: "SIDE AI Editor Colab backups",
-      driveScopeGranted: true,
-      authenticated: true,
-    });
+    const initialStatus = await handlers.get("colab:get-drive-status")();
+    assert.strictEqual(initialStatus.enabled, false);
+    assert.strictEqual(initialStatus.folderId, null);
+    assert.strictEqual(initialStatus.folderName, "SIDE AI Editor Colab backups");
+    assert.strictEqual(initialStatus.archiveFolderName, "SIDE-AI-EDITOR-archive");
+    assert.strictEqual(initialStatus.clientConfigured, true);
+    assert.strictEqual(initialStatus.ready, false);
+    assert.deepStrictEqual(
+      initialStatus.issues.map((issue) => issue.code),
+      ["BACKUP_FOLDER_MISSING", "ARCHIVE_FOLDER_MISSING"],
+    );
     await assert.rejects(
       handlers.get("colab:set-drive-backup-enabled")(null, { enabled: "yes" }),
       /requires \{ enabled: boolean \}/,
@@ -12591,14 +12606,25 @@ test("Phase 3 IPC: get-drive-status, set-drive-backup-enabled validation, setup-
     assert.strictEqual(enabled.folderId, null);
     const setup = await handlers.get("colab:setup-drive-folder")();
     assert.strictEqual(setup.folderId, "folder-new");
-    assert.strictEqual(setup.enabled, true, "setup keeps the enabled flag");
-    assert.deepStrictEqual(driveSettings, { enabled: true, folderId: "folder-new" });
+    assert.strictEqual(setup.archiveFolderId, "archive-new");
+    assert.strictEqual(setup.ready, true);
+    assert.strictEqual(setup.enabled, true, "setup enables backup");
+    assert.strictEqual(setup.autoArchive, true, "setup enables auto-archive");
+    assert.strictEqual(setup.autoPrune, false, "setup never enables auto-prune");
+    assert.deepStrictEqual(driveSettings, {
+      enabled: true,
+      folderId: "folder-new",
+      archiveFolderId: "archive-new",
+    });
 
-    // Without Drive scope, folder setup refuses with a re-sign-in hint.
+    // Without Drive scope, setup reports the missing scope in status
+    // instead of failing silently.
     driveScopeGranted = false;
-    await assert.rejects(
-      handlers.get("colab:setup-drive-folder")(),
-      /Sign in again to grant Drive/,
+    const notReady = await handlers.get("colab:get-drive-status")();
+    assert.strictEqual(notReady.ready, false);
+    assert.deepStrictEqual(
+      notReady.issues.map((issue) => issue.code),
+      ["DRIVE_SCOPE_MISSING"],
     );
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -14364,6 +14390,381 @@ test("style-reference: Highlight Review keeps only the compact picker bar", () =
     ),
   );
   assert.strictEqual(empty, "");
+});
+
+// ---- Drive setup and archive service (Phase A+B) -----------------------
+
+test("Drive oauth: invalid Client ID is rejected fail closed", () => {
+  const { createColabOAuthManager, ColabAuthError } = require("../../electron/colab/oauth");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-drive-clientid-"));
+  const fakeSafeStorage = {
+    isEncryptionAvailable: () => true,
+    encryptString: (value) => Buffer.from(value, "utf8"),
+    decryptString: (buf) => buf.toString("utf8"),
+  };
+  try {
+    const oauth = createColabOAuthManager({ userDataDir: tmpDir, safeStorage: fakeSafeStorage });
+    for (const bad of ["client-123", "x@example.com", "a.apps.googleusercontent.com.evil.test", ""]) {
+      assert.throws(
+        () => oauth.saveOAuthConfig({ clientId: bad }),
+        (err) => err instanceof ColabAuthError && err.code === "INVALID_OAUTH_CONFIG",
+      );
+    }
+    oauth.saveOAuthConfig({ clientId: " 123-abc.apps.googleusercontent.com ", clientSecret: "secret-1" });
+    assert.strictEqual(oauth.getAuthStatus().clientId, "123-abc.apps.googleusercontent.com");
+    assert.strictEqual(oauth.getAuthStatus().hasClientSecret, true);
+    oauth.saveOAuthConfig({ clientId: "123-abc.apps.googleusercontent.com", clientSecret: "" });
+    assert.strictEqual(oauth.getAuthStatus().hasClientSecret, true, "blank secret re-save keeps stored secret");
+    oauth.saveOAuthConfig({ clientId: "456-def.apps.googleusercontent.com", clientSecret: "" });
+    assert.strictEqual(oauth.getAuthStatus().hasClientSecret, false, "new client id clears old secret");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Drive api: resumable upload honors 308 Range resume offsets", async () => {
+  const { uploadDriveFileResumable } = require("../../electron/colab/driveApi");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-drive-upload-"));
+  const localPath = path.join(tmpDir, "clip.mp4");
+  fs.writeFileSync(localPath, Buffer.alloc(600 * 1024, 7));
+  const ranges = [];
+  let putCount = 0;
+  const fetchFn = async (url, init) => {
+    if (url.includes("uploadType=resumable")) {
+      assert.strictEqual(init.headers["X-Upload-Content-Length"], String(600 * 1024));
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: (name) => (name === "location" ? "https://upload.example/session-1" : null) },
+        json: async () => ({}),
+      };
+    }
+    assert.strictEqual(url, "https://upload.example/session-1");
+    ranges.push(init.headers["Content-Range"]);
+    putCount += 1;
+    if (putCount === 1) {
+      return { ok: false, status: 308, headers: { get: (name) => (name === "range" ? "bytes=0-131071" : null) }, json: async () => ({}) };
+    }
+    if (putCount === 2) {
+      return { ok: false, status: 308, headers: { get: (name) => (name === "range" ? "bytes=0-393215" : null) }, json: async () => ({}) };
+    }
+    return {
+      ok: true,
+      status: 201,
+      headers: { get: () => null },
+      json: async () => ({ id: "file-1", name: "clip.mp4", size: String(600 * 1024), md5Checksum: "abc" }),
+    };
+  };
+  try {
+    const result = await uploadDriveFileResumable(fetchFn, "tok", {
+      localPath,
+      name: "clip.mp4",
+      parentId: "folder-1",
+      chunkBytes: 256 * 1024,
+      sleepFn: async () => {},
+    });
+    assert.strictEqual(result.id, "file-1");
+    assert.deepStrictEqual(ranges, [
+      `bytes 0-${256 * 1024 - 1}/${600 * 1024}`,
+      `bytes 131072-${131072 + 256 * 1024 - 1}/${600 * 1024}`,
+      `bytes 393216-${600 * 1024 - 1}/${600 * 1024}`,
+    ]);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Drive api: resumable upload retries 5xx then succeeds", async () => {
+  const { uploadDriveFileResumable } = require("../../electron/colab/driveApi");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-drive-retry-"));
+  const localPath = path.join(tmpDir, "whisper.json");
+  fs.writeFileSync(localPath, "{\"ok\":true}");
+  let initiateCount = 0;
+  let putCount = 0;
+  const fetchFn = async (url) => {
+    if (url.includes("uploadType=resumable")) {
+      initiateCount += 1;
+      if (initiateCount === 1) {
+        return { ok: false, status: 500, headers: { get: () => null }, json: async () => ({}) };
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => "https://upload.example/session-retry" },
+        json: async () => ({}),
+      };
+    }
+    putCount += 1;
+    if (putCount === 1) {
+      return { ok: false, status: 503, headers: { get: () => null }, json: async () => ({}) };
+    }
+    return {
+      ok: true,
+      status: 200,
+      headers: { get: () => null },
+      json: async () => ({ id: "file-retry", size: "11", md5Checksum: "abc" }),
+    };
+  };
+  try {
+    const result = await uploadDriveFileResumable(fetchFn, "tok", {
+      localPath,
+      name: "whisper.json",
+      sleepFn: async () => {},
+    });
+    assert.strictEqual(result.id, "file-retry");
+    assert.strictEqual(initiateCount, 2);
+    assert.strictEqual(putCount, 2);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+function makeFakeDriveFetch(options = {}) {
+  const folders = new Map();
+  const files = new Map();
+  const sessions = new Map();
+  let folderSeq = 0;
+  let fileSeq = 0;
+  let uploadCount = 0;
+  folders.set("archive-root", { id: "archive-root", name: "SIDE-AI-EDITOR-archive", mimeType: "application/vnd.google-apps.folder", parents: [] });
+  const fetchFn = async (url, init = {}) => {
+    const method = init.method || "GET";
+    if (url.startsWith("https://upload.example/")) {
+      const session = sessions.get(url);
+      const range = init.headers["Content-Range"];
+      const match = range.match(/bytes (\d+)-(\d+)\/(\d+)/);
+      if (match) {
+        const start = Number(match[1]);
+        const body = Buffer.from(init.body);
+        body.copy(session.buffer, start);
+        session.received = Math.max(session.received, start + body.length);
+        if (session.received < session.total) {
+          return { ok: false, status: 308, headers: { get: (n) => (n === "range" ? `bytes=0-${session.received - 1}` : null) }, json: async () => ({}) };
+        }
+      }
+      const id = session.existingId || `file-${++fileSeq}`;
+      const md5 = crypto.createHash("md5").update(session.buffer).digest("hex");
+      files.set(id, {
+        id,
+        name: session.name,
+        mimeType: session.mimeType,
+        parents: session.parents,
+        size: String(session.total),
+        md5Checksum: options.wrongMd5 ? "0".repeat(32) : md5,
+      });
+      return { ok: true, status: 201, headers: { get: () => null }, json: async () => files.get(id) };
+    }
+    if (url.includes("uploadType=resumable")) {
+      uploadCount += 1;
+      const metadata = JSON.parse(init.body);
+      const total = Number(init.headers["X-Upload-Content-Length"]);
+      const existingMatch = url.match(/\/files\/([^?]+)\?uploadType=resumable/);
+      const sessionUrl = `https://upload.example/session-${uploadCount}`;
+      sessions.set(sessionUrl, {
+        name: metadata.name,
+        mimeType: metadata.mimeType,
+        parents: metadata.parents || [],
+        existingId: existingMatch ? decodeURIComponent(existingMatch[1]) : null,
+        total,
+        buffer: Buffer.alloc(total),
+        received: 0,
+      });
+      return { ok: true, status: 200, headers: { get: (n) => (n === "location" ? sessionUrl : null) }, json: async () => ({}) };
+    }
+    if (url.includes("/files?q=")) {
+      const q = decodeURIComponent(new URL(url).searchParams.get("q") || "");
+      const nameMatch = q.match(/name='([^']+)'/);
+      const parentMatch = q.match(/'([^']+)' in parents/);
+      const all = [...folders.values(), ...files.values()];
+      const matched = all.filter((item) =>
+        (!nameMatch || item.name === nameMatch[1]) &&
+        (!parentMatch || (item.parents || []).includes(parentMatch[1])),
+      );
+      return { ok: true, status: 200, headers: { get: () => null }, json: async () => ({ files: matched }) };
+    }
+    if (method === "POST" && url.endsWith("/drive/v3/files")) {
+      const metadata = JSON.parse(init.body);
+      const id = `folder-${++folderSeq}`;
+      folders.set(id, { id, name: metadata.name, mimeType: metadata.mimeType, parents: metadata.parents || [] });
+      return { ok: true, status: 200, headers: { get: () => null }, json: async () => ({ id, name: metadata.name }) };
+    }
+    const metaMatch = url.match(/\/files\/([^?]+)\?fields=/);
+    if (metaMatch) {
+      const item = files.get(decodeURIComponent(metaMatch[1])) || folders.get(decodeURIComponent(metaMatch[1]));
+      if (!item) return { ok: false, status: 404, headers: { get: () => null }, json: async () => ({}) };
+      return { ok: true, status: 200, headers: { get: () => null }, json: async () => item };
+    }
+    throw new Error(`unexpected fake Drive fetch ${method} ${url}`);
+  };
+  return { fetchFn, folders, files, getUploadCount: () => uploadCount };
+}
+
+test("Drive archive: verified archive prunes only renders, re-archive is idempotent, secrets excluded", async () => {
+  const { createDriveArchiveService } = require("../../electron/colab/driveArchive");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-drive-archive-"));
+  const analysisRoot = path.join(tmpDir, "vod-analysis");
+  const rendersRoot = path.join(tmpDir, "renders");
+  const jobId = "job_test1";
+  fs.mkdirSync(path.join(analysisRoot, jobId), { recursive: true });
+  fs.mkdirSync(path.join(rendersRoot, jobId), { recursive: true });
+  fs.writeFileSync(path.join(analysisRoot, jobId, "whisper.json"), "{\"text\":\"halo\"}");
+  fs.writeFileSync(path.join(analysisRoot, jobId, "colab-auth.enc"), "secret-token-material");
+  fs.writeFileSync(path.join(rendersRoot, jobId, "clip.mp4"), Buffer.alloc(300 * 1024, 3));
+  const fake = makeFakeDriveFetch();
+  const oauth = {
+    getDriveAccessToken: async () => "tok",
+    getDriveSettings: () => ({ enabled: true, folderId: "backup", archiveFolderId: "archive-root" }),
+  };
+  const service = createDriveArchiveService({
+    oauth,
+    paths: { ANALYSIS_CACHE_DIR: analysisRoot, RENDERS_DIR: rendersRoot },
+    fetchFn: fake.fetchFn,
+  });
+  try {
+    const first = await service.archiveJob(jobId, { prune: true });
+    assert.strictEqual(first.ok, true, JSON.stringify(first.failures));
+    assert.strictEqual(first.archived, 2);
+    assert.strictEqual(first.pruned, 1);
+    assert.strictEqual(fs.existsSync(path.join(rendersRoot, jobId, "clip.mp4")), false, "verified render pruned");
+    assert.strictEqual(fs.existsSync(path.join(analysisRoot, jobId, "whisper.json")), true, "analysis artifact kept locally");
+    const manifestPath = path.join(analysisRoot, jobId, "archive_state.json");
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+    assert.strictEqual(fs.existsSync(`${manifestPath}.tmp`), false, "atomic manifest leaves no temp file");
+    assert.ok(!JSON.stringify(manifest).includes("secret-token-material"));
+    assert.ok(!manifest.files.some((entry) => entry.relative_path.includes("colab-auth")));
+    const renderEntry = manifest.files.find((entry) => entry.kind === "render");
+    assert.strictEqual(renderEntry.status, "verified");
+    assert.ok(renderEntry.pruned_at);
+    assert.ok(renderEntry.drive_file_id);
+    assert.strictEqual(renderEntry.md5.length, 32);
+
+    const uploadsBefore = fake.getUploadCount();
+    const second = await service.archiveJob(jobId, { prune: true });
+    assert.strictEqual(second.ok, true, JSON.stringify(second.failures));
+    assert.strictEqual(fake.getUploadCount(), uploadsBefore, "re-archive reuses verified copies, no duplicate upload");
+    assert.strictEqual(second.pruned, 0);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Drive archive: MD5 mismatch fails, keeps local render, prune does nothing", async () => {
+  const { createDriveArchiveService } = require("../../electron/colab/driveArchive");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-drive-mismatch-"));
+  const analysisRoot = path.join(tmpDir, "vod-analysis");
+  const rendersRoot = path.join(tmpDir, "renders");
+  const jobId = "job_mismatch";
+  fs.mkdirSync(path.join(analysisRoot, jobId), { recursive: true });
+  fs.mkdirSync(path.join(rendersRoot, jobId), { recursive: true });
+  const renderPath = path.join(rendersRoot, jobId, "clip.mp4");
+  fs.writeFileSync(renderPath, Buffer.alloc(1024, 9));
+  const fake = makeFakeDriveFetch({ wrongMd5: true });
+  const service = createDriveArchiveService({
+    oauth: {
+      getDriveAccessToken: async () => "tok",
+      getDriveSettings: () => ({ archiveFolderId: "archive-root" }),
+    },
+    paths: { ANALYSIS_CACHE_DIR: analysisRoot, RENDERS_DIR: rendersRoot },
+    fetchFn: fake.fetchFn,
+  });
+  try {
+    const result = await service.archiveJob(jobId, { prune: true });
+    assert.strictEqual(result.ok, false);
+    assert.strictEqual(result.pruned, 0);
+    assert.strictEqual(fs.existsSync(renderPath), true, "unverified render is never pruned");
+    const status = service.getJobArchiveStatus(jobId);
+    assert.strictEqual(status.failed, 1);
+    assert.ok(status.lastError.includes("verification"));
+    const prune = await service.pruneJob(jobId);
+    assert.strictEqual(prune.pruned, 0);
+    assert.strictEqual(fs.existsSync(renderPath), true);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Drive archive: jobId path traversal is rejected", async () => {
+  const { createDriveArchiveService, DriveArchiveError } = require("../../electron/colab/driveArchive");
+  const service = createDriveArchiveService({
+    oauth: { getDriveAccessToken: async () => "tok", getDriveSettings: () => ({ archiveFolderId: "x" }) },
+    paths: { ANALYSIS_CACHE_DIR: "/tmp/analysis", RENDERS_DIR: "/tmp/renders" },
+    fetchFn: async () => { throw new Error("must not fetch"); },
+  });
+  for (const bad of ["../evil", "job_../evil", "job_a/b", "job_a\\b", "", "vod_1"]) {
+    await assert.rejects(
+      () => service.archiveJob(bad),
+      (err) => err instanceof DriveArchiveError && err.code === "INVALID_JOB_ID",
+    );
+    assert.throws(
+      () => service.getJobArchiveStatus(bad),
+      (err) => err instanceof DriveArchiveError && err.code === "INVALID_JOB_ID",
+    );
+  }
+});
+
+test("Drive setup: status issues are actionable and Setup Drive is idempotent", async () => {
+  const { registerColabIpc } = require("../../electron/ipc/colabIpc");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-drive-setup-"));
+  const handlers = new Map();
+  const fake = makeFakeDriveFetch();
+  let auth = { configured: false, authenticated: false, driveScopeGranted: false, clientId: "", hasClientSecret: false };
+  let driveSettings = { enabled: true, folderId: null, archiveFolderId: null };
+  const oauth = {
+    getAuthStatus: () => ({ ...auth }),
+    getDriveSettings: () => ({ ...driveSettings }),
+    saveDriveSettings: (patch) => { driveSettings = { ...driveSettings, ...patch }; return { ...driveSettings }; },
+    startInteractiveAuth: async () => { auth = { ...auth, authenticated: true, driveScopeGranted: true }; return { ...auth }; },
+    getDriveAccessToken: async () => "tok",
+    getValidAccessToken: async () => "tok",
+  };
+  const runnerStub = { getAnyActiveJob: () => null, isJobActive: () => false, cleanupAll: async () => {} };
+  try {
+    registerColabIpc({
+      ipcMain: { handle: (channel, fn) => handlers.set(channel, fn) },
+      paths: {
+        DATA_DIR: tmpDir,
+        ANALYSIS_CACHE_DIR: path.join(tmpDir, "vod-analysis"),
+        RENDERS_DIR: path.join(tmpDir, "renders"),
+      },
+      shell: { openExternal: async () => {} },
+      sendToRenderer: () => {},
+      log: { info: () => {}, warn: () => {}, error: () => {} },
+      safeStorage: { isEncryptionAvailable: () => true },
+      registry: null,
+      colabOAuth: oauth,
+      colabRunner: runnerStub,
+      colabCliRunner: runnerStub,
+      colabCli: { checkWslAvailable: async () => ({ available: false }) },
+      driveFetch: fake.fetchFn,
+    });
+    const status = await handlers.get("colab:get-drive-status")();
+    assert.strictEqual(status.ready, false);
+    assert.strictEqual(status.enabled, true, "enabled but not ready is visible, not silent");
+    assert.deepStrictEqual(status.issues.map((issue) => issue.code), ["CLIENT_NOT_CONFIGURED"]);
+    await assert.rejects(
+      () => handlers.get("colab:setup-drive")(),
+      (err) => err.code === "DRIVE_CLIENT_NOT_CONFIGURED",
+    );
+    auth = { ...auth, configured: true, clientId: "123-abc.apps.googleusercontent.com" };
+    const ready = await handlers.get("colab:setup-drive")();
+    assert.strictEqual(ready.ready, true, JSON.stringify(ready.issues));
+    assert.strictEqual(ready.enabled, true);
+    assert.strictEqual(ready.autoArchive, true);
+    assert.strictEqual(ready.autoPrune, false, "setup never enables auto-prune");
+    assert.ok(ready.folderId && ready.archiveFolderId);
+    const again = await handlers.get("colab:setup-drive")();
+    assert.strictEqual(again.ready, true);
+    assert.strictEqual(again.folderId, ready.folderId, "setup reuses folders");
+    assert.strictEqual(again.archiveFolderId, ready.archiveFolderId);
+    const toggled = await handlers.get("colab:set-drive-archive-settings")(null, { autoPrune: true });
+    assert.strictEqual(toggled.autoPrune, true);
+    await assert.rejects(
+      () => handlers.get("colab:set-drive-archive-settings")(null, { autoPrune: "yes" }),
+      /autoPrune must be a boolean/,
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
 
 // Summary runner

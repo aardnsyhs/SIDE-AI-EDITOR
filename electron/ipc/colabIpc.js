@@ -4,6 +4,7 @@ const fsDefault = require("fs");
 const pathDefault = require("path");
 const { createColabOAuthManager } = require("../colab/oauth");
 const { createDriveFolder } = require("../colab/driveApi");
+const { createDriveArchiveService } = require("../colab/driveArchive");
 const { createColabMcpClient } = require("../colab/mcpClient");
 const { createColabRuntimeManager } = require("../colab/runtimeManager");
 const { createColabAnalysisRunner, probeMcpPipelineState } = require("../colab/colabRunner");
@@ -122,6 +123,170 @@ function registerColabIpc(ctx) {
       getAccessToken: (forceRefresh) => oauth.getValidAccessToken(forceRefresh),
     });
 
+  // Drive backup and archive. Folder names match the folders the
+  // earlier external rclone archive already created, so in-app
+  // archiving adopts the same Drive structure.
+  const DRIVE_BACKUP_FOLDER_NAME = "SIDE AI Editor Colab backups";
+  const DRIVE_ARCHIVE_FOLDER_NAME = "SIDE-AI-EDITOR-archive";
+
+  function readArchiveSettings() {
+    const parsed = readSettings();
+    return {
+      autoArchive: parsed.drive_auto_archive === true,
+      autoPrune: parsed.drive_auto_prune === true,
+    };
+  }
+
+  function writeArchiveSettings(patch) {
+    const current = readArchiveSettings();
+    const next = { ...current };
+    if (patch.autoArchive !== undefined) {
+      if (typeof patch.autoArchive !== "boolean") {
+        throw new Error("autoArchive must be a boolean.");
+      }
+      next.autoArchive = patch.autoArchive;
+    }
+    if (patch.autoPrune !== undefined) {
+      if (typeof patch.autoPrune !== "boolean") {
+        throw new Error("autoPrune must be a boolean.");
+      }
+      next.autoPrune = patch.autoPrune;
+    }
+    writeSettings({
+      drive_auto_archive: next.autoArchive,
+      drive_auto_prune: next.autoPrune,
+    });
+    return next;
+  }
+
+  function getDriveStatus() {
+    const auth = oauth.getAuthStatus();
+    const settings =
+      typeof oauth.getDriveSettings === "function"
+        ? oauth.getDriveSettings()
+        : { enabled: false, folderId: null, archiveFolderId: null };
+    const archive = readArchiveSettings();
+    const clientConfigured = auth.configured === true;
+    const authenticated = auth.authenticated === true;
+    const driveScopeGranted = auth.driveScopeGranted === true;
+    const backupFolderReady = Boolean(settings.folderId);
+    const archiveFolderReady = Boolean(settings.archiveFolderId);
+    const issues = [];
+    if (!clientConfigured) {
+      issues.push({
+        code: "CLIENT_NOT_CONFIGURED",
+        message:
+          "OAuth Desktop Client ID is not saved. Create a Desktop client in Google Cloud Console, then save its Client ID and secret here.",
+        action: "save-client",
+      });
+    } else if (!authenticated) {
+      issues.push({
+        code: "NOT_SIGNED_IN",
+        message: "Not signed in with Google. Press Setup Drive to sign in.",
+        action: "setup-drive",
+      });
+    } else if (!driveScopeGranted) {
+      issues.push({
+        code: "DRIVE_SCOPE_MISSING",
+        message:
+          "Google sign-in does not include Drive access. Press Setup Drive to sign in again and approve Drive access.",
+        action: "setup-drive",
+      });
+    }
+    if (authenticated && driveScopeGranted && !backupFolderReady) {
+      issues.push({
+        code: "BACKUP_FOLDER_MISSING",
+        message: "Drive backup folder is not set up. Press Setup Drive.",
+        action: "setup-drive",
+      });
+    }
+    if (authenticated && driveScopeGranted && !archiveFolderReady) {
+      issues.push({
+        code: "ARCHIVE_FOLDER_MISSING",
+        message: "Drive archive folder is not set up. Press Setup Drive.",
+        action: "setup-drive",
+      });
+    }
+    const ready =
+      clientConfigured &&
+      authenticated &&
+      driveScopeGranted &&
+      backupFolderReady &&
+      archiveFolderReady;
+    return {
+      enabled: settings.enabled === true,
+      folderId: settings.folderId || null,
+      folderName: DRIVE_BACKUP_FOLDER_NAME,
+      archiveFolderId: settings.archiveFolderId || null,
+      archiveFolderName: DRIVE_ARCHIVE_FOLDER_NAME,
+      autoArchive: archive.autoArchive,
+      autoPrune: archive.autoPrune,
+      clientConfigured,
+      authenticated,
+      driveScopeGranted,
+      backupFolderReady,
+      archiveFolderReady,
+      ready,
+      issues,
+    };
+  }
+
+  const driveArchive =
+    ctx.driveArchive ||
+    createDriveArchiveService({
+      oauth,
+      paths,
+      fs,
+      path,
+      fetchFn: ctx.driveFetch || globalThis.fetch,
+      log,
+      onProgress: (event) => {
+        if (typeof sendToRenderer === "function") {
+          sendToRenderer("colab:archive-event", event);
+        }
+      },
+    });
+
+  // Auto-archive hook shared by analysis completion and render
+  // completion. Archiving never fails the job that triggered it, but a
+  // failure is logged, emitted, and recorded in the job manifest.
+  function maybeAutoArchive(jobId, reason) {
+    const archive = readArchiveSettings();
+    if (!archive.autoArchive) return;
+    const status = getDriveStatus();
+    if (!status.ready) {
+      if (log && typeof log.warn === "function") {
+        log.warn("drive_auto_archive_not_ready", {
+          jobId,
+          reason,
+          issues: status.issues.map((issue) => issue.code),
+        });
+      }
+      if (typeof sendToRenderer === "function") {
+        sendToRenderer("colab:archive-event", {
+          jobId,
+          phase: "not-ready",
+          reason,
+          issues: status.issues,
+        });
+      }
+      return;
+    }
+    Promise.resolve(
+      driveArchive.archiveJob(jobId, { prune: archive.autoPrune, reason }),
+    ).catch((err) => {
+      if (log && typeof log.warn === "function") {
+        log.warn("drive_auto_archive_failed", {
+          jobId,
+          reason,
+          error: err && err.message ? err.message : String(err),
+        });
+      }
+    });
+  }
+
+  ctx.onRenderCompleted = (jobId) => maybeAutoArchive(jobId, "render");
+
   const runtimeManager =
     ctx.colabRuntimeManager || createColabRuntimeManager({});
 
@@ -151,6 +316,7 @@ function registerColabIpc(ctx) {
       checkAnalysisOwner,
       getVlmModel: readVlmModelSetting,
       getWhisperModel: readWhisperModelSetting,
+      onJobCompleted: (jobId) => maybeAutoArchive(jobId, "analysis"),
     });
 
   const cli = ctx.colabCli || createColabCliClient({ log });
@@ -171,28 +337,9 @@ function registerColabIpc(ctx) {
       // settings from the same encrypted store.
       getDriveAccessToken: (forceRefresh) => oauth.getDriveAccessToken(forceRefresh),
       getDriveSettings: () => oauth.getDriveSettings(),
-      driveFetch: globalThis.fetch,
+      driveFetch: ctx.driveFetch || globalThis.fetch,
+      onJobCompleted: (jobId) => maybeAutoArchive(jobId, "analysis"),
     });
-
-  // Phase 3 Drive backup folder name, created (or reused) in the user's
-  // Drive on setup. One folder for all jobs; artifacts are named per
-  // stage file, and the manifest binds file ids to jobs.
-  const DRIVE_BACKUP_FOLDER_NAME = "SIDE AI Editor Colab backups";
-
-  function getDriveStatus() {
-    const auth = oauth.getAuthStatus();
-    const settings =
-      typeof oauth.getDriveSettings === "function"
-        ? oauth.getDriveSettings()
-        : { enabled: false, folderId: null };
-    return {
-      enabled: settings.enabled === true,
-      folderId: settings.folderId || null,
-      folderName: DRIVE_BACKUP_FOLDER_NAME,
-      driveScopeGranted: auth.driveScopeGranted === true,
-      authenticated: auth.authenticated === true,
-    };
-  }
 
   ipcMain.handle("colab:get-drive-status", async () => {
     return getDriveStatus();
@@ -203,33 +350,88 @@ function registerColabIpc(ctx) {
     if (typeof enabled !== "boolean") {
       throw new Error("colab:set-drive-backup-enabled requires { enabled: boolean }.");
     }
-    const current =
-      typeof oauth.getDriveSettings === "function"
-        ? oauth.getDriveSettings()
-        : { enabled: false, folderId: null };
-    oauth.saveDriveSettings({ enabled, folderId: current.folderId || null });
+    oauth.saveDriveSettings({ enabled });
     return getDriveStatus();
   });
 
-  ipcMain.handle("colab:setup-drive-folder", async () => {
-    const auth = oauth.getAuthStatus();
-    if (!auth.authenticated) {
-      throw new Error("Sign in with Google first, then set up the Drive folder.");
-    }
-    if (auth.driveScopeGranted !== true) {
-      throw new Error(
-        "Google sign-in does not include Drive access. Sign in again to grant Drive backup scope, then set up the Drive folder.",
+  ipcMain.handle("colab:set-drive-archive-settings", async (_e, payload) => {
+    const patch = payload && typeof payload === "object" ? payload : {};
+    writeArchiveSettings({
+      autoArchive: patch.autoArchive,
+      autoPrune: patch.autoPrune,
+    });
+    return getDriveStatus();
+  });
+
+  // One-button Drive setup, idempotent: sign in when needed, create or
+  // reuse both Drive folders, then enable backup and auto-archive.
+  // Auto-prune is never switched on by setup.
+  async function setupDrive() {
+    let auth = oauth.getAuthStatus();
+    if (!auth.configured) {
+      const err = new Error(
+        "OAuth Desktop Client ID is not saved yet. Create a Desktop client in Google Cloud Console (APIs and Services, Credentials), enable the Google Drive API, then save the Client ID and secret in Settings and press Setup Drive again.",
       );
+      err.code = "DRIVE_CLIENT_NOT_CONFIGURED";
+      throw err;
+    }
+    if (!auth.authenticated || auth.driveScopeGranted !== true) {
+      await oauth.startInteractiveAuth();
+      auth = oauth.getAuthStatus();
+      if (!auth.authenticated || auth.driveScopeGranted !== true) {
+        const err = new Error(
+          "Google sign-in finished without Drive access. Press Setup Drive again and approve Drive access on the consent screen.",
+        );
+        err.code = "DRIVE_SCOPE_MISSING";
+        throw err;
+      }
     }
     const fetchFn = ctx.driveFetch || globalThis.fetch;
     const token = await oauth.getDriveAccessToken();
-    const folderId = await createDriveFolder(fetchFn, token, DRIVE_BACKUP_FOLDER_NAME);
-    const current =
-      typeof oauth.getDriveSettings === "function"
-        ? oauth.getDriveSettings()
-        : { enabled: false, folderId: null };
-    oauth.saveDriveSettings({ enabled: current.enabled === true, folderId });
+    const folderId = await createDriveFolder(
+      fetchFn,
+      token,
+      DRIVE_BACKUP_FOLDER_NAME,
+    );
+    const archiveFolderId = await createDriveFolder(
+      fetchFn,
+      token,
+      DRIVE_ARCHIVE_FOLDER_NAME,
+    );
+    oauth.saveDriveSettings({ enabled: true, folderId, archiveFolderId });
+    writeArchiveSettings({ autoArchive: true });
     return getDriveStatus();
+  }
+
+  ipcMain.handle("colab:setup-drive", async () => {
+    return setupDrive();
+  });
+
+  // Kept for backward compatibility with older renderer builds.
+  ipcMain.handle("colab:setup-drive-folder", async () => {
+    return setupDrive();
+  });
+
+  ipcMain.handle("colab:get-archive-status", async (_e, payload) => {
+    const jobId = payload && payload.jobId;
+    if (jobId === undefined || jobId === null) {
+      return { drive: getDriveStatus(), job: null };
+    }
+    return {
+      drive: getDriveStatus(),
+      job: driveArchive.getJobArchiveStatus(jobId),
+    };
+  });
+
+  ipcMain.handle("colab:archive-job", async (_e, payload) => {
+    const jobId = payload && payload.jobId;
+    const prune = Boolean(payload && payload.prune === true);
+    return driveArchive.archiveJob(jobId, { prune, reason: "manual" });
+  });
+
+  ipcMain.handle("colab:prune-archived-job", async (_e, payload) => {
+    const jobId = payload && payload.jobId;
+    return driveArchive.pruneJob(jobId);
   });
 
   // Liveness for the reconciler: either backend's live map counts.
@@ -804,6 +1006,9 @@ function registerColabIpc(ctx) {
           : 0,
     }),
     checkAnalysisOwner,
+    driveArchive,
+    getDriveStatus,
+    setupDrive,
   };
 }
 

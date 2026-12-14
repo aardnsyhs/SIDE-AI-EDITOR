@@ -1273,6 +1273,21 @@ function createColabCliRunner(opts) {
       percent: 100,
       message: "CLI (WSL): Colab transcript and candidates imported.",
     });
+    // Auto-archive hook: fire and forget, archiving must never fail
+    // a completed analysis. Failures are recorded by the archive
+    // service in the job manifest and surfaced in Settings.
+    if (typeof opts.onJobCompleted === "function") {
+      try {
+        opts.onJobCompleted(jobId);
+      } catch (err) {
+        if (log && typeof log.warn === "function") {
+          log.warn("drive_auto_archive_hook_failed", {
+            jobId,
+            error: err && err.message ? err.message : String(err),
+          });
+        }
+      }
+    }
   }
 
   function emitProgress(jobId, vodId, payload) {

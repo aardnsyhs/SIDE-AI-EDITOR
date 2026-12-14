@@ -59,7 +59,17 @@ contextBridge.exposeInMainWorld('electronAPI', {
   getColabAuthStatus: () => ipcRenderer.invoke('colab:get-auth-status'),
   getColabDriveStatus: () => ipcRenderer.invoke('colab:get-drive-status'),
   setColabDriveBackupEnabled: (enabled) => ipcRenderer.invoke('colab:set-drive-backup-enabled', { enabled }),
+  setColabDriveArchiveSettings: (settings) => ipcRenderer.invoke('colab:set-drive-archive-settings', settings),
+  setupColabDrive: () => ipcRenderer.invoke('colab:setup-drive'),
   setupColabDriveFolder: () => ipcRenderer.invoke('colab:setup-drive-folder'),
+  getColabArchiveStatus: (jobId) => ipcRenderer.invoke('colab:get-archive-status', { jobId }),
+  archiveColabJob: (jobId, prune) => ipcRenderer.invoke('colab:archive-job', { jobId, prune }),
+  pruneArchivedColabJob: (jobId) => ipcRenderer.invoke('colab:prune-archived-job', { jobId }),
+  onDriveArchiveEvent: (cb) => {
+    const handler = (_e, msg) => cb(msg);
+    ipcRenderer.on('colab:archive-event', handler);
+    return () => ipcRenderer.removeListener('colab:archive-event', handler);
+  },
   saveColabOAuthConfig: (params) => ipcRenderer.invoke('colab:save-oauth-config', params),
   startColabOAuth: () => ipcRenderer.invoke('colab:start-oauth'),
   getColabManualAuthUrl: () => ipcRenderer.invoke('colab:get-manual-auth-url'),

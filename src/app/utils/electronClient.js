@@ -727,6 +727,17 @@ function createElectronClient(options = {}) {
     return unsubscribe;
   }
 
+  function validateDriveStatus(method, res) {
+    if (
+      !isPlainObject(res) ||
+      typeof res.enabled !== "boolean" ||
+      typeof res.driveScopeGranted !== "boolean" ||
+      typeof res.authenticated !== "boolean"
+    )
+      failMalformed(method, "expected Drive status object");
+    return res;
+  }
+
   function validateNullableArtifact(method) {
     return (res) => {
       if (res === null) return null;
@@ -1235,48 +1246,71 @@ function createElectronClient(options = {}) {
           enabled: false,
           folderId: null,
           folderName: "SIDE AI Editor Colab backups",
-          driveScopeGranted: false,
+          archiveFolderId: null,
+          archiveFolderName: "SIDE-AI-EDITOR-archive",
+          autoArchive: false,
+          autoPrune: false,
+          clientConfigured: false,
           authenticated: false,
+          driveScopeGranted: false,
+          backupFolderReady: false,
+          archiveFolderReady: false,
+          ready: false,
+          issues: [],
         }),
-        validate: (res) => {
-          if (
-            !isPlainObject(res) ||
-            typeof res.enabled !== "boolean" ||
-            typeof res.driveScopeGranted !== "boolean" ||
-            typeof res.authenticated !== "boolean"
-          )
-            failMalformed("getColabDriveStatus", "expected Drive status object");
-          return res;
-        },
+        validate: (res) => validateDriveStatus("getColabDriveStatus", res),
       }),
 
     setColabDriveBackupEnabled: (enabled) =>
       invokeValidated("setColabDriveBackupEnabled", [enabled], {
-        validate: (res) => {
-          if (
-            !isPlainObject(res) ||
-            typeof res.enabled !== "boolean" ||
-            typeof res.driveScopeGranted !== "boolean" ||
-            typeof res.authenticated !== "boolean"
-          )
-            failMalformed("setColabDriveBackupEnabled", "expected Drive status object");
-          return res;
-        },
+        validate: (res) => validateDriveStatus("setColabDriveBackupEnabled", res),
+      }),
+
+    setColabDriveArchiveSettings: (settings) =>
+      invokeValidated("setColabDriveArchiveSettings", [settings], {
+        validate: (res) =>
+          validateDriveStatus("setColabDriveArchiveSettings", res),
+      }),
+
+    setupColabDrive: () =>
+      invokeValidated("setupColabDrive", [], {
+        validate: (res) => validateDriveStatus("setupColabDrive", res),
       }),
 
     setupColabDriveFolder: () =>
       invokeValidated("setupColabDriveFolder", [], {
+        validate: (res) => validateDriveStatus("setupColabDriveFolder", res),
+      }),
+
+    getColabArchiveStatus: (jobId) =>
+      invokeValidated("getColabArchiveStatus", [jobId], {
         validate: (res) => {
-          if (
-            !isPlainObject(res) ||
-            typeof res.enabled !== "boolean" ||
-            typeof res.driveScopeGranted !== "boolean" ||
-            typeof res.authenticated !== "boolean"
-          )
-            failMalformed("setupColabDriveFolder", "expected Drive status object");
+          if (!isPlainObject(res) || !isPlainObject(res.drive))
+            failMalformed("getColabArchiveStatus", "expected { drive, job }");
+          validateDriveStatus("getColabArchiveStatus", res.drive);
           return res;
         },
       }),
+
+    archiveColabJob: (jobId, prune) =>
+      invokeValidated("archiveColabJob", [jobId, prune], {
+        validate: (res) => {
+          if (!isPlainObject(res) || typeof res.ok !== "boolean")
+            failMalformed("archiveColabJob", "expected archive result object");
+          return res;
+        },
+      }),
+
+    pruneArchivedColabJob: (jobId) =>
+      invokeValidated("pruneArchivedColabJob", [jobId], {
+        validate: (res) => {
+          if (!isPlainObject(res) || typeof res.ok !== "boolean")
+            failMalformed("pruneArchivedColabJob", "expected prune result object");
+          return res;
+        },
+      }),
+
+    onDriveArchiveEvent: (cb) => subscribe("onDriveArchiveEvent", cb),
 
     getColabAuthStatus: () =>
       invokeValidated("getColabAuthStatus", [], {
