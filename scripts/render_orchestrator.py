@@ -14,6 +14,7 @@ Pipeline Architecture:
 import argparse
 import importlib
 import json
+import math
 import os
 import re
 import shutil
@@ -365,6 +366,28 @@ def _voice_lead_in_chain(clip_duration_sec: float, lead_in_sec: float) -> str:
     )
 
 
+# Synthesized SFX peaks (whoosh 0.06, tick 0.05, pop 0.10, sub 0.18)
+# sit ~-24..-15 dBFS, under mastered dialogue at -16 LUFS they read as
+# barely-there. A fixed bus gain with a ceiling keeps every kind
+# audible under dialogue without masking it: whoosh/tick land near
+# -19/-20 dBFS peak, sub is capped by the limiter instead of booming.
+SFX_BUS_GAIN = 1.7
+SFX_BUS_CEILING = 0.35
+
+
+def _sfx_chain_with_gain(sfx_times_sec, total_duration, sample_rate):
+    chain = build_sfx_pop_chain(
+        sfx_times_sec or [], total_duration, sample_rate=int(sample_rate),
+        out_label="sfx_raw",
+    )
+    if not chain:
+        return ""
+    return chain + (
+        f"[sfx_raw]volume={SFX_BUS_GAIN:g},"
+        f"alimiter=limit={SFX_BUS_CEILING:g}:attack=2:release=50:level=disabled[sfx_pops];"
+    )
+
+
 def build_audio_master_command(
     source_path: str,
     trim_start: float,
@@ -386,8 +409,8 @@ def build_audio_master_command(
     mastered file is lead_in_sec + duration long."""
     settings = resolve_audio_settings() if audio_settings is None else audio_settings
     total_duration = float(duration) + max(0.0, float(lead_in_sec or 0.0))
-    sfx_chain = build_sfx_pop_chain(
-        sfx_times_sec or [], total_duration, sample_rate=int(settings["sample_rate_hz"])
+    sfx_chain = _sfx_chain_with_gain(
+        sfx_times_sec, total_duration, settings["sample_rate_hz"]
     )
     if sfx_chain or (lead_in_sec and lead_in_sec > 0):
         pre_chain = _build_pre_loudnorm_filter(settings)
@@ -465,8 +488,8 @@ def _measure_source_loudnorm_stats(
         f"TP={internal_tp}:LRA={audio_settings['lra_max']}:print_format=json"
     )
     total_duration = float(duration) + max(0.0, float(lead_in_sec or 0.0))
-    sfx_chain = build_sfx_pop_chain(
-        sfx_times_sec or [], total_duration, sample_rate=int(audio_settings["sample_rate_hz"])
+    sfx_chain = _sfx_chain_with_gain(
+        sfx_times_sec, total_duration, audio_settings["sample_rate_hz"]
     )
     if sfx_chain or (lead_in_sec and lead_in_sec > 0):
         # Measure the same mix the final encode produces (delayed voice + pops).
@@ -605,7 +628,7 @@ def _measure_bgm_mix_loudnorm_stats(
         f"volume={bgm_gain_db:.2f}dB[base_bgm];"
         f"[base_bgm][sc_voice]sidechaincompress=threshold=0.05:ratio=4:attack={attack_ms:g}:release={release_ms:g}:knee=2.828[ducked_bgm];"
     )
-    sfx_chain = build_sfx_pop_chain(sfx_times_sec or [], dur, sample_rate=sr)
+    sfx_chain = _sfx_chain_with_gain(sfx_times_sec, dur, sr)
     if sfx_chain:
         pass1_graph += (
             sfx_chain
@@ -1278,6 +1301,181 @@ def render_typography_remotion(
         logger.error("Remotion execution failed/timed out: %s", exc)
         return False
 
+# Mirror of shared/subtitleUtils.js HOOK_KINETIC: preview and ASS derive
+# from the same numbers so the exported hook animates like the preview.
+HOOK_KINETIC_DEFAULTS = {
+    "word_stagger_ms": 90,
+    "pop_ms": 160,
+    "pop_from_scale_pct": 60,
+    "pop_overshoot_scale_pct": 112,
+    "slide_up_px": 36,
+    "fade_ms": 120,
+}
+_HOOK_KINETIC_ALIASES = {
+    "wordStaggerMs": "word_stagger_ms", "popMs": "pop_ms",
+    "popFromScalePct": "pop_from_scale_pct",
+    "popOvershootScalePct": "pop_overshoot_scale_pct",
+    "slideUpPx": "slide_up_px", "fadeMs": "fade_ms",
+}
+
+
+def build_hook_kinetic_plan(hook_text, hook_duration_sec, kinetic=None,
+                            hook_words=None, enabled=True):
+    """Per-word hook animation plan (preview parity metadata).
+
+    Word i starts at i*stagger (payload hook_words timings win when
+    supplied), pops pop_from -> overshoot at 60% of pop_ms -> 100,
+    slides slide_up_px -> 0, fades in. Outline is always off: the hook
+    matches the subtitle style (no black outline, soft shadow only).
+    """
+    cfg = dict(HOOK_KINETIC_DEFAULTS)
+    if isinstance(kinetic, dict):
+        for key, value in kinetic.items():
+            canon = _HOOK_KINETIC_ALIASES.get(key, key)
+            if canon in cfg and isinstance(value, (int, float)):
+                cfg[canon] = value
+    tokens = str(hook_text or "").strip().upper().split()
+    dur = max(0.0, float(hook_duration_sec or 0.0))
+    words = []
+    for idx, token in enumerate(tokens):
+        start = min(dur, idx * cfg["word_stagger_ms"] / 1000.0)
+        end = dur
+        if isinstance(hook_words, list) and idx < len(hook_words):
+            supplied = hook_words[idx]
+            if isinstance(supplied, dict):
+                if isinstance(supplied.get("start_sec"), (int, float)):
+                    start = min(dur, max(0.0, float(supplied["start_sec"])))
+                if isinstance(supplied.get("end_sec"), (int, float)):
+                    end = min(dur, max(start, float(supplied["end_sec"])))
+                    end = dur  # word holds to hook end once revealed
+        words.append({
+            "word": token, "index": idx,
+            "start_sec": round(start, 3), "end_sec": round(end, 3),
+            "pop_ms": int(cfg["pop_ms"]),
+            "pop_from_scale_pct": cfg["pop_from_scale_pct"],
+            "pop_overshoot_scale_pct": cfg["pop_overshoot_scale_pct"],
+            "slide_up_px": cfg["slide_up_px"],
+            "fade_ms": int(cfg["fade_ms"]),
+        })
+    return {
+        "enabled": bool(enabled and words and dur > 0),
+        "outline": False,
+        "shadow": "subtitle",
+        "hook_duration_sec": dur,
+        **cfg,
+        "words": words,
+    }
+
+
+def _ass_time_str(sec: float) -> str:
+    sec = max(0.0, float(sec))
+    hours = int(sec // 3600)
+    minutes = int((sec % 3600) // 60)
+    seconds = sec % 60
+    return f"{hours}:{minutes:02d}:{seconds:05.2f}"
+
+
+def _apply_hook_style_and_kinetic(ass_path, plan, typo):
+    """Force Hook style to subtitle look and expand hook events per word.
+
+    Mazino 2026-12-14: hook text still showed a black outline. The Hook
+    style now always carries Outline=0 with a transparent outline
+    colour and exactly the subtitle shadow (BackColour + Shadow depth),
+    regardless of what generated the ASS. Kinetic events replace the
+    static per-line hook events when the plan is enabled; positions are
+    written back into the plan for preview parity metadata.
+    """
+    path = Path(ass_path)
+    lines = path.read_text(encoding="utf-8").splitlines()
+    sub_shadow, sub_back = "2", "&H66000000"
+    for line in lines:
+        if line.startswith("Style: Subtitle,"):
+            fields = line[len("Style: "):].split(",")
+            if len(fields) >= 18:
+                sub_back, sub_shadow = fields[6], fields[17]
+    out_lines = []
+    hook_events = []
+    for line in lines:
+        if line.startswith("Style: Hook,"):
+            fields = line[len("Style: "):].split(",")
+            if len(fields) >= 18:
+                fields[5] = "&HFF000000"  # OutlineColour: transparent
+                fields[6] = sub_back      # BackColour: subtitle shadow
+                fields[15] = "1"          # BorderStyle
+                fields[16] = "0"          # Outline: none, ever
+                fields[17] = sub_shadow   # Shadow: same as subtitles
+                line = "Style: " + ",".join(fields)
+            out_lines.append(line)
+        elif ",Hook,," in line and line.startswith("Dialogue:"):
+            hook_events.append(line)
+        else:
+            out_lines.append(line)
+    if not hook_events:
+        path.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+        return plan
+    # Insert replacement events where the first hook event was: after
+    # the watermark dialogue (events order is not load-bearing in ASS,
+    # layer is), simply append before end of file.
+    sub_cfg = typo["subtitles"]
+    hook_font_px = float(sub_cfg["font_size_px"]) * 1.35
+    try:
+        measurer = build_ttf_text_width_measurer(
+            resolve_font_file_path(sub_cfg["font_family"], sub_cfg.get("font_file")),
+            hook_font_px,
+        )
+        space_w = measurer(" ") or hook_font_px * 0.3
+    except Exception:
+        measurer = lambda text: len(text) * hook_font_px * 0.62  # noqa: E731
+        space_w = hook_font_px * 0.3
+    plan_words = plan.get("words") or []
+    word_cursor = 0
+    new_events = []
+    for event in hook_events:
+        match = re.match(
+            r"Dialogue: (\d+),([^,]+),([^,]+),Hook,,0,0,0,,\{([^}]*)\}(.*)$", event)
+        if not match:
+            new_events.append(event)
+            continue
+        layer, _start, end_str, tags, text = match.groups()
+        pos = re.search(r"\\pos\(([\d.]+),([\d.]+)\)", tags)
+        center_x = float(pos.group(1)) if pos else 540.0
+        center_y = float(pos.group(2)) if pos else 960.0
+        line_words = text.split()
+        if not plan.get("enabled") or not line_words:
+            clean_tags = re.sub(r"\\fad\([^)]*\)", "", tags)
+            new_events.append(
+                f"Dialogue: {layer},0:00:00.00,{end_str},Hook,,0,0,0,,"
+                f"{{{clean_tags}\\bord0\\shad{sub_shadow}}}{text}")
+            word_cursor += len(line_words)
+            continue
+        widths = [measurer(w) for w in line_words]
+        total_w = sum(widths) + space_w * max(0, len(line_words) - 1)
+        cursor_x = center_x - total_w / 2.0
+        for word, width_px in zip(line_words, widths, strict=True):
+            word_cx = cursor_x + width_px / 2.0
+            cursor_x += width_px + space_w
+            meta = plan_words[word_cursor] if word_cursor < len(plan_words) else {}
+            word_cursor += 1
+            pop_ms = int(meta.get("pop_ms", HOOK_KINETIC_DEFAULTS["pop_ms"]))
+            overshoot_ms = int(round(pop_ms * 0.6))
+            slide = meta.get("slide_up_px", HOOK_KINETIC_DEFAULTS["slide_up_px"])
+            fade = int(meta.get("fade_ms", HOOK_KINETIC_DEFAULTS["fade_ms"]))
+            meta.update({"x": round(word_cx, 1), "y": round(center_y, 1)})
+            new_events.append(
+                f"Dialogue: {layer},{_ass_time_str(meta.get('start_sec', 0))},{end_str},"
+                f"Hook,,0,0,0,,{{\\an5\\move({word_cx:.1f},{center_y + slide:g},"
+                f"{word_cx:.1f},{center_y:g},0,{pop_ms})"
+                f"\\fscx{meta.get('pop_from_scale_pct', 60):g}"
+                f"\\fscy{meta.get('pop_from_scale_pct', 60):g}"
+                f"\\t(0,{overshoot_ms},\\fscx{meta.get('pop_overshoot_scale_pct', 112):g}"
+                f"\\fscy{meta.get('pop_overshoot_scale_pct', 112):g})"
+                f"\\t({overshoot_ms},{pop_ms},\\fscx100\\fscy100)"
+                f"\\fad({fade},0)\\bord0\\shad{sub_shadow}}}{word}")
+    path.write_text("\n".join(out_lines + new_events) + "\n", encoding="utf-8")
+    return plan
+
+
+
 def create_ass_subtitle_file(
     subtitles: list[dict[str, Any]],
     watermark_text: str | None,
@@ -1287,7 +1485,7 @@ def create_ass_subtitle_file(
     hook_duration_sec: float = _typography_utils.TECH_01_HOOK_WINDOW_SEC,
     bumbu_plan: dict | None = None,
     subtitle_style: dict | None = None,
-) -> None:
+) -> dict:
     """
     Generates an Advanced SubStation Alpha (.ass) subtitle file derived directly
     from config/layout.json, config/typography.json, and binary TTF ascent/descent metrics.
@@ -1328,6 +1526,15 @@ def create_ass_subtitle_file(
         width_measurer_factory=build_ttf_text_width_measurer,
         line_wrapper=wrap_subtitle_lines,
     )
+    _style = subtitle_style if isinstance(subtitle_style, dict) else {}
+    plan = build_hook_kinetic_plan(
+        hook_text, hook_duration_sec, kinetic=_style.get("hook_kinetic"),
+        hook_words=_style.get("hook_words"),
+        enabled=_style.get("hook_animation", True) is not False,
+    )
+    if hook_text and str(hook_text).strip():
+        plan = _apply_hook_style_and_kinetic(ass_path, plan, typo)
+    return plan
 
 def render_typography_ffmpeg_ass_ex(
     base_video_path: str,
@@ -1783,6 +1990,7 @@ def measure_subtitle_onset_error(wav_path: str, words: list[dict], *, hop_sec: f
     """Measure median and IQR onset error (word.start_sec - audio_energy_onset_sec) for phrase starts."""
     import math
     import wave
+
     import numpy as np
 
     with wave.open(str(wav_path), "rb") as wf:
@@ -1865,16 +2073,253 @@ def materialize_non_contiguous_source(
     return total_dur
 
 
-def filter_hallucinated_words(cards: list) -> tuple[list, int]:
-    """Drop subtitle words nobody said (2026-12-12 export evidence).
 
-    Drops words with explicit low confidence/probability (<0.35),
-    untimed words inside timed cards, and hallucination loops (same
-    token 3+ times consecutively, keep first). Cards left empty are
-    removed; card text rebuilt from surviving words. Returns
-    (cards, dropped_count). Words without confidence metadata are
-    kept: absence of evidence is not evidence of hallucination.
+# Known Whisper garble from real exports. These tokens never display
+# as-is: each is dropped, or mapped only when surrounding context
+# supports the mapping. Nothing here invents a word the context does
+# not already contain.
+_KNOWN_GARBLE_DROP = {"kodanya", "kaset"}
+_GARBLE_CONTEXT_WORDS = {
+    # flibi -> Flip only with flip in context or a verb slot before it
+    # ("tanpa flibi", "boleh flibi" in the 2026-12-14 export, hook:
+    # "GAK BOLEH FLIP?").
+    "flibi": ("flip", {"tanpa", "boleh", "jangan", "mau", "bisa", "nggak", "gak", "ga"}),
+    "flibby": ("flip", {"tanpa", "boleh", "jangan", "mau", "bisa", "nggak", "gak", "ga"}),
+}
+_EDITED_TEXT_KEYS = ("edited_text", "editedText", "display_text", "displayText", "corrected_text")
+
+
+def _norm_token(value) -> str:
+    return re.sub(r"[^a-z0-9]", "", str(value or "").strip().lower())
+
+
+def _correction_map(proper_noun_corrections) -> dict:
+    """Normalize correction payloads: {asli: koreksi} dict, or list of
+    {asli/from/original, koreksi/to/corrected} (Qwen proper-noun shape)."""
+    out = {}
+    if isinstance(proper_noun_corrections, dict):
+        items = proper_noun_corrections.items()
+        for src, dst in items:
+            if _norm_token(src) and str(dst or "").strip():
+                out[_norm_token(src)] = str(dst).strip()
+    elif isinstance(proper_noun_corrections, list):
+        for entry in proper_noun_corrections:
+            if not isinstance(entry, dict):
+                continue
+            src = entry.get("asli") or entry.get("from") or entry.get("original")
+            dst = entry.get("koreksi") or entry.get("to") or entry.get("corrected")
+            if _norm_token(src) and str(dst or "").strip():
+                out[_norm_token(src)] = str(dst).strip()
+    return out
+
+
+def _word_confidence(word: dict):
+    for key in ("confidence", "probability", "token_probability", "score"):
+        value = word.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return float(value)
+    return None
+
+
+def prepare_subtitle_cards_for_render(cards, proper_noun_corrections=None,
+                                      context_text="", word_edits=None):
+    """Render-boundary subtitle preparation. Returns (cards, report).
+
+    Order of authority per word: (1) per-word edited text from the
+    payload (word.edited_text/... or card.word_edits[index].text, or
+    candidate word_edits[card_id][index]) always wins, including an
+    empty edit that removes the word; (2) supplied proper-noun
+    corrections; (3) known-garble handling gated on context and
+    confidence (ceng/kodanya/kaset drop, flibi -> Flip only when
+    context supports it, ceng merges into a preceding fragment only
+    when the joined word appears in context, e.g. gan+ceng=ganteng);
+    (4) legacy hallucination drops (confidence <0.35, untimed words
+    in timed cards, 3+ repeat loops). Text-only cards get the same
+    token treatment. Report lists every correction/drop with reason;
+    no word is ever invented beyond a supplied/context word.
     """
+    corrections = _correction_map(proper_noun_corrections)
+    context_tokens = {_norm_token(t) for t in re.split(r"\s+", str(context_text or ""))}
+    context_tokens.discard("")
+    # Context also includes the cards themselves (a later clear "flip"
+    # supports an earlier garbled one), minus the garble tokens.
+    for card in cards or []:
+        if isinstance(card, dict):
+            for tok in re.split(r"\s+", str(card.get("text") or "")):
+                norm = _norm_token(tok)
+                if norm and norm not in _KNOWN_GARBLE_DROP and norm not in _GARBLE_CONTEXT_WORDS:
+                    context_tokens.add(norm)
+    report = {"dropped": 0, "corrections": []}
+
+    def resolve_token(raw, prev_norm, conf):
+        """-> (display_text or None to drop, reason or None)"""
+        norm = _norm_token(raw)
+        if not norm:
+            return None, "empty"
+        if norm in corrections:
+            return corrections[norm], "proper_noun_correction"
+        if norm in _GARBLE_CONTEXT_WORDS:
+            target, verb_slots = _GARBLE_CONTEXT_WORDS[norm]
+            if target in context_tokens or prev_norm in verb_slots:
+                return target.capitalize(), "known_garble_context"
+            return None, "known_garble_unsupported"
+        if norm == "ceng":
+            # gan + ceng -> ganteng only when that exact word is in
+            # context: prev fragment is its prefix and the remaining
+            # suffix (teng) is within one edit of the garble (ceng).
+            if prev_norm and len(prev_norm) >= 2:
+                for ctx_word in sorted(context_tokens):
+                    suffix = ctx_word[len(prev_norm):]
+                    if ctx_word.startswith(prev_norm) and suffix and (
+                        suffix == norm
+                        or (len(suffix) == len(norm)
+                            and sum(a != b for a, b in zip(suffix, norm, strict=True)) <= 1)
+                    ):
+                        return ("__merge__", ctx_word), "known_garble_merge"
+            if conf is not None and conf >= 0.85 and norm in context_tokens:
+                return raw, None
+            return None, "known_garble_drop"
+        if norm in _KNOWN_GARBLE_DROP:
+            # A real "kaset" the context actually talks about, heard
+            # confidently, is not hallucination; anything else drops.
+            if conf is not None and conf >= 0.85 and norm in context_tokens:
+                return raw, None
+            return None, "known_garble_drop"
+        return raw, None
+
+    out = []
+    for card in cards or []:
+        if not isinstance(card, dict):
+            continue
+        card_edits = {}
+        if isinstance(card.get("word_edits"), dict):
+            card_edits.update(card["word_edits"])
+        if isinstance(word_edits, dict):
+            by_card = word_edits.get(card.get("id")) or word_edits.get(card.get("card_id"))
+            if isinstance(by_card, dict):
+                card_edits.update(by_card)
+        words = card.get("words")
+        if not isinstance(words, list) or not words:
+            # Text-only card: same token rules, no confidence evidence.
+            tokens = str(card.get("text") or "").split()
+            kept_tokens, prev_norm, changed = [], "", False
+            for tok in tokens:
+                display, reason = resolve_token(tok, prev_norm, None)
+                if display is None:
+                    report["dropped"] += 1
+                    report["corrections"].append(
+                        {"original": tok, "display": None, "reason": reason})
+                    changed = True
+                    continue
+                if isinstance(display, tuple):
+                    kept_tokens[-1] = display[1]
+                    report["corrections"].append(
+                        {"original": tok, "display": display[1], "reason": reason})
+                    changed = True
+                    prev_norm = display[1]
+                    continue
+                if display != tok:
+                    report["corrections"].append(
+                        {"original": tok, "display": display, "reason": reason})
+                    changed = True
+                kept_tokens.append(display)
+                prev_norm = _norm_token(display)
+            if tokens and not kept_tokens:
+                continue
+            out.append({**card, "text": " ".join(kept_tokens)} if changed else card)
+            continue
+        kept = []
+        run_norm, run_len = None, 0
+        for idx, word in enumerate(words):
+            if not isinstance(word, dict) or not str(word.get("word") or "").strip():
+                report["dropped"] += 1
+                continue
+            raw = str(word["word"]).strip()
+            # (1) Edited text overrides everything, even low confidence.
+            edited = None
+            for key in _EDITED_TEXT_KEYS:
+                if key in word and isinstance(word[key], str):
+                    edited = word[key].strip()
+                    break
+            if edited is None:
+                edit_entry = card_edits.get(idx, card_edits.get(str(idx)))
+                if isinstance(edit_entry, dict) and isinstance(edit_entry.get("text"), str):
+                    edited = edit_entry["text"].strip()
+                elif isinstance(edit_entry, str):
+                    edited = edit_entry.strip()
+            if edited is not None:
+                if not edited:
+                    report["dropped"] += 1
+                    report["corrections"].append(
+                        {"original": raw, "display": None, "reason": "edited_text"})
+                    continue
+                kept.append({**word, "word": edited, "original_word": raw})
+                if edited != raw:
+                    report["corrections"].append(
+                        {"original": raw, "display": edited, "reason": "edited_text"})
+                run_norm, run_len = _norm_token(edited), 1
+                continue
+            conf = _word_confidence(word)
+            prev_norm = _norm_token(kept[-1]["word"]) if kept else ""
+            display, reason = resolve_token(raw, prev_norm, conf)
+            if display is None:
+                report["dropped"] += 1
+                report["corrections"].append(
+                    {"original": raw, "display": None, "reason": reason})
+                continue
+            if isinstance(display, tuple):
+                if kept:
+                    kept[-1] = {**kept[-1], "word": display[1]}
+                report["corrections"].append(
+                    {"original": raw, "display": display[1], "reason": reason})
+                continue
+            if conf is not None and conf < 0.35 and reason != "proper_noun_correction":
+                report["dropped"] += 1
+                report["corrections"].append(
+                    {"original": raw, "display": None, "reason": "low_confidence"})
+                continue
+            if word.get("start_sec") is None or word.get("end_sec") is None:
+                report["dropped"] += 1
+                continue
+            norm = _norm_token(display)
+            run_len = run_len + 1 if norm == run_norm else 1
+            run_norm = norm
+            if run_len >= 3:
+                report["dropped"] += 1
+                continue
+            if display != raw:
+                report["corrections"].append(
+                    {"original": raw, "display": display, "reason": reason})
+                kept.append({**word, "word": display, "original_word": raw})
+            else:
+                kept.append(word)
+        if not kept:
+            continue
+        if len(kept) != len(words) or any(
+            str(w.get("word")) != str(o.get("word"))
+            for w, o in zip(kept, words, strict=False)
+        ):
+            card = {**card, "words": kept,
+                    "text": " ".join(str(w["word"]).strip() for w in kept)}
+        out.append(card)
+    return out, report
+
+
+def filter_hallucinated_words(cards: list, proper_noun_corrections=None,
+                              context_text="", word_edits=None) -> tuple[list, int]:
+    """(cards, dropped_count).
+
+    With context/corrections/edits supplied this is the render
+    preparation above (known garble never displays). Without them it
+    keeps the legacy contract exactly: drop confidence <0.35, untimed
+    words in timed cards, and 3+ repeat loops (keep first).
+    """
+    if proper_noun_corrections or context_text or word_edits:
+        prepared, report = prepare_subtitle_cards_for_render(
+            cards, proper_noun_corrections=proper_noun_corrections,
+            context_text=context_text, word_edits=word_edits,
+        )
+        return prepared, report["dropped"]
     out: list = []
     dropped = 0
     for card in cards or []:
@@ -1885,25 +2330,25 @@ def filter_hallucinated_words(cards: list) -> tuple[list, int]:
             out.append(card)
             continue
         kept: list = []
-        run_token, run_len = None, 0
-        for w in words:
-            if not isinstance(w, dict) or not str(w.get("word") or "").strip():
+        run_norm, run_len = None, 0
+        for word in words:
+            if not isinstance(word, dict) or not str(word.get("word") or "").strip():
                 dropped += 1
                 continue
-            token = str(w["word"]).strip().lower().strip(".,!?")
-            run_len = run_len + 1 if token == run_token else 1
-            run_token = token
-            conf = w.get("confidence", w.get("probability"))
-            if isinstance(conf, (int, float)) and float(conf) < 0.35:
+            norm = _norm_token(word["word"])
+            run_len = run_len + 1 if norm == run_norm else 1
+            run_norm = norm
+            conf = _word_confidence(word)
+            if conf is not None and conf < 0.35:
                 dropped += 1
                 continue
-            if w.get("start_sec") is None or w.get("end_sec") is None:
+            if word.get("start_sec") is None or word.get("end_sec") is None:
                 dropped += 1
                 continue
             if run_len >= 3:
                 dropped += 1
                 continue
-            kept.append(w)
+            kept.append(word)
         if not kept:
             continue
         if len(kept) != len(words):
@@ -1911,6 +2356,179 @@ def filter_hallucinated_words(cards: list) -> tuple[list, int]:
                     "text": " ".join(str(w["word"]).strip() for w in kept)}
         out.append(card)
     return out, dropped
+
+
+
+_SFX_PEAK_AFTER_BUS = {"whoosh": 0.102, "tick": 0.085, "pop": 0.17, "sub": 0.35}
+
+
+def _payload_flag(candidate, style, *names):
+    for source in (candidate, style):
+        if isinstance(source, dict):
+            for name in names:
+                if name in source:
+                    return source[name] is not False
+    return True
+
+
+def plan_render_events(candidate, duration_sec, hook_duration_sec,
+                       reframe_times_sec, bumbu_plan, reference_events,
+                       has_bgm=False):
+    """Event-mapped SFX + camera punch/reframe + flash/tint markers.
+
+    SFX bind to real beats only (hook transition, camera edit points,
+    explicit emphasis, reference cues), kinds vary by reason and never
+    repeat identically back-to-back, capped at 4 and spaced >=2s
+    (tidak lebay). Camera scale steps land only on supplied edit
+    points (dialogue restarts / scene beats), alternate wide<->tight,
+    and hold the whole beat: no animated zoom mid-dialogue, no fake
+    cut. Flash/tint markers come from reference events; one short
+    flash marks the hook-to-clip transition when no reference flash
+    exists. Every family is disableable via payload flags
+    (effects_enabled, sfx_enabled, camera_enabled/reframe_enabled,
+    flash_enabled, tint_enabled, hook_animation_enabled, plus
+    disabled_edit_markers / disabled_sfx_times_sec).
+    """
+    style = candidate.get("subtitle_style") if isinstance(
+        candidate.get("subtitle_style"), dict) else {}
+    effects = _payload_flag(candidate, style, "effects_enabled", "effectsEnabled")
+    flags = {
+        "effects_enabled": effects,
+        "sfx_enabled": effects and _payload_flag(
+            candidate, style, "sfx_enabled", "sfxEnabled"),
+        "camera_enabled": effects and _payload_flag(
+            candidate, style, "camera_enabled", "cameraEnabled",
+            "reframe_enabled", "reframeEnabled"),
+        "flash_enabled": effects and _payload_flag(
+            candidate, style, "flash_enabled", "flashEnabled"),
+        "tint_enabled": effects and _payload_flag(
+            candidate, style, "tint_enabled", "tintEnabled"),
+        "hook_animation_enabled": _payload_flag(
+            candidate, style, "hook_animation_enabled", "hookAnimationEnabled",
+            "hook_animation", "hookAnimation"),
+    }
+    disabled_markers = set(candidate.get("disabled_edit_markers") or [])
+    disabled_sfx_times = {
+        round(float(t), 3) for t in (candidate.get("disabled_sfx_times_sec") or [])
+        if isinstance(t, (int, float))
+    }
+    filtered_reference = []
+    for ev in reference_events or []:
+        if not isinstance(ev, dict) or ev.get("enabled") is False:
+            continue
+        if ev.get("marker_id") in disabled_markers:
+            continue
+        kind = ev.get("kind")
+        if kind == "flash" and not flags["flash_enabled"]:
+            continue
+        if kind == "tint" and not flags["tint_enabled"]:
+            continue
+        if kind == "sfx" and not flags["sfx_enabled"]:
+            continue
+        if not effects and kind in ("flash", "tint", "sfx", "onomatopoeia", "sticker"):
+            continue
+        filtered_reference.append(ev)
+
+    if flags["camera_enabled"]:
+        camera_events = select_camera_events(duration_sec, reframe_times_sec)
+    else:
+        camera_events = {"reframe_times_sec": [], "slow_push_start_sec": None}
+    bumbu = resolve_mode1_video_bumbu()
+    camera_markers = []
+    for idx, at in enumerate(camera_events.get("reframe_times_sec") or []):
+        tight = idx % 2 == 0
+        camera_markers.append({
+            "kind": "punch_in" if tight else "punch_out",
+            "clip_time_sec": round(float(at), 3),
+            "time_sec": round(float(at) + hook_duration_sec, 3),
+            "scale_from": 1.0 if tight else bumbu["reframe_scale"],
+            "scale_to": bumbu["reframe_scale"] if tight else 1.0,
+            "reason": "edit_point",
+            "fake_cut": False,
+        })
+    if camera_events.get("slow_push_start_sec") is not None:
+        camera_markers.append({
+            "kind": "slow_push",
+            "clip_time_sec": camera_events["slow_push_start_sec"],
+            "time_sec": round(camera_events["slow_push_start_sec"] + hook_duration_sec, 3),
+            "scale_from": 1.0,
+            "scale_to": round(1.0 + bumbu["slow_push_total"], 3),
+            "reason": "tail_push",
+            "fake_cut": False,
+        })
+
+    sfx_events = []
+    if flags["sfx_enabled"]:
+        if hook_duration_sec > 0 and not has_bgm:
+            sfx_events.append({"time_sec": round(hook_duration_sec, 3),
+                               "kind": "whoosh", "reason": "hook_transition"})
+        reframe_kinds = ("whoosh", "pop", "whoosh", "tick")
+        for idx, marker in enumerate(camera_markers):
+            if marker["kind"] == "slow_push":
+                continue
+            sfx_events.append({
+                "time_sec": marker["time_sec"],
+                "kind": reframe_kinds[idx % len(reframe_kinds)],
+                "reason": "camera_reframe",
+            })
+        for ev in filtered_reference:
+            if ev.get("kind") == "sfx":
+                sfx_events.append({
+                    "time_sec": round(float(ev.get("at_sec", 0)), 3),
+                    "kind": str(ev.get("sfx_kind", "pop")),
+                    "reason": "reference_preset",
+                })
+        explicit = (bumbu_plan or {}).get("explicit_emphasis_times_sec") or []
+        for idx, at in enumerate(explicit):
+            sfx_events.append({
+                "time_sec": round(float(at) + hook_duration_sec, 3),
+                "kind": "sub" if idx == len(explicit) - 1 else "tick",
+                "reason": "explicit_emphasis",
+            })
+    sfx_events = [e for e in sfx_events if e["time_sec"] not in disabled_sfx_times]
+    sfx_events.sort(key=lambda e: e["time_sec"])
+    spaced = []
+    for event in sfx_events:
+        if spaced and event["time_sec"] - spaced[-1]["time_sec"] < 2.0:
+            continue
+        peak = _SFX_PEAK_AFTER_BUS.get(event["kind"], 0.1)
+        spaced.append({**event, "bus_gain": SFX_BUS_GAIN,
+                       "peak_amplitude": peak,
+                       "peak_dbfs": round(20 * math.log10(peak), 1)})
+        if len(spaced) >= 4:
+            break
+
+    flash_tint_markers = [
+        {
+            "kind": ev["kind"],
+            "time_sec": round(float(ev.get("at_sec", 0)), 3),
+            "duration_sec": float(ev.get("duration_sec", 0.12)),
+            "opacity": ev.get("opacity"),
+            "color": ev.get("color"),
+            "reason": "reference_preset",
+            "enabled": True,
+        }
+        for ev in filtered_reference if ev.get("kind") in ("flash", "tint")
+    ]
+    if (flags["flash_enabled"] and hook_duration_sec > 0
+            and not any(m["kind"] == "flash" for m in flash_tint_markers)):
+        flash = {"kind": "flash", "at_sec": round(hook_duration_sec, 3),
+                 "duration_sec": 0.08, "opacity": 0.35}
+        filtered_reference = [*filtered_reference, flash]
+        flash_tint_markers.append({
+            "kind": "flash", "time_sec": flash["at_sec"],
+            "duration_sec": 0.08, "opacity": 0.35, "color": None,
+            "reason": "hook_transition", "enabled": True,
+        })
+    flash_tint_markers.sort(key=lambda m: m["time_sec"])
+    return {
+        "flags": flags,
+        "camera_events": camera_events,
+        "camera_markers": camera_markers,
+        "sfx_events": spaced,
+        "flash_tint_markers": flash_tint_markers,
+        "reference_events": filtered_reference,
+    }
 
 
 def render_candidate(
@@ -1967,6 +2585,7 @@ def render_candidate(
     t_mux = 0.0
     t_fused = 0.0
     render_mode = "staged_remotion"
+    hook_kinetic_plan = None
 
     resolved_bgm = bgm_path if bgm_path else candidate.get("bgm_path")
     if resolved_bgm:
@@ -2011,10 +2630,20 @@ def render_candidate(
                 subtitle_cards = resolve_subtitle_cards(candidate, trim_start, trim_end)
         else:
             subtitle_cards = resolve_subtitle_cards(candidate, trim_start, trim_end)
-        subtitle_cards, hallucinated_dropped = filter_hallucinated_words(subtitle_cards)
-        if hallucinated_dropped:
-            print(json.dumps({"event": "hallucinated_words_dropped",
-                              "count": hallucinated_dropped}), flush=True)
+        _context_text = " ".join(str(candidate.get(k) or "") for k in (
+            "hook_text", "context_summary", "notes", "speech_text", "title"))
+        subtitle_cards, subtitle_correction_report = prepare_subtitle_cards_for_render(
+            subtitle_cards,
+            proper_noun_corrections=candidate.get("proper_noun_corrections"),
+            context_text=_context_text,
+            word_edits=candidate.get("word_edits"),
+        )
+        hallucinated_dropped = subtitle_correction_report["dropped"]
+        if hallucinated_dropped or subtitle_correction_report["corrections"]:
+            print(json.dumps({"event": "subtitle_words_prepared",
+                              "dropped": hallucinated_dropped,
+                              "corrections": subtitle_correction_report["corrections"]}),
+                  flush=True)
         hook_text = candidate.get("hook_text") or None
         # Hook is a prepended segment before the clip, not an overlay on its
         # first seconds: rendered duration is hook + clip, dialogue starts
@@ -2055,56 +2684,16 @@ def render_candidate(
                     *(float(b) for b in explicit_edit_points if isinstance(b, (int, float))),
                 }
             )
-        # SFX events bind to real beats only (2026-12-11 export: an
-        # identical pop fired mid ordinary conversation because the
-        # auto-selected longest-held keyword word was the trigger).
-        # Whoosh on the hook-to-clip transition and on camera reframe
-        # edit points; tick/sub only on explicit editorial emphasis
-        # metadata. Auto keyword emphasis stays visual, no sound.
-        # With BGM attached the BGM entry is the hook accent instead.
-        camera_events = select_camera_events(duration, reframe_times)
-        sfx_events: list[dict] = []
-        _style = candidate.get("subtitle_style") if isinstance(candidate.get("subtitle_style"), dict) else {}
-        sfx_enabled = candidate.get("sfx_enabled", _style.get("sfxEnabled", True)) is not False
-        if sfx_enabled and hook_duration_sec > 0 and not resolved_bgm:
-            sfx_events.append({
-                "time_sec": round(hook_duration_sec, 3),
-                "kind": "whoosh",
-                "reason": "hook_transition",
-            })
-        for t in (camera_events.get("reframe_times_sec") or []) if sfx_enabled else []:
-            sfx_events.append({
-                "time_sec": round(float(t) + hook_duration_sec, 3),
-                "kind": "whoosh",
-                "reason": "camera_reframe",
-            })
-        # Reference-preset SFX cues (edited-timeline seconds, hook incl.)
-        if sfx_enabled:
-            for _ev in reference_events:
-                if isinstance(_ev, dict) and _ev.get("kind") == "sfx":
-                    sfx_events.append({
-                        "time_sec": round(float(_ev.get("at_sec", 0)), 3),
-                        "kind": str(_ev.get("sfx_kind", "pop")),
-                        "reason": "reference_preset",
-                    })
-        explicit_times = (bumbu_plan.get("explicit_emphasis_times_sec") or []) if sfx_enabled else []
-        for i, t in enumerate(explicit_times):
-            sfx_events.append({
-                "time_sec": round(float(t) + hook_duration_sec, 3),
-                "kind": "sub" if i == len(explicit_times) - 1 else "tick",
-                "reason": "explicit_emphasis",
-            })
-        # Cap and space events, tidak lebay: max 4, at least 2s apart,
-        # earlier real beats win.
-        sfx_events.sort(key=lambda e: e["time_sec"])
-        spaced: list[dict] = []
-        for event in sfx_events:
-            if spaced and event["time_sec"] - spaced[-1]["time_sec"] < 2.0:
-                continue
-            spaced.append(event)
-            if len(spaced) >= 4:
-                break
-        sfx_events = spaced
+        # Event-mapped SFX/camera/flash-tint plan (flags disableable).
+        event_plan = plan_render_events(
+            candidate, duration, hook_duration_sec, reframe_times,
+            bumbu_plan, reference_events, has_bgm=bool(resolved_bgm),
+        )
+        camera_events = event_plan["camera_events"]
+        sfx_events = event_plan["sfx_events"]
+        reference_events = event_plan["reference_events"]
+        if not event_plan["flags"]["camera_enabled"]:
+            reframe_times = []
         sfx_times = sfx_events
         t_bumbu_plan = time.perf_counter() - t0
         print(json.dumps({
@@ -2115,6 +2704,9 @@ def render_candidate(
             "camera_events": camera_events,
             "sfx_times_sec": [e["time_sec"] for e in sfx_events],
             "sfx_events": sfx_events,
+            "camera_markers": event_plan["camera_markers"],
+            "flash_tint_markers": event_plan["flash_tint_markers"],
+            "effect_flags": event_plan["flags"],
             "hook_duration_sec": hook_duration_sec,
             "clip_duration_sec": duration,
             "render_duration_sec": render_duration_sec,
@@ -2144,10 +2736,15 @@ def render_candidate(
             # Fused Single-Pass FFmpeg Path: eliminates intermediate base/visual MP4 passes & file I/O
             render_mode = "fused_single_pass"
             t0 = time.perf_counter()
-            create_ass_subtitle_file(
+            hook_kinetic_plan = create_ass_subtitle_file(
                 subtitle_cards, watermark_text, duration, ass_path,
                 hook_text=hook_text, bumbu_plan=bumbu_plan,
-                subtitle_style=candidate.get("subtitle_style"),
+                subtitle_style={
+                    **(candidate.get("subtitle_style") or {}),
+                    "hook_kinetic": candidate.get("hook_kinetic"),
+                    "hook_words": candidate.get("hook_words"),
+                    "hook_animation": event_plan["flags"]["hook_animation_enabled"],
+                },
             )
             t_ass_gen = time.perf_counter() - t0
 
@@ -2179,6 +2776,7 @@ def render_candidate(
                 active_source_path, active_trim_start, duration, crop_offset_x, str(public_base_video_path),
                 encoder=encoder, reframe_times_sec=reframe_times,
                 hook_duration_sec=hook_duration_sec,
+                reference_events=reference_events,
             )
             t_base = time.perf_counter() - t0
             if not ok_base:
@@ -2218,10 +2816,15 @@ def render_candidate(
                     else "staged_remotion_fallback_ass"
                 )
                 t_ass0 = time.perf_counter()
-                create_ass_subtitle_file(
+                hook_kinetic_plan = create_ass_subtitle_file(
                     subtitle_cards, watermark_text, duration, ass_path,
                     hook_text=hook_text, bumbu_plan=bumbu_plan,
-                    subtitle_style=candidate.get("subtitle_style"),
+                    subtitle_style={
+                        **(candidate.get("subtitle_style") or {}),
+                        "hook_kinetic": candidate.get("hook_kinetic"),
+                        "hook_words": candidate.get("hook_words"),
+                        "hook_animation": event_plan["flags"]["hook_animation_enabled"],
+                    },
                 )
                 t_ass_gen = time.perf_counter() - t_ass0
 
@@ -2267,6 +2870,12 @@ def render_candidate(
                 hook_duration_sec=hook_duration_sec,
             )
             if qa_payload is not None:
+                qa_payload["hook_kinetic"] = hook_kinetic_plan
+                qa_payload["camera_markers"] = event_plan["camera_markers"]
+                qa_payload["flash_tint_markers"] = event_plan["flash_tint_markers"]
+                qa_payload["sfx_events"] = sfx_events
+                qa_payload["effect_flags"] = event_plan["flags"]
+                qa_payload["subtitle_corrections"] = subtitle_correction_report
                 qa_meta_file = write_qa_metadata_file(
                     payload=qa_payload,
                     metadata_dir=temp_dir,
@@ -2309,6 +2918,10 @@ def render_candidate(
                 "camera_events": camera_events,
                 "sfx_times_sec": [e["time_sec"] for e in sfx_events],
                 "sfx_events": sfx_events,
+                "camera_markers": event_plan["camera_markers"],
+                "flash_tint_markers": event_plan["flash_tint_markers"],
+                "effect_flags": event_plan["flags"],
+                "hook_kinetic": hook_kinetic_plan,
                 "hook_duration_sec": hook_duration_sec,
                 "ass_bumbu_applied": render_mode != "staged_remotion" or not composited,
             },
@@ -2316,6 +2929,11 @@ def render_candidate(
             "bgm_path": str(resolved_bgm) if resolved_bgm else None,
             "bgm_ducking": "sidechaincompress threshold=0.05 ratio=4 attack=50ms release=450ms" if resolved_bgm else None,
             "sfx_events": sfx_events,
+            "camera_markers": event_plan["camera_markers"],
+            "flash_tint_markers": event_plan["flash_tint_markers"],
+            "effect_flags": event_plan["flags"],
+            "hook_kinetic": hook_kinetic_plan,
+            "subtitle_corrections": subtitle_correction_report,
             "render_segments": render_segments,
             "hallucinated_words_dropped": hallucinated_dropped,
             "qa_passed": qa_passed,

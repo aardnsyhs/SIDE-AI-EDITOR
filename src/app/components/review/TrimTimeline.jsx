@@ -1,5 +1,5 @@
 import React, { useRef, useState, useCallback, useMemo } from "react";
-import { RotateCcw, ArrowLeftToLine, ArrowRightToLine } from "lucide-react";
+import { RotateCcw, ArrowLeftToLine, ArrowRightToLine, Scissors } from "lucide-react";
 import {
   clampTrimRange,
   MAX_CLIP_SEC,
@@ -62,7 +62,13 @@ export default function TrimTimeline({
   onSeekEdited = null,
   onSplitSegment = null,
   onDeleteSegment = null,
+  onTrimSegmentEdge = null,
+  selectedSegIndex: controlledSegIndex = undefined,
+  onSelectSegment = null,
   onRetimeSubtitleCard = null,
+  onShiftSubtitleCard = null,
+  editMarkers = [],
+  onToggleEditMarker = null,
   onTrimChange,
   onSeek,
   onResetTrim,
@@ -76,7 +82,13 @@ export default function TrimTimeline({
   // is being dragged.
   const [hover, setHover] = useState(null);
   const [timelineZoom, setTimelineZoom] = useState(1.5);
-  const [selectedSegIndex, setSelectedSegIndex] = useState(null);
+  const [internalSegIndex, setInternalSegIndex] = useState(null);
+  const selectedSegIndex = controlledSegIndex !== undefined ? controlledSegIndex : internalSegIndex;
+  const setSelectedSegIndex = (idx) => {
+    if (onSelectSegment) onSelectSegment(idx);
+    if (controlledSegIndex === undefined) setInternalSegIndex(idx);
+  };
+  const segDragRef = useRef(null);
   const [selectedSubId, setSelectedSubId] = useState(null);
   const subTrackRef = useRef(null);
   const subDragRef = useRef(null);
@@ -377,9 +389,10 @@ export default function TrimTimeline({
               data-testid="timeline-split-btn"
               style={styles.actionBtn}
               onClick={() => onSplitSegment(editedTimeSec || 0)}
-              title="Split active segment at playhead (S)"
+              title="Cut at playhead: split the piece under the playhead (C or S). Click the ruler/segment to seek first, then cut."
+              aria-label="Cut at playhead"
             >
-              Split
+              <Scissors size={14} aria-hidden="true" /> Cut
             </button>
           )}
           {hasEditedSegments && onDeleteSegment && (
@@ -397,7 +410,7 @@ export default function TrimTimeline({
                   setSelectedSegIndex(null);
                 }
               }}
-              title="Delete selected segment and close gap (Del)"
+              title="Ripple delete selected piece: removes it and closes the gap (Del)"
             >
               Del Seg
             </button>
@@ -431,6 +444,19 @@ export default function TrimTimeline({
       {hasEditedSegments && (
         <div
           data-testid="edited-timeline-track"
+          onPointerMove={(e) => {
+            const drag = segDragRef.current;
+            if (!drag || !onTrimSegmentEdge) return;
+            const rect = e.currentTarget.getBoundingClientRect();
+            if (!rect || rect.width <= 0) return;
+            if (Math.abs(e.clientX - drag.startX) < 2) return;
+            drag.moved = true;
+            const dt = ((e.clientX - drag.startX) / rect.width) * displayDuration;
+            onTrimSegmentEdge(drag.renderIndex, drag.edge, drag.origSourceSec + dt, !drag.recorded);
+            drag.recorded = true;
+          }}
+          onPointerUp={() => { segDragRef.current = segDragRef.current?.moved ? { moved: true } : null; }}
+          onPointerCancel={() => { segDragRef.current = null; }}
           onClick={(e) => {
             if (!onSeekEdited) return;
             const rect = e.currentTarget.getBoundingClientRect();
@@ -479,10 +505,22 @@ export default function TrimTimeline({
                 key={seg.id}
                 data-testid={testId}
                 onClick={(e) => {
+                  if (segDragRef.current?.moved) { segDragRef.current = null; return; }
                   if (!seg.is_hook && typeof seg.render_index === "number") {
+                    // Seek to the clicked point inside the piece (not
+                    // its start) so click-ruler-then-Cut cuts there.
                     e.stopPropagation();
                     setSelectedSegIndex(seg.render_index);
-                    if (onSeekEdited) onSeekEdited(seg.edited_start_sec);
+                    if (onSeekEdited) {
+                      const track = e.currentTarget.parentElement;
+                      const rect = track?.getBoundingClientRect();
+                      if (rect && rect.width > 0) {
+                        const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+                        onSeekEdited(ratio * displayDuration);
+                      } else {
+                        onSeekEdited(seg.edited_start_sec);
+                      }
+                    }
                   }
                 }}
                 style={{
@@ -503,8 +541,43 @@ export default function TrimTimeline({
                   color: textColor,
                   overflow: "hidden",
                   whiteSpace: "nowrap",
+                  position: "relative",
                 }}
               >
+                {(() => {
+                  const rs = editedTimeline?.render_segments?.[seg.render_index];
+                  if (!rs || seg.is_hook || !onTrimSegmentEdge) return null;
+                  const handle = (edge, sourceSec) => (
+                    <span
+                      key={edge}
+                      data-testid={`timeline-seg-edge-${edge}`}
+                      title={`Drag to trim piece ${edge === "start" ? "start" : "end"}`}
+                      onPointerDown={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setSelectedSegIndex(seg.render_index);
+                        segDragRef.current = {
+                          renderIndex: seg.render_index, edge,
+                          startX: e.clientX, origSourceSec: sourceSec,
+                          moved: false, recorded: false,
+                        };
+                      }}
+                      onClick={(e) => e.stopPropagation()}
+                      style={{
+                        position: "absolute", top: 0, bottom: 0, width: 7,
+                        [edge === "start" ? "left" : "right"]: 0,
+                        cursor: "ew-resize", touchAction: "none", zIndex: 2,
+                        background: "rgba(255,255,255,0.18)",
+                      }}
+                    />
+                  );
+                  return (
+                    <>
+                      {Math.abs(seg.source_start_sec - rs.start_sec) < 0.001 && handle("start", rs.start_sec)}
+                      {Math.abs(seg.source_end_sec - rs.end_sec) < 0.001 && handle("end", rs.end_sec)}
+                    </>
+                  );
+                })()}
                 {seg.kind === "HOOK" ? `HOOK ${segDur.toFixed(1)}s` : `${seg.label} (${segDur.toFixed(1)}s)`}
               </div>
             );
@@ -529,10 +602,20 @@ export default function TrimTimeline({
           data-testid="timeline-subtitle-track"
           onPointerMove={(e) => {
             const drag = subDragRef.current;
-            if (!drag || !subTrackRef.current || !onRetimeSubtitleCard) return;
+            if (!drag || !subTrackRef.current) return;
             const rect = subTrackRef.current.getBoundingClientRect();
             if (!rect || rect.width <= 0) return;
             const dt = ((e.clientX - drag.startX) / rect.width) * displayDuration;
+            if (drag.edge === "move") {
+              if (!onShiftSubtitleCard || Math.abs(e.clientX - drag.startX) < 3) return;
+              drag.moved = true;
+              // Cumulative delta from drag start; workspace snaps the
+              // resulting start to the nearest speech onset.
+              onShiftSubtitleCard(drag.cardId, drag.absStart, dt, !drag.recorded);
+              drag.recorded = true;
+              return;
+            }
+            if (!onRetimeSubtitleCard) return;
             let nextStart = drag.origStart;
             let nextEnd = drag.origEnd;
             if (drag.edge === "start") {
@@ -548,7 +631,7 @@ export default function TrimTimeline({
               Number((drag.absEnd + deltaEnd).toFixed(3)),
             );
           }}
-          onPointerUp={() => { subDragRef.current = null; }}
+          onPointerUp={() => { subDragRef.current = subDragRef.current?.moved ? { moved: true } : null; }}
           onPointerCancel={() => { subDragRef.current = null; }}
           style={{
             position: "relative",
@@ -559,7 +642,7 @@ export default function TrimTimeline({
             marginBottom: 6,
             overflow: "hidden",
           }}
-          title="Subtitle Track (click block to seek, drag edges to retime within neighbor bounds)"
+          title="Subtitle Track (click block to seek, drag block to shift timing with speech-onset snap, drag edges to retime)"
         >
           {editedTimeline.editedSubtitleCards.map((card, idx, arr) => {
             const leftPct = (card.start_sec / displayDuration) * 100;
@@ -574,9 +657,18 @@ export default function TrimTimeline({
               <div
                 key={card.id || idx}
                 data-testid="timeline-subtitle-block"
+                onPointerDown={(e) => {
+                  if (!onShiftSubtitleCard) return;
+                  subDragRef.current = {
+                    cardId: card.id, edge: "move", startX: e.clientX,
+                    absStart, absEnd, moved: false, recorded: false,
+                  };
+                  e.currentTarget.setPointerCapture?.(e.pointerId);
+                }}
                 onClick={(e) => {
                   e.stopPropagation();
                   setSelectedSubId(card.id);
+                  if (subDragRef.current?.moved) { subDragRef.current = null; return; }
                   if (onSeekEdited) onSeekEdited(card.start_sec);
                 }}
                 style={{
@@ -596,7 +688,8 @@ export default function TrimTimeline({
                   padding: "0 3px",
                   overflow: "hidden",
                   whiteSpace: "nowrap",
-                  cursor: "pointer",
+                  cursor: onShiftSubtitleCard ? "grab" : "pointer",
+                touchAction: "none",
                 }}
                 title={`${card.text} (${card.start_sec.toFixed(1)}s-${card.end_sec.toFixed(1)}s)`}
               >
@@ -640,6 +733,44 @@ export default function TrimTimeline({
               </div>
             );
           })}
+        </div>
+      )}
+
+      {hasEditedSegments && Array.isArray(editMarkers) && editMarkers.length > 0 && (
+        <div
+          data-testid="timeline-marker-track"
+          style={{ position: "relative", height: 16, marginBottom: 6 }}
+          title="SFX / edit variation markers (click to enable or disable)"
+        >
+          {editMarkers.map((marker) => (
+            <button
+              key={marker.marker_id}
+              type="button"
+              data-testid="timeline-edit-marker"
+              data-marker-id={marker.marker_id}
+              data-enabled={marker.enabled ? "true" : "false"}
+              aria-pressed={Boolean(marker.enabled)}
+              aria-label={`${marker.kind}${marker.sfx_kind ? ` ${marker.sfx_kind}` : ""} marker at ${marker.at_sec.toFixed(2)}s, ${marker.enabled ? "enabled" : "disabled"}`}
+              title={`${marker.kind}${marker.sfx_kind ? ` ${marker.sfx_kind}` : ""} @ ${marker.at_sec.toFixed(2)}s (${marker.enabled ? "on, click to disable" : "off, click to enable"})`}
+              onClick={(e) => { e.stopPropagation(); onToggleEditMarker && onToggleEditMarker(marker.marker_id); }}
+              style={{
+                position: "absolute",
+                left: `${Math.max(0, Math.min(100, (marker.at_sec / displayDuration) * 100))}%`,
+                top: 1,
+                transform: "translateX(-50%)",
+                width: 14, height: 14, padding: 0, borderRadius: "50%",
+                border: `1px solid ${marker.kind === "sfx" ? colors.warning : colors.sky}`,
+                background: marker.enabled
+                  ? (marker.kind === "sfx" ? colors.warning : colors.sky)
+                  : "transparent",
+                opacity: marker.enabled ? 1 : 0.45,
+                cursor: onToggleEditMarker ? "pointer" : "default",
+                fontSize: 8, lineHeight: "12px", color: colors.black, fontWeight: 800,
+              }}
+            >
+              {marker.kind === "sfx" ? "S" : marker.kind.slice(0, 1).toUpperCase()}
+            </button>
+          ))}
         </div>
       )}
 

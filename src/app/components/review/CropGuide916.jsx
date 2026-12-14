@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import layoutConfig from '../../../../config/layout.json';
 import typographyConfig from '../../../../config/typography.json';
 import { colors } from '../../theme';
+import { HOOK_KINETIC, hookWordKineticState } from '../../../../shared/subtitleUtils';
 import bungeeRegularUrl from '../../../../assets/fonts/Bungee-Regular.ttf';
 import montserratBoldUrl from '../../../../assets/fonts/Montserrat-Bold.ttf';
 
@@ -26,6 +27,7 @@ export default function CropGuide916({
   isContextSegment = false,
   isHookSegment = false,
   hookText = '',
+  hookElapsedSec = 0,
   subtitleStyle = null,
   activeSubtitleCard = null,
   activeWordIndex = -1,
@@ -349,8 +351,11 @@ export default function CropGuide916({
                 fontSize: 64,
                 lineHeight: 1.12,
                 color: '#FFFFFF',
-                WebkitTextStroke: '7px #000000',
-                paintOrder: 'stroke fill',
+                // No outline/stroke on the hook (Mazino 2026-12-14):
+                // matches subtitle style (stroke_width_px 0), soft
+                // shadow only. ASS hook must likewise emit no border.
+                WebkitTextStroke: '0px transparent',
+                textShadow: '0px 4px 14px rgba(0, 0, 0, 0.55)',
                 filter: subtitleShadowFilter,
                 textTransform: 'uppercase',
                 whiteSpace: 'pre-wrap',
@@ -358,7 +363,25 @@ export default function CropGuide916({
                 userSelect: 'none',
               }}
             >
-              {hookText.trim()}
+              {hookText.trim().split(/\s+/).filter(Boolean).map((word, wordIdx) => {
+                const state = hookWordKineticState(wordIdx, hookElapsedSec, HOOK_KINETIC);
+                return (
+                  <React.Fragment key={`${wordIdx}-${word}`}>
+                    {wordIdx > 0 ? ' ' : ''}
+                    <span
+                      data-testid="preview-hook-word"
+                      data-visible={state.visible ? 'true' : 'false'}
+                      style={{
+                        display: 'inline-block',
+                        opacity: state.opacity,
+                        transform: `translateY(${state.translateYPx}px) scale(${state.scale})`,
+                      }}
+                    >
+                      {word}
+                    </span>
+                  </React.Fragment>
+                );
+              })}
             </div>
           )}
 

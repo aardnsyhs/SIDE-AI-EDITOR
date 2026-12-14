@@ -11,6 +11,7 @@ import {
   EyeOff,
   Repeat,
   Ruler,
+  Scissors,
 } from 'lucide-react';
 import CropGuide916 from './CropGuide916';
 import layoutConfig from '../../../../config/layout.json';
@@ -47,6 +48,8 @@ export default function MasterPlayer({
   seekTargetSec = null,
   onToggleFocusPreview,
   referenceEvents = [],
+  onCutAtPlayhead = null,
+  onDeleteSegmentAtPlayhead = null,
 }) {
   const videoRef = useRef(null);
   const lastSyncTimeRef = useRef(0);
@@ -78,6 +81,7 @@ export default function MasterPlayer({
     return 'footage';
   });
   const [videoError, setVideoError] = useState(null);
+  const [cutMenu, setCutMenu] = useState(null); // {x,y} preview context menu
 
   const updatePreviewMode = useCallback((mode) => {
     const next = mode === 'footage' ? 'footage' : 'composition';
@@ -526,8 +530,14 @@ export default function MasterPlayer({
               ? 'min(100cqh, calc(100cqw * 9 / 16))'
               : 'min(100cqh, calc(100cqw * 16 / 9))',
         }}
-        onClick={handleViewportClick}
+        onClick={(e) => { setCutMenu(null); handleViewportClick(e); }}
         onDoubleClick={handleViewportDoubleClick}
+        onContextMenu={(e) => {
+          if (!onCutAtPlayhead && !onDeleteSegmentAtPlayhead) return;
+          e.preventDefault();
+          const rect = e.currentTarget.getBoundingClientRect();
+          setCutMenu({ x: e.clientX - rect.left, y: e.clientY - rect.top });
+        }}
         title="Click to play or pause, double-click for Focus Preview"
         aria-label="Video preview: click to play or pause, double-click for Focus Preview"
       >
@@ -628,6 +638,45 @@ export default function MasterPlayer({
             return null;
           })}
 
+        {cutMenu && (
+          <div
+            data-testid="preview-cut-menu"
+            role="menu"
+            onClick={(e) => e.stopPropagation()}
+            style={{
+              position: 'absolute', left: cutMenu.x, top: cutMenu.y, zIndex: 30,
+              background: colors.surface || '#1a1a1a', border: `1px solid ${colors.border}`,
+              borderRadius: 6, padding: 4, display: 'flex', flexDirection: 'column', gap: 2,
+              boxShadow: '0 8px 24px rgba(0,0,0,0.45)',
+            }}
+          >
+            {onCutAtPlayhead && (
+              <button
+                type="button" role="menuitem" data-testid="preview-cut-at-playhead"
+                style={styles.cutMenuBtn}
+                onClick={() => { setCutMenu(null); onCutAtPlayhead(editedTime); }}
+              >
+                <Scissors size={13} aria-hidden="true" /> Cut at playhead (C)
+              </button>
+            )}
+            {onDeleteSegmentAtPlayhead && (
+              <button
+                type="button" role="menuitem" data-testid="preview-delete-piece-at-playhead"
+                style={styles.cutMenuBtn}
+                onClick={() => { setCutMenu(null); onDeleteSegmentAtPlayhead(editedTime); }}
+              >
+                Ripple delete piece at playhead
+              </button>
+            )}
+            <button
+              type="button" role="menuitem" style={styles.cutMenuBtn}
+              onClick={() => setCutMenu(null)}
+            >
+              Close
+            </button>
+          </div>
+        )}
+
         {/* 9:16 Portrait Framing Guide & Live Subtitle Overlay */}
         <CropGuide916
           cropOffsetX={safeCropOffsetX}
@@ -639,6 +688,7 @@ export default function MasterPlayer({
           isContextSegment={isContextSegment}
           isHookSegment={isHookSegment}
           hookText={editedTimeline?.hookText || ''}
+          hookElapsedSec={isHookSegment ? editedTime : 0}
           subtitleStyle={subtitleStyle}
           activeSubtitleCard={activeSubtitleCard}
           activeWordIndex={activeWordIndex}
@@ -744,6 +794,24 @@ export default function MasterPlayer({
             </TooltipTrigger>
             <TooltipContent>Loop Trim Bounds</TooltipContent>
           </Tooltip>
+
+          {onCutAtPlayhead && (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <button
+                  type="button"
+                  data-testid="player-cut-btn"
+                  style={styles.iconBtn}
+                  onClick={() => onCutAtPlayhead(editedTime)}
+                  title="Cut at playhead (C or S)"
+                  aria-label="Cut at playhead"
+                >
+                  <Scissors size={16} aria-hidden="true" />
+                </button>
+              </TooltipTrigger>
+              <TooltipContent>Cut at playhead (C or S)</TooltipContent>
+            </Tooltip>
+          )}
         </div>
 
         {/* Crop Offset Slider */}
@@ -992,6 +1060,11 @@ const styles = {
     alignItems: 'center',
     gap: 3,
     flexShrink: 0,
+  },
+  cutMenuBtn: {
+    display: 'flex', alignItems: 'center', gap: 6, background: 'transparent',
+    border: 'none', color: colors.text, fontSize: 12, padding: '6px 10px',
+    cursor: 'pointer', textAlign: 'left', borderRadius: 4, whiteSpace: 'nowrap',
   },
   iconBtn: {
     display: 'flex',

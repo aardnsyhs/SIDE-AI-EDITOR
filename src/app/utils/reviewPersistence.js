@@ -15,6 +15,10 @@ function buildReviewStatePayload(jobId, candidates) {
       hook_text: c.hook_text || '',
       ...(Array.isArray(c.beat_times_sec) ? { beat_times_sec: c.beat_times_sec.slice() } : {}),
       ...(Array.isArray(c.emphasis_words) ? { emphasis_words: c.emphasis_words.slice() } : {}),
+      ...(Array.isArray(c.disabled_edit_markers) ? { disabled_edit_markers: c.disabled_edit_markers.slice() } : {}),
+      ...(c.subtitle_style ? { subtitle_style: { ...c.subtitle_style } } : {}),
+      ...(c.reference_toggles ? { reference_toggles: { ...c.reference_toggles } } : {}),
+      ...(Array.isArray(c.custom_render_segments) ? { custom_render_segments: c.custom_render_segments.map((s) => ({ ...s })) } : {}),
       ...(c.has_custom_subtitles ? { subtitle_cards: cloneSubtitleCards(c.subtitle_cards || []) } : {}),
     };
   }
@@ -186,6 +190,10 @@ function mergeLoadedCandidatesWithLocalEdits(freshCandidates, currentCandidates,
       hook_text: local.hook_text || '',
       beat_times_sec: Array.isArray(local.beat_times_sec) ? local.beat_times_sec.slice() : fresh.beat_times_sec,
       emphasis_words: Array.isArray(local.emphasis_words) ? local.emphasis_words.slice() : fresh.emphasis_words,
+      disabled_edit_markers: Array.isArray(local.disabled_edit_markers) ? local.disabled_edit_markers.slice() : fresh.disabled_edit_markers,
+      subtitle_style: local.subtitle_style ? { ...local.subtitle_style } : fresh.subtitle_style,
+      reference_toggles: local.reference_toggles ? { ...local.reference_toggles } : fresh.reference_toggles,
+      custom_render_segments: Array.isArray(local.custom_render_segments) ? local.custom_render_segments.map((s) => ({ ...s })) : fresh.custom_render_segments,
       subtitle_cards: cloneSubtitleCards(local.subtitle_cards || []),
       has_custom_subtitles: Boolean(local.has_custom_subtitles),
     };

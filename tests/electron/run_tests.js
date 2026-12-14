@@ -5423,7 +5423,7 @@ test("Block 4E-4: direct analysisIpc and renderIpc handlers enforce compatibilit
   }
 });
 
-test("Block 4E-5: shared/subtitleUtils preserves 38 exports, shim identity, extractAcousticEvents, and Node/DOM independence", () => {
+test("Block 4E-5: shared/subtitleUtils preserves 46 exports, shim identity, extractAcousticEvents, and Node/DOM independence", () => {
   const repoRoot = path.resolve(__dirname, "..", "..");
   const sharedPath = path.join(repoRoot, "shared", "subtitleUtils.js");
   const shimPath = path.join(
@@ -5476,9 +5476,17 @@ test("Block 4E-5: shared/subtitleUtils preserves 38 exports, shim identity, extr
     "wordsAlignWithText",
     "normalizeSubtitleCardsForDisplay",
     "shiftSubtitleCards",
+    "SNAP_THRESHOLD_SEC",
+    "HOOK_KINETIC",
+    "collectSpeechOnsets",
+    "snapToSpeechOnset",
+    "shiftSubtitleCard",
+    "applyWordEdit",
+    "hookWordKineticState",
+    "buildHookWordTimings",
   ];
 
-  assert.strictEqual(Object.keys(sharedMod).length, 38);
+  assert.strictEqual(Object.keys(sharedMod).length, 46);
   assert.deepStrictEqual(
     Object.keys(sharedMod).sort(),
     [...expectedExports].sort(),
@@ -5501,7 +5509,7 @@ test("Block 4E-5: shared/subtitleUtils preserves 38 exports, shim identity, extr
   const sharedSrc = fs.readFileSync(sharedPath, "utf8");
   const sandbox = { module: { exports: {} }, exports: {} };
   vm.runInNewContext(sharedSrc, sandbox);
-  assert.strictEqual(Object.keys(sandbox.module.exports).length, 38);
+  assert.strictEqual(Object.keys(sandbox.module.exports).length, 46);
 
   // Direct extractAcousticEvents coverage (top-level, nested intervals, combined, empty/invalid inputs)
   assert.deepStrictEqual(sharedMod.extractAcousticEvents(null), []);
@@ -15710,6 +15718,191 @@ test("P2 setup drive single-flight and stale folder recreation", async () => {
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+
+test("Review edits: drag-shift snaps to speech onset, clamps to neighbours, offset persists on card", () => {
+  const u = require("../../shared/subtitleUtils");
+  const cards = [
+    { id: "a", start_sec: 10, end_sec: 11, text: "halo dunia", source: "ai", timing_corrected: true,
+      words: [{ word: "halo", start_sec: 10, end_sec: 10.4 }, { word: "dunia", start_sec: 10.5, end_sec: 11 }] },
+    { id: "b", start_sec: 12, end_sec: 13, text: "gas", source: "ai", timing_corrected: true,
+      words: [{ word: "gas", start_sec: 12, end_sec: 13 }] },
+  ];
+  const onsets = u.collectSpeechOnsets(cards, [{ start_sec: 10.5, end_sec: 11, text: "x" }]);
+  assert.deepStrictEqual(onsets, [10, 10.5, 12]);
+  // Drag +0.42: desired start 10.42 snaps to onset 10.5 within 0.25s.
+  const snapped = u.shiftSubtitleCard(cards, "a", 0.42, { onsets });
+  assert.strictEqual(snapped.snappedToSec, 10.5);
+  assert.strictEqual(snapped.cards[0].start_sec, 10.5);
+  assert.strictEqual(snapped.cards[0].end_sec, 11.5);
+  assert.strictEqual(snapped.cards[0].words[1].start_sec, 11);
+  assert.strictEqual(snapped.cards[0].timing_offset_sec, 0.5);
+  // No snap outside threshold; clamp at neighbour (b starts 12, dur 1).
+  const clamped = u.shiftSubtitleCard(snapped.cards, "a", 5, { onsets: [] });
+  assert.strictEqual(clamped.cards[0].start_sec, 11);
+  assert.strictEqual(clamped.cards[0].timing_offset_sec, 1);
+  // Offset survives clone (review_state channel) and handoff projection.
+  assert.strictEqual(u.cloneSubtitleCards(clamped.cards)[0].timing_offset_sec, 1);
+  const projected = u.projectSubtitleCardsForHandoff(clamped.cards, 9, 14);
+  assert.strictEqual(projected[0].start_sec, 2);
+  assert.strictEqual(projected[0].timing_offset_sec, 1);
+  // Shifting back to origin clears the offset record.
+  const back = u.shiftSubtitleCard(clamped.cards, "a", -1, { onsets: [] });
+  assert.strictEqual(back.cards[0].timing_offset_sec, undefined);
+});
+
+test("Review edits: per-word edit preserves timing, records word_edits, export uses edited text", () => {
+  const u = require("../../shared/subtitleUtils");
+  const cards = [
+    { id: "a", start_sec: 10, end_sec: 11, text: "halo dunia", source: "ai", timing_corrected: true,
+      words: [{ word: "halo", start_sec: 10, end_sec: 10.4 }, { word: "dunia", start_sec: 10.5, end_sec: 11 }] },
+  ];
+  const edited = u.applyWordEdit(cards, "a", 1, "semua");
+  assert.strictEqual(edited[0].text, "halo semua");
+  assert.strictEqual(edited[0].words[1].word, "semua");
+  assert.strictEqual(edited[0].words[1].start_sec, 10.5);
+  assert.deepStrictEqual(edited[0].word_edits, { 1: { text: "semua", original: "dunia" } });
+  assert.deepStrictEqual(u.cloneSubtitleCards(edited)[0].word_edits, edited[0].word_edits);
+  const projected = u.projectSubtitleCardsForHandoff(edited, 9, 12);
+  assert.strictEqual(projected[0].text, "HALO SEMUA");
+  assert.strictEqual(projected[0].words[1].word, "SEMUA");
+  // Re-edit keeps original; editing back clears the record.
+  const reEdited = u.applyWordEdit(edited, "a", 1, "kawan");
+  assert.strictEqual(reEdited[0].word_edits[1].original, "dunia");
+  assert.strictEqual(u.applyWordEdit(reEdited, "a", 1, "dunia")[0].word_edits, undefined);
+  assert.throws(() => u.applyWordEdit(cards, "a", 0, "dua kata"), /single/);
+  assert.throws(() => u.applyWordEdit(cards, "a", 5, "x"), /no timed word/);
+});
+
+test("Review edits: hook kinetic constants, word state/timings, no hook outline in preview", () => {
+  const u = require("../../shared/subtitleUtils");
+  assert.strictEqual(u.hookWordKineticState(0, 0).visible, true);
+  assert.strictEqual(u.hookWordKineticState(2, 0.1).visible, false);
+  const mid = u.hookWordKineticState(0, u.HOOK_KINETIC.popMs / 1000);
+  assert.strictEqual(mid.scale, 1);
+  assert.strictEqual(mid.translateYPx, 0);
+  assert.strictEqual(mid.opacity, 1);
+  const timings = u.buildHookWordTimings("gas sekarang juga", 1.5);
+  assert.deepStrictEqual(timings.map((t) => t.start_sec), [0, 0.09, 0.18]);
+  assert.strictEqual(timings[2].end_sec, 1.5);
+  const cropSrc = fs.readFileSync(path.join(__dirname, "../../src/app/components/review/CropGuide916.jsx"), "utf8");
+  assert.ok(!cropSrc.includes("WebkitTextStroke: '7px"), "hook must not carry black outline");
+  assert.ok(cropSrc.includes("hookWordKineticState"));
+  assert.ok(cropSrc.includes("preview-hook-word"));
+});
+
+test("Review edits: edit markers annotate/toggle and UI wiring is present", () => {
+  const e = require("../../shared/editedTimeline");
+  const events = [
+    { kind: "sfx", sfx_kind: "pop", at_sec: 2 },
+    { kind: "zoom", at_sec: 5 },
+  ];
+  const annotated = e.annotateEditMarkers(events, ["sfx:pop@2.000"]);
+  assert.strictEqual(annotated[0].enabled, false);
+  assert.strictEqual(annotated[1].enabled, true);
+  assert.deepStrictEqual(e.toggleEditMarker(["sfx:pop@2.000"], "sfx:pop@2.000"), []);
+  assert.deepStrictEqual(e.toggleEditMarker([], "zoom@5.000"), ["zoom@5.000"]);
+  const trimSrc = fs.readFileSync(path.join(__dirname, "../../src/app/components/review/TrimTimeline.jsx"), "utf8");
+  assert.ok(trimSrc.includes("timeline-edit-marker"));
+  assert.ok(trimSrc.includes("onShiftSubtitleCard"));
+  const panelSrc = fs.readFileSync(path.join(__dirname, "../../src/app/components/review/SubtitleEditorPanel.jsx"), "utf8");
+  assert.ok(panelSrc.includes("word-edit-input"));
+  assert.ok(panelSrc.includes("applyWordEdit"));
+  const wsSrc = fs.readFileSync(path.join(__dirname, "../../src/app/views/HighlightReviewWorkspace.jsx"), "utf8");
+  for (const key of ["disabled_edit_markers", "disabled_sfx_times_sec", "subtitle_timing_offsets", "hook_kinetic", "hook_words", "sfx_enabled"]) {
+    assert.ok(wsSrc.includes(key), `export payload missing ${key}`);
+  }
+});
+
+
+test("Manual cut: cut anywhere, ripple delete, piece edge trim, export/persistence parity, UI wiring", () => {
+  const e = require("../../shared/editedTimeline");
+  const base = { trimStartSec: 10, trimEndSec: 40, hookText: "H", subtitleCards: [{ id: "a", start_sec: 10, end_sec: 40, text: "x" }] };
+  const tl = e.buildEditedTimeline(base); // hook 1.5 + one piece 10-40
+  assert.deepStrictEqual(tl.render_segments, [{ start_sec: 10, end_sec: 40 }]);
+
+  // Cut anywhere: 0.2s into the piece works (old 0.4s guard refused).
+  const nearEdge = e.splitRenderSegmentAt(tl, 1.7);
+  assert.deepStrictEqual(nearEdge, [{ start_sec: 10, end_sec: 10.2 }, { start_sec: 10.2, end_sec: 40 }]);
+  // No cut on the hook or exactly on a piece boundary.
+  assert.strictEqual(e.splitRenderSegmentAt(tl, 0.5), null);
+  assert.strictEqual(e.splitRenderSegmentAt(tl, 1.5), null);
+  // Mid cut, then cut again inside the second piece.
+  const cut1 = e.splitRenderSegmentAt(tl, 16.5); // source 25
+  const tl2 = e.buildEditedTimeline({ ...base, customRenderSegments: cut1 });
+  const cut2 = e.splitRenderSegmentAt(tl2, 21.5); // source 30
+  assert.strictEqual(cut2.length, 3);
+
+  // Ripple delete: gap closes, total shrinks by the piece, pieces stay
+  // contiguous on the edited timeline.
+  const afterDel = e.deleteRenderSegmentAt(cut2, 1); // remove 25-30
+  const tlDel = e.buildEditedTimeline({ ...base, customRenderSegments: afterDel });
+  assert.strictEqual(tlDel.totalEditedSec, tl.totalEditedSec - 5);
+  assert.strictEqual(tlDel.renderSegOffsets[1].edited_start_sec, tlDel.renderSegOffsets[0].edited_end_sec);
+
+  // Piece-at-playhead lookup (hook = null).
+  assert.strictEqual(e.renderSegmentIndexAtEditedSec(tlDel, 0.5), null);
+  assert.strictEqual(e.renderSegmentIndexAtEditedSec(tlDel, 20), 1);
+
+  // Edge trim: shrink, extend into gap, clamp at neighbour / bounds /
+  // min duration, no-op and invalid return null (no undo entry).
+  const pieces = [{ start_sec: 10, end_sec: 20 }, { start_sec: 25, end_sec: 40 }];
+  assert.deepStrictEqual(e.trimRenderSegmentEdge(pieces, 0, "end", 18)[0], { start_sec: 10, end_sec: 18 });
+  assert.deepStrictEqual(e.trimRenderSegmentEdge(pieces, 0, "end", 23)[0], { start_sec: 10, end_sec: 23 });
+  assert.deepStrictEqual(e.trimRenderSegmentEdge(pieces, 0, "end", 30)[0], { start_sec: 10, end_sec: 25 });
+  assert.deepStrictEqual(e.trimRenderSegmentEdge(pieces, 1, "start", 5)[1], { start_sec: 20, end_sec: 40 });
+  assert.deepStrictEqual(
+    e.trimRenderSegmentEdge(pieces, 1, "end", 99, { boundsEndSec: 40 }), null,
+  );
+  assert.deepStrictEqual(e.trimRenderSegmentEdge(pieces, 0, "start", 19.99)[0], { start_sec: 19.9, end_sec: 20 });
+  assert.strictEqual(e.trimRenderSegmentEdge(pieces, 0, "end", 20), null);
+  assert.strictEqual(e.trimRenderSegmentEdge(pieces, 9, "end", 20), null);
+  assert.strictEqual(e.trimRenderSegmentEdge(pieces, 0, "middle", 20), null);
+  // Trimmed pieces rebuild preview identically (parity source of truth).
+  const trimmed = e.trimRenderSegmentEdge(pieces, 0, "end", 18);
+  const tlTrim = e.buildEditedTimeline({ ...base, customRenderSegments: trimmed });
+  assert.deepStrictEqual(tlTrim.render_segments, trimmed);
+
+  // Persistence: custom_render_segments survives save payload + reload merge.
+  const rp = require("../../src/app/utils/reviewPersistence");
+  const cand = { id: "c1", status: "APPROVED", custom_render_segments: cut2 };
+  const payload = rp.buildReviewStatePayload("job1", [cand]);
+  const saved = JSON.stringify(payload);
+  assert.ok(saved.includes("custom_render_segments"), "save payload keeps cut pieces");
+  const merged = rp.mergeLoadedCandidatesWithLocalEdits([{ id: "c1", status: "PENDING" }], [cand], new Set(["c1"]));
+  assert.deepStrictEqual(merged[0].custom_render_segments, cut2);
+
+  // Export parity: handoff buildEditedTimeline must receive the pieces.
+  const wsSrc = fs.readFileSync(path.join(__dirname, "../../src/app/views/HighlightReviewWorkspace.jsx"), "utf8");
+  const exportBlock = wsSrc.slice(wsSrc.indexOf("approved_candidates:"));
+  assert.ok(exportBlock.includes("customRenderSegments: c.custom_render_segments"),
+    "export payload render_segments must come from manual cut pieces");
+  assert.ok(wsSrc.includes('lower === "c"'), "C cuts at playhead");
+  assert.ok(wsSrc.includes('"Delete"'), "Del ripple-deletes selected piece");
+  assert.ok(wsSrc.includes("onCutAtPlayhead={handleSplitSegmentAtPlayhead}"));
+  assert.ok(wsSrc.includes("onTrimSegmentEdge={handleTrimSegmentEdge}"));
+
+  // UI: player cut button + preview context menu wiring, timeline Cut
+  // button and draggable piece edges render.
+  const MasterPlayer = loadJsxComponentForTest("../../src/app/components/review/MasterPlayer.jsx");
+  const mpHtml = renderToStaticMarkup(React.createElement(MasterPlayer, {
+    src: "file:///tmp/test.mp4", editedTimeline: tl,
+    onCutAtPlayhead: () => {}, onDeleteSegmentAtPlayhead: () => {},
+  }));
+  assert.ok(mpHtml.includes('data-testid="player-cut-btn"'));
+  const mpSrc = fs.readFileSync(path.join(__dirname, "../../src/app/components/review/MasterPlayer.jsx"), "utf8");
+  assert.ok(mpSrc.includes("preview-cut-menu") && mpSrc.includes("onContextMenu"));
+  const TrimTimeline = loadJsxComponentForTest("../../src/app/components/review/TrimTimeline.jsx");
+  const tlHtml = renderToStaticMarkup(React.createElement(TrimTimeline, {
+    currentSec: 26, totalDurationSec: 100, originalStartSec: 10, originalEndSec: 40,
+    trimStartSec: 10, trimEndSec: 40, editedTimeline: tl2, editedTimeSec: 5,
+    onTrimChange: () => {}, onSeek: () => {}, onSeekEdited: () => {},
+    onSplitSegment: () => {}, onDeleteSegment: () => {}, onTrimSegmentEdge: () => {},
+  }));
+  assert.ok(tlHtml.includes('data-testid="timeline-split-btn"') && tlHtml.includes("Cut"));
+  assert.ok(tlHtml.includes('data-testid="timeline-seg-edge-start"'));
+  assert.ok(tlHtml.includes('data-testid="timeline-seg-edge-end"'));
 });
 
 // Summary runner

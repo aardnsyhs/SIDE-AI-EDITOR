@@ -316,7 +316,9 @@ function sourceTimeToEditedTime(timeline, sourceSec) {
   return timeline.totalEditedSec;
 }
 
-function splitRenderSegmentAt(timeline, editedSec, minPartSec = 0.4) {
+// Manual cut at the playhead: minPartSec only guards against degenerate
+// slivers, so a cut lands anywhere except within 0.1s of a piece edge.
+function splitRenderSegmentAt(timeline, editedSec, minPartSec = 0.1) {
   if (!timeline || !Array.isArray(timeline.renderSegOffsets)) return null;
   const mapped = editedTimeToSourceTime(timeline, editedSec);
   if (mapped.isHook) return null;
@@ -335,10 +337,88 @@ function splitRenderSegmentAt(timeline, editedSec, minPartSec = 0.4) {
   return didSplit ? next : null;
 }
 
+// Ripple delete is the only delete: pieces are a plain source-segment
+// list and buildEditedTimeline lays them out contiguously, so removing
+// one closes the gap and totalEditedSec shrinks by that piece.
 function deleteRenderSegmentAt(renderSegments, renderIndex) {
   if (!Array.isArray(renderSegments) || renderSegments.length <= 1) return null;
   if (renderIndex < 0 || renderIndex >= renderSegments.length) return null;
   return renderSegments.filter((_, idx) => idx !== renderIndex).map((s) => ({ ...s }));
+}
+
+// Trim one piece's edge to a new source time. The edge may extend into
+// a neighbouring gap but never overlap the neighbouring piece, never
+// shrink the piece below minDurSec, and never leave [boundsStartSec,
+// boundsEndSec] (the candidate trim bounds). Returns null when the
+// request is invalid or a no-op, so callers skip undo history.
+function trimRenderSegmentEdge(renderSegments, renderIndex, edge, newSourceSec, options = {}) {
+  if (!Array.isArray(renderSegments) || renderSegments.length === 0) return null;
+  if (edge !== 'start' && edge !== 'end') return null;
+  const idx = Number(renderIndex);
+  if (!Number.isInteger(idx) || idx < 0 || idx >= renderSegments.length) return null;
+  const target = Number(newSourceSec);
+  if (!Number.isFinite(target)) return null;
+  const minDurSec = Math.max(0.05, Number(options.minDurSec) || 0.1);
+  const boundsStart = Number.isFinite(Number(options.boundsStartSec)) ? Number(options.boundsStartSec) : 0;
+  const boundsEnd = Number.isFinite(Number(options.boundsEndSec)) ? Number(options.boundsEndSec) : Infinity;
+  const seg = renderSegments[idx];
+  if (!seg || !Number.isFinite(seg.start_sec) || !Number.isFinite(seg.end_sec)) return null;
+  let nextStart = seg.start_sec;
+  let nextEnd = seg.end_sec;
+  if (edge === 'start') {
+    const floor = Math.max(boundsStart, idx > 0 ? renderSegments[idx - 1].end_sec : boundsStart);
+    nextStart = round3(Math.max(floor, Math.min(seg.end_sec - minDurSec, target)));
+  } else {
+    const ceil = Math.min(boundsEnd, idx < renderSegments.length - 1 ? renderSegments[idx + 1].start_sec : boundsEnd);
+    nextEnd = round3(Math.min(ceil, Math.max(seg.start_sec + minDurSec, target)));
+  }
+  if (nextEnd - nextStart < minDurSec - 0.001) return null;
+  if (Math.abs(nextStart - seg.start_sec) < 0.001 && Math.abs(nextEnd - seg.end_sec) < 0.001) return null;
+  return renderSegments.map((s, i) => (i === idx ? { start_sec: nextStart, end_sec: nextEnd } : { ...s }));
+}
+
+// Which render piece contains an edited-timeline time (null on the hook
+// or outside). Used by ripple-delete-piece-at-playhead.
+function renderSegmentIndexAtEditedSec(timeline, editedSec) {
+  if (!timeline || !Array.isArray(timeline.renderSegOffsets)) return null;
+  const t = Number(editedSec);
+  if (!Number.isFinite(t)) return null;
+  for (let i = 0; i < timeline.renderSegOffsets.length; i += 1) {
+    const seg = timeline.renderSegOffsets[i];
+    if (t >= seg.edited_start_sec && t < seg.edited_end_sec) return i;
+  }
+  return null;
+}
+
+// Edit-variation markers (SFX / zoom / flash / ... reference events on
+// the edited timeline). A marker's identity is its kind + edited time
+// (+ sfx kind), stable across re-derivation from the same preset, so
+// the user's disabled set survives preview/export round trips.
+function editMarkerId(event) {
+  if (!event || typeof event !== 'object') return null;
+  const at = Number(event.at_sec);
+  if (!Number.isFinite(at)) return null;
+  const kind = String(event.kind || 'event');
+  const sub = event.sfx_kind ? `:${event.sfx_kind}` : '';
+  return `${kind}${sub}@${round3(at).toFixed(3)}`;
+}
+
+function annotateEditMarkers(events, disabledMarkerIds) {
+  const disabled = new Set(Array.isArray(disabledMarkerIds) ? disabledMarkerIds : []);
+  return (Array.isArray(events) ? events : [])
+    .map((ev) => {
+      const id = editMarkerId(ev);
+      return id ? { ...ev, marker_id: id, enabled: !disabled.has(id) } : null;
+    })
+    .filter(Boolean)
+    .sort((a, b) => a.at_sec - b.at_sec);
+}
+
+function toggleEditMarker(disabledMarkerIds, markerId) {
+  const disabled = new Set(Array.isArray(disabledMarkerIds) ? disabledMarkerIds : []);
+  if (disabled.has(markerId)) disabled.delete(markerId);
+  else if (markerId) disabled.add(markerId);
+  return [...disabled].sort();
 }
 
 module.exports = {
@@ -353,4 +433,9 @@ module.exports = {
   sourceTimeToEditedTime,
   splitRenderSegmentAt,
   deleteRenderSegmentAt,
+  trimRenderSegmentEdge,
+  renderSegmentIndexAtEditedSec,
+  editMarkerId,
+  annotateEditMarkers,
+  toggleEditMarker,
 };

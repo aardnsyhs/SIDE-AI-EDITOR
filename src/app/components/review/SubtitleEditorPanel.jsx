@@ -27,6 +27,7 @@ import {
   resolveSplitTargetSec,
   suggestManualCardBounds,
   getSubtitleCardWarnings,
+  applyWordEdit,
 } from '../../utils/subtitleUtils';
 import { colors } from '../../theme';
 import { Input } from '../ui/input';
@@ -48,6 +49,8 @@ function fmtTimecode(sec) {
 
 function cardsDifferFromAi(card, aiCard) {
   if (!aiCard) return false;
+  if (card.word_edits && Object.keys(card.word_edits).length > 0) return true;
+  if (card.timing_offset_sec) return true;
   if (card.text !== aiCard.text) return true;
   if (Math.abs(card.start_sec - aiCard.start_sec) > 1e-3) return true;
   if (Math.abs(card.end_sec - aiCard.end_sec) > 1e-3) return true;
@@ -91,6 +94,11 @@ export default function SubtitleEditorPanel({
   // Inline text draft state
   const [editingTextCardId, setEditingTextCardId] = useState(null);
   const [textDraft, setTextDraft] = useState('');
+  // Per-word inline edit: { cardId, wordIndex } + draft token. Timing
+  // is preserved by applyWordEdit; commit goes through commitCards so
+  // undo/redo and review_state persistence apply as for any edit.
+  const [editingWord, setEditingWord] = useState(null);
+  const [wordDraft, setWordDraft] = useState('');
 
   // Timing draft state per card: { [cardId]: { startStr, endStr } }
   const [timingDrafts, setTimingDrafts] = useState({});
@@ -114,6 +122,8 @@ export default function SubtitleEditorPanel({
       candidateIdRef.current = nextId;
       setEditingTextCardId(null);
       setTextDraft('');
+      setEditingWord(null);
+      setWordDraft('');
       setTimingDrafts({});
       setIsAddOpen(false);
       setAddText('');
@@ -150,6 +160,27 @@ export default function SubtitleEditorPanel({
       return { ok: false, error: err.message };
     }
   }, [editingTextCardId, textDraft, candidate, commitCards]);
+
+  const commitWordDraft = useCallback(() => {
+    if (!editingWord || !candidate) return { ok: true };
+    const currentCard = cardsRef.current.find((c) => c.id === editingWord.cardId);
+    if (currentCard?.words?.[editingWord.wordIndex]?.word === wordDraft.trim()) {
+      setEditingWord(null);
+      setWordDraft('');
+      return { ok: true };
+    }
+    try {
+      const next = applyWordEdit(cardsRef.current, editingWord.cardId, editingWord.wordIndex, wordDraft);
+      commitCards(next, true);
+      setEditingWord(null);
+      setWordDraft('');
+      setValidationError(null);
+      return { ok: true };
+    } catch (err) {
+      setValidationError(err.message);
+      return { ok: false, error: err.message };
+    }
+  }, [editingWord, wordDraft, candidate, commitCards]);
 
   const commitTimingDraft = useCallback((cardId, overrideField = null, overrideVal = null) => {
     if (!candidate) return { ok: true };
@@ -198,6 +229,10 @@ export default function SubtitleEditorPanel({
         const res = commitTextDraft();
         if (!res.ok) return res;
       }
+      if (editingWord) {
+        const res = commitWordDraft();
+        if (!res.ok) return res;
+      }
       const timingIds = Object.keys(timingDrafts);
       for (const cid of timingIds) {
         const res = commitTimingDraft(cid);
@@ -207,7 +242,7 @@ export default function SubtitleEditorPanel({
     };
     registerDraftFlush(flushDrafts);
     return () => registerDraftFlush(null);
-  }, [registerDraftFlush, editingTextCardId, timingDrafts, commitTextDraft, commitTimingDraft]);
+  }, [registerDraftFlush, editingTextCardId, editingWord, timingDrafts, commitTextDraft, commitWordDraft, commitTimingDraft]);
 
   if (!candidate) return null;
 
@@ -670,20 +705,50 @@ export default function SubtitleEditorPanel({
                   <div style={styles.wordStrip} aria-label="Word timestamps">
                     {card.words.map((w, wIdx) => {
                       const isActiveWord = isActiveCard && activeWordIndex === wIdx;
+                      const wordEdit = card.word_edits && card.word_edits[wIdx];
+                      if (editingWord && editingWord.cardId === card.id && editingWord.wordIndex === wIdx) {
+                        return (
+                          <input
+                            key={`${card.id}-w-${wIdx}`}
+                            data-testid="word-edit-input"
+                            aria-label={`Edit word ${w.word}, timing preserved`}
+                            style={{ ...styles.wordChip, width: `${Math.max(4, wordDraft.length + 2)}ch` }}
+                            value={wordDraft}
+                            autoFocus
+                            onChange={(e) => setWordDraft(e.target.value)}
+                            onClick={(e) => e.stopPropagation()}
+                            onBlur={commitWordDraft}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') { e.preventDefault(); commitWordDraft(); }
+                              else if (e.key === 'Escape') {
+                                e.stopPropagation();
+                                setEditingWord(null);
+                                setWordDraft('');
+                                setValidationError(null);
+                              }
+                            }}
+                          />
+                        );
+                      }
                       return (
                         <button
                           key={`${card.id}-w-${wIdx}`}
                           type="button"
+                          data-testid="word-chip"
+                          data-word-edited={wordEdit ? 'true' : 'false'}
                           style={{
                             ...styles.wordChip,
                             ...(isActiveWord ? styles.activeWordChip : {}),
+                            ...(wordEdit ? { textDecoration: 'underline dotted', textUnderlineOffset: 3 } : {}),
                           }}
                           onClick={(e) => {
                             e.stopPropagation();
                             if (onSeek) onSeek(w.start_sec);
+                            setEditingWord({ cardId: card.id, wordIndex: wIdx });
+                            setWordDraft(w.word);
                           }}
-                          title={`${fmtSec(w.start_sec)}s - ${fmtSec(w.end_sec)}s (click to seek)`}
-                          aria-label={`Seek to word ${w.word} at ${fmtSec(w.start_sec)} seconds`}
+                          title={`${fmtSec(w.start_sec)}s - ${fmtSec(w.end_sec)}s (click to seek and edit word, timing preserved)${wordEdit ? `, edited from "${wordEdit.original}"` : ''}`}
+                          aria-label={`Edit word ${w.word} at ${fmtSec(w.start_sec)} seconds`}
                         >
                           {w.word}
                         </button>

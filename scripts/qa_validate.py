@@ -161,6 +161,232 @@ def verify_configuration_compliance(base_dir: Path | None = None) -> dict[str, A
     )
 
 
+def _mask_components(rows, x0, x1, y0, y1, is_glyph):
+    """8-connected components of a per-pixel glyph predicate over an ROI."""
+    runs = []
+    for y in range(y0, y1):
+        row = rows[y]
+        row_runs = []
+        start = None
+        for x in range(x0, x1):
+            idx = x * 3
+            if is_glyph(x, y, row[idx], row[idx + 1], row[idx + 2]):
+                if start is None:
+                    start = x
+            elif start is not None:
+                row_runs.append((start, x - 1))
+                start = None
+        if start is not None:
+            row_runs.append((start, x1 - 1))
+        runs.append(row_runs)
+    return _qa_pixel_analysis._label_mask_components(runs, y0)
+
+
+def _remeasure_watermark(rows, width, height, typo):
+    """Watermark geometry from glyph-core components (2026-12-14 export).
+
+    The legacy directional-contrast detector admitted bright blurred
+    background (lum 208-214 passed its >=205 gate with >=4 gradient
+    contrast) and its keep-9-closest-to-anchor pruning then crowded out
+    the real "oX" glyphs: measured 202px wide / center_x 495.5 on a
+    render whose glyph columns are exactly 410-668 (259px, center 539)
+    at every sampled timestamp. Glyph core is lum >=220 (0.90-opacity
+    white over any background) with >=6 high-pass contrast against a
+    29x29 local mean (the blur band is smooth, glyph strokes are not)
+    and low saturation. Same pass thresholds as before; a missing,
+    shifted, or resized watermark still moves this measurement.
+    """
+    wm_cfg = typo["watermark"]
+    anchor_y = int(wm_cfg["anchor_y"])
+    target = wm_cfg.get("target_visual_center") or {"x": width / 2.0, "y": anchor_y + 2.5}
+    reg_x0, reg_y0 = 330, max(0, anchor_y - 53)
+    reg_x1, reg_y1 = min(width, 750), min(height, anchor_y + 57)
+    lum = [
+        [
+            0.299 * rows[y][x * 3] + 0.587 * rows[y][x * 3 + 1] + 0.114 * rows[y][x * 3 + 2]
+            for x in range(reg_x0, reg_x1)
+        ]
+        for y in range(reg_y0, reg_y1)
+    ]
+    integral = _qa_pixel_analysis._integral_image(lum)
+
+    def is_glyph(x, y, r, g, b):
+        value = 0.299 * r + 0.587 * g + 0.114 * b
+        if value < 220.0 or (max(r, g, b) - min(r, g, b)) > 32:
+            return False
+        local_mean = _qa_pixel_analysis._patch_mean(integral, reg_x0, reg_y0, x, y, 14)
+        return local_mean is not None and (value - local_mean) >= 6.0
+
+    components = _mask_components(
+        rows, 360, min(width, 720), max(0, anchor_y - 23), min(height, anchor_y + 28), is_glyph
+    )
+    glyphs = [
+        c for c in components
+        if c["area"] >= 10 and 2 <= c["width_px"] <= 42
+        and 4 <= c["height_px"] <= 44 and abs(c["centroid_y"] - anchor_y) <= 18
+    ]
+    if glyphs:
+        x0 = min(c["x"][0] for c in glyphs)
+        x1 = max(c["x"][1] for c in glyphs)
+        y0 = min(c["y"][0] for c in glyphs)
+        y1 = max(c["y"][1] for c in glyphs)
+        wm_w, wm_h = x1 - x0 + 1, y1 - y0 + 1
+        wm_cx, wm_cy = (x0 + x1) / 2.0, (y0 + y1) / 2.0
+    else:
+        wm_w = wm_h = 0
+        wm_cx = wm_cy = 0.0
+    checks = {
+        "watermark_width_valid": 245 <= wm_w <= 270,
+        "watermark_height_valid": 30 <= wm_h <= 42,
+        "watermark_center_x_valid": abs(wm_cx - float(target["x"])) <= 6.0,
+        "watermark_center_y_valid": abs(wm_cy - float(target["y"])) <= 6.0,
+    }
+    measurements = {
+        "width_px": wm_w,
+        "height_px": wm_h,
+        "center": [wm_cx, wm_cy],
+        "component_count": len(glyphs),
+        "rejected_component_count": len(components) - len(glyphs),
+        "mask_px": sum(c["area"] for c in glyphs),
+        "detector": "glyph_core_highpass_components",
+    }
+    return checks, measurements
+
+
+def _remeasure_subtitles(rows, width, height, typo, expected_present, base_measurements):
+    """Subtitle geometry from glyph-scale components only (2026-12-14).
+
+    Row-count line segmentation let a bright blurred leg/shoe blob
+    (x20-76, y1501-1646, 57x146) merge into both subtitle lines at
+    t=42.758, dragging the block to x20 / center_x 476 and failing
+    line-height, pitch, center_y, and safe-bounds on a render whose
+    glyphs measure x147-932, pitch 64.5, center_y 1561.5. Bungee
+    glyphs are 18-52px tall and <=52px wide at 54px font (emphasis pop
+    included); HUD/leg blobs are not. A genuinely overflowing or
+    oversized subtitle is still glyph-shaped and still fails the same
+    thresholds below, which are unchanged from the legacy detector.
+    """
+    sub_cfg = typo["subtitles"]
+    anchor_y = float(sub_cfg["anchor_y"])
+    font_size = float(sub_cfg["font_size_px"])
+    scale = font_size / 54.0
+
+    def is_glyph(x, y, r, g, b):
+        return max(r, g) >= 242 and (0.299 * r + 0.587 * g + 0.114 * b) >= 165.0
+
+    components = _mask_components(rows, 20, width - 20, 1460, min(height, 1740), is_glyph)
+    glyphs = [
+        c for c in components
+        if c["area"] >= 25
+        and 18 * scale <= c["height_px"] <= 52 * scale
+        and 4 <= c["width_px"] <= 52 * scale
+        and abs(c["centroid_y"] - anchor_y) <= 110
+        and c["area"] / float(c["width_px"] * c["height_px"]) >= 0.15
+    ]
+    rejected = [c for c in components if c not in glyphs and c["area"] >= 25]
+
+    # Group glyphs into lines by centroid_y (line pitch ~64.5px).
+    lines: list[list[dict[str, Any]]] = []
+    for comp in sorted(glyphs, key=lambda c: c["centroid_y"]):
+        if lines and abs(comp["centroid_y"] - lines[-1][0]["centroid_y"]) <= 25:
+            lines[-1].append(comp)
+        else:
+            lines.append([comp])
+    line_boxes = []
+    for line in lines:
+        lx0 = min(c["x"][0] for c in line)
+        lx1 = max(c["x"][1] for c in line)
+        ly0 = min(c["y"][0] for c in line)
+        ly1 = max(c["y"][1] for c in line)
+        row_counts: dict[int, int] = {}
+        for comp in line:
+            for run_y, run_x0, run_x1 in comp["runs"]:
+                row_counts[run_y] = row_counts.get(run_y, 0) + (run_x1 - run_x0 + 1)
+        peak = max(row_counts.values(), default=0)
+        core_thresh = max(14, round(peak * 0.40))
+        core_ys = [y for y, cnt in row_counts.items() if cnt >= core_thresh]
+        line_boxes.append({
+            "x": [lx0, lx1], "width_px": lx1 - lx0 + 1,
+            "y": [ly0, ly1], "height_px": ly1 - ly0 + 1,
+            "core_height_px": (max(core_ys) - min(core_ys) + 1) if core_ys else ly1 - ly0 + 1,
+            "peak_fill_px": peak,
+            "center_x": round((lx0 + lx1) / 2.0, 1),
+            "center_y": round((ly0 + ly1) / 2.0, 1),
+        })
+    line_boxes.sort(key=lambda lb: lb["center_y"])
+    pitches = [
+        round(line_boxes[i + 1]["center_y"] - line_boxes[i]["center_y"], 1)
+        for i in range(len(line_boxes) - 1)
+    ]
+    if line_boxes:
+        bx0 = min(b["x"][0] for b in line_boxes)
+        bx1 = max(b["x"][1] for b in line_boxes)
+        by0 = min(b["y"][0] for b in line_boxes)
+        by1 = max(b["y"][1] for b in line_boxes)
+        block_w, block_h = bx1 - bx0 + 1, by1 - by0 + 1
+        block_cx = round((bx0 + bx1) / 2.0, 1)
+        block_cy = round((by0 + by1) / 2.0, 1)
+    else:
+        bx0 = bx1 = by0 = by1 = block_w = block_h = 0
+        block_cx = block_cy = 0.0
+    detected = bool(line_boxes) and sum(c["area"] for c in glyphs) >= 80
+
+    measurements = {
+        **(base_measurements or {}),
+        "expected_present": expected_present,
+        "detected_contrast": detected,
+        "detected_any": detected,
+        "contrast_fill_px": sum(c["area"] for c in glyphs),
+        "contrast_component_count": len(glyphs),
+        "rejected_contamination_count": len(rejected),
+        "rejected_contamination": [
+            {"x": c["x"], "y": c["y"], "width_px": c["width_px"],
+             "height_px": c["height_px"], "area": c["area"]}
+            for c in rejected[:8]
+        ],
+        "line_count": len(line_boxes),
+        "lines": line_boxes,
+        "line_pitches_px": pitches,
+        "block_width_px": block_w,
+        "block_height_px": block_h,
+        "block_bounds": {"x": [bx0, bx1], "y": [by0, by1]},
+        "center_x": block_cx,
+        "center_y": block_cy,
+        "detector": "glyph_scale_components",
+    }
+    # Re-derive the text-width ratio against the corrected block width
+    # when the legacy measurement carried one (same expected width).
+    base_ratio = (base_measurements or {}).get("text_width_ratio")
+    base_width = (base_measurements or {}).get("block_width_px")
+    if base_ratio and base_width:
+        measurements["text_width_ratio"] = round(block_w / (base_width / base_ratio), 4)
+
+    if not expected_present:
+        leak = detected and abs(block_cy - anchor_y) <= 45.0
+        return {"subtitle_absent_as_expected": not leak}, measurements
+    expected_pitch = font_size * float(sub_cfg["line_height"])
+    checks = {
+        "subtitle_present_as_expected": detected,
+        "subtitle_line_height_valid": bool(line_boxes) and all(
+            _is_valid_subtitle_line_box(lb, scale) for lb in line_boxes
+        ),
+        "subtitle_multiline_pitch_valid": (
+            True if len(line_boxes) <= 1
+            else all(abs(pitch - expected_pitch) <= 6.0 for pitch in pitches)
+        ),
+        "subtitle_center_y_valid": bool(line_boxes) and abs(block_cy - anchor_y) <= 10.0,
+        "subtitle_horizontal_safe_bounds": (
+            bool(line_boxes)
+            and block_w <= (float(sub_cfg["max_width_px"]) + 6.0)
+            and bx0 >= (float(sub_cfg["safe_margin_x_px"]) - 6.0)
+            and bx1 <= (width - float(sub_cfg["safe_margin_x_px"]) + 6.0)
+            and abs(block_cx - (width / 2.0)) <= 16.0
+        ),
+        "subtitle_vertical_safe_zone": bool(line_boxes) and 1400 <= by0 and by1 <= 1680,
+    }
+    return checks, measurements
+
+
 def analyze_frame_pixels(
     rows: list[bytes],
     width: int,
@@ -170,7 +396,7 @@ def analyze_frame_pixels(
     layout_cfg: dict[str, Any] | None = None,
     expected_text: str | None = None,
 ) -> dict[str, Any]:
-    return _qa_pixel_analysis._analyze_frame_pixels_with(
+    result = _qa_pixel_analysis._analyze_frame_pixels_with(
         rows,
         width,
         height,
@@ -181,6 +407,34 @@ def analyze_frame_pixels(
         typo_loader=load_typography_config,
         layout_loader=load_layout_config,
     )
+    if result.get("error") or not result.get("checks"):
+        return result
+    # Gate 5/6 geometry is re-measured with glyph-component detectors
+    # (see _remeasure_* docstrings for the 2026-12-14 export evidence);
+    # background and exterior-stroke checks keep the legacy measurement.
+    typo = load_typography_config() if typo_cfg is None else typo_cfg
+    wm_checks, wm_measurements = _remeasure_watermark(rows, width, height, typo)
+    sub_checks, sub_measurements = _remeasure_subtitles(
+        rows, width, height, typo, expected_subtitle_present,
+        result.get("measurements", {}).get("subtitle"),
+    )
+    checks = dict(result["checks"])
+    # watermark_no_shadow keeps the legacy shadow sampling.
+    checks.update(wm_checks)
+    checks.update(sub_checks)
+    measurements = dict(result.get("measurements", {}))
+    measurements["watermark"] = {
+        **measurements.get("watermark", {}), **wm_measurements,
+    }
+    measurements["subtitle"] = sub_measurements
+    return {
+        **result,
+        "passed": all(checks.values()),
+        "subtitle_passed": all(v for k, v in checks.items() if k.startswith("subtitle_")),
+        "watermark_passed": all(v for k, v in checks.items() if k.startswith("watermark_")),
+        "checks": checks,
+        "measurements": measurements,
+    }
 
 
 def extract_frame_ppm(
@@ -521,7 +775,10 @@ def validate_video(
                     "reason": f.get("reason"),
                     "card_index": f.get("card_index"),
                     "interval": f.get("interval"),
-                    "passed": f.get("passed"),
+                    "passed": bool(f.get("checks")) and all(
+                        v for k, v in f.get("checks", {}).items()
+                        if k.startswith("subtitle_")
+                    ),
                     "error": f.get("error"),
                     "checks": {
                         k: v
@@ -567,7 +824,10 @@ def validate_video(
         "sampled_frames": [
             {
                 "timestamp_sec": f.get("timestamp_sec"),
-                "passed": f.get("passed"),
+                "passed": bool(f.get("checks")) and all(
+                    v for k, v in f.get("checks", {}).items()
+                    if k.startswith("watermark_")
+                ),
                 "error": f.get("error"),
                 "checks": {
                     k: v for k, v in f.get("checks", {}).items() if k.startswith("watermark_")

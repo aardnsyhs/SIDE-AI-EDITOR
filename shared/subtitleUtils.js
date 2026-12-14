@@ -54,6 +54,25 @@ const WORDLESS_MIN_DISPLAY_SEC = 2.5;
 // Mirrored in worker/import_colab_transcript.py; keep both in sync.
 const WHISPER_TIMESTAMP_BIAS_SEC = 0.15;
 const MIN_WORD_DURATION_SEC = 0.02;
+// Drag-to-shift snap: a dragged card start within this distance of a
+// speech onset (word start / segment start) snaps onto it.
+const SNAP_THRESHOLD_SEC = 0.25;
+// Hook kinetic typography SSOT: per-word pop/slide during the hook
+// segment. The live preview (CropGuide916) animates from these values
+// and the export payload carries them verbatim (hook_kinetic +
+// hook_words) so the ASS builder renders the same timing: word i
+// starts at i * wordStaggerMs, pops from popFromScalePct through
+// popOvershootScalePct to 100% over popMs while sliding up slideUpPx
+// and fading in over fadeMs. Mirrored in scripts/typography_utils.py;
+// keep both in sync.
+const HOOK_KINETIC = Object.freeze({
+  wordStaggerMs: 90,
+  popMs: 160,
+  popFromScalePct: 60,
+  popOvershootScalePct: 112,
+  slideUpPx: 36,
+  fadeMs: 120,
+});
 
 function wordConfidence(w) {
   if (!w || typeof w !== 'object') return null;
@@ -244,6 +263,25 @@ function cloneSubtitleCards(cards) {
     if (Array.isArray(card.emphasis_words)) {
       copy.emphasis_words = card.emphasis_words.slice();
     }
+    // Review edits ride on the card so review_state persistence
+    // (cloneSubtitleCards in buildReviewStatePayload) keeps them:
+    // timing_offset_sec is the cumulative drag shift, word_edits maps
+    // word index -> { text, original } for per-word text edits.
+    if (Number.isFinite(Number(card.timing_offset_sec)) && Number(card.timing_offset_sec) !== 0) {
+      copy.timing_offset_sec = roundSec(Number(card.timing_offset_sec));
+    }
+    if (card.word_edits && typeof card.word_edits === 'object') {
+      const edits = {};
+      for (const [idx, edit] of Object.entries(card.word_edits)) {
+        if (edit && typeof edit.text === 'string' && edit.text.trim()) {
+          edits[idx] = {
+            text: edit.text.trim(),
+            original: typeof edit.original === 'string' ? edit.original : '',
+          };
+        }
+      }
+      if (Object.keys(edits).length > 0) copy.word_edits = edits;
+    }
     if (card.timing_corrected !== undefined) copy.timing_corrected = Boolean(card.timing_corrected);
     if (card.subtitle_timing && typeof card.subtitle_timing === 'object') {
       copy.subtitle_timing = { ...card.subtitle_timing };
@@ -425,6 +463,8 @@ function normalizeSubtitleCardsForDisplay(cards) {
       if (Array.isArray(card.emphasis_words)) {
         part.emphasis_words = card.emphasis_words.slice();
       }
+      if (card.timing_offset_sec) part.timing_offset_sec = card.timing_offset_sec;
+      if (groupIdx === 0 && card.word_edits) part.word_edits = card.word_edits;
       parts.push(part);
     });
   }
@@ -771,6 +811,7 @@ function updateSubtitleCard(cards, cardId, patch) {
   // Drop stale word timings when text is rewritten or card boundaries shrink past words.
   if (patch.text !== undefined && patch.text.trim() !== current.text.trim()) {
     delete updated.words;
+    delete updated.word_edits;
   } else if (Array.isArray(updated.words)) {
     const outOfBounds = updated.words.some(
       (w) => w.start_sec < updated.start_sec - WORD_EPSILON || w.end_sec > updated.end_sec + WORD_EPSILON
@@ -825,6 +866,10 @@ function splitSubtitleCard(cards, cardId, splitSec = null) {
     source: card.source,
   };
 
+  if (card.timing_offset_sec) {
+    firstCard.timing_offset_sec = card.timing_offset_sec;
+    secondCard.timing_offset_sec = card.timing_offset_sec;
+  }
   if (Array.isArray(card.words) && card.words.length === words.length) {
     const wFirst = card.words.slice(0, splitWordIdx).map((w) => ({
       ...cloneWord(w),
@@ -930,6 +975,8 @@ function projectSubtitleCardsForHandoff(cards, trimStartSec, trimEndSec, fps = 6
       endFrame,
       text,
       source: card.source || 'ai',
+      ...(card.timing_offset_sec ? { timing_offset_sec: card.timing_offset_sec } : {}),
+      ...(card.word_edits ? { word_edits: card.word_edits } : {}),
     };
 
     if (Array.isArray(card.words)) {
@@ -1163,6 +1210,165 @@ function getSubtitleCardWarnings(card, trimStartSec, trimEndSec) {
   return warnings;
 }
 
+// Speech onsets for drag snapping: every timed word start plus every
+// speech segment start, deduped and sorted (VOD-absolute seconds).
+function collectSpeechOnsets(cards, speechSegments) {
+  const onsets = new Set();
+  const add = (v) => {
+    const n = Number(v);
+    if (Number.isFinite(n) && n >= 0) onsets.add(roundSec(n));
+  };
+  for (const card of Array.isArray(cards) ? cards : []) {
+    if (!card) continue;
+    if (Array.isArray(card.words)) for (const w of card.words) add(w && w.start_sec);
+  }
+  for (const seg of Array.isArray(speechSegments) ? speechSegments : []) {
+    if (!seg) continue;
+    add(seg.start_sec);
+    if (Array.isArray(seg.words)) for (const w of seg.words) add(w && w.start_sec);
+  }
+  return [...onsets].sort((a, b) => a - b);
+}
+
+function snapToSpeechOnset(sec, onsets, thresholdSec = SNAP_THRESHOLD_SEC) {
+  const target = Number(sec);
+  if (!Number.isFinite(target) || !Array.isArray(onsets) || onsets.length === 0) {
+    return { sec: target, snapped: false, onsetSec: null };
+  }
+  let best = null;
+  for (const onset of onsets) {
+    const dist = Math.abs(onset - target);
+    if (dist <= thresholdSec && (best === null || dist < best.dist)) {
+      best = { onset, dist };
+    }
+  }
+  return best
+    ? { sec: roundSec(best.onset), snapped: true, onsetSec: roundSec(best.onset) }
+    : { sec: roundSec(target), snapped: false, onsetSec: null };
+}
+
+// Drag-shift one card (and its words) by deltaSec, preserving duration.
+// The shift is clamped so the card never overlaps its neighbours or
+// goes before 0, then the resulting start snaps to the nearest speech
+// onset within SNAP_THRESHOLD_SEC when that snap still respects the
+// neighbour bounds. Cumulative shift persists on the card as
+// timing_offset_sec; source is untouched so display bias/cap rules
+// behave exactly as before the drag. Returns the new card list plus
+// what actually applied, so callers can show snap feedback.
+function shiftSubtitleCard(cards, cardId, deltaSec, options = {}) {
+  const next = cloneSubtitleCards(cards);
+  const idx = next.findIndex((c) => c.id === cardId);
+  if (idx === -1) throw new Error(`Subtitle card "${cardId}" not found`);
+  const card = next[idx];
+  const duration = roundSec(card.end_sec - card.start_sec);
+  const minStart = idx > 0 ? next[idx - 1].end_sec : 0;
+  const maxStart = idx + 1 < next.length ? next[idx + 1].start_sec - duration : Infinity;
+  let desiredStart = card.start_sec + (Number(deltaSec) || 0);
+  const snap = snapToSpeechOnset(
+    desiredStart,
+    options.onsets || [],
+    options.snapThresholdSec ?? SNAP_THRESHOLD_SEC
+  );
+  if (snap.snapped) desiredStart = snap.sec;
+  const newStart = roundSec(Math.max(minStart, Math.min(maxStart, desiredStart)));
+  const appliedDeltaSec = roundSec(newStart - card.start_sec);
+  if (appliedDeltaSec !== 0) {
+    card.start_sec = newStart;
+    card.end_sec = roundSec(newStart + duration);
+    if (Array.isArray(card.words)) {
+      card.words = card.words.map((w) => ({
+        ...w,
+        start_sec: roundSec(w.start_sec + appliedDeltaSec),
+        end_sec: roundSec(w.end_sec + appliedDeltaSec),
+      }));
+    }
+    const offset = roundSec((Number(card.timing_offset_sec) || 0) + appliedDeltaSec);
+    if (offset !== 0) card.timing_offset_sec = offset;
+    else delete card.timing_offset_sec;
+  }
+  validateSubtitleCards(next);
+  return {
+    cards: next,
+    appliedDeltaSec,
+    snappedToSec: snap.snapped && appliedDeltaSec !== 0 ? snap.onsetSec : null,
+  };
+}
+
+// Per-word text edit: replace one token, keep its timing and every
+// other word untouched, so karaoke alignment survives (unlike a whole
+// card text rewrite, which drops word timings). The edit is recorded
+// in card.word_edits[index] = { text, original }; editing back to the
+// original clears the record. Single token only: spaces would break
+// the 1:1 token/word alignment both renderers rely on.
+function applyWordEdit(cards, cardId, wordIndex, newText) {
+  const token = typeof newText === 'string' ? newText.trim() : '';
+  if (!token || /\s/.test(token)) {
+    throw new Error('Word edit must be a single non-empty word');
+  }
+  const next = cloneSubtitleCards(cards);
+  const idx = next.findIndex((c) => c.id === cardId);
+  if (idx === -1) throw new Error(`Subtitle card "${cardId}" not found`);
+  const card = next[idx];
+  if (!Array.isArray(card.words) || !card.words[wordIndex]) {
+    throw new Error(`Subtitle card "${cardId}" has no timed word at index ${wordIndex}`);
+  }
+  const tokens = String(card.text || '').trim().split(/\s+/).filter(Boolean);
+  if (tokens.length !== card.words.length) {
+    throw new Error(`Subtitle card "${cardId}" text does not align with its word timings`);
+  }
+  const priorEdit = card.word_edits && card.word_edits[wordIndex];
+  const original = priorEdit ? priorEdit.original : card.words[wordIndex].word;
+  card.words[wordIndex] = { ...card.words[wordIndex], word: token };
+  tokens[wordIndex] = token;
+  card.text = tokens.join(' ');
+  const edits = { ...(card.word_edits || {}) };
+  if (token === original) delete edits[wordIndex];
+  else edits[wordIndex] = { text: token, original };
+  if (Object.keys(edits).length > 0) card.word_edits = edits;
+  else delete card.word_edits;
+  validateSubtitleCards(next);
+  return next;
+}
+
+// Deterministic hook word animation state at a hook-elapsed time.
+// Preview and ASS both derive from HOOK_KINETIC: word i starts at
+// i*wordStaggerMs, scale pops popFrom -> popOvershoot (at 60% of
+// popMs) -> 100, translateY slides slideUpPx -> 0, opacity fades in.
+function hookWordKineticState(wordIndex, hookElapsedSec, kinetic = HOOK_KINETIC) {
+  const startSec = (wordIndex * kinetic.wordStaggerMs) / 1000;
+  const localMs = (Number(hookElapsedSec) - startSec) * 1000;
+  if (!Number.isFinite(localMs) || localMs < 0) {
+    return { visible: false, startSec, scale: kinetic.popFromScalePct / 100, translateYPx: kinetic.slideUpPx, opacity: 0 };
+  }
+  const popT = Math.min(1, localMs / kinetic.popMs);
+  const overshootAt = 0.6;
+  const scalePct = popT < overshootAt
+    ? kinetic.popFromScalePct + (kinetic.popOvershootScalePct - kinetic.popFromScalePct) * (popT / overshootAt)
+    : kinetic.popOvershootScalePct + (100 - kinetic.popOvershootScalePct) * ((popT - overshootAt) / (1 - overshootAt));
+  return {
+    visible: true,
+    startSec,
+    scale: Math.round(scalePct) / 100,
+    translateYPx: Math.round(kinetic.slideUpPx * (1 - popT)),
+    opacity: Math.min(1, localMs / kinetic.fadeMs),
+  };
+}
+
+// Hook word timings for the export payload, same stagger the preview
+// animates with. Last word holds to the end of the hook segment.
+function buildHookWordTimings(hookText, hookDurationSec, kinetic = HOOK_KINETIC) {
+  const tokens = typeof hookText === 'string' ? hookText.trim().split(/\s+/).filter(Boolean) : [];
+  const dur = Number(hookDurationSec);
+  if (tokens.length === 0 || !Number.isFinite(dur) || dur <= 0) return [];
+  return tokens.map((word, i) => {
+    const start = roundSec(Math.min(dur, (i * kinetic.wordStaggerMs) / 1000));
+    const nextStart = i + 1 < tokens.length
+      ? roundSec(Math.min(dur, ((i + 1) * kinetic.wordStaggerMs) / 1000))
+      : roundSec(dur);
+    return { word, start_sec: start, end_sec: Math.max(start, nextStart) };
+  });
+}
+
 module.exports = {
   MIN_CARD_DURATION_SEC,
   MIN_INTERSECTION_SEC,
@@ -1202,4 +1408,12 @@ module.exports = {
   wordsAlignWithText,
   normalizeSubtitleCardsForDisplay,
   shiftSubtitleCards,
+  SNAP_THRESHOLD_SEC,
+  HOOK_KINETIC,
+  collectSpeechOnsets,
+  snapToSpeechOnset,
+  shiftSubtitleCard,
+  applyWordEdit,
+  hookWordKineticState,
+  buildHookWordTimings,
 };

@@ -71,11 +71,21 @@ import {
   TooltipTrigger,
 } from "../components/ui/tooltip";
 import { synthesizeCandidates } from "../utils/candidateSynthesizer";
-import { projectSubtitleCardsForHandoff } from "../utils/subtitleUtils";
+import {
+  projectSubtitleCardsForHandoff,
+  collectSpeechOnsets,
+  shiftSubtitleCard,
+  HOOK_KINETIC,
+  buildHookWordTimings,
+} from "../utils/subtitleUtils";
 import {
   buildEditedTimeline,
   splitRenderSegmentAt,
   deleteRenderSegmentAt,
+  trimRenderSegmentEdge,
+  renderSegmentIndexAtEditedSec,
+  annotateEditMarkers,
+  toggleEditMarker,
 } from "../../../shared/editedTimeline";
 import {
   createReviewPersistenceController,
@@ -229,6 +239,9 @@ export default function HighlightReviewWorkspace() {
   // Playhead and Seeking
   const [currentPlaySec, setCurrentPlaySec] = useState(0);
   const [editedPlaySec, setEditedPlaySec] = useState(0);
+  // Selected render piece (manual cut editing); lifted so Del key and
+  // the timeline toolbar act on the same selection.
+  const [selectedSegIndex, setSelectedSegIndex] = useState(null);
   const [seekTargetSec, setSeekTargetSec] = useState(null);
 
   // Export Modal
@@ -854,6 +867,10 @@ export default function HighlightReviewWorkspace() {
     () => referenceEventsFor(selectedCandidate, editedTimeline),
     [referenceEventsFor, selectedCandidate, editedTimeline],
   );
+  const previewEditMarkers = useMemo(
+    () => annotateEditMarkers(previewReferenceEvents, selectedCandidate?.disabled_edit_markers),
+    [previewReferenceEvents, selectedCandidate],
+  );
   const undoStackRef = useRef([]);
   const redoStackRef = useRef([]);
 
@@ -1089,6 +1106,36 @@ export default function HighlightReviewWorkspace() {
     );
   }, [applyCandidatesUpdate, selectedCandidateId, editedTimeline]);
 
+  // Ripple-delete the piece under the playhead (preview context menu).
+  const handleDeleteSegmentAtPlayhead = useCallback((atEditedSec) => {
+    const idx = renderSegmentIndexAtEditedSec(editedTimeline, atEditedSec);
+    if (idx === null) return;
+    handleDeleteSegmentAtIndex(idx);
+    setSelectedSegIndex(null);
+  }, [editedTimeline, handleDeleteSegmentAtIndex]);
+
+  // Drag-trim a piece edge in the timeline. Only the first move of a
+  // drag records undo history; the whole cut/trim/delete family rides
+  // applyCandidatesUpdate, so Ctrl+Z / Ctrl+Shift+Z cover all of it and
+  // custom_render_segments persists via reviewPersistence.
+  const handleTrimSegmentEdge = useCallback((segIndex, edge, newSourceSec, recordHistory = true) => {
+    if (!selectedCandidateId || !editedTimeline) return;
+    const cur = candidatesRef.current.find((c) => c.id === selectedCandidateId);
+    const nextSegs = trimRenderSegmentEdge(editedTimeline.render_segments, segIndex, edge, newSourceSec, {
+      boundsStartSec: cur?.trim_start_sec ?? 0,
+      boundsEndSec: cur?.trim_end_sec ?? Infinity,
+    });
+    if (!nextSegs) return;
+    applyCandidatesUpdate(
+      (prev) =>
+        prev.map((c) =>
+          c.id === selectedCandidateId ? { ...c, custom_render_segments: nextSegs } : c,
+        ),
+      selectedCandidateId,
+      recordHistory,
+    );
+  }, [applyCandidatesUpdate, selectedCandidateId, editedTimeline]);
+
   // Retime a subtitle card from the interactive timeline subtitle track
   const handleRetimeSubtitleCard = useCallback((cardId, nextStartAbs, nextEndAbs) => {
     if (!selectedCandidateId) return;
@@ -1103,6 +1150,51 @@ export default function HighlightReviewWorkspace() {
           );
           return { ...c, subtitle_cards: cards, has_custom_subtitles: true };
         }),
+      selectedCandidateId,
+    );
+  }, [applyCandidatesUpdate, selectedCandidateId]);
+
+  // Drag-shift a subtitle card body in the timeline. cumulativeDeltaSec
+  // is measured from drag start against origStartAbs, so snapping to a
+  // speech onset never sticks: moving further recomputes from origin.
+  // Only the first move of a drag records undo history.
+  const handleShiftSubtitleCard = useCallback((cardId, origStartAbs, cumulativeDeltaSec, recordHistory = true) => {
+    if (!selectedCandidateId) return;
+    applyCandidatesUpdate(
+      (prev) =>
+        prev.map((c) => {
+          if (c.id !== selectedCandidateId) return c;
+          const card = (c.subtitle_cards || []).find((x) => x && x.id === cardId);
+          if (!card) return c;
+          const deltaFromCurrent = (origStartAbs + cumulativeDeltaSec) - card.start_sec;
+          if (Math.abs(deltaFromCurrent) < 0.001) return c;
+          try {
+            const { cards } = shiftSubtitleCard(c.subtitle_cards || [], cardId, deltaFromCurrent, {
+              onsets: collectSpeechOnsets(c.subtitle_cards || [], c.speech_segments || []),
+            });
+            return { ...c, subtitle_cards: cards, has_custom_subtitles: true };
+          } catch {
+            return c;
+          }
+        }),
+      selectedCandidateId,
+      recordHistory,
+    );
+  }, [applyCandidatesUpdate, selectedCandidateId]);
+
+  // Toggle one SFX / edit-variation marker. Disabled ids live on the
+  // candidate and ride the export payload; NOTE reviewPersistence.js
+  // (not owned here) must add disabled_edit_markers to its payload for
+  // reload persistence, same gap as subtitle_style/reference_toggles.
+  const handleToggleEditMarker = useCallback((markerId) => {
+    if (!selectedCandidateId) return;
+    applyCandidatesUpdate(
+      (prev) =>
+        prev.map((c) =>
+          c.id === selectedCandidateId
+            ? { ...c, disabled_edit_markers: toggleEditMarker(c.disabled_edit_markers, markerId) }
+            : c,
+        ),
       selectedCandidateId,
     );
   }, [applyCandidatesUpdate, selectedCandidateId]);
@@ -1182,9 +1274,17 @@ export default function HighlightReviewWorkspace() {
       if (e.altKey) return;
       const key = e.key;
       const lower = (key || "").toLowerCase();
-      if (lower === "s") {
+      if (lower === "c" || lower === "s") {
+        // Manual cut at playhead (C, S kept as the older alias).
         e.preventDefault();
         handleSplitSegmentAtPlayhead(editedPlaySec);
+        return;
+      }
+      if (key === "Delete" || key === "Backspace") {
+        if (selectedSegIndex === null) return;
+        e.preventDefault();
+        handleDeleteSegmentAtIndex(selectedSegIndex);
+        setSelectedSegIndex(null);
         return;
       }
       if (lower === "i" || lower === "o") {
@@ -1242,7 +1342,7 @@ export default function HighlightReviewWorkspace() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [handleSelectCandidate, handleUpdateStatus, handleUndo, handleRedo, handleSplitSegmentAtPlayhead, editedPlaySec, currentPlaySec, handleTrimChange]);
+  }, [handleSelectCandidate, handleUpdateStatus, handleUndo, handleRedo, handleSplitSegmentAtPlayhead, handleDeleteSegmentAtIndex, selectedSegIndex, editedPlaySec, currentPlaySec, handleTrimChange]);
 
   // Switch selected VOD safely after flushing pending edits on the previous job
   const handleSelectVod = async (nextVodId) => {
@@ -1377,6 +1477,10 @@ export default function HighlightReviewWorkspace() {
           hookText: c.hook_text || "",
           subtitleCards: c.subtitle_cards || [],
           speechSegments: c.speech_segments || [],
+          // Preview/export parity: manual cut/trim/delete pieces are
+          // the render segments, exactly as the preview timeline lays
+          // them out. Omitting this silently reverted cuts on export.
+          customRenderSegments: c.custom_render_segments ?? null,
         });
         return {
         candidate_id: c.id,
@@ -1424,7 +1528,32 @@ export default function HighlightReviewWorkspace() {
         reference_preset: c.reference_preset
           ? applyElementToggles(c.reference_preset, c.reference_toggles || {})
           : null,
-        reference_events: referenceEventsFor(c, candTimeline),
+        reference_events: annotateEditMarkers(
+          referenceEventsFor(c, candTimeline),
+          c.disabled_edit_markers,
+        ).filter((m) => m.enabled),
+        edit_markers: annotateEditMarkers(
+          referenceEventsFor(c, candTimeline),
+          c.disabled_edit_markers,
+        ),
+        disabled_edit_markers: Array.isArray(c.disabled_edit_markers) ? c.disabled_edit_markers : [],
+        sfx_enabled: c.subtitle_style?.sfxEnabled !== false,
+        disabled_sfx_times_sec: annotateEditMarkers(
+          referenceEventsFor(c, candTimeline),
+          c.disabled_edit_markers,
+        ).filter((m) => !m.enabled && m.kind === "sfx").map((m) => m.at_sec),
+        subtitle_timing_offsets: Object.fromEntries(
+          (c.subtitle_cards || [])
+            .filter((card) => card && card.timing_offset_sec)
+            .map((card) => [card.id, card.timing_offset_sec]),
+        ),
+        word_edits: Object.fromEntries(
+          (c.subtitle_cards || [])
+            .filter((card) => card && card.word_edits)
+            .map((card) => [card.id, card.word_edits]),
+        ),
+        hook_kinetic: { ...HOOK_KINETIC, outline: false },
+        hook_words: buildHookWordTimings(c.hook_text || "", candTimeline.hookDurationSec),
       };
       }),
     };
@@ -2539,7 +2668,9 @@ export default function HighlightReviewWorkspace() {
             onEditedTimeUpdate={setEditedPlaySec}
             seekTargetSec={seekTargetSec}
             onToggleFocusPreview={() => setFocusPreview((p) => !p)}
-            referenceEvents={previewReferenceEvents}
+            referenceEvents={previewEditMarkers.filter((m) => m.enabled)}
+            onCutAtPlayhead={handleSplitSegmentAtPlayhead}
+            onDeleteSegmentAtPlayhead={handleDeleteSegmentAtPlayhead}
           />
           <ReferencePresetPanel candidate={selectedCandidate} onChange={handleReferencePresetChange} />
         </section>
@@ -2697,7 +2828,13 @@ export default function HighlightReviewWorkspace() {
           onSeekEdited={(editedSec) => setSeekTargetSec({ editedSec, nonce: Date.now() })}
           onSplitSegment={handleSplitSegmentAtPlayhead}
           onDeleteSegment={handleDeleteSegmentAtIndex}
+          onTrimSegmentEdge={handleTrimSegmentEdge}
+          selectedSegIndex={selectedSegIndex}
+          onSelectSegment={setSelectedSegIndex}
           onRetimeSubtitleCard={handleRetimeSubtitleCard}
+          onShiftSubtitleCard={handleShiftSubtitleCard}
+          editMarkers={previewEditMarkers}
+          onToggleEditMarker={handleToggleEditMarker}
           onTrimChange={handleTrimChange}
           onSeek={handleSeek}
           onResetTrim={handleResetTrim}
