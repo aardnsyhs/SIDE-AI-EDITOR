@@ -12046,8 +12046,13 @@ test("Phase 3 driveApi: createDriveFolder reuses a listed folder and creates whe
     assert.deepStrictEqual(await getDriveFileMeta(metaFetch, "tok", "file-1"), {
       id: "file-1",
       name: "whisper.json",
+      mimeType: null,
       size: 7,
       md5Checksum: "abc",
+      parents: [],
+      createdTime: null,
+      modifiedTime: null,
+      trashed: false,
     });
 
     const authFetch = async () => ({ ok: false, status: 401, json: async () => ({}) });
@@ -14526,7 +14531,9 @@ function makeFakeDriveFetch(options = {}) {
   let folderSeq = 0;
   let fileSeq = 0;
   let uploadCount = 0;
-  folders.set("archive-root", { id: "archive-root", name: "SIDE-AI-EDITOR-archive", mimeType: "application/vnd.google-apps.folder", parents: [] });
+  let stampSeq = 0;
+  const nextStamp = () => new Date(Date.UTC(2026, 0, 1) + (++stampSeq) * 1000).toISOString();
+  folders.set("archive-root", { id: "archive-root", name: "SIDE-AI-EDITOR-archive", mimeType: "application/vnd.google-apps.folder", parents: [], createdTime: nextStamp(), modifiedTime: nextStamp() });
   const fetchFn = async (url, init = {}) => {
     const method = init.method || "GET";
     if (url.startsWith("https://upload.example/")) {
@@ -14551,6 +14558,8 @@ function makeFakeDriveFetch(options = {}) {
         parents: session.parents,
         size: String(session.total),
         md5Checksum: options.wrongMd5 ? "0".repeat(32) : md5,
+        createdTime: nextStamp(),
+        modifiedTime: nextStamp(),
         buffer: Buffer.from(session.buffer),
       });
       return { ok: true, status: 201, headers: { get: () => null }, json: async () => files.get(id) };
@@ -14586,8 +14595,14 @@ function makeFakeDriveFetch(options = {}) {
     if (method === "POST" && url.endsWith("/drive/v3/files")) {
       const metadata = JSON.parse(init.body);
       const id = `folder-${++folderSeq}`;
-      folders.set(id, { id, name: metadata.name, mimeType: metadata.mimeType, parents: metadata.parents || [] });
+      folders.set(id, { id, name: metadata.name, mimeType: metadata.mimeType, parents: metadata.parents || [], createdTime: nextStamp(), modifiedTime: nextStamp() });
       return { ok: true, status: 200, headers: { get: () => null }, json: async () => ({ id, name: metadata.name }) };
+    }
+    const deleteMatch = method === "DELETE" && url.match(/\/files\/([^?]+)$/);
+    if (deleteMatch) {
+      const id = decodeURIComponent(deleteMatch[1]);
+      const existed = files.delete(id) || folders.delete(id);
+      return { ok: existed, status: existed ? 204 : 404, headers: { get: () => null }, json: async () => ({}) };
     }
     const downloadMatch = url.match(/\/files\/([^?]+)\?alt=media/);
     if (downloadMatch) {
@@ -14825,7 +14840,7 @@ test("Storage scan: categories and job states local-only, both, drive-only, fail
     fs.mkdirSync(path.join(paths.RENDERS_DIR, "job_both"), { recursive: true });
     fs.writeFileSync(path.join(paths.RENDERS_DIR, "job_both", "b.mp4"), Buffer.alloc(60));
     writeManifestFixture(paths, "job_both", [
-      { relative_path: "b.mp4", kind: "render", drive_file_id: "f1", size: 60, md5: "x", status: "verified", pruned_at: null },
+      { relative_path: "b.mp4", kind: "render", drive_file_id: "f1", size: 60, md5: "a302a771ee0e3127b8950f0a67d17e49", status: "verified", pruned_at: null },
     ]);
     // drive only, pruned
     writeManifestFixture(paths, "job_drive", [
@@ -14957,19 +14972,27 @@ test("Drive bulk prune: only verified renders across jobs", async () => {
   const { createDriveArchiveService } = require("../../electron/colab/driveArchive");
   const { tmpDir, paths } = makeStorageFixture();
   try {
-    for (const [jobId, status] of [["job_ok", "verified"], ["job_bad", "failed"]]) {
+    const fake = makeFakeDriveFetch();
+    const oauth = {
+      getDriveAccessToken: async () => "tok",
+      getDriveSettings: () => ({ archiveFolderId: "archive-root" }),
+    };
+    const service = createDriveArchiveService({ oauth, paths, fetchFn: fake.fetchFn });
+    for (const jobId of ["job_ok", "job_bad"]) {
+      fs.mkdirSync(path.join(paths.ANALYSIS_CACHE_DIR, jobId), { recursive: true });
       fs.mkdirSync(path.join(paths.RENDERS_DIR, jobId), { recursive: true });
-      fs.writeFileSync(path.join(paths.RENDERS_DIR, jobId, "clip.mp4"), Buffer.alloc(10));
-      writeManifestFixture(paths, jobId, [
-        { relative_path: "clip.mp4", kind: "render", drive_file_id: "f", size: 10, md5: "x", status, pruned_at: null },
-      ]);
+      fs.writeFileSync(path.join(paths.RENDERS_DIR, jobId, "clip.mp4"), Buffer.alloc(64, 5));
+      const archived = await service.archiveJob(jobId, { prune: false });
+      assert.strictEqual(archived.ok, true, JSON.stringify(archived.failures));
     }
-    const service = createDriveArchiveService({ oauth: null, paths, fetchFn: async () => { throw new Error("no network"); } });
+    // Tamper one local render after archiving: bulk prune must keep it.
+    fs.writeFileSync(path.join(paths.RENDERS_DIR, "job_bad", "clip.mp4"), Buffer.alloc(64, 6));
     const result = await service.bulkPruneVerified();
-    assert.strictEqual(result.ok, true);
     assert.strictEqual(result.pruned, 1);
+    assert.strictEqual(result.ok, false, "skipped tampered render is reported, not hidden");
+    assert.ok(result.skipped.some((skip) => skip.jobId === "job_bad"));
     assert.strictEqual(fs.existsSync(path.join(paths.RENDERS_DIR, "job_ok", "clip.mp4")), false);
-    assert.strictEqual(fs.existsSync(path.join(paths.RENDERS_DIR, "job_bad", "clip.mp4")), true, "unverified render kept");
+    assert.strictEqual(fs.existsSync(path.join(paths.RENDERS_DIR, "job_bad", "clip.mp4")), true, "changed render kept");
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -14990,11 +15013,11 @@ test("Renders dir setting: validation, fallback, reset, smoke wins", () => {
     assert.throws(() => validateRendersDir("relative/path", {}), /absolute/);
     assert.throws(
       () => validateRendersDir(path.join(paths.MEDIA_DIR, "renders"), { mediaDir: paths.MEDIA_DIR, analysisDir: paths.ANALYSIS_CACHE_DIR }),
-      /inside the media/,
+      /overlap the media/,
     );
     assert.throws(
       () => validateRendersDir(path.join(paths.ANALYSIS_CACHE_DIR, "renders"), { mediaDir: paths.MEDIA_DIR, analysisDir: paths.ANALYSIS_CACHE_DIR }),
-      /inside the analysis/,
+      /overlap the analysis/,
     );
     const fallback = resolveRendersDir({
       defaultDir: paths.RENDERS_DIR,
@@ -15180,6 +15203,513 @@ test("storage: page renders categories, jobs, and actions; sidebar and route wir
   const sidebarSrc = fs.readFileSync(path.join(__dirname, "../../src/app/components/Sidebar.jsx"), "utf8");
   assert.ok(sidebarSrc.includes("'/storage'"));
   assert.ok(!html.includes("blur"), "no CSS blur");
+});
+
+
+// ---- Audit fixes: prune re-verification, Drive manifest, roots ------
+
+function makeArchiveServiceFixture() {
+  const { tmpDir, paths } = makeStorageFixture();
+  const fake = makeFakeDriveFetch();
+  const oauth = {
+    getDriveAccessToken: async () => "tok",
+    getDriveSettings: () => ({ archiveFolderId: "archive-root" }),
+  };
+  const { createDriveArchiveService } = require("../../electron/colab/driveArchive");
+  const service = createDriveArchiveService({ oauth, paths, fetchFn: fake.fetchFn });
+  return { tmpDir, paths, fake, oauth, service, createDriveArchiveService };
+}
+
+function writeJobFiles(paths, jobId, renderBytes = Buffer.alloc(128, 4)) {
+  fs.mkdirSync(path.join(paths.ANALYSIS_CACHE_DIR, jobId), { recursive: true });
+  fs.mkdirSync(path.join(paths.RENDERS_DIR, jobId), { recursive: true });
+  fs.writeFileSync(path.join(paths.ANALYSIS_CACHE_DIR, jobId, "whisper.json"), "{\"text\":\"halo\"}");
+  fs.writeFileSync(path.join(paths.RENDERS_DIR, jobId, "clip.mp4"), renderBytes);
+  return path.join(paths.RENDERS_DIR, jobId, "clip.mp4");
+}
+
+test("P1-1 prune re-verifies local MD5, Drive meta, and prunableBytes", async () => {
+  const { tmpDir, paths, fake, service } = makeArchiveServiceFixture();
+  const { scanStorage } = require("../../electron/storageService");
+  const jobId = "job_prune_verify";
+  try {
+    const renderPath = writeJobFiles(paths, jobId);
+    const archived = await service.archiveJob(jobId, { prune: false });
+    assert.strictEqual(archived.ok, true, JSON.stringify(archived.failures));
+    assert.strictEqual(scanStorage({ paths }).prunableBytes, 128);
+
+    // Local file changed after archive: prune and prunableBytes refuse.
+    fs.writeFileSync(renderPath, Buffer.alloc(128, 9));
+    assert.strictEqual(scanStorage({ paths }).prunableBytes, 0, "stale manifest does not count as prunable");
+    const tampered = await service.pruneJob(jobId);
+    assert.strictEqual(tampered.ok, false);
+    assert.strictEqual(tampered.pruned, 0);
+    assert.strictEqual(fs.existsSync(renderPath), true, "changed local render kept");
+
+    // Local restored, Drive copy deleted: prune refuses.
+    fs.writeFileSync(renderPath, Buffer.alloc(128, 4));
+    const manifest = JSON.parse(fs.readFileSync(path.join(paths.ANALYSIS_CACHE_DIR, jobId, "archive_state.json"), "utf8"));
+    const renderEntry = manifest.files.find((f) => f.kind === "render");
+    fake.files.delete(renderEntry.drive_file_id);
+    const driveGone = await service.pruneJob(jobId);
+    assert.strictEqual(driveGone.ok, false);
+    assert.strictEqual(driveGone.pruned, 0);
+    assert.strictEqual(fs.existsSync(renderPath), true, "render kept when Drive copy is gone");
+
+    // Re-archive repairs the Drive copy, then prune succeeds.
+    const repaired = await service.archiveJob(jobId, { prune: false });
+    assert.strictEqual(repaired.ok, true, JSON.stringify(repaired.failures));
+    const pruned = await service.pruneJob(jobId);
+    assert.strictEqual(pruned.ok, true, JSON.stringify(pruned.skipped));
+    assert.strictEqual(pruned.pruned, 1);
+    assert.strictEqual(fs.existsSync(renderPath), false);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("P1-2 manifest copies to Drive and rebuilds local corrupt or missing", async () => {
+  const { tmpDir, paths, fake, service } = makeArchiveServiceFixture();
+  const jobId = "job_manifest_rebuild";
+  try {
+    const renderPath = writeJobFiles(paths, jobId);
+    const archived = await service.archiveJob(jobId, { prune: true });
+    assert.strictEqual(archived.ok, true, JSON.stringify(archived.failures));
+    assert.strictEqual(fs.existsSync(renderPath), false, "pruned after archive");
+    const driveManifests = [...fake.files.values()].filter((f) => f.name === "archive_state.json");
+    assert.strictEqual(driveManifests.length, 1, "exactly one Drive manifest copy");
+    assert.ok(!driveManifests[0].buffer.toString("utf8").includes("secret"), "no secrets in Drive manifest");
+
+    // Corrupt local manifest: restore rebuilds it from Drive.
+    const manifestPath = path.join(paths.ANALYSIS_CACHE_DIR, jobId, "archive_state.json");
+    fs.writeFileSync(manifestPath, "{corrupt");
+    assert.strictEqual(service.getJobArchiveStatus(jobId).manifestState, "corrupt");
+    const restored = await service.restoreJob(jobId);
+    assert.strictEqual(restored.ok, true, JSON.stringify(restored.failures));
+    assert.strictEqual(fs.existsSync(renderPath), true, "render restored via rebuilt manifest");
+    const rebuilt = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+    assert.ok(rebuilt.files.some((f) => f.kind === "render" && f.status === "verified"));
+
+    // Missing local manifest: prune rebuilds it from Drive too.
+    fs.rmSync(manifestPath);
+    const pruned = await service.pruneJob(jobId);
+    assert.strictEqual(pruned.ok, true, JSON.stringify(pruned));
+    assert.strictEqual(pruned.pruned, 1);
+    assert.strictEqual(fs.existsSync(renderPath), false);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("P1-3 transient failure preserves verified; 401 refreshes token once", async () => {
+  const { tmpDir, paths, fake, oauth, service, createDriveArchiveService } = makeArchiveServiceFixture();
+  const jobId = "job_transient";
+  try {
+    const renderPath = writeJobFiles(paths, jobId);
+    assert.strictEqual((await service.archiveJob(jobId, { prune: false })).ok, true);
+    const before = JSON.parse(fs.readFileSync(path.join(paths.ANALYSIS_CACHE_DIR, jobId, "archive_state.json"), "utf8"));
+    const verifiedMd5 = before.files.find((f) => f.kind === "render").md5;
+
+    // Local render changes, upload then fails transiently: the old
+    // verified entry must survive, not downgrade to failed.
+    fs.writeFileSync(renderPath, Buffer.alloc(128, 8));
+    const failingFetch = async (url, init) => {
+      if (String(url).includes("uploadType=resumable")) {
+        return { ok: false, status: 503, headers: { get: () => null }, json: async () => ({}) };
+      }
+      return fake.fetchFn(url, init);
+    };
+    const failingService = createDriveArchiveService({ oauth, paths, fetchFn: failingFetch });
+    const failed = await failingService.archiveJob(jobId, { prune: true });
+    assert.strictEqual(failed.ok, false);
+    const after = JSON.parse(fs.readFileSync(path.join(paths.ANALYSIS_CACHE_DIR, jobId, "archive_state.json"), "utf8"));
+    const entry = after.files.find((f) => f.kind === "render");
+    assert.strictEqual(entry.status, "verified", "verified entry preserved through transient failure");
+    assert.strictEqual(entry.md5, verifiedMd5);
+    assert.ok(entry.last_archive_error, "transient error recorded on the entry");
+    assert.strictEqual(fs.existsSync(renderPath), true, "changed local render never pruned against old copy");
+
+    // 401 on the first token: refresh once and succeed.
+    let refreshCount = 0;
+    const refreshingOauth = {
+      getDriveAccessToken: async (force) => {
+        if (force) { refreshCount += 1; return "tok-fresh"; }
+        return "tok-stale";
+      },
+      getDriveSettings: () => ({ archiveFolderId: "archive-root" }),
+    };
+    const authFetch = async (url, init) => {
+      if (init && init.headers && init.headers.Authorization === "Bearer tok-stale") {
+        return { ok: false, status: 401, headers: { get: () => null }, json: async () => ({}) };
+      }
+      return fake.fetchFn(url, init);
+    };
+    const job2 = "job_token_refresh";
+    writeJobFiles(paths, job2);
+    const refreshingService = createDriveArchiveService({ oauth: refreshingOauth, paths, fetchFn: authFetch });
+    const refreshed = await refreshingService.archiveJob(job2, { prune: false });
+    assert.strictEqual(refreshed.ok, true, JSON.stringify(refreshed.failures));
+    assert.strictEqual(refreshCount, 1, "exactly one token refresh");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("P1-4 media auto-clean blocks referencing jobs and is crash-safe", () => {
+  const { maybeCleanMediaCopy } = require("../../electron/mediaAutoClean");
+  const { tmpDir, paths } = makeStorageFixture();
+  const jobId = "job_clean_main";
+  try {
+    const mediaPath = path.join(paths.MEDIA_DIR, "vod.mp4");
+    fs.writeFileSync(mediaPath, Buffer.alloc(100));
+    fs.mkdirSync(path.join(paths.ANALYSIS_CACHE_DIR, jobId), { recursive: true });
+    fs.writeFileSync(path.join(paths.ANALYSIS_CACHE_DIR, jobId, "checkpoint.json"), JSON.stringify({ vod_id: "vod_1" }));
+    let registry = { version: 1, vods: [{ id: "vod_1", importMode: "copy", storedPath: mediaPath, sourceSize: 100 }] };
+    let saveCount = 0;
+    const deps = {
+      jobId,
+      analysisRoot: paths.ANALYSIS_CACHE_DIR,
+      mediaDir: paths.MEDIA_DIR,
+      loadRegistry: () => registry,
+      saveRegistry: (reg) => { saveCount += 1; registry = JSON.parse(JSON.stringify(reg)); },
+    };
+    const verified = { ok: true, manifest: { files: [{ kind: "render", status: "verified" }] } };
+
+    // Another job referencing the same VOD without a handoff blocks.
+    const otherDir = path.join(paths.ANALYSIS_CACHE_DIR, "job_clean_other");
+    fs.mkdirSync(otherDir, { recursive: true });
+    fs.writeFileSync(path.join(otherDir, "checkpoint.json"), JSON.stringify({ vod_id: "vod_1" }));
+    assert.strictEqual(maybeCleanMediaCopy({ ...deps, enabled: true, archiveResult: verified }).reason, "other-job-needs-media");
+    assert.strictEqual(fs.existsSync(mediaPath), true);
+
+    // Its renders verified in Drive: no longer blocks.
+    writeManifestFixture(paths, "job_clean_other", [
+      { relative_path: "clip.mp4", kind: "render", drive_file_id: "f", size: 1, md5: "x", status: "verified", pruned_at: null },
+    ]);
+    // Registry save failure before delete: file kept.
+    const failingDeps = { ...deps, saveRegistry: () => { throw new Error("disk full"); } };
+    assert.strictEqual(maybeCleanMediaCopy({ ...failingDeps, enabled: true, archiveResult: verified }).reason, "registry-save-failed");
+    assert.strictEqual(fs.existsSync(mediaPath), true, "no delete when intent cannot be saved");
+
+    const cleaned = maybeCleanMediaCopy({ ...deps, enabled: true, archiveResult: verified });
+    assert.strictEqual(cleaned.cleaned, true);
+    assert.strictEqual(fs.existsSync(mediaPath), false);
+    assert.ok(saveCount >= 2, "intent saved before delete, completion saved after");
+    assert.ok(registry.vods[0].mediaCleanedAt);
+    assert.strictEqual(registry.vods[0].mediaCleanPendingAt, undefined);
+
+    // Crash after intent, file already gone: next run finalizes.
+    registry = { version: 1, vods: [{ id: "vod_1", importMode: "copy", storedPath: mediaPath, sourceSize: 100, mediaCleanPendingAt: "2026-12-14T00:00:00.000Z" }] };
+    const finalized = maybeCleanMediaCopy({ ...deps, enabled: true, archiveResult: verified });
+    assert.strictEqual(finalized.cleaned, true, "pending clean finalizes without the file");
+    assert.ok(registry.vods[0].mediaCleanedAt);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("P1-5 render start rewrites handoff source_path to the relinked path", async () => {
+  const { EventEmitter } = require("events");
+  const { registerRenderIpc } = require("../../electron/ipc/renderIpc");
+  const rh = require("../../electron/review_helpers");
+  const { computePartialFingerprint } = require("../../electron/vodMedia");
+  const { tmpDir, paths } = makeStorageFixture();
+  const jobId = "job_relink_render";
+  try {
+    const movedPath = path.join(tmpDir, "moved-vod.mp4");
+    fs.writeFileSync(movedPath, Buffer.alloc(4096, 3));
+    const identity = computePartialFingerprint(movedPath, fs);
+    const record = {
+      id: "vod_relink",
+      importMode: "reference",
+      sourcePath: movedPath,
+      storedPath: movedPath,
+      sourceSize: identity.size,
+      sourceFingerprint: identity.fingerprint,
+    };
+    const jobDir = path.join(paths.ANALYSIS_CACHE_DIR, jobId);
+    fs.mkdirSync(jobDir, { recursive: true });
+    const handoffPath = path.join(jobDir, "render_handoff.json");
+    fs.writeFileSync(handoffPath, JSON.stringify({
+      job_id: jobId,
+      vod_id: "vod_relink",
+      source_path: path.join(tmpDir, "old-location.mp4"),
+      approved_candidates: [{ candidate_id: "c1" }],
+    }));
+    const handlers = new Map();
+    const spawned = [];
+    registerRenderIpc({
+      ipcMain: { handle: (ch, fn) => handlers.set(ch, fn) },
+      dialog: { showOpenDialog: async () => ({ canceled: true }), showSaveDialog: async () => ({ canceled: true }) },
+      shell: { showItemInFolder: () => {}, openPath: async () => "" },
+      spawn: (cmd, args) => {
+        const proc = new EventEmitter();
+        proc.stdout = new EventEmitter();
+        proc.stderr = new EventEmitter();
+        spawned.push({ cmd, args, proc });
+        return proc;
+      },
+      registry: { hasRenderer: () => false, registerRenderer: () => {}, removeRenderer: () => {}, getRenderer: () => null },
+      paths: { ...paths, VENV_INTEL_PYTHON: "python.exe", RENDER_ORCHESTRATOR: "render_orchestrator.py" },
+      helpers: {
+        ...rh,
+        assertSafeJobId: () => {},
+        buildWorkerEnv: () => ({}),
+        ffprobeExec: async () => ({ streams: [] }),
+        loadRegistry: () => ({ vods: [record] }),
+      },
+      sendToRenderer: () => {},
+      getMainWindow: () => null,
+      log: { info: () => {}, warn: () => {}, error: () => {} },
+    });
+    const started = await handlers.get("vod:start-render")(null, { jobId, engine: "ffmpeg" });
+    assert.strictEqual(started.ok, true);
+    const handoff = JSON.parse(fs.readFileSync(handoffPath, "utf8"));
+    assert.strictEqual(handoff.source_path, movedPath, "orchestrator reads the relinked path, not the stale one");
+    assert.strictEqual(spawned.length, 1);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("P1-6 old renders root stays visible, prunable, restorable; no duplicates", async () => {
+  const { tmpDir, paths, fake, oauth, createDriveArchiveService } = makeArchiveServiceFixture();
+  const { scanStorage } = require("../../electron/storageService");
+  const jobId = "job_old_root";
+  try {
+    const renderPath = writeJobFiles(paths, jobId);
+    const service = createDriveArchiveService({ oauth, paths, fetchFn: fake.fetchFn });
+    assert.strictEqual((await service.archiveJob(jobId, { prune: false })).ok, true);
+
+    // Renders folder setting changes to a new empty root.
+    const newRoot = path.join(tmpDir, "renders-new");
+    fs.mkdirSync(newRoot, { recursive: true });
+    const movedService = createDriveArchiveService({
+      oauth,
+      paths,
+      fetchFn: fake.fetchFn,
+      getRendersDir: () => newRoot,
+    });
+    const overview = scanStorage({ paths, getRendersDir: () => newRoot });
+    const job = overview.jobs.find((j) => j.jobId === jobId);
+    assert.ok(job, "old-root job visible in storage scan");
+    assert.strictEqual(job.renderBytes, 128, "old-root render bytes counted");
+    assert.strictEqual(job.prunableBytes, 128, "old-root render prunable");
+    assert.ok(overview.categories.some((c) => c.key === "renders-old" && c.bytes >= 128));
+
+    const uploadsBefore = fake.getUploadCount();
+    const rearchived = await movedService.archiveJob(jobId, { prune: false });
+    assert.strictEqual(rearchived.ok, true, JSON.stringify(rearchived.failures));
+    assert.strictEqual(fake.getUploadCount(), uploadsBefore, "re-archive from old root uploads no duplicates");
+
+    const pruned = await movedService.pruneJob(jobId);
+    assert.strictEqual(pruned.ok, true, JSON.stringify(pruned.skipped));
+    assert.strictEqual(fs.existsSync(renderPath), false, "pruned from the recorded old root");
+
+    const restored = await movedService.restoreJob(jobId);
+    assert.strictEqual(restored.ok, true, JSON.stringify(restored.failures));
+    assert.strictEqual(fs.existsSync(renderPath), true, "restored back into the recorded old root");
+    const again = await movedService.restoreJob(jobId);
+    assert.strictEqual(again.ok, true);
+    assert.strictEqual(again.restored, 0, "second restore downloads no duplicates");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("P2 driveApi quota, pagination, 308 empty bound; honest zero archive/restore", async () => {
+  const { findDriveChildren, uploadDriveFileResumable, DriveApiError } = require("../../electron/colab/driveApi");
+  // Quota 403 with reason and bare 429 both stop with a clear code.
+  const quotaFetch = async () => ({
+    ok: false, status: 403, headers: { get: () => null },
+    json: async () => ({ error: { errors: [{ reason: "storageQuotaExceeded" }] } }),
+  });
+  await assert.rejects(
+    () => findDriveChildren(quotaFetch, "tok", "root", "x.json", { fileOnly: true }),
+    (err) => err instanceof DriveApiError && err.code === "DRIVE_QUOTA" && /quota/i.test(err.message),
+  );
+  const rateFetch = async () => ({ ok: false, status: 429, headers: { get: () => null }, json: async () => ({}) });
+  await assert.rejects(
+    () => findDriveChildren(rateFetch, "tok", "root", "x.json", { fileOnly: true }),
+    (err) => err.code === "DRIVE_QUOTA",
+  );
+  // Pagination follows nextPageToken.
+  let page = 0;
+  const pagingFetch = async () => {
+    page += 1;
+    if (page === 1) {
+      return { ok: true, status: 200, headers: { get: () => null }, json: async () => ({ nextPageToken: "p2", files: [{ id: "a", name: "x.json", parents: ["root"] }] }) };
+    }
+    return { ok: true, status: 200, headers: { get: () => null }, json: async () => ({ files: [{ id: "b", name: "x.json", parents: ["root"] }] }) };
+  };
+  const children = await findDriveChildren(pagingFetch, "tok", "root", "x.json", { fileOnly: true });
+  assert.deepStrictEqual(children.map((c) => c.id), ["a", "b"]);
+  // 308 with no progress on an empty status query is bounded.
+  const { tmpDir, paths, service } = makeArchiveServiceFixture();
+  try {
+    const localPath = path.join(tmpDir, "clip.mp4");
+    fs.writeFileSync(localPath, Buffer.alloc(10, 1));
+    let puts = 0;
+    const stuckFetch = async (url) => {
+      if (String(url).includes("uploadType=resumable")) {
+        return { ok: true, status: 200, headers: { get: () => "https://upload.example/stuck" }, json: async () => ({}) };
+      }
+      puts += 1;
+      return { ok: false, status: 308, headers: { get: (n) => (n === "range" ? "bytes=0-9" : null) }, json: async () => ({}) };
+    };
+    await assert.rejects(
+      () => uploadDriveFileResumable(stuckFetch, "tok", { localPath, name: "clip.mp4", maxRetries: 2, sleepFn: async () => {} }),
+      /stalled/,
+    );
+    assert.ok(puts <= 5, `308 loop bounded, got ${puts} puts`);
+    // Zero archive and zero restore are honest failures.
+    const emptyArchive = await service.archiveJob("job_nothing_here", { prune: false });
+    assert.strictEqual(emptyArchive.ok, false);
+    assert.strictEqual(emptyArchive.code, "DRIVE_ARCHIVE_EMPTY");
+    const emptyRestore = await service.restoreJob("job_nothing_here");
+    assert.strictEqual(emptyRestore.ok, false);
+    void paths;
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("P2 oauth granted scope, single-flight refresh, store merge", async () => {
+  const { createColabOAuthManager, DRIVE_FILE_SCOPE } = require("../../electron/colab/oauth");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-oauth-audit-"));
+  const fakeSafeStorage = {
+    isEncryptionAvailable: () => true,
+    encryptString: (value) => Buffer.from(value, "utf8"),
+    decryptString: (buf) => buf.toString("utf8"),
+  };
+  try {
+    let tokenCalls = 0;
+    const fetchFn = async () => {
+      tokenCalls += 1;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      return {
+        ok: true, status: 200,
+        text: async () => JSON.stringify({
+          access_token: "access-1",
+          expires_in: 3600,
+          // Google granted less than requested: no Drive scope.
+          scope: "https://www.googleapis.com/auth/colaboratory",
+        }),
+      };
+    };
+    const oauth = createColabOAuthManager({ userDataDir: tmpDir, safeStorage: fakeSafeStorage, fetchFn });
+    oauth.saveOAuthConfig({ clientId: "123-abc.apps.googleusercontent.com", clientSecret: "s" });
+    // Seed a refresh token through a manual exchange would need PKCE;
+    // instead verify granted-scope handling via refresh after seeding
+    // the encrypted store the same way the manager writes it.
+    const authFile = path.join(tmpDir, "colab-auth.enc");
+    const store = JSON.parse(fs.readFileSync(authFile, "utf8"));
+    store.refreshToken = "refresh-1";
+    store.scopes = [DRIVE_FILE_SCOPE];
+    fs.writeFileSync(authFile, JSON.stringify(store));
+    const [a, b] = await Promise.all([oauth.getValidAccessToken(true), oauth.getValidAccessToken(true)]);
+    assert.strictEqual(a, "access-1");
+    assert.strictEqual(b, "access-1");
+    assert.strictEqual(tokenCalls, 1, "concurrent refresh is single-flight");
+    assert.strictEqual(oauth.getAuthStatus().driveScopeGranted, false, "granted scope wins over requested scope");
+    await assert.rejects(() => oauth.getDriveAccessToken(), (err) => err.code === "DRIVE_SCOPE_MISSING");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("P2 renders dir windows case, junction overlap, fingerprint fail-closed", () => {
+  const { validateRendersDir, isInsideDir } = require("../../electron/appSettings");
+  const { checkVodSource, validateRelinkCandidate } = require("../../electron/vodMedia");
+  const { tmpDir, paths } = makeStorageFixture();
+  try {
+    // Windows case-insensitive containment.
+    assert.strictEqual(
+      isInsideDir("C:\\Data\\MEDIA\\renders", "c:\\data\\media", path.win32, "win32"),
+      true,
+    );
+    assert.throws(
+      () => validateRendersDir("C:\\Data\\MEDIA\\renders", {
+        path: path.win32, platform: "win32", mediaDir: "c:\\data\\media", analysisDir: "c:\\data\\analysis",
+        fs: { mkdirSync: () => {}, statSync: () => ({ isDirectory: () => true }), realpathSync: (p) => p, writeFileSync: () => {}, readFileSync: () => "ok", rmSync: () => {} },
+      }),
+      /overlap the media/,
+    );
+    // Junction/symlink into the media tree is rejected via realpath.
+    const linkPath = path.join(tmpDir, "renders-link");
+    try {
+      fs.symlinkSync(paths.MEDIA_DIR, linkPath, "junction");
+      assert.throws(
+        () => validateRendersDir(linkPath, { mediaDir: paths.MEDIA_DIR, analysisDir: paths.ANALYSIS_CACHE_DIR }),
+        /overlap the media/,
+      );
+    } catch (err) {
+      if (!/overlap/.test(err.message) && err.code !== "EPERM") throw err;
+    }
+    // Legacy reference without fingerprint is unverified, relink refuses.
+    const refPath = path.join(tmpDir, "legacy.mp4");
+    fs.writeFileSync(refPath, Buffer.alloc(64, 2));
+    const legacy = { id: "vod_legacy", importMode: "reference", sourcePath: refPath, sourceSize: 64 };
+    assert.strictEqual(checkVodSource(legacy, { mediaDir: paths.MEDIA_DIR }).status, "unverified");
+    assert.throws(() => validateRelinkCandidate(legacy, refPath, {}), /cannot be verified/);
+    // Copy with recorded fingerprint: tampered copy is changed.
+    const { computePartialFingerprint } = require("../../electron/vodMedia");
+    const copyPath = path.join(paths.MEDIA_DIR, "copy.mp4");
+    fs.writeFileSync(copyPath, Buffer.alloc(64, 2));
+    const copyRecord = {
+      id: "vod_copy", importMode: "copy", storedPath: copyPath,
+      sourceSize: 64, sourceFingerprint: computePartialFingerprint(copyPath, fs).fingerprint,
+    };
+    assert.strictEqual(checkVodSource(copyRecord, { mediaDir: paths.MEDIA_DIR }).status, "ok");
+    fs.writeFileSync(copyPath, Buffer.alloc(64, 7));
+    assert.strictEqual(checkVodSource(copyRecord, { mediaDir: paths.MEDIA_DIR }).status, "changed");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("P2 setup drive single-flight and stale folder recreation", async () => {
+  const { registerColabIpc } = require("../../electron/ipc/colabIpc");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "side-setup-audit-"));
+  const handlers = new Map();
+  const fake = makeFakeDriveFetch();
+  let driveSettings = { enabled: false, folderId: "gone-folder", archiveFolderId: "gone-archive" };
+  const oauth = {
+    getAuthStatus: () => ({ configured: true, authenticated: true, driveScopeGranted: true, clientId: "123-abc.apps.googleusercontent.com" }),
+    getDriveSettings: () => ({ ...driveSettings }),
+    saveDriveSettings: (patch) => { driveSettings = { ...driveSettings, ...patch }; return { ...driveSettings }; },
+    startInteractiveAuth: async () => { throw new Error("must not sign in again"); },
+    getDriveAccessToken: async () => "tok",
+    getValidAccessToken: async () => "tok",
+  };
+  const runnerStub = { getAnyActiveJob: () => null, isJobActive: () => false, cleanupAll: async () => {} };
+  try {
+    registerColabIpc({
+      ipcMain: { handle: (channel, fn) => handlers.set(channel, fn) },
+      paths: { DATA_DIR: tmpDir, ANALYSIS_CACHE_DIR: path.join(tmpDir, "vod-analysis"), RENDERS_DIR: path.join(tmpDir, "renders") },
+      shell: { openExternal: async () => {} },
+      sendToRenderer: () => {},
+      log: { info: () => {}, warn: () => {}, error: () => {} },
+      safeStorage: { isEncryptionAvailable: () => true },
+      registry: null,
+      colabOAuth: oauth,
+      colabRunner: runnerStub,
+      colabCliRunner: runnerStub,
+      colabCli: { checkWslAvailable: async () => ({ available: false }) },
+      driveFetch: fake.fetchFn,
+    });
+    const [first, second] = await Promise.all([
+      handlers.get("colab:setup-drive")(),
+      handlers.get("colab:setup-drive")(),
+    ]);
+    assert.strictEqual(first.ready, true, JSON.stringify(first.issues));
+    assert.strictEqual(second.archiveFolderId, first.archiveFolderId, "concurrent setup shares one run");
+    assert.notStrictEqual(first.folderId, "gone-folder", "stale backup folder recreated");
+    assert.notStrictEqual(first.archiveFolderId, "gone-archive", "stale archive folder recreated");
+    assert.strictEqual(fake.folders.size, 2, "stale archive folder adopted by name, backup created, no duplicates");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
 
 // Summary runner

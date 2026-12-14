@@ -50,6 +50,7 @@ function createColabOAuthManager(opts = {}) {
   const fsApi = opts.fs || fs;
 
   let pendingPkce = null;
+  let refreshInFlight = null;
 
   function assertSafeStorage() {
     if (!safeStorage || !safeStorage.isEncryptionAvailable()) {
@@ -79,6 +80,17 @@ function createColabOAuthManager(opts = {}) {
     fsApi.renameSync(tmpPath, authFilePath);
   }
 
+  // Every mutation re-reads the encrypted store immediately before
+  // the synchronous write. Async token exchange therefore cannot
+  // overwrite settings saved while the exchange was in flight, and
+  // concurrent saves cannot lose each other's fields.
+  function updateStore(mutator) {
+    const store = readStore();
+    const next = mutator({ ...store });
+    writeStore(next);
+    return next;
+  }
+
   function saveOAuthConfig({ clientId, clientSecret }) {
     const cleanId = typeof clientId === "string" ? clientId.trim() : "";
     const cleanSecret =
@@ -95,8 +107,7 @@ function createColabOAuthManager(opts = {}) {
         "Google OAuth Client ID must be a Desktop client id ending in .apps.googleusercontent.com. Copy it from Google Cloud Console, APIs and Services, Credentials.",
       );
     }
-    const store = readStore();
-    writeStore({
+    updateStore((store) => ({
       ...store,
       clientId: cleanId,
       // Re-saving the same client with a blank secret field keeps the
@@ -104,7 +115,7 @@ function createColabOAuthManager(opts = {}) {
       clientSecret:
         cleanSecret ||
         (store.clientId === cleanId ? store.clientSecret || "" : ""),
-    });
+    }));
     return getAuthStatus();
   }
 
@@ -167,8 +178,8 @@ function createColabOAuthManager(opts = {}) {
   }
 
   function saveDriveSettings({ enabled, folderId, archiveFolderId } = {}) {
-    const store = readStore();
-    const next = { ...store };
+    // Validate before touching the store, then merge into a fresh read.
+    const next = {};
     if (enabled !== undefined) {
       if (typeof enabled !== "boolean") {
         throw new ColabAuthError(
@@ -200,7 +211,7 @@ function createColabOAuthManager(opts = {}) {
       next.driveArchiveFolderId =
         archiveFolderId === null ? null : archiveFolderId.trim();
     }
-    writeStore(next);
+    updateStore((store) => ({ ...store, ...next }));
     return getDriveSettings();
   }
 
@@ -249,19 +260,27 @@ function createColabOAuthManager(opts = {}) {
   // driveScopeGranted. A refresh keeps the stored scopes (the refresh
   // response carries no scope list); pass scopes only at exchange time.
   function persistTokenResponse(tokenJson, scopes) {
-    const store = readStore();
     const expiresInSec = Number(tokenJson.expires_in || 3600);
-    const updated = {
-      ...store,
-      accessToken: tokenJson.access_token,
-      refreshToken: tokenJson.refresh_token || store.refreshToken || "",
-      expiresAt: Date.now() + expiresInSec * 1000,
-    };
-    if (Array.isArray(scopes) && scopes.length > 0) {
-      updated.scopes = [...scopes];
-    }
-    writeStore(updated);
-    return updated;
+    // The granted scope list in Google's response wins over what was
+    // requested: a consent screen can grant less than asked, and
+    // driveScopeGranted must report that honestly. Requested scopes
+    // are only a fallback when Google returns no scope field.
+    const grantedScopes =
+      typeof tokenJson.scope === "string" && tokenJson.scope.trim()
+        ? tokenJson.scope.trim().split(/\s+/)
+        : Array.isArray(scopes) && scopes.length > 0
+          ? [...scopes]
+          : null;
+    return updateStore((store) => {
+      const updated = {
+        ...store,
+        accessToken: tokenJson.access_token,
+        refreshToken: tokenJson.refresh_token || store.refreshToken || "",
+        expiresAt: Date.now() + expiresInSec * 1000,
+      };
+      if (grantedScopes) updated.scopes = grantedScopes;
+      return updated;
+    });
   }
 
   /**
@@ -488,6 +507,46 @@ function createColabOAuthManager(opts = {}) {
   /**
    * Return a valid access token, refreshing automatically when expired.
    */
+  async function refreshAccessToken() {
+    const store = readStore();
+    if (!store.clientId) {
+      throw new ColabAuthError(
+        "NOT_CONFIGURED",
+        "Google OAuth Client ID is not configured.",
+      );
+    }
+    if (!store.refreshToken) {
+      throw new ColabAuthError(
+        "TOKEN_EXPIRED",
+        "Google Colab token expired. Please sign in again.",
+      );
+    }
+    const params = {
+      client_id: store.clientId,
+      refresh_token: store.refreshToken,
+      grant_type: "refresh_token",
+    };
+    if (store.clientSecret) params.client_secret = store.clientSecret;
+    try {
+      const tokens = await exchangeTokenRequest(params);
+      const updated = persistTokenResponse(tokens);
+      return updated.accessToken;
+    } catch (err) {
+      // Merge into a fresh read: settings saved during the exchange
+      // must survive the token clearing.
+      try {
+        updateStore((fresh) => ({ ...fresh, accessToken: "", expiresAt: 0 }));
+      } catch {
+        // The refresh error matters more than the clearing write.
+      }
+      throw new ColabAuthError(
+        "TOKEN_EXPIRED",
+        "Google Colab session expired and refresh failed. Please sign in again.",
+        { cause: err },
+      );
+    }
+  }
+
   async function getValidAccessToken(forceRefresh = false) {
     const store = readStore();
     if (!store.clientId) {
@@ -502,37 +561,14 @@ function createColabOAuthManager(opts = {}) {
       store.expiresAt &&
       Date.now() < Number(store.expiresAt) - 60_000;
     if (stillValid) return store.accessToken;
-
-    if (!store.refreshToken) {
-      throw new ColabAuthError(
-        "TOKEN_EXPIRED",
-        "Google Colab token expired. Please sign in again.",
-      );
-    }
-
-    const params = {
-      client_id: store.clientId,
-      refresh_token: store.refreshToken,
-      grant_type: "refresh_token",
-    };
-    if (store.clientSecret) params.client_secret = store.clientSecret;
-
-    try {
-      const tokens = await exchangeTokenRequest(params);
-      const updated = persistTokenResponse(tokens);
-      return updated.accessToken;
-    } catch (err) {
-      writeStore({
-        ...store,
-        accessToken: "",
-        expiresAt: 0,
+    // Single-flight: concurrent callers (archive, setup, runners)
+    // share one refresh instead of racing token writes.
+    if (!refreshInFlight) {
+      refreshInFlight = refreshAccessToken().finally(() => {
+        refreshInFlight = null;
       });
-      throw new ColabAuthError(
-        "TOKEN_EXPIRED",
-        "Google Colab session expired and refresh failed. Please sign in again.",
-        { cause: err },
-      );
     }
+    return refreshInFlight;
   }
 
   /**
@@ -553,11 +589,10 @@ function createColabOAuthManager(opts = {}) {
   }
 
   function logout() {
-    const store = readStore();
-    writeStore({
+    updateStore((store) => ({
       clientId: store.clientId || "",
       clientSecret: store.clientSecret || "",
-    });
+    }));
     pendingPkce = null;
     return getAuthStatus();
   }

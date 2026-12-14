@@ -384,6 +384,7 @@ function registerVodIpc(ctx) {
         sourcePath: path.resolve(filePath),
         sourceSize: stat.size,
         sourceMtimeMs: Math.round(stat.mtimeMs),
+        sourceFingerprint: computePartialFingerprint(destPath, fs).fingerprint,
         thumbnailPath: thumbPath,
         sha256: finalSha256,
         fingerprint: finalSha256,

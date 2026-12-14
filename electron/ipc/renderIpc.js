@@ -156,7 +156,11 @@ function registerRenderIpc(ctx) {
     }
 
     // A reference VOD that moved or changed must fail here with a
-    // clear message, not render from a different file.
+    // clear message, not render from a different file. When the
+    // registry resolves a relinked path, that resolved path is what
+    // the orchestrator must read, so the handoff source_path is
+    // rewritten atomically before spawn. Discarding the resolved
+    // path would render from the stale pre-relink location.
     try {
       const handoffDoc = JSON.parse(fs.readFileSync(handoffPath, 'utf8'));
       if (handoffDoc && handoffDoc.vod_id && helpers.loadRegistry) {
@@ -164,10 +168,27 @@ function registerRenderIpc(ctx) {
           (vod) => vod.id === handoffDoc.vod_id,
         );
         if (record) {
-          assertVodUsable(record, handoffDoc.source_path, {
-            fs,
-            mediaDir: paths.MEDIA_DIR,
-          });
+          const resolvedSourcePath = assertVodUsable(
+            record,
+            handoffDoc.source_path,
+            { fs, mediaDir: paths.MEDIA_DIR },
+          );
+          if (
+            resolvedSourcePath &&
+            resolvedSourcePath !== handoffDoc.source_path
+          ) {
+            const updated = { ...handoffDoc, source_path: resolvedSourcePath };
+            const tmpPath = `${handoffPath}.tmp`;
+            fs.writeFileSync(tmpPath, JSON.stringify(updated, null, 2), 'utf8');
+            fs.renameSync(tmpPath, handoffPath);
+          }
+        } else if (
+          handoffDoc.source_path &&
+          !fs.existsSync(handoffDoc.source_path)
+        ) {
+          throw new Error(
+            `Render source file is missing and its VOD record was not found: ${handoffDoc.source_path}. Re-import or relink the VOD first.`,
+          );
         }
       }
     } catch (err) {

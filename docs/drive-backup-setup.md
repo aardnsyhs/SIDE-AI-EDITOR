@@ -24,11 +24,15 @@ password, a secret, or a key file, and no credential goes in this doc.
   file is never archived. Auto-archive and auto-prune toggles are
   non-secret settings in `colab-settings.json`.
 - Each archived job has an `archive_state.json` manifest in its local
-  analysis folder. It records every archived file with its Drive file
-  id, size, MD5, verification status, and prune time. A local render
-  file is deleted only after the Drive copy passes size and MD5
-  verification. A failed verification keeps the local file and records
-  the failure in the manifest.
+  analysis folder, with a copy in Drive under
+  `SIDE-AI-EDITOR-archive/analysis/<job>/`. It records every archived
+  file with its Drive file id, size, MD5, verification status, prune
+  time, and the renders folder it was archived from. If the local
+  manifest is lost or corrupt, archive, restore, and prune rebuild it
+  from the Drive copy. Prune re-verifies at delete time: the local
+  file size and MD5, the Drive copy existence, size, and MD5, and the
+  recorded renders folder must all still match, otherwise the local
+  file is kept and the reason is recorded.
 - Only a short-lived access token (1 hour) ever goes to the Colab
   runtime, at `/content/.drive_access_token` (chmod 600). It dies
   with the ephemeral runtime. The refresh token never leaves the
@@ -135,8 +139,10 @@ matching checksum are skipped.
 
 Settings, Local storage, can point renders at a custom folder. The
 change applies to the next render and archive; existing renders are
-not moved, and the Storage page counts only the active folder.
-Reset returns to the default `out/renders`.
+not moved. Jobs archived from a previous renders folder stay visible
+on the Storage page through the folder recorded in their manifest,
+and can still be pruned and restored. Reset returns to the default
+`out/renders`.
 
 Import VOD offers Copy (default) and Reference. Reference records
 the original path, size, mtime, and a partial fingerprint (size plus

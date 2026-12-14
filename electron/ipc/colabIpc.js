@@ -3,7 +3,7 @@
 const fsDefault = require("fs");
 const pathDefault = require("path");
 const { createColabOAuthManager } = require("../colab/oauth");
-const { createDriveFolder } = require("../colab/driveApi");
+const { createDriveFolder, getDriveFileMeta } = require("../colab/driveApi");
 const { createDriveArchiveService } = require("../colab/driveArchive");
 const { createColabMcpClient } = require("../colab/mcpClient");
 const { createColabRuntimeManager } = require("../colab/runtimeManager");
@@ -407,8 +407,10 @@ function registerColabIpc(ctx) {
 
   // One-button Drive setup, idempotent: sign in when needed, create or
   // reuse both Drive folders, then enable backup and auto-archive.
-  // Auto-prune is never switched on by setup.
-  async function setupDrive() {
+  // Auto-prune is never switched on by setup. Concurrent Setup clicks
+  // share one in-flight run instead of racing folder creation.
+  let setupDriveInFlight = null;
+  async function setupDriveOnce() {
     let auth = oauth.getAuthStatus();
     if (!auth.configured) {
       const err = new Error(
@@ -430,19 +432,57 @@ function registerColabIpc(ctx) {
     }
     const fetchFn = ctx.driveFetch || globalThis.fetch;
     const token = await oauth.getDriveAccessToken();
-    const folderId = await createDriveFolder(
-      fetchFn,
-      token,
+    const existing =
+      typeof oauth.getDriveSettings === "function"
+        ? oauth.getDriveSettings()
+        : {};
+    // A saved folder id can be stale (folder deleted or trashed in
+    // Drive). Verify it still exists and is a folder before reusing
+    // it; recreate by name when it is gone. Folder lookup paginates
+    // and converges on the oldest same-name folder.
+    async function ensureSetupFolder(savedId, name) {
+      if (savedId) {
+        try {
+          const meta = await getDriveFileMeta(fetchFn, token, savedId);
+          if (
+            meta &&
+            meta.id === savedId &&
+            (!meta.mimeType ||
+              meta.mimeType === "application/vnd.google-apps.folder")
+          ) {
+            return savedId;
+          }
+        } catch (err) {
+          if (!err || err.code !== "DRIVE_NOT_FOUND") throw err;
+        }
+      }
+      return createDriveFolder(fetchFn, token, name);
+    }
+    const folderId = await ensureSetupFolder(
+      existing.folderId,
       DRIVE_BACKUP_FOLDER_NAME,
     );
-    const archiveFolderId = await createDriveFolder(
-      fetchFn,
-      token,
+    const archiveFolderId = await ensureSetupFolder(
+      existing.archiveFolderId,
       DRIVE_ARCHIVE_FOLDER_NAME,
     );
     oauth.saveDriveSettings({ enabled: true, folderId, archiveFolderId });
     writeArchiveSettings({ autoArchive: true });
+    if (
+      driveArchive &&
+      typeof driveArchive.invalidateFolderCache === "function"
+    ) {
+      driveArchive.invalidateFolderCache();
+    }
     return getDriveStatus();
+  }
+  function setupDrive() {
+    if (!setupDriveInFlight) {
+      setupDriveInFlight = setupDriveOnce().finally(() => {
+        setupDriveInFlight = null;
+      });
+    }
+    return setupDriveInFlight;
   }
 
   ipcMain.handle("colab:setup-drive", async () => {

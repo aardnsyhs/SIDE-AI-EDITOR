@@ -25,6 +25,8 @@ const ARCHIVE_LABELS = {
   verified: 'Terverifikasi',
   partial: 'Sebagian',
   failed: 'Gagal',
+  empty: 'Manifest kosong',
+  'manifest-corrupt': 'Manifest rusak, arsip ulang untuk rebuild dari Drive',
 };
 
 const LOCATION_LABELS = {
@@ -100,7 +102,7 @@ export default function Storage() {
     setBulkBusy(true);
     try {
       const res = await bulkPruneVerifiedRenders();
-      setMsg(`Bulk cleanup selesai: ${res.pruned} file render lokal dihapus.`);
+      setMsg(res.ok === false ? `Bulk cleanup: ${res.pruned} file dihapus, sisanya dilewati. ${res.error || ''}` : `Bulk cleanup selesai: ${res.pruned} file render lokal dihapus.`);
     } catch (e) {
       setMsg(`Bulk cleanup gagal: ${e.message}`);
     } finally {
@@ -139,7 +141,7 @@ export default function Storage() {
             ))}
           </div>
           <p style={styles.note}>
-            Folder renders aktif: <span style={styles.mono}>{overview.rendersDir}</span>. Render lama di folder lain tidak dipindah dan tidak ikut terhitung di sini.
+            Folder renders aktif: <span style={styles.mono}>{overview.rendersDir}</span>. Render lama di folder renders sebelumnya tetap terhitung, bisa di-prune dan di-restore dari halaman ini.
           </p>
           <div style={styles.bulkRow}>
             <span style={styles.note}>

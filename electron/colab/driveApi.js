@@ -19,30 +19,81 @@ const DRIVE_FOLDER_MIME = "application/vnd.google-apps.folder";
 const DEFAULT_UPLOAD_CHUNK_BYTES = 8 * 1024 * 1024;
 
 class DriveApiError extends Error {
-  constructor(code, message, options) {
+  constructor(code, message, options = {}) {
     super(redactSensitiveText(message), options);
     this.name = "DriveApiError";
     this.code = code;
+    this.status = options.status || null;
+    this.reason = options.reason || null;
   }
 }
 
-function driveErrorForStatus(status, action) {
+const QUOTA_REASONS = new Set([
+  "storageQuotaExceeded",
+  "userRateLimitExceeded",
+  "rateLimitExceeded",
+  "quotaExceeded",
+  "dailyLimitExceeded",
+]);
+
+function driveErrorForStatus(status, action, reason = null) {
   if (status === 401) {
     return new DriveApiError(
       "DRIVE_AUTH",
       `Drive ${action} failed: the access token was rejected (401). Sign in again to grant Drive access.`,
+      { status, reason },
     );
   }
   if (status === 404) {
     return new DriveApiError(
       "DRIVE_NOT_FOUND",
       `Drive ${action} failed: the file or folder was not found (404).`,
+      { status, reason },
+    );
+  }
+  if (status === 429 || (status === 403 && QUOTA_REASONS.has(reason))) {
+    return new DriveApiError(
+      "DRIVE_QUOTA",
+      `Drive ${action} stopped: Drive quota or rate limit reached (HTTP ${status}${reason ? `, ${reason}` : ""}). Nothing else was uploaded or deleted. Local files are kept; free Drive space or wait, then retry.`,
+      { status, reason },
+    );
+  }
+  if (status === 403) {
+    return new DriveApiError(
+      "DRIVE_FORBIDDEN",
+      `Drive ${action} failed: access forbidden (403${reason ? `, ${reason}` : ""}). Check the Google account and Drive permissions, then retry. Local files are kept.`,
+      { status, reason },
     );
   }
   return new DriveApiError(
     "DRIVE_ERROR",
     `Drive ${action} failed with HTTP ${status}.`,
+    { status, reason },
   );
+}
+
+// Read the structured Google error reason when present. Test doubles
+// and some proxies return no JSON body; that must never mask the
+// original HTTP status.
+async function driveErrorForResponse(res, action) {
+  let reason = null;
+  try {
+    if (res && typeof res.json === "function") {
+      const body = await res.json();
+      const errors =
+        body && body.error && Array.isArray(body.error.errors)
+          ? body.error.errors
+          : [];
+      if (errors[0] && typeof errors[0].reason === "string") {
+        reason = errors[0].reason;
+      } else if (body && body.error && typeof body.error.status === "string") {
+        reason = body.error.status;
+      }
+    }
+  } catch {
+    reason = null;
+  }
+  return driveErrorForStatus(res ? res.status : 0, action, reason);
 }
 
 async function driveFetch(fetchFn, accessToken, url, opts = {}) {
@@ -75,18 +126,53 @@ async function listDriveChildren(fetchFn, accessToken, parentId, name, opts = {}
   if (opts.fileOnly) parts.push(`mimeType!='${DRIVE_FOLDER_MIME}'`);
   if (parentId) parts.push(`'${escapeDriveQueryLiteral(parentId)}' in parents`);
   const query = parts.join(" and ");
-  const listUrl =
-    `${DRIVE_API_BASE}/files?q=${encodeURIComponent(query)}` +
-    `&fields=${encodeURIComponent("files(id,name,mimeType,size,md5Checksum,parents)")}&pageSize=10`;
-  const listRes = await driveFetch(fetchFn, accessToken, listUrl);
-  if (!listRes.ok) {
-    throw driveErrorForStatus(listRes.status, "child lookup");
+  const files = [];
+  let pageToken = null;
+  // Follow every page (bounded): a folder with many same-name files
+  // must not hide the matching copy on page two.
+  for (let page = 0; page < 50; page += 1) {
+    const listUrl =
+      `${DRIVE_API_BASE}/files?q=${encodeURIComponent(query)}` +
+      `&fields=${encodeURIComponent("nextPageToken,files(id,name,mimeType,size,md5Checksum,parents,createdTime,modifiedTime,trashed)")}&pageSize=100` +
+      (pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : "");
+    const listRes = await driveFetch(fetchFn, accessToken, listUrl);
+    if (!listRes.ok) {
+      throw await driveErrorForResponse(listRes, "child lookup");
+    }
+    const listed = await listRes.json();
+    if (Array.isArray(listed.files)) files.push(...listed.files);
+    pageToken =
+      typeof listed.nextPageToken === "string" && listed.nextPageToken
+        ? listed.nextPageToken
+        : null;
+    if (!pageToken) break;
+    if (page === 49) {
+      throw new DriveApiError(
+        "DRIVE_ERROR",
+        "Drive child lookup exceeded 50 pages; refusing an incomplete listing.",
+      );
+    }
   }
-  const listed = await listRes.json();
-  return Array.isArray(listed.files) ? listed.files : [];
+  return files;
 }
 
-async function findDriveChild(fetchFn, accessToken, parentId, name, opts = {}) {
+function normalizeDriveChild(child, fallbackName) {
+  return {
+    id: child.id,
+    name: typeof child.name === "string" ? child.name : fallbackName,
+    mimeType: typeof child.mimeType === "string" ? child.mimeType : null,
+    size: typeof child.size === "string" ? Number(child.size) : child.size || null,
+    md5Checksum:
+      typeof child.md5Checksum === "string" ? child.md5Checksum : null,
+    parents: Array.isArray(child.parents) ? child.parents : [],
+    createdTime: typeof child.createdTime === "string" ? child.createdTime : null,
+    modifiedTime:
+      typeof child.modifiedTime === "string" ? child.modifiedTime : null,
+    trashed: child.trashed === true,
+  };
+}
+
+async function findDriveChildren(fetchFn, accessToken, parentId, name, opts = {}) {
   if (typeof name !== "string" || !name.trim()) {
     throw new DriveApiError("DRIVE_ERROR", "Drive child name is required.");
   }
@@ -97,22 +183,47 @@ async function findDriveChild(fetchFn, accessToken, parentId, name, opts = {}) {
     name.trim(),
     opts,
   );
-  const match = children.find((child) => {
-    if (!child || !child.id) return false;
-    if (!child.mimeType) return true;
-    if (opts.folderOnly) return child.mimeType === DRIVE_FOLDER_MIME;
-    if (opts.fileOnly) return child.mimeType !== DRIVE_FOLDER_MIME;
-    return true;
-  });
-  if (!match) return null;
-  return {
-    id: match.id,
-    name: typeof match.name === "string" ? match.name : name.trim(),
-    mimeType: typeof match.mimeType === "string" ? match.mimeType : null,
-    size: typeof match.size === "string" ? Number(match.size) : match.size || null,
-    md5Checksum:
-      typeof match.md5Checksum === "string" ? match.md5Checksum : null,
-  };
+  return children
+    .filter((child) => {
+      if (!child || !child.id || child.trashed === true) return false;
+      if (parentId && Array.isArray(child.parents) && child.parents.length > 0 && !child.parents.includes(parentId)) return false;
+      if (!child.mimeType) return true;
+      if (opts.folderOnly) return child.mimeType === DRIVE_FOLDER_MIME;
+      if (opts.fileOnly) return child.mimeType !== DRIVE_FOLDER_MIME;
+      return true;
+    })
+    .map((child) => normalizeDriveChild(child, name.trim()));
+}
+
+async function findDriveChild(fetchFn, accessToken, parentId, name, opts = {}) {
+  const matches = await findDriveChildren(fetchFn, accessToken, parentId, name, opts);
+  if (matches.length === 0) return null;
+  // Deterministic duplicate handling: folders converge on the oldest
+  // copy, files default to the newest. Callers that verify content
+  // should use findDriveChildren and check every candidate.
+  const pickNewest = opts.pick ? opts.pick === "newest" : !opts.folderOnly;
+  const stamp = (child) =>
+    Date.parse(pickNewest ? child.modifiedTime || child.createdTime || "" : child.createdTime || child.modifiedTime || "") || 0;
+  return [...matches].sort((a, b) =>
+    pickNewest ? stamp(b) - stamp(a) : stamp(a) - stamp(b),
+  )[0];
+}
+
+async function deleteDriveFile(fetchFn, accessToken, fileId) {
+  if (typeof fileId !== "string" || !fileId.trim()) {
+    throw new DriveApiError("DRIVE_ERROR", "Drive file id is required.");
+  }
+  const res = await driveFetch(
+    fetchFn,
+    accessToken,
+    `${DRIVE_API_BASE}/files/${encodeURIComponent(fileId)}`,
+    { method: "DELETE" },
+  );
+  if (res.status === 404) return { deleted: false, alreadyGone: true };
+  if (!res.ok && res.status !== 204) {
+    throw await driveErrorForResponse(res, "file deletion");
+  }
+  return { deleted: true, alreadyGone: false };
 }
 
 async function createDriveFolder(fetchFn, accessToken, name, parentId = null) {
@@ -133,7 +244,7 @@ async function createDriveFolder(fetchFn, accessToken, name, parentId = null) {
     body: JSON.stringify(metadata),
   });
   if (!createRes.ok) {
-    throw driveErrorForStatus(createRes.status, "folder creation");
+    throw await driveErrorForResponse(createRes, "folder creation");
   }
   const created = await createRes.json();
   if (!created || !created.id) {
@@ -155,7 +266,7 @@ async function downloadDriveFile(fetchFn, accessToken, fileId, destPath, fsApi) 
   const url = `${DRIVE_API_BASE}/files/${encodeURIComponent(fileId)}?alt=media`;
   const res = await driveFetch(fetchFn, accessToken, url);
   if (!res.ok) {
-    throw driveErrorForStatus(res.status, "file download");
+    throw await driveErrorForResponse(res, "file download");
   }
   fs.mkdirSync(path.dirname(destPath), { recursive: true });
   const tmp = `${destPath}.tmp`;
@@ -227,17 +338,29 @@ async function getDriveFileMeta(fetchFn, accessToken, fileId) {
   }
   const url =
     `${DRIVE_API_BASE}/files/${encodeURIComponent(fileId)}` +
-    `?fields=${encodeURIComponent("id,name,size,md5Checksum")}`;
+    `?fields=${encodeURIComponent("id,name,mimeType,size,md5Checksum,parents,createdTime,modifiedTime,trashed")}`;
   const res = await driveFetch(fetchFn, accessToken, url);
   if (!res.ok) {
-    throw driveErrorForStatus(res.status, "metadata lookup");
+    throw await driveErrorForResponse(res, "metadata lookup");
   }
   const meta = await res.json();
+  if (meta.trashed === true) {
+    throw new DriveApiError(
+      "DRIVE_NOT_FOUND",
+      "Drive metadata lookup failed: the file is in Drive trash.",
+      { status: 404 },
+    );
+  }
   return {
     id: meta.id || null,
     name: typeof meta.name === "string" ? meta.name : null,
+    mimeType: typeof meta.mimeType === "string" ? meta.mimeType : null,
     size: typeof meta.size === "string" ? Number(meta.size) : meta.size || null,
     md5Checksum: typeof meta.md5Checksum === "string" ? meta.md5Checksum : null,
+    parents: Array.isArray(meta.parents) ? meta.parents : [],
+    createdTime: typeof meta.createdTime === "string" ? meta.createdTime : null,
+    modifiedTime: typeof meta.modifiedTime === "string" ? meta.modifiedTime : null,
+    trashed: false,
   };
 }
 
@@ -299,7 +422,7 @@ async function uploadDriveFileResumable(fetchFn, accessToken, opts = {}) {
     ? `${DRIVE_UPLOAD_BASE}/files/${encodeURIComponent(opts.existingFileId)}?uploadType=resumable`
     : `${DRIVE_UPLOAD_BASE}/files?uploadType=resumable`;
 
-  let sessionUrl = null;
+  let sessionUrl;
   let initiateAttempt = 0;
   for (;;) {
     let res;
@@ -326,12 +449,15 @@ async function uploadDriveFileResumable(fetchFn, accessToken, opts = {}) {
       continue;
     }
     if (res.status === 401) throw driveErrorForStatus(401, "upload session");
+    if (res.status === 403 || res.status === 429) {
+      throw await driveErrorForResponse(res, "upload session");
+    }
     if (res.status >= 500 && initiateAttempt < maxRetries) {
       initiateAttempt += 1;
       await sleep(Math.min(8000, 500 * 2 ** initiateAttempt));
       continue;
     }
-    if (!res.ok) throw driveErrorForStatus(res.status, "upload session");
+    if (!res.ok) throw await driveErrorForResponse(res, "upload session");
     sessionUrl = headerValue(res, "location");
     break;
   }
@@ -388,7 +514,7 @@ async function uploadDriveFileResumable(fetchFn, accessToken, opts = {}) {
       if (res.status === 308) {
         const next = parseResumeOffset(headerValue(res, "range"), end);
         const nextOffset = Math.max(0, Math.min(total, next));
-        if (nextOffset <= offset && length > 0) {
+        if (nextOffset <= offset) {
           if (attempt >= maxRetries) {
             throw new DriveApiError(
               "DRIVE_ERROR",
@@ -402,16 +528,17 @@ async function uploadDriveFileResumable(fetchFn, accessToken, opts = {}) {
         }
         offset = nextOffset;
         if (onProgress) onProgress({ uploadedBytes: offset, totalBytes: total });
-        if (offset >= total && total > 0) {
-          // Server holds every byte but has not finalized. Ask again
-          // with an empty status query chunk.
-          continue;
-        }
+        // When offset reaches total, the next loop sends one empty
+        // status query. Repeated 308s there make no progress and are
+        // bounded by the attempt counter above, never an empty loop.
         continue;
+      }
+      if (res.status === 403 || res.status === 429) {
+        throw await driveErrorForResponse(res, "upload");
       }
       if (res.status >= 500) {
         if (attempt >= maxRetries) {
-          throw driveErrorForStatus(res.status, "upload");
+          throw await driveErrorForResponse(res, "upload");
         }
         attempt += 1;
         await sleep(Math.min(8000, 500 * 2 ** attempt));
@@ -438,7 +565,7 @@ async function uploadDriveFileResumable(fetchFn, accessToken, opts = {}) {
               : null,
         };
       }
-      throw driveErrorForStatus(res.status, "upload");
+      throw await driveErrorForResponse(res, "upload");
     }
   } finally {
     fs.closeSync(fd);
@@ -452,7 +579,11 @@ module.exports = {
   DEFAULT_UPLOAD_CHUNK_BYTES,
   DriveApiError,
   createDriveFolder,
+  deleteDriveFile,
+  driveErrorForResponse,
+  driveErrorForStatus,
   findDriveChild,
+  findDriveChildren,
   listDriveChildren,
   downloadDriveFile,
   getDriveFileMeta,

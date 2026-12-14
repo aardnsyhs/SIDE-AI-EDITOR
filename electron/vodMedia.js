@@ -79,6 +79,15 @@ function checkVodSource(record, opts = {}) {
   const fs = opts.fs || fsDefault;
   const mediaDir = opts.mediaDir || null;
   const mode = importModeOf(record);
+  if (record && record.mediaCleanPendingAt && !record.mediaCleanedAt) {
+    return {
+      mode,
+      status: "clean-pending",
+      path: resolveVodMediaPath(record, mediaDir),
+      message:
+        "Media copy cleanup was interrupted after a verified render archive. Re-import the VOD to render again, or let the next verified archive finish the cleanup.",
+    };
+  }
   if (record && record.mediaCleanedAt) {
     return {
       mode,
@@ -109,39 +118,58 @@ function checkVodSource(record, opts = {}) {
   if (!stat.isFile()) {
     return { mode, status: "missing", path: resolved, message: `Media path is not a file: ${resolved}.` };
   }
-  if (mode === "reference") {
-    const expectedSize =
-      typeof record.sourceSize === "number" ? record.sourceSize : null;
-    if (expectedSize !== null && stat.size !== expectedSize) {
+  const label = mode === "reference" ? "Reference source" : "Stored media copy";
+  const expectedSize =
+    typeof record.sourceSize === "number"
+      ? record.sourceSize
+      : record.meta && typeof record.meta.fileSize === "number"
+        ? record.meta.fileSize
+        : null;
+  if (expectedSize !== null && stat.size !== expectedSize) {
+    return {
+      mode,
+      status: "changed",
+      path: resolved,
+      message: `${label} changed size (${expectedSize} to ${stat.size} bytes): ${resolved}. ${mode === "reference" ? "Relink the original file or re-import." : "Re-import the VOD."}`,
+    };
+  }
+  const hasFingerprint =
+    typeof record.sourceFingerprint === "string" && record.sourceFingerprint;
+  if (hasFingerprint) {
+    let current;
+    try {
+      current = computePartialFingerprint(resolved, fs);
+    } catch (err) {
       return {
         mode,
         status: "changed",
         path: resolved,
-        message: `Reference source changed size (${expectedSize} to ${stat.size} bytes): ${resolved}. Relink the original file or re-import.`,
+        message: `${label} cannot be verified: ${err.message}`,
       };
     }
-    if (typeof record.sourceFingerprint === "string" && record.sourceFingerprint) {
-      let current;
-      try {
-        current = computePartialFingerprint(resolved, fs);
-      } catch (err) {
-        return {
-          mode,
-          status: "changed",
-          path: resolved,
-          message: `Reference source cannot be verified: ${err.message}`,
-        };
-      }
-      if (current.fingerprint !== record.sourceFingerprint) {
-        return {
-          mode,
-          status: "changed",
-          path: resolved,
-          message: `Reference source content changed since import: ${resolved}. Relink the original file or re-import.`,
-        };
-      }
+    if (current.fingerprint !== record.sourceFingerprint) {
+      return {
+        mode,
+        status: "changed",
+        path: resolved,
+        message: `${label} content changed since import: ${resolved}. ${mode === "reference" ? "Relink the original file or re-import." : "Re-import the VOD."}`,
+      };
     }
+  } else if (mode === "reference") {
+    // Legacy reference records without a fingerprint cannot prove
+    // the file at sourcePath is the imported VOD. Fail closed
+    // instead of rendering from an unverified file.
+    return {
+      mode,
+      status: "unverified",
+      path: resolved,
+      message: `Reference source has no recorded fingerprint, so its identity cannot be verified: ${resolved}. Re-import it as a reference to record one.`,
+    };
   }
+  // Legacy copy records without size/fingerprint stay usable: the
+  // stored copy lives in the app-managed media dir, unlike a
+  // reference path that can point at any file. New copy imports
+  // record both, and any recorded identity mismatch fails above.
   return { mode, status: "ok", path: resolved, message: null };
 }
 
@@ -155,20 +183,22 @@ function validateRelinkCandidate(record, candidatePath, opts = {}) {
   if (!fs.existsSync(candidatePath) || !fs.statSync(candidatePath).isFile()) {
     throw new Error(`Relink file does not exist: ${candidatePath}`);
   }
-  const identity = computePartialFingerprint(candidatePath, fs);
   if (
-    typeof record.sourceSize === "number" &&
-    identity.size !== record.sourceSize
+    typeof record.sourceSize !== "number" ||
+    typeof record.sourceFingerprint !== "string" ||
+    !record.sourceFingerprint
   ) {
+    throw new Error(
+      "This VOD has no recorded size and fingerprint, so a relink candidate cannot be verified. Re-import it as a reference instead of relinking.",
+    );
+  }
+  const identity = computePartialFingerprint(candidatePath, fs);
+  if (identity.size !== record.sourceSize) {
     throw new Error(
       `Relink file size does not match the imported VOD (${identity.size} vs ${record.sourceSize} bytes).`,
     );
   }
-  if (
-    typeof record.sourceFingerprint === "string" &&
-    record.sourceFingerprint &&
-    identity.fingerprint !== record.sourceFingerprint
-  ) {
+  if (identity.fingerprint !== record.sourceFingerprint) {
     throw new Error(
       "Relink file fingerprint does not match the imported VOD. Pick the original file.",
     );
